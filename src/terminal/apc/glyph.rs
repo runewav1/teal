@@ -161,7 +161,6 @@ pub mod request;
 pub mod response;
 
 mod font;
-mod fraction;
 mod glyf;
 
 pub use execute::execute;

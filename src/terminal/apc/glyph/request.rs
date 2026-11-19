@@ -8,8 +8,8 @@
 //! semicolon-delimited segment as its base64 payload and does not validate it
 //! until the glyph is decoded.
 
-use super::fraction;
 use super::glyf::{self, Outline};
+use crate::terminal::fraction;
 
 /// Maximum decoded glyph payload size accepted by the protocol.
 /// This is documented in the spec.
