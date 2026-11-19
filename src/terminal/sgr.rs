@@ -108,6 +108,21 @@ pub enum Underline {
     Dashed = 5,
 }
 
+impl Underline {
+    /// Build an underline style from its raw SGR value.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::Single,
+            2 => Self::Double,
+            3 => Self::Curly,
+            4 => Self::Dotted,
+            5 => Self::Dashed,
+            _ => return None,
+        })
+    }
+}
+
 /// Parses the attributes from a list of SGR parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct Parser<'a> {

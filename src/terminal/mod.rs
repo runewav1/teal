@@ -13,4 +13,5 @@ pub mod parser;
 pub mod ref_counted_set;
 pub mod sgr;
 pub mod size;
+pub mod style;
 pub mod x11_color;
