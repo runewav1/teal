@@ -1,11 +1,112 @@
-//! Pieces of the VT parser.
+//! VT-series parser for escape and control sequences.
 //!
-//! This is a partial port of `src/terminal/Parser.zig`. It currently contains
-//! the parameter-separator bitset used by SGR parsing; the rest of the parser
-//! will be ported separately.
+//! This is implemented directly as the state machine described on vt100.net:
+//! <https://vt100.net/emu/dec_ansi_parser>
+//!
+//! This is a port of `src/terminal/Parser.zig`.
+//!
+//! # Divergence from Ghostty
+//!
+//! Zig's `Action.CSI`, `Action.ESC`, and `Action.DCS` borrow the parser's
+//! intermediate and parameter buffers, so they are only valid until the next
+//! call to [`Parser::next`]. Rust cannot express that self-referential borrow,
+//! so those payloads are copied into owned [`Vec`]s. `Action.OscDispatch`
+//! likewise owns a cloned [`osc::Command`].
+//!
+//! Because Rust cannot nest a struct inside an enum or its `impl`, the payload
+//! structs are module-level [`CSI`], [`ESC`], and [`DCS`] types. The reserved
+//! Zig field name `final` is spelled `final_`. [`Action::Print`] carries a
+//! `u32`; Zig's `u21` has no distinct Rust type, and the parser only ever
+//! supplies bytes.
+//!
+//! The parser arrays are zero-initialized instead of left `undefined`; every
+//! element is overwritten before it is read, so behavior is unchanged.
 
-/// The maximum number of CSI/DCS parameters retained for a single sequence.
+use crate::terminal::osc;
+use crate::terminal::parse_table;
+
+/// Maximum number of intermediate characters during parsing. This is 4
+/// because we also use the intermediates array for UTF-8 decoding which can
+/// be at most 4 bytes.
+pub const MAX_INTERMEDIATE: usize = 4;
+
+/// Maximum number of CSI parameters. This is arbitrary. Practically, the only
+/// CSI command that uses more than 3 parameters is the SGR command which can
+/// be infinitely long. 24 is a reasonable limit based on empirical data. This
+/// used to be 16 but Kakoune has a SGR command that uses 17 parameters.
+///
+/// We could in the future make this the static limit and then allocate after
+/// but that's a lot more work and practically it's so rare to exceed this
+/// number.
 pub const MAX_PARAMS: usize = 24;
+
+/// The state of the VT parser state machine.
+///
+/// The order matches Ghostty's `Parser.State`; [`crate::terminal::parse_table`]
+/// indexes the transition table by these values.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum State {
+    Ground = 0,
+    Escape = 1,
+    EscapeIntermediate = 2,
+    CsiEntry = 3,
+    CsiIntermediate = 4,
+    CsiParam = 5,
+    CsiIgnore = 6,
+    DcsEntry = 7,
+    DcsParam = 8,
+    DcsIntermediate = 9,
+    DcsPassthrough = 10,
+    DcsIgnore = 11,
+    OscString = 12,
+    SosPmApcString = 13,
+}
+
+impl State {
+    /// Every state, in table order.
+    pub const ALL: [State; 14] = [
+        State::Ground,
+        State::Escape,
+        State::EscapeIntermediate,
+        State::CsiEntry,
+        State::CsiIntermediate,
+        State::CsiParam,
+        State::CsiIgnore,
+        State::DcsEntry,
+        State::DcsParam,
+        State::DcsIntermediate,
+        State::DcsPassthrough,
+        State::DcsIgnore,
+        State::OscString,
+        State::SosPmApcString,
+    ];
+
+    /// Convert a table index to a state.
+    pub const fn from_index(index: usize) -> State {
+        State::ALL[index]
+    }
+}
+
+/// An action taken during a state transition.
+///
+/// This is the parser's internal transition action, not the public
+/// [`Action`] emitted to callers.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransitionAction {
+    None = 0,
+    Ignore = 1,
+    Print = 2,
+    Execute = 3,
+    Collect = 4,
+    Param = 5,
+    EscDispatch = 6,
+    CsiDispatch = 7,
+    Put = 8,
+    OscPut = 9,
+    ApcPut = 10,
+}
 
 /// The separator used between CSI parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,15 +147,352 @@ impl SepList {
         idx < MAX_PARAMS && self.bits & (1 << idx) != 0
     }
 
+    /// Return the number of colon separators.
+    pub fn count(&self) -> usize {
+        self.bits.count_ones() as usize
+    }
+
     /// Remove all separators.
     pub fn clear(&mut self) {
         self.bits = 0;
     }
 }
 
+/// Action is the action that a caller of the parser is expected to take as a
+/// result of some input character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Draw character to the screen. This is a unicode codepoint.
+    Print(u32),
+
+    /// Execute the C0 or C1 function.
+    Execute(u8),
+
+    /// Execute the CSI command.
+    CsiDispatch(CSI),
+
+    /// Execute the ESC command.
+    EscDispatch(ESC),
+
+    /// Execute the OSC command.
+    OscDispatch(osc::Command),
+
+    /// DCS-related events.
+    DcsHook(DCS),
+    DcsPut(u8),
+    DcsUnhook,
+
+    /// APC data.
+    ApcStart,
+    ApcPut(u8),
+    ApcEnd,
+}
+
+impl Action {
+    /// The tag identifying this action's variant.
+    pub fn tag(&self) -> Tag {
+        match self {
+            Action::Print(_) => Tag::Print,
+            Action::Execute(_) => Tag::Execute,
+            Action::CsiDispatch(_) => Tag::CsiDispatch,
+            Action::EscDispatch(_) => Tag::EscDispatch,
+            Action::OscDispatch(_) => Tag::OscDispatch,
+            Action::DcsHook(_) => Tag::DcsHook,
+            Action::DcsPut(_) => Tag::DcsPut,
+            Action::DcsUnhook => Tag::DcsUnhook,
+            Action::ApcStart => Tag::ApcStart,
+            Action::ApcPut(_) => Tag::ApcPut,
+            Action::ApcEnd => Tag::ApcEnd,
+        }
+    }
+}
+
+/// A CSI dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CSI {
+    pub intermediates: Vec<u8>,
+    pub params: Vec<u16>,
+    pub params_sep: SepList,
+    pub final_: u8,
+}
+
+/// An ESC dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ESC {
+    pub intermediates: Vec<u8>,
+    pub final_: u8,
+}
+
+/// A DCS hook payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DCS {
+    pub intermediates: Vec<u8>,
+    pub params: Vec<u16>,
+    pub final_: u8,
+}
+
+/// The tag of an [`Action`], mirroring Zig's `Action.Tag`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tag {
+    Print,
+    Execute,
+    CsiDispatch,
+    EscDispatch,
+    OscDispatch,
+    DcsHook,
+    DcsPut,
+    DcsUnhook,
+    ApcStart,
+    ApcPut,
+    ApcEnd,
+}
+
+/// The VT parser.
+#[derive(Debug)]
+pub struct Parser {
+    /// Current state of the state machine.
+    pub state: State,
+
+    /// Intermediate tracking.
+    intermediates: [u8; MAX_INTERMEDIATE],
+    intermediates_idx: u8,
+
+    /// Param tracking, building.
+    params: [u16; MAX_PARAMS],
+    params_sep: SepList,
+    params_idx: u8,
+    param_acc: u16,
+    param_acc_idx: u8,
+
+    /// Parser for OSC sequences.
+    pub osc_parser: osc::Parser,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Parser {
+    /// Create a new parser.
+    pub fn new() -> Self {
+        Self {
+            state: State::Ground,
+            intermediates: [0; MAX_INTERMEDIATE],
+            intermediates_idx: 0,
+            params: [0; MAX_PARAMS],
+            params_sep: SepList::EMPTY,
+            params_idx: 0,
+            param_acc: 0,
+            param_acc_idx: 0,
+            osc_parser: osc::Parser::new(),
+        }
+    }
+
+    /// Create a new parser, mirroring Zig's `Parser.init`.
+    pub fn init() -> Self {
+        Self::new()
+    }
+
+    /// Clean up any allocated memory.
+    ///
+    /// In Rust, dropping the parser releases its memory; this method is
+    /// retained for parity and delegates to the OSC parser.
+    pub fn deinit(&mut self) {
+        self.osc_parser.deinit();
+    }
+
+    /// Next consumes the next character `c` and returns the actions to
+    /// execute. Up to 3 actions may need to be executed -- in order --
+    /// representing the state exit, transition, and entry actions.
+    pub fn next(&mut self, c: u8) -> [Option<Action>; 3] {
+        let effect = parse_table::table()[usize::from(c)][self.state as usize];
+        let next_state = effect.state;
+        let action = effect.action;
+
+        // When going from one state to another, the actions take place in
+        // this order:
+        //
+        // 1. exit action from old state
+        // 2. transition action
+        // 3. entry action to new state
+        let exit_action = if self.state == next_state {
+            None
+        } else {
+            match self.state {
+                State::OscString => self
+                    .osc_parser
+                    .end(Some(c))
+                    .cloned()
+                    .map(Action::OscDispatch),
+                State::DcsPassthrough => Some(Action::DcsUnhook),
+                State::SosPmApcString => Some(Action::ApcEnd),
+                _ => None,
+            }
+        };
+
+        let transition_action = self.do_action(action, c);
+
+        let entry_action = if self.state == next_state {
+            None
+        } else {
+            match next_state {
+                State::Escape | State::DcsEntry | State::CsiEntry => {
+                    self.clear();
+                    None
+                }
+                State::OscString => {
+                    self.osc_parser.reset();
+                    None
+                }
+                State::DcsPassthrough => {
+                    // Ignore too many parameters.
+                    if usize::from(self.params_idx) >= MAX_PARAMS {
+                        None
+                    } else {
+                        // Finalize parameters.
+                        if self.param_acc_idx > 0 {
+                            self.params[usize::from(self.params_idx)] = self.param_acc;
+                            self.params_idx += 1;
+                        }
+                        Some(Action::DcsHook(DCS {
+                            intermediates: self.intermediates
+                                [..usize::from(self.intermediates_idx)]
+                                .to_vec(),
+                            params: self.params[..usize::from(self.params_idx)].to_vec(),
+                            final_: c,
+                        }))
+                    }
+                }
+                State::SosPmApcString => Some(Action::ApcStart),
+                _ => None,
+            }
+        };
+
+        self.state = next_state;
+
+        [exit_action, transition_action, entry_action]
+    }
+
+    /// Collect an intermediate byte.
+    pub fn collect(&mut self, c: u8) {
+        if usize::from(self.intermediates_idx) >= MAX_INTERMEDIATE {
+            return;
+        }
+
+        self.intermediates[usize::from(self.intermediates_idx)] = c;
+        self.intermediates_idx += 1;
+    }
+
+    fn do_action(&mut self, action: TransitionAction, c: u8) -> Option<Action> {
+        match action {
+            TransitionAction::None | TransitionAction::Ignore => None,
+            TransitionAction::Print => Some(Action::Print(u32::from(c))),
+            TransitionAction::Execute => Some(Action::Execute(c)),
+            TransitionAction::Collect => {
+                self.collect(c);
+                None
+            }
+            TransitionAction::Param => {
+                // Semicolon separates parameters. If we encounter a semicolon
+                // we need to store and move on to the next parameter.
+                if c == b';' || c == b':' {
+                    // Ignore too many parameters.
+                    if usize::from(self.params_idx) >= MAX_PARAMS {
+                        return None;
+                    }
+
+                    // Set param final value.
+                    let idx = usize::from(self.params_idx);
+                    self.params[idx] = self.param_acc;
+                    if c == b':' {
+                        self.params_sep.set(idx);
+                    }
+                    self.params_idx += 1;
+
+                    // Reset current param value to 0.
+                    self.param_acc = 0;
+                    self.param_acc_idx = 0;
+                    return None;
+                }
+
+                // A numeric value. Add it to our accumulator.
+                self.param_acc = self
+                    .param_acc
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(c - b'0'));
+
+                // Increment our accumulator index. If we overflow then we're
+                // out of bounds and we exit immediately.
+                let (next, overflow) = self.param_acc_idx.overflowing_add(1);
+                self.param_acc_idx = next;
+                if overflow {
+                    return None;
+                }
+
+                // The client is expected to perform no action.
+                None
+            }
+            TransitionAction::OscPut => {
+                self.osc_parser.next(c);
+                None
+            }
+            TransitionAction::CsiDispatch => {
+                // Ignore too many parameters.
+                if usize::from(self.params_idx) >= MAX_PARAMS {
+                    return None;
+                }
+
+                // Finalize parameters if we have one.
+                if self.param_acc_idx > 0 {
+                    self.params[usize::from(self.params_idx)] = self.param_acc;
+                    self.params_idx += 1;
+                }
+
+                // We only allow colon or mixed separators for the 'm'
+                // command.
+                if c != b'm' && self.params_sep.count() > 0 {
+                    return None;
+                }
+
+                Some(Action::CsiDispatch(CSI {
+                    intermediates: self.intermediates[..usize::from(self.intermediates_idx)]
+                        .to_vec(),
+                    params: self.params[..usize::from(self.params_idx)].to_vec(),
+                    params_sep: self.params_sep,
+                    final_: c,
+                }))
+            }
+            TransitionAction::EscDispatch => Some(Action::EscDispatch(ESC {
+                intermediates: self.intermediates[..usize::from(self.intermediates_idx)].to_vec(),
+                final_: c,
+            })),
+            TransitionAction::Put => Some(Action::DcsPut(c)),
+            TransitionAction::ApcPut => Some(Action::ApcPut(c)),
+        }
+    }
+
+    /// Clear the current sequence state.
+    pub fn clear(&mut self) {
+        self.intermediates_idx = 0;
+        self.params_idx = 0;
+        self.params_sep = SepList::EMPTY;
+        self.param_acc = 0;
+        self.param_acc_idx = 0;
+    }
+}
+
+/// Create a new parser. This mirrors Zig's free-standing `Parser.init`.
+pub fn init() -> Parser {
+    Parser::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::color::Dynamic;
+    use crate::terminal::osc::color::{Operation, Request, Target};
 
     #[test]
     fn sep_list() {
@@ -75,5 +513,633 @@ mod tests {
 
         list.clear();
         assert!(!list.is_set(1));
+    }
+
+    fn assert_no_actions(a: &[Option<Action>; 3]) {
+        assert!(a[0].is_none());
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+    }
+
+    #[test]
+    fn basic_states() {
+        let mut p = Parser::new();
+        let _ = p.next(0x9E);
+        assert_eq!(p.state, State::SosPmApcString);
+        let _ = p.next(0x9C);
+        assert_eq!(p.state, State::Ground);
+
+        {
+            let a = p.next(b'a');
+            assert_eq!(p.state, State::Ground);
+            assert!(a[0].is_none());
+            assert!(matches!(a[1], Some(Action::Print(_))));
+            assert!(a[2].is_none());
+        }
+
+        {
+            let a = p.next(0x19);
+            assert_eq!(p.state, State::Ground);
+            assert!(a[0].is_none());
+            assert!(matches!(a[1], Some(Action::Execute(_))));
+            assert!(a[2].is_none());
+        }
+    }
+
+    #[test]
+    fn esc_esc_paren_b() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'(');
+
+        let a = p.next(b'B');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::EscDispatch(d)) => {
+                assert_eq!(d.final_, b'B');
+                assert_eq!(d.intermediates, b"(");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_esc_bracket_h() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(0x5B);
+
+        let a = p.next(0x48);
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, 0x48);
+                assert!(d.params.is_empty());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_esc_bracket_1_semicolon_4_h() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(0x5B);
+        let _ = p.next(0x31);
+        let _ = p.next(0x3B);
+        let _ = p.next(0x34);
+
+        let a = p.next(0x48);
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'H');
+                assert_eq!(d.params, [1, 4]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_sgr_38_colon_2_m() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'[');
+        let _ = p.next(b'3');
+        let _ = p.next(b'8');
+        let _ = p.next(b':');
+        let _ = p.next(b'2');
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(d.params, [38, 2]);
+                assert!(d.params_sep.is_set(0));
+                assert!(!d.params_sep.is_set(1));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_sgr_colon_followed_by_semicolon() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[48:2" {
+            assert_no_actions(&p.next(c));
+        }
+
+        {
+            let a = p.next(b'm');
+            assert_eq!(p.state, State::Ground);
+            assert!(a[0].is_none());
+            assert!(a[2].is_none());
+            assert!(matches!(a[1], Some(Action::CsiDispatch(_))));
+        }
+
+        let _ = p.next(0x1B);
+        let _ = p.next(b'[');
+        {
+            let a = p.next(b'H');
+            assert_eq!(p.state, State::Ground);
+            assert!(a[0].is_none());
+            assert!(a[2].is_none());
+            assert!(matches!(a[1], Some(Action::CsiDispatch(_))));
+        }
+    }
+
+    #[test]
+    fn csi_sgr_mixed_colon_and_semicolon() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[38:5:1;48:5:0" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+        assert!(matches!(a[1], Some(Action::CsiDispatch(_))));
+    }
+
+    #[test]
+    fn csi_sgr_48_colon_2_m() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[48:2:240:143:104" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(d.params, [48, 2, 240, 143, 104]);
+                for i in 0..4 {
+                    assert!(d.params_sep.is_set(i), "separator {i}");
+                }
+                assert!(!d.params_sep.is_set(4));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_sgr_4_colon_3_m() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'[');
+        let _ = p.next(b'4');
+        let _ = p.next(b':');
+        let _ = p.next(b'3');
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(d.params, [4, 3]);
+                assert!(d.params_sep.is_set(0));
+                assert!(!d.params_sep.is_set(1));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_sgr_with_many_blank_and_colon() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[58:2::240:143:104" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(d.params, [58, 2, 0, 240, 143, 104]);
+                for i in 0..5 {
+                    assert!(d.params_sep.is_set(i), "separator {i}");
+                }
+                assert!(!d.params_sep.is_set(5));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    // This is from a Kakoune actual SGR sequence.
+    #[test]
+    fn csi_sgr_mixed_colon_and_semicolon_with_blank() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[;4:3;38;2;175;175;215;58:2::190:80:70" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(
+                    d.params,
+                    [0, 4, 3, 38, 2, 175, 175, 215, 58, 2, 0, 190, 80, 70]
+                );
+                let cset = [1, 8, 9, 10, 11, 12];
+                for i in 0..d.params.len() {
+                    assert_eq!(d.params_sep.is_set(i), cset.contains(&i), "sep {i}");
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    // This is from a Kakoune actual SGR sequence also.
+    #[test]
+    fn csi_sgr_mixed_colon_and_semicolon_setting_underline_bg_fg() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'm');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'm');
+                assert_eq!(
+                    d.params,
+                    [
+                        4, 3, 38, 2, 51, 51, 51, 48, 2, 170, 170, 170, 58, 2, 255, 97, 136
+                    ]
+                );
+                assert!(d.params_sep.is_set(0));
+                for i in 1..d.params.len() {
+                    assert!(!d.params_sep.is_set(i), "sep {i}");
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_colon_for_non_m_final() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[38:2h" {
+            assert_no_actions(&p.next(c));
+        }
+
+        assert_eq!(p.state, State::Ground);
+    }
+
+    #[test]
+    fn csi_request_mode_decrqm() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[?2026$" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'p');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'p');
+                assert_eq!(d.intermediates, b"?$");
+                assert_eq!(d.params, [2026]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_change_cursor() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"[3 " {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'q');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[0].is_none());
+        assert!(a[2].is_none());
+
+        match &a[1] {
+            Some(Action::CsiDispatch(d)) => {
+                assert_eq!(d.final_, b'q');
+                assert_eq!(d.intermediates, b" ");
+                assert_eq!(d.params, [3]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_change_window_title() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b']');
+        let _ = p.next(b'0');
+        let _ = p.next(b';');
+        let _ = p.next(b'a');
+        let _ = p.next(b'b');
+        let _ = p.next(b'c');
+
+        let a = p.next(0x07);
+        assert_eq!(p.state, State::Ground);
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+
+        match &a[0] {
+            Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { title })) => {
+                assert_eq!(title, b"abc");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_change_window_title_end_in_esc() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b']');
+        let _ = p.next(b'0');
+        let _ = p.next(b';');
+        let _ = p.next(b'a');
+        let _ = p.next(b'b');
+        let _ = p.next(b'c');
+
+        let a = p.next(0x1B);
+        let _ = p.next(b'\\');
+        assert_eq!(p.state, State::Ground);
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+
+        match &a[0] {
+            Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { title })) => {
+                assert_eq!(title, b"abc");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    // https://github.com/darrenstarr/VtNetCore/pull/14
+    // Saw this on HN, decided to add a test case because why not.
+    #[test]
+    fn osc_112_incomplete_sequence() {
+        let mut p = Parser::new();
+        p.osc_parser.has_allocator = true;
+
+        let _ = p.next(0x1B);
+        let _ = p.next(b']');
+        let _ = p.next(b'1');
+        let _ = p.next(b'1');
+        let _ = p.next(b'2');
+
+        let a = p.next(0x07);
+        assert_eq!(p.state, State::Ground);
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+
+        match &a[0] {
+            Some(Action::OscDispatch(osc::Command::ColorOperation {
+                op,
+                requests,
+                terminator,
+            })) => {
+                assert_eq!(*terminator, osc::Terminator::Bel);
+                assert_eq!(*op, Operation::Osc112);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(
+                    requests[0],
+                    Request::Reset(Target::Dynamic(Dynamic::Cursor))
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_104_empty() {
+        let mut p = Parser::new();
+        p.osc_parser.has_allocator = true;
+
+        let _ = p.next(0x1B);
+        let _ = p.next(b']');
+        let _ = p.next(b'1');
+        let _ = p.next(b'0');
+        let _ = p.next(b'4');
+
+        let a = p.next(0x07);
+        assert_eq!(p.state, State::Ground);
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+
+        match &a[0] {
+            Some(Action::OscDispatch(osc::Command::ColorOperation {
+                op,
+                requests,
+                terminator,
+            })) => {
+                assert_eq!(*terminator, osc::Terminator::Bel);
+                assert_eq!(*op, Operation::Osc104);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0], Request::ResetPalette);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_105_empty() {
+        let mut p = Parser::new();
+        // Upstream's Zig test omits setting the OSC allocator here even though
+        // color operations require one; the Rust port enables it so the test
+        // exercises the parser behavior it describes.
+        p.osc_parser.has_allocator = true;
+
+        for &c in b"\x1b]105" {
+            let _ = p.next(c);
+        }
+
+        let a = p.next(0x07);
+        match &a[0] {
+            Some(Action::OscDispatch(osc::Command::ColorOperation { op, .. })) => {
+                assert_eq!(*op, Operation::Osc105);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn csi_too_many_params() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'[');
+        for _ in 0..100 {
+            let _ = p.next(b'1');
+            let _ = p.next(b';');
+        }
+        let _ = p.next(b'1');
+
+        let a = p.next(b'C');
+        assert_eq!(p.state, State::Ground);
+        assert_no_actions(&a);
+    }
+
+    #[test]
+    fn csi_sgr_with_up_to_our_max_parameters() {
+        for max in 1..=MAX_PARAMS {
+            let mut p = Parser::new();
+            let _ = p.next(0x1B);
+            let _ = p.next(b'[');
+
+            for _ in 0..max - 1 {
+                let _ = p.next(b'1');
+                let _ = p.next(b';');
+            }
+            let _ = p.next(b'2');
+
+            let a = p.next(b'H');
+            assert_eq!(p.state, State::Ground);
+            assert!(a[0].is_none());
+            assert!(a[2].is_none());
+
+            match &a[1] {
+                Some(Action::CsiDispatch(csi)) => {
+                    assert_eq!(csi.params.len(), max);
+                    assert_eq!(csi.params[max - 1], 2);
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn csi_sgr_beyond_our_max_drops_it() {
+        // Has to be +2 for the loops below.
+        let max = MAX_PARAMS + 2;
+
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'[');
+
+        for _ in 0..max - 1 {
+            let _ = p.next(b'1');
+            let _ = p.next(b';');
+        }
+        let _ = p.next(b'2');
+
+        let a = p.next(b'H');
+        assert_eq!(p.state, State::Ground);
+        assert_no_actions(&a);
+    }
+
+    #[test]
+    fn dcs_xtgettcap() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"P+" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'q');
+        assert_eq!(p.state, State::DcsPassthrough);
+        assert!(a[0].is_none());
+        assert!(a[1].is_none());
+
+        match &a[2] {
+            Some(Action::DcsHook(hook)) => {
+                assert_eq!(hook.intermediates, b"+");
+                assert!(hook.params.is_empty());
+                assert_eq!(hook.final_, b'q');
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dcs_params() {
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        for &c in b"P1000" {
+            assert_no_actions(&p.next(c));
+        }
+
+        let a = p.next(b'p');
+        assert_eq!(p.state, State::DcsPassthrough);
+        assert!(a[0].is_none());
+        assert!(a[1].is_none());
+
+        match &a[2] {
+            Some(Action::DcsHook(hook)) => {
+                assert_eq!(hook.params, [1000]);
+                assert_eq!(hook.final_, b'p');
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dcs_too_many_params() {
+        // Regression test for a crash found by fuzzing (afl). When a DCS
+        // sequence has more than MAX_PARAMS parameters and param_acc_idx > 0,
+        // entering dcs_passthrough wrote to params[params_idx] without a
+        // bounds check, causing an out-of-bounds access.
+        let mut p = Parser::new();
+        let _ = p.next(0x1B);
+        let _ = p.next(b'P');
+
+        // Feed a digit then MAX_PARAMS semicolons to fill all param slots.
+        let _ = p.next(b'6');
+        for _ in 0..MAX_PARAMS {
+            let _ = p.next(b';');
+        }
+        // Feed another digit so param_acc_idx > 0 while params_idx == MAX_PARAMS.
+        let _ = p.next(b'7');
+
+        // A final byte triggers entry to dcs_passthrough. The DCS should be
+        // dropped entirely, consistent with how CSI handles overflow.
+        let a = p.next(b'p');
+        assert_no_actions(&a);
     }
 }

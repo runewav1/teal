@@ -1,0 +1,22 @@
+//! Kitty terminal protocols.
+//!
+//! Modules in this directory are ported from the corresponding files under
+//! Ghostty's `src/terminal/kitty/`.
+
+pub mod clipboard;
+pub mod clipboard_command;
+pub mod clipboard_grants;
+pub mod clipboard_response;
+pub mod clipboard_write;
+pub mod color;
+pub mod dnd;
+mod dnd_command;
+mod dnd_drop;
+mod dnd_response;
+#[cfg(test)]
+mod dnd_test;
+pub mod graphics_animation;
+pub mod graphics_command;
+pub mod graphics_pixel;
+pub mod key;
+pub mod windows;
