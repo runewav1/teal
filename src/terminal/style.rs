@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use super::color;
 use super::color::RGB;
+use super::page::{Cell, CellRgb, ContentTag};
 use super::ref_counted_set::{Context, RefCountedSet};
 use super::sgr;
 use super::size;
@@ -333,6 +334,49 @@ impl Style {
             ColorValue::None => None,
             ColorValue::Palette(idx) => Some(palette[usize::from(idx)]),
             ColorValue::Rgb(rgb) => Some(rgb),
+        }
+    }
+
+    /// Returns the bg color for a cell with this style given the cell that
+    /// has this style and the palette to use.
+    ///
+    /// Note that generally if a cell is a color-only cell, it SHOULD only
+    /// have the default style, but this is meant to work with the default
+    /// style as well.
+    pub fn bg(self, cell: &Cell, palette: &color::Palette) -> Option<RGB> {
+        match cell.content_tag() {
+            ContentTag::BgColorPalette => Some(palette[usize::from(cell.content_palette())]),
+            ContentTag::BgColorRgb => {
+                let rgb = cell.content_rgb();
+                Some(RGB::new(rgb.r, rgb.g, rgb.b))
+            }
+
+            _ => match self.bg_color().value() {
+                ColorValue::None => None,
+                ColorValue::Palette(idx) => Some(palette[usize::from(idx)]),
+                ColorValue::Rgb(rgb) => Some(rgb),
+            },
+        }
+    }
+
+    /// Returns a bg-color-only cell from this style, if it exists.
+    pub fn bg_cell(self) -> Option<Cell> {
+        match self.bg_color().value() {
+            ColorValue::None => None,
+            ColorValue::Palette(idx) => {
+                let mut cell = Cell::default();
+                cell.set_content_palette(idx);
+                Some(cell)
+            }
+            ColorValue::Rgb(rgb) => {
+                let mut cell = Cell::default();
+                cell.set_content_rgb(CellRgb {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                });
+                Some(cell)
+            }
         }
     }
 
