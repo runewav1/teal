@@ -1342,6 +1342,433 @@ impl Page {
         map.get(&cell_offset)
     }
 
+    /// Clear the hyperlink from a cell.
+    ///
+    /// Call [`Page::update_row_hyperlink_flag`] after clearing the last
+    /// hyperlink in a row.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page.
+    pub unsafe fn clear_hyperlink(&mut self, cell: *mut Cell) {
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        let Some(entry) = map.get_entry(&cell_offset) else {
+            return;
+        };
+
+        // SAFETY: the entry holds one reference from `set_hyperlink`.
+        unsafe { self.hyperlink_set.release(self.memory, *entry.value_ptr) };
+        map.remove_by_ptr(entry.key_ptr);
+        unsafe { (*cell).set_hyperlink(false) };
+    }
+
+    /// Clear the row's hyperlink flag if none of its cells has a hyperlink.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page.
+    pub unsafe fn update_row_hyperlink_flag(&mut self, row: *mut Row) {
+        // SAFETY: guaranteed by the caller.
+        let cells = unsafe { self.get_cells(row) };
+        if cells.iter().any(|cell| cell.is_hyperlink()) {
+            return;
+        }
+        unsafe { (*row).set_hyperlink(false) };
+    }
+
+    /// Clear the row's styled flag if none of its cells is styled.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page.
+    pub unsafe fn update_row_styled_flag(&mut self, row: *mut Row) {
+        let style_mask = Mask::<Cell, 4>::new(Cell::MASK_STYLE_ID);
+        let unstyled = {
+            // SAFETY: guaranteed by the caller.
+            let cells = unsafe { self.get_cells(row) };
+            style_mask.eql_end(cells, 0, 0) == cells.len()
+        };
+        if unstyled {
+            unsafe { (*row).set_styled(false) };
+        }
+    }
+
+    /// Clear a range of cells in a row and release their managed storage.
+    ///
+    /// `blank` replaces each cell. Passing an all-zero cell blanks the range;
+    /// an empty range or an already-blank row with a zero blank cell is a
+    /// no-op.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page and `left <= end <= size.cols`.
+    pub unsafe fn clear_cells(&mut self, row: *mut Row, left: usize, end: usize, blank: Cell) {
+        assert!(left <= end && end <= usize::from(self.size.cols));
+        let blank_zero = blank.is_zero();
+        let len = end - left;
+        let full_row = len == usize::from(self.size.cols);
+
+        // SAFETY: guaranteed by the caller.
+        if len == 0 || (blank_zero && unsafe { (*row).blank() }) {
+            return;
+        }
+
+        // SAFETY: the row's cell offset is valid for `size.cols` cells.
+        let cells = unsafe { (*row).cells().ptr(self.memory).add(left) };
+
+        // SAFETY: `row` belongs to this page and `cells` covers `len` cells.
+        if unsafe { (*row).managed_memory() } {
+            unsafe { self.release_cells(row, cells, len, full_row) };
+        }
+
+        if full_row {
+            unsafe { (*row).set_kitty_virtual_placeholder(false) };
+        }
+
+        // SAFETY: `cells` points at `len` writable cells.
+        unsafe { std::slice::from_raw_parts_mut(cells, len) }.fill(blank);
+
+        // SAFETY: `row` belongs to this page.
+        unsafe {
+            if full_row {
+                (*row).set_blank(blank_zero);
+            } else if !blank_zero {
+                (*row).set_blank(false);
+            }
+        }
+    }
+
+    /// Release the graphemes, hyperlinks, and styles of `cells` and update the
+    /// row's flags.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page and `cells` must point at `len` cells of
+    /// that row.
+    unsafe fn release_cells(
+        &mut self,
+        row: *mut Row,
+        cells: *mut Cell,
+        len: usize,
+        full_row: bool,
+    ) {
+        // Clearing a grapheme or hyperlink also clears the cell's flag, so
+        // the scans below see the cleared cells as empty.
+        if unsafe { (*row).grapheme() } {
+            for i in 0..len {
+                // SAFETY: `i < len`.
+                let cell = unsafe { cells.add(i) };
+                if unsafe { (*cell).has_grapheme() } {
+                    unsafe { self.clear_grapheme(cell) };
+                }
+            }
+            unsafe {
+                if full_row {
+                    (*row).set_grapheme(false);
+                } else {
+                    self.update_row_grapheme_flag(row);
+                }
+            }
+        }
+
+        if unsafe { (*row).hyperlink() } {
+            for i in 0..len {
+                // SAFETY: `i < len`.
+                let cell = unsafe { cells.add(i) };
+                if unsafe { (*cell).is_hyperlink() } {
+                    unsafe { self.clear_hyperlink(cell) };
+                }
+            }
+            unsafe {
+                if full_row {
+                    (*row).set_hyperlink(false);
+                } else {
+                    self.update_row_hyperlink_flag(row);
+                }
+            }
+        }
+
+        if unsafe { (*row).styled() } {
+            // Styled cells usually come in runs sharing one style, so release
+            // each run with a single refcount update instead of per cell.
+            let style_mask = Mask::<Cell, 4>::new(Cell::MASK_STYLE_ID);
+            // SAFETY: `cells` is `len` initialized cells.
+            let slice = unsafe { std::slice::from_raw_parts(cells, len) };
+            let mut released = false;
+            let mut i = 0;
+            while i < len {
+                let id = slice[i].style_id();
+                let j = style_mask.eql_end(slice, i + 1, style_mask.pattern(slice[i]));
+                if id != style::DEFAULT_ID {
+                    // SAFETY: the set was initialized over this page's memory.
+                    unsafe {
+                        self.styles.release_multiple(
+                            self.memory,
+                            id,
+                            (j - i) as super::size::CellCountInt,
+                        );
+                    }
+                    released = true;
+                }
+                i = j;
+            }
+
+            // The cleared cells keep their style IDs until the fill, so a
+            // scan would see the released styles and keep the flag set. Skip
+            // it then; a later clear of unstyled cells clears the flag.
+            unsafe {
+                if full_row {
+                    (*row).set_styled(false);
+                } else if !released {
+                    self.update_row_styled_flag(row);
+                }
+            }
+        }
+    }
+
+    /// Reset a row to its default state, reclaiming managed storage.
+    ///
+    /// Use this instead of [`Page::clear_cells`] whenever a row's storage is
+    /// recycled: clearing cells alone leaves row metadata such as the wrap
+    /// state and semantic prompt behind.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page.
+    pub unsafe fn reset_row(&mut self, row: *mut Row) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.clear_cells(row, 0, usize::from(self.size.cols), Cell::default());
+        }
+
+        let cells = unsafe { (*row).cells() };
+        debug_assert!(!unsafe { (*row).managed_memory() });
+
+        // Preserve only the cell offset, and mark the row blank and dirty.
+        let mut fresh = Row::from_bits(0);
+        fresh.set_cells(cells);
+        fresh.set_blank(true);
+        fresh.set_dirty(true);
+        unsafe { row.write(fresh) };
+    }
+
+    /// Move a range of cells from one row to another, blanking the source.
+    ///
+    /// This is a move, so it never allocates and cannot fail. The destination
+    /// range is cleared first, releasing its managed storage.
+    ///
+    /// # Safety
+    ///
+    /// Both rows must belong to this page and the ranges must be in bounds.
+    pub unsafe fn move_cells(
+        &mut self,
+        src_row: *mut Row,
+        src_left: usize,
+        dst_row: *mut Row,
+        dst_left: usize,
+        len: usize,
+    ) {
+        // SAFETY: guaranteed by the caller.
+        let src = unsafe { (*src_row).cells().ptr(self.memory).add(src_left) };
+        let dst = unsafe { (*dst_row).cells().ptr(self.memory).add(dst_left) };
+
+        // Clear the destination first, releasing its managed storage.
+        unsafe {
+            self.clear_cells(dst_row, dst_left, dst_left + len, Cell::default());
+        }
+
+        // The source cells may have content.
+        unsafe { (*dst_row).set_blank(false) };
+
+        if !unsafe { (*src_row).managed_memory() } {
+            // No graphemes, hyperlinks, or styles: a plain copy is enough.
+            // `copy` (memmove) also tolerates overlap; overlapping ranges have
+            // unspecified contents because the destination is cleared first.
+            unsafe { std::ptr::copy(src, dst, len) };
+        } else {
+            for i in 0..len {
+                // SAFETY: `i < len` and both ranges are in bounds.
+                let s = unsafe { src.add(i) };
+                let d = unsafe { dst.add(i) };
+                unsafe { *d = *s };
+
+                if unsafe { (*s).has_grapheme() } {
+                    unsafe {
+                        // `move_grapheme` requires the tags to be in the
+                        // intermediate state, and the caller updates them.
+                        (*d).set_content_tag(ContentTag::Codepoint);
+                        self.move_grapheme(s, d);
+                        (*s).set_content_tag(ContentTag::Codepoint);
+                        (*d).set_content_tag(ContentTag::CodepointGrapheme);
+                        (*dst_row).set_grapheme(true);
+                    }
+                }
+
+                if unsafe { (*s).is_hyperlink() } {
+                    unsafe {
+                        (*d).set_hyperlink(false);
+                        self.move_hyperlink(s, d);
+                        (*d).set_hyperlink(true);
+                        (*dst_row).set_hyperlink(true);
+                    }
+                }
+            }
+        }
+
+        // The destination row is styled if any copied cell is styled.
+        if !unsafe { (*dst_row).styled() } {
+            let mut styled = false;
+            for i in 0..len {
+                // SAFETY: `i < len`.
+                if unsafe { (*dst.add(i)).style_id() } != style::DEFAULT_ID {
+                    styled = true;
+                    break;
+                }
+            }
+            unsafe { (*dst_row).set_styled(styled) };
+        }
+
+        // Zero the source now that the copy is complete. `clear_cells` cannot
+        // be used because it would release the storage we just moved.
+        unsafe { std::ptr::write_bytes(src, 0, len) };
+        if len == usize::from(self.size.cols) {
+            unsafe {
+                (*src_row).set_grapheme(false);
+                (*src_row).set_hyperlink(false);
+                (*src_row).set_styled(false);
+                (*src_row).set_kitty_virtual_placeholder(false);
+            }
+        }
+    }
+
+    /// Move a hyperlink from one cell to another.
+    ///
+    /// # Safety
+    ///
+    /// `src` must have a hyperlink, `dst` must not, and both must belong to
+    /// this page.
+    unsafe fn move_hyperlink(&mut self, src: *mut Cell, dst: *mut Cell) {
+        debug_assert!(unsafe { (*src).is_hyperlink() });
+        debug_assert!(!unsafe { (*dst).is_hyperlink() });
+
+        let src_offset = get_offset(self.memory, src);
+        let dst_offset = get_offset(self.memory, dst);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        let entry = map.get_entry(&src_offset).expect("missing hyperlink entry");
+        let value = unsafe { *entry.value_ptr };
+        map.remove_by_ptr(entry.key_ptr);
+        map.put_assume_capacity_no_clobber(dst_offset, value);
+    }
+
+    /// Swap two cells in the same row as quickly as possible.
+    ///
+    /// # Safety
+    ///
+    /// Both cells must belong to this page.
+    pub unsafe fn swap_cells(&mut self, src: *mut Cell, dst: *mut Cell) {
+        // Graphemes are keyed by cell offset, so they must follow the cells.
+        if unsafe { (*src).has_grapheme() || (*dst).has_grapheme() } {
+            match (unsafe { (*src).has_grapheme() }, unsafe {
+                (*dst).has_grapheme()
+            }) {
+                (true, false) => unsafe { self.move_grapheme(src, dst) },
+                (false, true) => unsafe { self.move_grapheme(dst, src) },
+                (true, true) => {
+                    // Both have graphemes, so swap the map values directly.
+                    let src_offset = get_offset(self.memory, src);
+                    let dst_offset = get_offset(self.memory, dst);
+                    // SAFETY: the map was initialized over this page's memory.
+                    let mut map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+                    let src_entry = map.get_entry(&src_offset).unwrap();
+                    let dst_entry = map.get_entry(&dst_offset).unwrap();
+                    let src_value = unsafe { *src_entry.value_ptr };
+                    let dst_value = unsafe { *dst_entry.value_ptr };
+                    unsafe {
+                        *src_entry.value_ptr = dst_value;
+                        *dst_entry.value_ptr = src_value;
+                    }
+                }
+                (false, false) => {}
+            }
+        }
+
+        // Hyperlinks are keyed by cell offset too.
+        if unsafe { (*src).is_hyperlink() || (*dst).is_hyperlink() } {
+            match (unsafe { (*src).is_hyperlink() }, unsafe {
+                (*dst).is_hyperlink()
+            }) {
+                (true, false) => unsafe { self.move_hyperlink(src, dst) },
+                (false, true) => unsafe { self.move_hyperlink(dst, src) },
+                (true, true) => {
+                    let src_offset = get_offset(self.memory, src);
+                    let dst_offset = get_offset(self.memory, dst);
+                    // SAFETY: the map was initialized over this page's memory.
+                    let mut map =
+                        unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+                    let src_entry = map.get_entry(&src_offset).unwrap();
+                    let dst_entry = map.get_entry(&dst_offset).unwrap();
+                    let src_value = unsafe { *src_entry.value_ptr };
+                    let dst_value = unsafe { *dst_entry.value_ptr };
+                    unsafe {
+                        *src_entry.value_ptr = dst_value;
+                        *dst_entry.value_ptr = src_value;
+                    }
+                }
+                (false, false) => {}
+            }
+        }
+
+        // Styles are keyed by ID and the refcounts do not change, so swapping
+        // the cell metadata is enough.
+        unsafe { std::ptr::swap(src, dst) };
+    }
+
+    /// The number of cells that can still get a hyperlink before the map is
+    /// full.
+    pub fn hyperlink_cells_free(&self) -> usize {
+        self.hyperlink_capacity()
+            .saturating_sub(self.hyperlink_count())
+    }
+
+    /// Link a run of freshly written cells to a hyperlink, in bulk.
+    ///
+    /// The cells must already have their hyperlink flag set and must not have
+    /// had a hyperlink before. The map must have room for every cell.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page and `cells` must point at `len` cells of
+    /// that row.
+    pub unsafe fn set_hyperlink_run(
+        &mut self,
+        row: *mut Row,
+        cells: *const Cell,
+        len: usize,
+        id: hyperlink::Id,
+    ) {
+        assert!(len <= self.hyperlink_cells_free());
+
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        for i in 0..len {
+            // SAFETY: `i < len`.
+            let cell = unsafe { cells.add(i) };
+            let offset = get_offset(self.memory, cell);
+            map.put_assume_capacity_no_clobber(offset, id);
+        }
+
+        unsafe { (*row).set_hyperlink(true) };
+        // SAFETY: the set was initialized over this page's memory and `len`
+        // cells now reference `id`.
+        unsafe {
+            self.hyperlink_set
+                .use_multiple(self.memory, id, len as super::size::CellCountInt);
+        }
+    }
+
     /// Store a copy of `cps` in the grapheme allocator.
     ///
     /// Returns `None` if the allocator is full.
@@ -2468,6 +2895,109 @@ mod tests {
             assert!((*rac.row).grapheme());
             assert!(!(*rac.cell).has_grapheme());
             assert!((*rac2.cell).has_grapheme());
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_reset_row_marks_the_row_blank() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(3, 0);
+
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init('A' as u32));
+            (*rac.row).set_wrap(true);
+
+            page.reset_row(rac.row);
+            assert!((*rac.row).blank());
+            assert!((*rac.row).dirty());
+            assert!(!(*rac.row).wrap());
+
+            // Row::reset is a single store and clears the blank flag.
+            (*rac.row).reset();
+            assert!(!(*rac.row).blank());
+            assert!((*rac.row).dirty());
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_move_cells_text_only() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // Write a row of distinct codepoints.
+        for x in 0..usize::from(page.capacity.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+
+        let src = page.get_row(0);
+        let dst = page.get_row(1);
+        let cols = usize::from(page.capacity.cols);
+        // SAFETY: both rows belong to this page and the ranges are in bounds.
+        unsafe { page.move_cells(src, 0, dst, 0, cols) };
+
+        // The destination rows should have the text.
+        for x in 0..cols {
+            let rac = page.get_row_and_cell(x, 1);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(x as u32 + 1, unsafe { (*rac.cell).codepoint() });
+        }
+
+        // The source row should be blank.
+        for x in 0..cols {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(0, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_move_cells_graphemes() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let cols = usize::from(page.size.cols);
+
+        // Write every cell with text and a grapheme.
+        for x in 0..cols {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init(x as u32 + 1));
+                page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            }
+        }
+        let original_count = page.grapheme_count();
+
+        let src = page.get_row(0);
+        let dst = page.get_row(1);
+        // SAFETY: both rows belong to this page and the ranges are in bounds.
+        unsafe { page.move_cells(src, 0, dst, 0, cols) };
+        assert_eq!(original_count, page.grapheme_count());
+
+        // The destination cells have the text and the graphemes.
+        for x in 0..cols {
+            let rac = page.get_row_and_cell(x, 1);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(x as u32 + 1, (*rac.cell).codepoint());
+                assert_eq!(&[0x0A], page.lookup_grapheme(rac.cell).unwrap());
+            }
+        }
+
+        // The source row is blank.
+        for x in 0..cols {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(0, (*rac.cell).codepoint());
+                assert!(!(*rac.cell).has_grapheme());
+            }
         }
 
         page.deinit();

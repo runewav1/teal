@@ -178,15 +178,20 @@ pub struct SetContext {
 }
 
 impl SetContext {
+    fn page_memory(&self) -> *mut u8 {
+        let page = self.page.expect("hyperlink set has no page");
+        unsafe { (*page).memory }
+    }
+
     fn src_base(&self) -> *mut u8 {
         match self.src_page {
             Some(page) => unsafe { (*page).memory },
-            None => self.page.expect("hyperlink set has no page").cast::<u8>(),
+            None => self.page_memory(),
         }
     }
 
     fn dst_base(&self) -> *mut u8 {
-        unsafe { (*self.page.expect("hyperlink set has no page")).memory }
+        self.page_memory()
     }
 }
 
