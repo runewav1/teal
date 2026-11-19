@@ -4,7 +4,11 @@
 //! fixed-layout [`Cell`] and [`Row`] types; the page arena, style/hyperlink
 //! sets, and grapheme storage will follow.
 
-use super::size::Offset;
+use super::bitmap_allocator::BitmapAllocator;
+use super::hash_map::AutoOffsetHashMap;
+use super::hyperlink;
+use super::size::{Offset, OffsetSlice};
+use super::style;
 
 /// A cell represents a single terminal grid cell.
 ///
@@ -557,11 +561,16 @@ impl PackedBits for Row {
 ///
 /// In Ghostty the mask is computed at compile time from field paths. Here the
 /// caller supplies the mask explicitly (`Cell::MASK_STYLE_ID`, a combination
-/// of such constants, and so on).
+/// of such constants, and so on). The masks are still derived from the same
+/// bit-position constants as the accessors, so there is one source of truth.
 ///
 /// The group operations process `GROUP` values at a time in Ghostty using
-/// SIMD. This port keeps the same semantics with scalar loops; vectorization
-/// is a later optimization.
+/// SIMD. This port keeps the same semantics with scalar loops. Ghostty needs
+/// explicit vectors because its Zig toolchain disables the LLVM
+/// auto-vectorizer; Rust's LLVM still auto-vectorizes these small,
+/// constant-sized loops. An explicit `std::simd` path is possible later but
+/// requires a crate-root `#![feature(portable_simd)]` and a benchmark to
+/// justify it, so it is deliberately deferred.
 #[derive(Debug, Clone, Copy)]
 pub struct Mask<T, const GROUP: usize> {
     mask: u64,
@@ -676,6 +685,463 @@ impl<T: PackedBits, const GROUP: usize> Mask<T, GROUP> {
         }
         end
     }
+}
+
+/// The size of this page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// The comptime-known minimum page size of the target.
+///
+/// This mirrors Zig's `std.heap.page_size_min`, which Ghostty uses for page
+/// alignment and rounding. Rust has no stable equivalent, so the values are
+/// spelled out per target rather than assumed to be 4 KiB.
+#[cfg(target_os = "wasi")]
+pub const PAGE_SIZE_MIN: usize = 64 * 1024;
+
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub const PAGE_SIZE_MIN: usize = 16 * 1024;
+
+#[cfg(not(any(
+    target_os = "wasi",
+    all(target_vendor = "apple", target_arch = "aarch64")
+)))]
+pub const PAGE_SIZE_MIN: usize = 4 * 1024;
+
+/// The cache line size used for cell-array alignment.
+///
+/// This mirrors Zig's `std.atomic.cache_line`, which Ghostty uses. Note that
+/// Zig uses 128 bytes for x86_64 and aarch64 (Intel's spatial prefetcher pulls
+/// pairs of 64-byte lines, and some ARM cores have 128-byte lines).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub const CACHE_LINE: usize = 128;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub const CACHE_LINE: usize = 64;
+
+/// The alignment of the start of a page's cell array. Aligning to a cache
+/// line means row cells always start on a cache line.
+pub const CELLS_ALIGN: usize = {
+    let cache = if CACHE_LINE < PAGE_SIZE_MIN {
+        CACHE_LINE
+    } else {
+        PAGE_SIZE_MIN
+    };
+    if std::mem::align_of::<Cell>() > cache {
+        std::mem::align_of::<Cell>()
+    } else {
+        cache
+    }
+};
+
+// The page layout arithmetic assumes power-of-two alignments.
+const _: () = assert!(PAGE_SIZE_MIN.is_power_of_two());
+const _: () = assert!(CACHE_LINE.is_power_of_two());
+const _: () = assert!(CELLS_ALIGN <= PAGE_SIZE_MIN);
+
+const GRAPHEME_CHUNK_LEN: usize = 4;
+
+/// Four codepoints, each stored as a `u32`.
+const GRAPHEME_CHUNK: usize = GRAPHEME_CHUNK_LEN * std::mem::size_of::<u32>();
+
+/// The maximum number of codepoints in one grapheme cluster.
+pub const GRAPHEME_MAX_LEN: usize = 64;
+
+type GraphemeAlloc = BitmapAllocator<GRAPHEME_CHUNK>;
+
+const GRAPHEME_COUNT_DEFAULT: usize = GraphemeAlloc::BITMAP_BIT_SIZE;
+
+/// The default number of bytes available for grapheme data.
+pub const GRAPHEME_BYTES_DEFAULT: usize = GRAPHEME_COUNT_DEFAULT * GRAPHEME_CHUNK;
+
+/// The mapping of cell offset to grapheme data offset.
+type GraphemeMap = AutoOffsetHashMap<Offset<Cell>, OffsetSlice<u32>, 100>;
+
+const STRING_CHUNK: usize = 32;
+type StringAlloc = BitmapAllocator<STRING_CHUNK>;
+const STRING_COUNT_DEFAULT: usize = StringAlloc::BITMAP_BIT_SIZE;
+
+/// The default number of bytes available for strings.
+pub const STRING_BYTES_DEFAULT: usize = STRING_COUNT_DEFAULT * STRING_CHUNK;
+
+const HYPERLINK_COUNT_DEFAULT: usize = 4;
+
+/// The default number of bytes for the hyperlink set.
+pub const HYPERLINK_BYTES_DEFAULT: usize = HYPERLINK_COUNT_DEFAULT * hyperlink::SET_ITEM_SIZE;
+
+/// The number of cells with a hyperlink supported per unique hyperlink.
+pub const HYPERLINK_CELL_MULTIPLIER: usize = 16;
+
+/// The default number of cells with a hyperlink.
+pub const HYPERLINK_CELLS_DEFAULT: usize = HYPERLINK_COUNT_DEFAULT * HYPERLINK_CELL_MULTIPLIER;
+
+/// The capacity of a page.
+///
+/// Every field can be maxed out and still fit in a 64-bit address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    /// Number of columns and rows we can know about.
+    pub cols: u16,
+    pub rows: u16,
+
+    /// Number of unique styles that can be used on this page.
+    pub styles: u16,
+
+    /// Number of bytes to allocate for the hyperlink set.
+    pub hyperlink_bytes: u16,
+
+    /// Number of cells with a hyperlink that the hyperlink map can hold.
+    pub hyperlink_cells: u16,
+
+    /// Number of bytes to allocate for grapheme data.
+    pub grapheme_bytes: u32,
+
+    /// Number of bytes to allocate for strings.
+    pub string_bytes: u32,
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            styles: 16,
+            hyperlink_bytes: HYPERLINK_BYTES_DEFAULT as u16,
+            hyperlink_cells: HYPERLINK_CELLS_DEFAULT as u16,
+            grapheme_bytes: GRAPHEME_BYTES_DEFAULT as u32,
+            string_bytes: STRING_BYTES_DEFAULT as u32,
+        }
+    }
+}
+
+/// The changes to make in [`Capacity::adjust`]. Fields left as `None` are
+/// unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Adjustment {
+    /// The new number of columns. The number of rows changes to fit.
+    pub cols: Option<u16>,
+}
+
+impl Capacity {
+    /// Returns the maximum number of columns that can be used with this
+    /// capacity while still fitting at least one row.
+    ///
+    /// Returns `None` if even a single column cannot fit.
+    pub fn max_cols(self) -> Option<u16> {
+        let available = self.available_bytes_for_grid();
+
+        // A single row's header occupies a whole cell-aligned region ahead
+        // of the cells. If we can't even fit that, return None.
+        let row_region = align_forward(std::mem::size_of::<Row>(), CELLS_ALIGN);
+        if available <= row_region {
+            return None;
+        }
+
+        // The math below ignores the metadata of a row.
+        let max_cols = (available - row_region) / std::mem::size_of::<Cell>();
+
+        Some(max_cols.min(usize::from(u16::MAX)) as u16)
+    }
+
+    /// Returns a copy of this capacity with the requested changes applied,
+    /// without making the page use any more memory.
+    ///
+    /// Changing the number of columns changes how much memory each row needs.
+    /// To stay within the original memory size, the number of rows changes to
+    /// match. All other fields are left unchanged.
+    ///
+    /// Returns [`CapacityError::OutOfMemory`] if not even one row of the
+    /// requested width fits.
+    pub fn adjust(self, req: Adjustment) -> Result<Capacity, CapacityError> {
+        let mut adjusted = self;
+        if let Some(cols) = req.cols {
+            adjusted.cols = cols;
+            adjusted = adjusted
+                .fit_rows(Page::layout(self).total_size)
+                .ok_or(CapacityError::OutOfMemory)?;
+        }
+
+        Ok(adjusted)
+    }
+
+    /// Returns a copy of this capacity with as many rows as fit in
+    /// `total_size` bytes, or `None` if not even one row fits.
+    ///
+    /// All other fields are unchanged. It never has more than
+    /// `u16::MAX` rows.
+    pub fn fit_rows(self, total_size: usize) -> Option<Capacity> {
+        let meta_size = Page::meta_layout(self).total_size;
+        if meta_size >= total_size {
+            return None;
+        }
+
+        // The size per row is the row metadata itself plus the cells.
+        let bytes_per_row =
+            std::mem::size_of::<Row>() + std::mem::size_of::<Cell>() * usize::from(self.cols);
+
+        // A page can't hold more than u16::MAX rows, so cap the count here.
+        let mut rows = ((total_size - meta_size) / bytes_per_row).min(usize::from(u16::MAX));
+
+        // The cell array is aligned to a cache line, so the padding between
+        // the row headers and the cells depends on the row count. Trim rows
+        // until the layout fits.
+        let mut fitted = self;
+        while rows > 0 {
+            fitted.rows = rows as u16;
+            if Page::layout(fitted).total_size <= total_size {
+                return Some(fitted);
+            }
+            rows -= 1;
+        }
+
+        None
+    }
+
+    /// Computes the number of bytes available for the row headers and cells:
+    /// the page size minus the metadata block.
+    fn available_bytes_for_grid(self) -> usize {
+        let total_size = Page::layout(self).total_size;
+        let meta_size = Page::meta_layout(self).total_size;
+
+        align_backward(total_size - meta_size, MetaLayout::ALIGNMENT)
+    }
+}
+
+/// Errors adjusting a page capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityError {
+    OutOfMemory,
+}
+
+/// The standard capacity for a page without special requirements.
+pub const STD_CAPACITY: Capacity = Capacity {
+    cols: 215,
+    rows: 215,
+    styles: 128,
+    hyperlink_bytes: HYPERLINK_BYTES_DEFAULT as u16,
+    hyperlink_cells: HYPERLINK_CELLS_DEFAULT as u16,
+    grapheme_bytes: if cfg!(test) { 512 } else { 8192 },
+    string_bytes: STRING_BYTES_DEFAULT as u32,
+};
+
+/// A page represents a specific section of the terminal screen.
+///
+/// A page is a fully self-contained unit that can be copied or serialized.
+/// It is always backed by one contiguous, zero-filled block that is aligned
+/// to a page boundary and a multiple of the page size.
+pub struct Page {
+    /// The backing memory for the page.
+    pub memory: *mut u8,
+
+    /// The array of rows in the page, in row order.
+    pub rows: Offset<Row>,
+
+    /// The array of cells. Cells are not in row order; use a row's `cells`
+    /// offset to find its columns.
+    pub cells: Offset<Cell>,
+
+    /// True when an operation dirtied all rows in the page.
+    pub dirty: bool,
+
+    /// The string allocator for shared UTF-8 encoded strings.
+    pub string_alloc: StringAlloc,
+
+    /// The multi-codepoint grapheme data.
+    pub grapheme_alloc: GraphemeAlloc,
+
+    /// The mapping of cell offset to grapheme data.
+    pub grapheme_map: GraphemeMap,
+
+    /// The available set of styles in use on this page.
+    pub styles: style::Set,
+
+    /// Maps cell offsets to hyperlink IDs.
+    pub hyperlink_map: hyperlink::Map,
+
+    /// The ref-counted hyperlinks referenced by the map.
+    pub hyperlink_set: hyperlink::Set,
+
+    /// The current dimensions of the page.
+    pub size: Size,
+
+    /// The capacity of this page.
+    pub capacity: Capacity,
+}
+
+impl Page {
+    /// The memory layout for a page given its capacity.
+    pub fn layout(cap: Capacity) -> Layout {
+        let meta = MetaLayout::init(cap);
+
+        let rows_count = usize::from(cap.rows);
+        let rows_start = 0;
+        let rows_end = rows_start + rows_count * std::mem::size_of::<Row>();
+
+        let cells_count = usize::from(cap.cols) * usize::from(cap.rows);
+        let cells_start = align_forward(rows_end, CELLS_ALIGN);
+        let cells_end = cells_start + cells_count * std::mem::size_of::<Cell>();
+
+        let meta_start = align_forward(cells_end, MetaLayout::ALIGNMENT);
+        let meta_end = meta_start + meta.total_size;
+
+        let total_size = align_forward(meta_end, PAGE_SIZE_MIN);
+
+        Layout {
+            total_size,
+            rows_start,
+            rows_size: rows_end - rows_start,
+            cells_start,
+            cells_size: cells_end - cells_start,
+            styles_start: meta_start + meta.styles_start,
+            styles_layout: meta.styles_layout,
+            grapheme_alloc_start: meta_start + meta.grapheme_alloc_start,
+            grapheme_alloc_layout: meta.grapheme_alloc_layout,
+            grapheme_map_start: meta_start + meta.grapheme_map_start,
+            grapheme_map_layout: meta.grapheme_map_layout,
+            string_alloc_start: meta_start + meta.string_alloc_start,
+            string_alloc_layout: meta.string_alloc_layout,
+            hyperlink_map_start: meta_start + meta.hyperlink_map_start,
+            hyperlink_map_layout: meta.hyperlink_map_layout,
+            hyperlink_set_start: meta_start + meta.hyperlink_set_start,
+            hyperlink_set_layout: meta.hyperlink_set_layout,
+            capacity: cap,
+        }
+    }
+
+    /// The layout of everything that isn't the grid, such as styles,
+    /// graphemes, strings, and hyperlinks.
+    pub fn meta_layout(cap: Capacity) -> MetaLayout {
+        MetaLayout::init(cap)
+    }
+}
+
+/// The memory layout of a page for a given capacity.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    pub total_size: usize,
+    pub rows_start: usize,
+    pub rows_size: usize,
+    pub cells_start: usize,
+    pub cells_size: usize,
+    pub styles_start: usize,
+    pub styles_layout: super::ref_counted_set::RefCountedSetLayout<style::Style, u16, u16>,
+    pub grapheme_alloc_start: usize,
+    pub grapheme_alloc_layout: super::bitmap_allocator::Layout,
+    pub grapheme_map_start: usize,
+    pub grapheme_map_layout: super::hash_map::Layout,
+    pub string_alloc_start: usize,
+    pub string_alloc_layout: super::bitmap_allocator::Layout,
+    pub hyperlink_map_start: usize,
+    pub hyperlink_map_layout: super::hash_map::Layout,
+    pub hyperlink_set_start: usize,
+    pub hyperlink_set_layout:
+        super::ref_counted_set::RefCountedSetLayout<hyperlink::PageEntry, u16, u16>,
+    pub capacity: Capacity,
+}
+
+/// The metadata block of a page.
+#[derive(Debug, Clone, Copy)]
+pub struct MetaLayout {
+    pub total_size: usize,
+    pub styles_start: usize,
+    pub styles_layout: super::ref_counted_set::RefCountedSetLayout<style::Style, u16, u16>,
+    pub grapheme_alloc_start: usize,
+    pub grapheme_alloc_layout: super::bitmap_allocator::Layout,
+    pub grapheme_map_start: usize,
+    pub grapheme_map_layout: super::hash_map::Layout,
+    pub string_alloc_start: usize,
+    pub string_alloc_layout: super::bitmap_allocator::Layout,
+    pub hyperlink_set_start: usize,
+    pub hyperlink_set_layout:
+        super::ref_counted_set::RefCountedSetLayout<hyperlink::PageEntry, u16, u16>,
+    pub hyperlink_map_start: usize,
+    pub hyperlink_map_layout: super::hash_map::Layout,
+}
+
+impl MetaLayout {
+    /// The alignment of the block's start: the largest alignment any member
+    /// requires.
+    pub const ALIGNMENT: usize = max_usize(
+        style::Set::BASE_ALIGN,
+        max_usize(
+            GraphemeAlloc::BASE_ALIGN,
+            max_usize(
+                GraphemeMap::BASE_ALIGN,
+                max_usize(
+                    StringAlloc::BASE_ALIGN,
+                    max_usize(hyperlink::Set::BASE_ALIGN, hyperlink::Map::BASE_ALIGN),
+                ),
+            ),
+        ),
+    );
+
+    /// Compute the layout of the metadata block for the given capacity.
+    pub fn init(cap: Capacity) -> MetaLayout {
+        let styles_layout = style::Set::layout(usize::from(cap.styles));
+        let styles_start = 0;
+        let styles_end = styles_start + styles_layout.total_size;
+
+        let grapheme_alloc_layout = GraphemeAlloc::layout(cap.grapheme_bytes as usize);
+        let grapheme_alloc_start = align_forward(styles_end, GraphemeAlloc::BASE_ALIGN);
+        let grapheme_alloc_end = grapheme_alloc_start + grapheme_alloc_layout.total_size;
+
+        let grapheme_count: u32 = if cap.grapheme_bytes == 0 {
+            0
+        } else {
+            // Use div_ceil to match the allocator's layout, which rounds up.
+            let base = (cap.grapheme_bytes as usize).div_ceil(GRAPHEME_CHUNK);
+            base.next_power_of_two() as u32
+        };
+        let grapheme_map_layout = GraphemeMap::layout(grapheme_count);
+        let grapheme_map_start = align_forward(grapheme_alloc_end, GraphemeMap::BASE_ALIGN);
+        let grapheme_map_end = grapheme_map_start + grapheme_map_layout.total_size;
+
+        let string_layout = StringAlloc::layout(cap.string_bytes as usize);
+        let string_start = align_forward(grapheme_map_end, StringAlloc::BASE_ALIGN);
+        let string_end = string_start + string_layout.total_size;
+
+        let hyperlink_count = usize::from(cap.hyperlink_bytes) / hyperlink::SET_ITEM_SIZE;
+        let hyperlink_set_layout = hyperlink::Set::layout(hyperlink_count);
+        let hyperlink_set_start = align_forward(string_end, hyperlink::Set::BASE_ALIGN);
+        let hyperlink_set_end = hyperlink_set_start + hyperlink_set_layout.total_size;
+
+        let hyperlink_map_layout = hyperlink::Map::layout(u32::from(cap.hyperlink_cells));
+        let hyperlink_map_start = align_forward(hyperlink_set_end, hyperlink::Map::BASE_ALIGN);
+        let hyperlink_map_end = hyperlink_map_start + hyperlink_map_layout.total_size;
+
+        MetaLayout {
+            total_size: hyperlink_map_end,
+            styles_start,
+            styles_layout,
+            grapheme_alloc_start,
+            grapheme_alloc_layout,
+            grapheme_map_start,
+            grapheme_map_layout,
+            string_alloc_start: string_start,
+            string_alloc_layout: string_layout,
+            hyperlink_set_start,
+            hyperlink_set_layout,
+            hyperlink_map_start,
+            hyperlink_map_layout,
+        }
+    }
+}
+
+/// Layout helper for the style set.
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+fn align_forward(value: usize, alignment: usize) -> usize {
+    debug_assert!(alignment.is_power_of_two());
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+fn align_backward(value: usize, alignment: usize) -> usize {
+    debug_assert!(alignment.is_power_of_two());
+    value & !(alignment - 1)
 }
 
 #[cfg(test)]
@@ -950,5 +1416,187 @@ mod tests {
             let none = [c, c, c, c];
             assert!(!m.eql_any(&none, 0, expected));
         }
+    }
+
+    #[test]
+    fn page_layout_can_take_a_maxed_capacity() {
+        // A maxed-out capacity must fit within a page layout without
+        // triggering overflow. Note that it exceeds the max page size, so it
+        // can't be used to initialize a page, but it should lay out.
+        let cap = Capacity {
+            cols: u16::MAX,
+            rows: u16::MAX,
+            styles: u16::MAX,
+            hyperlink_bytes: u16::MAX,
+            hyperlink_cells: u16::MAX,
+            grapheme_bytes: u32::MAX,
+            string_bytes: u32::MAX,
+        };
+
+        let _ = Page::layout(cap);
+    }
+
+    #[test]
+    fn page_capacity_adjust_cols_down() {
+        let original = STD_CAPACITY;
+        let original_size = Page::layout(original).total_size;
+        let adjusted = original
+            .adjust(Adjustment {
+                cols: Some(original.cols / 2),
+            })
+            .unwrap();
+        let adjusted_size = Page::layout(adjusted).total_size;
+        assert_eq!(original_size, adjusted_size);
+
+        // If one more row still fits, adjust is not producing enough rows.
+        let mut bigger = adjusted;
+        bigger.rows += 1;
+        let bigger_size = Page::layout(bigger).total_size;
+        assert!(bigger_size > original_size);
+    }
+
+    #[test]
+    fn page_capacity_adjust_cols_down_to_1() {
+        let original = STD_CAPACITY;
+        let original_size = Page::layout(original).total_size;
+        let adjusted = original.adjust(Adjustment { cols: Some(1) }).unwrap();
+        let adjusted_size = Page::layout(adjusted).total_size;
+        assert_eq!(original_size, adjusted_size);
+
+        let mut bigger = adjusted;
+        bigger.rows += 1;
+        let bigger_size = Page::layout(bigger).total_size;
+        assert!(bigger_size > original_size);
+    }
+
+    #[test]
+    fn page_capacity_adjust_cols_up() {
+        let original = STD_CAPACITY;
+        let original_size = Page::layout(original).total_size;
+        let adjusted = original
+            .adjust(Adjustment {
+                cols: Some(original.cols * 2),
+            })
+            .unwrap();
+        let adjusted_size = Page::layout(adjusted).total_size;
+        assert_eq!(original_size, adjusted_size);
+
+        let mut bigger = adjusted;
+        bigger.rows += 1;
+        let bigger_size = Page::layout(bigger).total_size;
+        assert!(bigger_size > original_size);
+    }
+
+    #[test]
+    fn page_capacity_adjust_cols_sweep() {
+        let mut cap = STD_CAPACITY;
+        let original_cols = cap.cols;
+        let original_size = Page::layout(cap).total_size;
+        for c in 1..original_cols * 2 {
+            cap = cap.adjust(Adjustment { cols: Some(c) }).unwrap();
+            let adjusted_size = Page::layout(cap).total_size;
+            assert_eq!(original_size, adjusted_size);
+
+            let mut bigger = cap;
+            bigger.rows += 1;
+            let bigger_size = Page::layout(bigger).total_size;
+            assert!(bigger_size > original_size);
+        }
+    }
+
+    #[test]
+    fn page_capacity_adjust_cols_too_high() {
+        let original = STD_CAPACITY;
+        assert_eq!(
+            Err(CapacityError::OutOfMemory),
+            original.adjust(Adjustment {
+                cols: Some(u16::MAX)
+            })
+        );
+    }
+
+    #[test]
+    fn capacity_max_cols_basic() {
+        let cap = STD_CAPACITY;
+        let max = cap.max_cols().unwrap();
+
+        // maxCols should be >= current cols since the current capacity is
+        // valid.
+        assert!(max >= cap.cols);
+
+        // Adjusting to maxCols should succeed with at least one row.
+        let adjusted = cap.adjust(Adjustment { cols: Some(max) }).unwrap();
+        assert!(adjusted.rows >= 1);
+
+        // Adjusting to maxCols + 1 should fail.
+        assert_eq!(
+            Err(CapacityError::OutOfMemory),
+            cap.adjust(Adjustment {
+                cols: Some(max + 1)
+            })
+        );
+    }
+
+    #[test]
+    fn capacity_max_cols_preserves_total_size() {
+        let cap = STD_CAPACITY;
+        let original_size = Page::layout(cap).total_size;
+        let max = cap.max_cols().unwrap();
+        let adjusted = cap.adjust(Adjustment { cols: Some(max) }).unwrap();
+        let adjusted_size = Page::layout(adjusted).total_size;
+        assert_eq!(original_size, adjusted_size);
+    }
+
+    #[test]
+    fn capacity_max_cols_with_1_row_exactly() {
+        let cap = STD_CAPACITY;
+        let max = cap.max_cols().unwrap();
+        let adjusted = cap.adjust(Adjustment { cols: Some(max) }).unwrap();
+        assert_eq!(1, adjusted.rows);
+    }
+
+    #[test]
+    fn capacity_adjust_clamps_rows_to_cell_count_int() {
+        // A max-width page narrowed to one column frees enough memory for far
+        // more rows than a page can hold. The row count must be capped, and
+        // the page must still fit in the original memory size.
+        let cap = Capacity {
+            cols: u16::MAX,
+            rows: 4,
+            styles: 0,
+            hyperlink_bytes: 0,
+            hyperlink_cells: 64,
+            grapheme_bytes: 0,
+            string_bytes: 0,
+        };
+        let adjusted = cap.adjust(Adjustment { cols: Some(1) }).unwrap();
+        assert_eq!(u16::MAX, adjusted.rows);
+        assert!(Page::layout(adjusted).total_size <= Page::layout(cap).total_size);
+    }
+
+    #[test]
+    fn capacity_fit_rows() {
+        let cap = STD_CAPACITY;
+        let total_size = Page::layout(cap).total_size;
+
+        // The same size fits at least the same rows, and one row more would
+        // not fit.
+        let same = cap.fit_rows(total_size).unwrap();
+        assert!(same.rows >= cap.rows);
+        assert!(Page::layout(same).total_size <= total_size);
+        let mut more = same;
+        more.rows += 1;
+        assert!(Page::layout(more).total_size > total_size);
+
+        // Half the size fits fewer rows and keeps every other field.
+        let half = cap.fit_rows(total_size / 2).unwrap();
+        assert!(half.rows < cap.rows);
+        assert!(Page::layout(half).total_size <= total_size / 2);
+        assert_eq!(cap.cols, half.cols);
+        assert_eq!(cap.styles, half.styles);
+
+        // No room for even one row.
+        assert_eq!(None, cap.fit_rows(0));
+        assert_eq!(None, cap.fit_rows(Page::meta_layout(cap).total_size));
     }
 }
