@@ -70,7 +70,7 @@ impl<const CHUNK_SIZE: usize> BitmapAllocator<CHUNK_SIZE> {
     /// `l.bitmap_start` must be writable.
     pub unsafe fn init(buf: OffsetBuf, l: Layout) -> Self {
         assert!(CHUNK_SIZE.is_power_of_two());
-        assert!((buf.base() as usize).is_multiple_of(Self::BASE_ALIGN));
+        assert!((buf.start() as usize).is_multiple_of(Self::BASE_ALIGN));
 
         // Clear the bitmaps to note that all chunks are free.
         let bitmap = buf.member::<u64>(l.bitmap_start);
@@ -94,7 +94,7 @@ impl<const CHUNK_SIZE: usize> BitmapAllocator<CHUNK_SIZE> {
     /// `l.total_size` initialized bytes, and the bitmap region must be zero.
     pub unsafe fn init_assume_zeroed(buf: OffsetBuf, l: Layout) -> Self {
         assert!(CHUNK_SIZE.is_power_of_two());
-        assert!((buf.base() as usize).is_multiple_of(Self::BASE_ALIGN));
+        assert!((buf.start() as usize).is_multiple_of(Self::BASE_ALIGN));
 
         Self {
             bitmap: buf.member(l.bitmap_start),

@@ -11,6 +11,7 @@ pub mod fraction;
 pub mod hash_map;
 pub mod hyperlink;
 pub mod page;
+pub mod page_alloc;
 pub mod parser;
 pub mod ref_counted_set;
 pub mod sgr;

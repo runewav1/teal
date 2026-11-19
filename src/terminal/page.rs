@@ -7,7 +7,8 @@
 use super::bitmap_allocator::BitmapAllocator;
 use super::hash_map::AutoOffsetHashMap;
 use super::hyperlink;
-use super::size::{Offset, OffsetSlice};
+use super::page_alloc::PageAlloc;
+use super::size::{Offset, OffsetBuf, OffsetSlice, get_offset};
 use super::style;
 
 /// A cell represents a single terminal grid cell.
@@ -916,6 +917,36 @@ pub enum CapacityError {
     OutOfMemory,
 }
 
+/// Errors creating a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageError {
+    /// The backing allocation could not be obtained.
+    OutOfMemory,
+}
+
+/// Errors inserting a hyperlink into a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertHyperlinkError {
+    /// The page's string allocator is full.
+    StringsOutOfMemory,
+
+    /// The page's hyperlink set is full.
+    SetOutOfMemory,
+
+    /// The page's hyperlink set needs to be rehashed.
+    SetNeedsRehash,
+}
+
+/// Errors setting graphemes on a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphemeError {
+    /// The page's grapheme allocator is full.
+    GraphemeAllocOutOfMemory,
+
+    /// The page's grapheme map is full.
+    GraphemeMapOutOfMemory,
+}
+
 /// The standard capacity for a page without special requirements.
 pub const STD_CAPACITY: Capacity = Capacity {
     cols: 215,
@@ -1016,6 +1047,614 @@ impl Page {
     pub fn meta_layout(cap: Capacity) -> MetaLayout {
         MetaLayout::init(cap)
     }
+
+    /// Allocate a page and initialize it to its full capacity.
+    ///
+    /// The backing memory comes from [`PageAlloc`] and is zero-filled, which
+    /// is the empty state for every member of the page.
+    pub fn init(cap: Capacity) -> Result<Page, PageError> {
+        assert!(cap.rows > 0, "a page must have at least one row");
+
+        let l = Page::layout(cap);
+        assert!(l.total_size.is_multiple_of(PAGE_SIZE_MIN));
+
+        let memory = PageAlloc::alloc(l.total_size, PAGE_SIZE_MIN).ok_or(PageError::OutOfMemory)?;
+
+        // SAFETY: `memory` is a live, page-aligned, zero-filled allocation of
+        // `l.total_size` bytes and is owned by the returned page.
+        Ok(unsafe { Page::init_buf(OffsetBuf::init(memory.as_ptr()), l) })
+    }
+
+    /// Initialize a page over caller-provided backing memory.
+    ///
+    /// The memory must be zero-filled and at least `l.total_size` bytes. The
+    /// caller keeps ownership: do not call [`Page::deinit`] on the result.
+    ///
+    /// Only the row headers are written. Everything else starts from the
+    /// zeroed memory: cells are blank when zero, and each metadata member
+    /// treats zero as its empty state.
+    ///
+    /// # Safety
+    ///
+    /// `buf` must point to a live, zero-filled allocation that is at least
+    /// `l.total_size` bytes and aligned to [`PAGE_SIZE_MIN`]. It must stay
+    /// valid for the lifetime of the returned page and outlive it.
+    pub unsafe fn init_buf(buf: OffsetBuf, l: Layout) -> Page {
+        let cap = l.capacity;
+        assert!(cap.rows > 0);
+
+        let rows = buf.member::<Row>(l.rows_start);
+        let cells = buf.member::<Cell>(l.cells_start);
+
+        // Zeroed row headers have no cell offset, so initialize each one so
+        // it points at its slice of the cell array.
+        let rows_ptr = unsafe { rows.ptr(buf.base()) };
+        let cells_ptr = unsafe { cells.ptr(buf.base()) };
+        for y in 0..usize::from(cap.rows) {
+            let start = y * usize::from(cap.cols);
+            let mut row = Row::from_bits(0);
+            // SAFETY: `start` is within the cell array because the layout
+            // allocated `cols * rows` cells and `y < rows`.
+            row.set_cells(get_offset(buf.base(), unsafe { cells_ptr.add(start) }));
+            // SAFETY: `y < cap.rows`, and the layout reserved a row header for
+            // every row.
+            unsafe { rows_ptr.add(y).write(row) };
+        }
+
+        Page {
+            memory: buf.start(),
+            rows,
+            cells,
+            dirty: false,
+            string_alloc: unsafe {
+                StringAlloc::init_assume_zeroed(
+                    buf.add(l.string_alloc_start),
+                    l.string_alloc_layout,
+                )
+            },
+            grapheme_alloc: unsafe {
+                GraphemeAlloc::init_assume_zeroed(
+                    buf.add(l.grapheme_alloc_start),
+                    l.grapheme_alloc_layout,
+                )
+            },
+            grapheme_map: GraphemeMap::init_assume_zeroed(
+                buf.add(l.grapheme_map_start),
+                l.grapheme_map_layout,
+            ),
+            styles: style::Set::init_assume_zeroed(
+                buf.add(l.styles_start),
+                l.styles_layout,
+                style::SetContext,
+            ),
+            hyperlink_map: hyperlink::Map::init_assume_zeroed(
+                buf.add(l.hyperlink_map_start),
+                l.hyperlink_map_layout,
+            ),
+            // The default context has no page pointer; operations that hash or
+            // delete hyperlinks pass a context built for the call.
+            hyperlink_set: hyperlink::Set::init_assume_zeroed(
+                buf.add(l.hyperlink_set_start),
+                l.hyperlink_set_layout,
+                hyperlink::SetContext::default(),
+            ),
+            size: Size {
+                cols: cap.cols,
+                rows: cap.rows,
+            },
+            capacity: cap,
+        }
+    }
+
+    /// Free the backing memory of a page created with [`Page::init`].
+    ///
+    /// Do not call this for a page created with [`Page::init_buf`]; that
+    /// memory belongs to the caller.
+    pub fn deinit(&mut self) {
+        let size = Page::layout(self.capacity).total_size;
+        let ptr = std::ptr::NonNull::new(self.memory).expect("page has no backing memory");
+        // SAFETY: a page from `init` owns exactly one `PageAlloc` block of
+        // this size at this alignment. `init_buf` pages must not be deinit'd.
+        unsafe { PageAlloc::free(ptr, size, PAGE_SIZE_MIN) };
+        self.memory = std::ptr::null_mut();
+    }
+
+    /// Reinitialize the page with the same capacity, zeroing all contents.
+    pub fn reinit(&mut self) {
+        let l = Page::layout(self.capacity);
+        assert!((self.memory as usize).is_multiple_of(PAGE_SIZE_MIN));
+
+        // Zero the whole page; this is the empty state for every member.
+        // SAFETY: `self.memory` is a live allocation of `l.total_size` bytes.
+        unsafe { std::ptr::write_bytes(self.memory, 0, l.total_size) };
+
+        // SAFETY: memory is zero-filled and owned by this page.
+        *self = unsafe { Page::init_buf(OffsetBuf::init(self.memory), l) };
+    }
+
+    /// Get a single row. `y` must be a valid row.
+    pub fn get_row(&self, y: usize) -> *mut Row {
+        assert!(y < usize::from(self.size.rows));
+        // SAFETY: `y` is in bounds and the layout reserved a row per row.
+        unsafe { self.rows.ptr(self.memory).add(y) }
+    }
+
+    /// Get the cells for a row.
+    ///
+    /// # Safety
+    ///
+    /// `row` must be a row of this page.
+    pub unsafe fn get_cells(&self, row: *const Row) -> &[Cell] {
+        // SAFETY: guaranteed by the caller; the row stores an offset into
+        // this page's cell array.
+        let cells = unsafe { (*row).cells().ptr(self.memory) };
+        unsafe { std::slice::from_raw_parts(cells, usize::from(self.size.cols)) }
+    }
+
+    /// Get the row and cell at `x`/`y` within this page.
+    pub fn get_row_and_cell(&self, x: usize, y: usize) -> RowAndCell {
+        assert!(y < usize::from(self.size.rows));
+        assert!(x < usize::from(self.size.cols));
+
+        let row = self.get_row(y);
+        // SAFETY: `row` belongs to this page and `x` is in bounds.
+        let cell = unsafe { (*row).cells().ptr(self.memory).add(x) };
+        RowAndCell { row, cell }
+    }
+
+    /// Store `bytes` in this page's string allocator.
+    ///
+    /// Returns `None` if the allocator is full.
+    fn alloc_string(&mut self, bytes: &[u8]) -> Option<OffsetSlice<u8>> {
+        if bytes.is_empty() {
+            return Some(OffsetSlice::default());
+        }
+
+        // SAFETY: the allocator was initialized over this page's memory and
+        // the returned slice covers freshly allocated chunks.
+        let buf = unsafe {
+            self.string_alloc
+                .alloc::<u8>(self.memory, bytes.len())
+                .ok()?
+        };
+        buf.copy_from_slice(bytes);
+        Some(OffsetSlice::new(
+            get_offset(self.memory, buf.as_ptr()),
+            buf.len(),
+        ))
+    }
+
+    /// Free a slice previously returned by [`Page::alloc_string`].
+    fn free_string(&mut self, slice: OffsetSlice<u8>) {
+        if slice.len == 0 {
+            return;
+        }
+
+        // SAFETY: `slice` was allocated from this page's string allocator.
+        let bytes = unsafe { slice.slice(self.memory) };
+        unsafe { self.string_alloc.free(self.memory, bytes) };
+    }
+
+    /// Convert a hyperlink into a page entry and return its ID.
+    ///
+    /// The strings are copied into the page's string allocator. Releasing the
+    /// ID from the hyperlink set eventually frees them.
+    pub fn insert_hyperlink(
+        &mut self,
+        link: &hyperlink::Hyperlink,
+    ) -> Result<hyperlink::Id, InsertHyperlinkError> {
+        let uri = self
+            .alloc_string(&link.uri)
+            .ok_or(InsertHyperlinkError::StringsOutOfMemory)?;
+
+        let page_id = match &link.id {
+            hyperlink::HyperlinkId::Implicit(id) => hyperlink::PageEntryId::Implicit(*id),
+            hyperlink::HyperlinkId::Explicit(id) => match self.alloc_string(id) {
+                Some(slice) => hyperlink::PageEntryId::Explicit(slice),
+                None => {
+                    self.free_string(uri);
+                    return Err(InsertHyperlinkError::StringsOutOfMemory);
+                }
+            },
+        };
+
+        let entry = hyperlink::PageEntry { id: page_id, uri };
+        let context = hyperlink::SetContext {
+            page: Some(self as *mut Page),
+            src_page: None,
+        };
+
+        // SAFETY: both the set and the strings live in this page's memory.
+        match unsafe { self.hyperlink_set.add_context(self.memory, entry, context) } {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                // The set did not take ownership of the strings.
+                self.free_string(uri);
+                if let hyperlink::PageEntryId::Explicit(slice) = page_id {
+                    self.free_string(slice);
+                }
+
+                Err(match err {
+                    super::ref_counted_set::AddError::OutOfMemory => {
+                        InsertHyperlinkError::SetOutOfMemory
+                    }
+                    super::ref_counted_set::AddError::NeedsRehash => {
+                        InsertHyperlinkError::SetNeedsRehash
+                    }
+                })
+            }
+        }
+    }
+
+    /// Set the hyperlink for a cell, releasing any previous one.
+    ///
+    /// This does not increment the reference count for `id`; the caller must
+    /// have acquired a reference with the hyperlink set.
+    ///
+    /// # Safety
+    ///
+    /// `row` and `cell` must belong to this page.
+    pub unsafe fn set_hyperlink(
+        &mut self,
+        row: *mut Row,
+        cell: *mut Cell,
+        id: hyperlink::Id,
+    ) -> Result<(), super::hash_map::MapError> {
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        let gop = map.get_or_put(cell_offset)?;
+
+        if gop.found_existing {
+            // SAFETY: the entry was inserted by a previous `set_hyperlink`.
+            let old = unsafe { *gop.value_ptr };
+            // SAFETY: the old entry held one reference from that call.
+            unsafe { self.hyperlink_set.release(self.memory, old) };
+
+            if old == id {
+                // The cell flag can be clear even though the map entry exists
+                // (see `Terminal::print`), but the row flag must be set.
+                debug_assert!(unsafe { (*row).hyperlink() });
+                unsafe { (*cell).set_hyperlink(true) };
+                return Ok(());
+            }
+        }
+
+        // SAFETY: the slot is valid for writes; `get_or_put` leaves the value
+        // uninitialized only when the key was newly inserted.
+        unsafe {
+            gop.value_ptr.write(id);
+            (*cell).set_hyperlink(true);
+            (*row).set_hyperlink(true);
+        }
+        Ok(())
+    }
+
+    /// The hyperlink ID for a cell, if it has one.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page.
+    pub unsafe fn lookup_hyperlink(&self, cell: *const Cell) -> Option<hyperlink::Id> {
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        map.get(&cell_offset)
+    }
+
+    /// Store a copy of `cps` in the grapheme allocator.
+    ///
+    /// Returns `None` if the allocator is full.
+    fn alloc_grapheme(&mut self, cps: &[u32]) -> Option<OffsetSlice<u32>> {
+        // SAFETY: the allocator was initialized over this page's memory.
+        let buf = unsafe {
+            self.grapheme_alloc
+                .alloc::<u32>(self.memory, cps.len())
+                .ok()?
+        };
+        buf.copy_from_slice(cps);
+        Some(OffsetSlice::new(
+            get_offset(self.memory, buf.as_ptr()),
+            buf.len(),
+        ))
+    }
+
+    /// Set the graphemes for a cell.
+    ///
+    /// The cell must be a single codepoint and must not already have
+    /// graphemes. Input beyond [`GRAPHEME_MAX_LEN`] codepoints is ignored.
+    ///
+    /// # Safety
+    ///
+    /// `row` and `cell` must belong to this page.
+    pub unsafe fn set_graphemes(
+        &mut self,
+        row: *mut Row,
+        cell: *mut Cell,
+        cps: &[u32],
+    ) -> Result<(), GraphemeError> {
+        assert!(unsafe { (*cell).codepoint() } > 0);
+        assert_eq!(ContentTag::Codepoint, unsafe { (*cell).content_tag() });
+
+        let stored = &cps[..cps.len().min(GRAPHEME_MAX_LEN)];
+        let slice = self
+            .alloc_grapheme(stored)
+            .ok_or(GraphemeError::GraphemeAllocOutOfMemory)?;
+
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        if map.put_no_clobber(cell_offset, slice).is_err() {
+            self.free_grapheme(slice);
+            return Err(GraphemeError::GraphemeMapOutOfMemory);
+        }
+
+        unsafe {
+            (*cell).set_content_tag(ContentTag::CodepointGrapheme);
+            (*row).set_grapheme(true);
+        }
+        Ok(())
+    }
+
+    /// Append `cp` to a cell as a grapheme codepoint.
+    ///
+    /// Additional codepoints are ignored once the cell has
+    /// [`GRAPHEME_MAX_LEN`] of them.
+    ///
+    /// # Safety
+    ///
+    /// `row` and `cell` must belong to this page.
+    pub unsafe fn append_grapheme(
+        &mut self,
+        row: *mut Row,
+        cell: *mut Cell,
+        cp: u32,
+    ) -> Result<(), super::bitmap_allocator::AllocError> {
+        debug_assert!(unsafe { (*cell).codepoint() } != 0);
+
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+
+        // A cell without graphemes needs a fresh one-codepoint slice.
+        if unsafe { (*cell).content_tag() } != ContentTag::CodepointGrapheme {
+            let slice = self
+                .alloc_grapheme(&[cp])
+                .ok_or(super::bitmap_allocator::AllocError::OutOfMemory)?;
+
+            if map.put_no_clobber(cell_offset, slice).is_err() {
+                self.free_grapheme(slice);
+                return Err(super::bitmap_allocator::AllocError::OutOfMemory);
+            }
+
+            unsafe {
+                (*cell).set_content_tag(ContentTag::CodepointGrapheme);
+                (*row).set_grapheme(true);
+            }
+            return Ok(());
+        }
+
+        debug_assert!(unsafe { (*row).grapheme() });
+
+        // SAFETY: the cell has a grapheme, so the map has an entry for it.
+        let slice_ptr = map.get_ptr(&cell_offset).expect("missing grapheme");
+        let slice = unsafe { *slice_ptr };
+
+        // Bound the input: this also prevents repeated chunk growth from
+        // becoming quadratic on hostile input.
+        if slice.len >= GRAPHEME_MAX_LEN {
+            return Ok(());
+        }
+
+        // If the slice doesn't fill its last chunk there is room in place.
+        if !slice.len.is_multiple_of(GRAPHEME_CHUNK_LEN) {
+            // The allocator rounds up to whole chunks, so the slot after the
+            // logical end is inside the current allocation.
+            let cps = unsafe { slice.offset.ptr(self.memory) };
+            unsafe { cps.add(slice.len).write(cp) };
+            unsafe { (*slice_ptr).len += 1 };
+            return Ok(());
+        }
+
+        // The last chunk is full, so allocate a larger slice and copy.
+        let new = unsafe {
+            self.grapheme_alloc
+                .alloc::<u32>(self.memory, slice.len + 1)
+                .map_err(|_| super::bitmap_allocator::AllocError::OutOfMemory)?
+        };
+        let old = unsafe { slice.slice(self.memory) };
+        new[..old.len()].copy_from_slice(old);
+        new[old.len()] = cp;
+
+        unsafe {
+            *slice_ptr = OffsetSlice::new(get_offset(self.memory, new.as_ptr()), old.len() + 1);
+        }
+        self.free_grapheme(slice);
+        Ok(())
+    }
+
+    /// The codepoints added to `cell` beyond its first codepoint.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page.
+    pub unsafe fn lookup_grapheme(&self, cell: *const Cell) -> Option<&[u32]> {
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        let slice = map.get(&cell_offset)?;
+        Some(unsafe { slice.slice(self.memory) })
+    }
+
+    /// Move the graphemes from one cell to another.
+    ///
+    /// This does not change the cells' content tags; callers are responsible
+    /// for those.
+    ///
+    /// # Safety
+    ///
+    /// `src` must have graphemes, `dst` must not, and both must belong to this
+    /// page.
+    pub unsafe fn move_grapheme(&mut self, src: *mut Cell, dst: *mut Cell) {
+        debug_assert!(unsafe { (*src).has_grapheme() });
+        debug_assert!(!unsafe { (*dst).has_grapheme() });
+
+        let src_offset = get_offset(self.memory, src);
+        let dst_offset = get_offset(self.memory, dst);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        let entry = map.get_entry(&src_offset).expect("missing grapheme");
+        let value = unsafe { *entry.value_ptr };
+        map.remove_by_ptr(entry.key_ptr);
+        map.put_assume_capacity_no_clobber(dst_offset, value);
+    }
+
+    /// Clear the graphemes for a cell, freeing their storage.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page and have graphemes.
+    pub unsafe fn clear_grapheme(&mut self, cell: *mut Cell) {
+        debug_assert!(unsafe { (*cell).has_grapheme() });
+
+        let cell_offset = get_offset(self.memory, cell);
+        // SAFETY: the map was initialized over this page's memory.
+        let mut map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        let entry = map.get_entry(&cell_offset).expect("missing grapheme");
+        let slice = unsafe { *entry.value_ptr };
+        self.free_grapheme(slice);
+        map.remove_by_ptr(entry.key_ptr);
+
+        unsafe { (*cell).set_content_tag(ContentTag::Codepoint) };
+    }
+
+    /// Free a grapheme slice previously returned by [`Page::alloc_grapheme`].
+    fn free_grapheme(&mut self, slice: OffsetSlice<u32>) {
+        // SAFETY: `slice` was allocated from this page's grapheme allocator.
+        let cps = unsafe { slice.slice(self.memory) };
+        unsafe { self.grapheme_alloc.free(self.memory, cps) };
+    }
+
+    /// Clear the row's grapheme flag if none of its cells has graphemes.
+    ///
+    /// # Safety
+    ///
+    /// `row` must belong to this page.
+    pub unsafe fn update_row_grapheme_flag(&mut self, row: *mut Row) {
+        // SAFETY: guaranteed by the caller.
+        let cells = unsafe { self.get_cells(row) };
+        if cells.iter().any(|cell| cell.has_grapheme()) {
+            return;
+        }
+        unsafe { (*row).set_grapheme(false) };
+    }
+
+    /// The number of cells with grapheme data.
+    pub fn grapheme_count(&self) -> usize {
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        map.count() as usize
+    }
+
+    /// The number of cells that can have grapheme data.
+    pub fn grapheme_capacity(&self) -> usize {
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
+        map.capacity() as usize
+    }
+
+    /// True if any row of the page is dirty.
+    pub fn is_dirty(&self) -> bool {
+        if self.dirty {
+            return true;
+        }
+
+        // SAFETY: the layout reserved `size.rows` row headers.
+        let rows = unsafe {
+            std::slice::from_raw_parts(self.rows.ptr(self.memory), usize::from(self.size.rows))
+        };
+        rows.iter().any(|row| row.dirty())
+    }
+
+    /// The number of cells with a hyperlink, not the number of unique links.
+    pub fn hyperlink_count(&self) -> usize {
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        map.count() as usize
+    }
+
+    /// The number of cells that can have a hyperlink.
+    pub fn hyperlink_capacity(&self) -> usize {
+        // SAFETY: the map was initialized over this page's memory.
+        let map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
+        map.max_load() as usize
+    }
+
+    /// How much managed memory the page is using.
+    pub fn usage(&self) -> Usage {
+        // SAFETY: all storage was initialized over this page's memory.
+        unsafe {
+            Usage {
+                styles: Amount {
+                    used: self.styles.count(),
+                    capacity: self.styles.capacity(),
+                },
+                grapheme_bytes: Amount {
+                    used: self.grapheme_alloc.used_bytes(self.memory),
+                    capacity: self.grapheme_alloc.capacity_bytes(),
+                },
+                string_bytes: Amount {
+                    used: self.string_alloc.used_bytes(self.memory),
+                    capacity: self.string_alloc.capacity_bytes(),
+                },
+                hyperlink_set: Amount {
+                    used: self.hyperlink_set.count(),
+                    capacity: self.hyperlink_set.capacity(),
+                },
+                hyperlink_map: Amount {
+                    used: self.hyperlink_count(),
+                    capacity: self.hyperlink_capacity(),
+                },
+            }
+        }
+    }
+}
+
+/// A row and one of its cells, both borrowed from a page as raw pointers.
+///
+/// The pointers stay valid as long as the page's backing memory does. Callers
+/// dereference them with the page's invariants in mind.
+#[derive(Debug, Clone, Copy)]
+pub struct RowAndCell {
+    pub row: *mut Row,
+    pub cell: *mut Cell,
+}
+
+/// An amount of one kind of storage in use and available, in the same unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Amount {
+    pub used: usize,
+    pub capacity: usize,
+}
+
+/// The amount of each kind of managed storage a page uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// Styles in use, out of the number of styles the set can hold.
+    pub styles: Amount,
+
+    /// Bytes of grapheme data in use, out of the bytes available.
+    pub grapheme_bytes: Amount,
+
+    /// Bytes of string data in use, out of the bytes available.
+    pub string_bytes: Amount,
+
+    /// Unique hyperlinks in use, out of the number of hyperlinks the set can
+    /// hold.
+    pub hyperlink_set: Amount,
+
+    /// Cells with a hyperlink, out of the number of cells the map can hold.
+    pub hyperlink_map: Amount,
 }
 
 /// The memory layout of a page for a given capacity.
@@ -1598,5 +2237,239 @@ mod tests {
         // No room for even one row.
         assert_eq!(None, cap.fit_rows(0));
         assert_eq!(None, cap.fit_rows(Page::meta_layout(cap).total_size));
+    }
+
+    fn test_capacity(cols: u16, rows: u16, styles: u16) -> Capacity {
+        Capacity {
+            cols,
+            rows,
+            styles,
+            ..Capacity::default()
+        }
+    }
+
+    #[test]
+    fn page_init() {
+        let mut page = Page::init(test_capacity(120, 80, 32)).unwrap();
+        assert_eq!(
+            Size {
+                cols: 120,
+                rows: 80
+            },
+            page.size
+        );
+        assert!(!page.is_dirty());
+        page.deinit();
+        assert!(page.memory.is_null());
+    }
+
+    #[test]
+    fn page_read_and_write_cells() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: `get_row_and_cell` returns cells of this page.
+            unsafe { rac.cell.write(Cell::init(y as u32)) };
+        }
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: see above.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_usage() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // An empty page uses nothing, out of everything it has room for.
+        let empty = page.usage();
+        assert_eq!(0, empty.styles.used);
+        assert_eq!(page.styles.capacity(), empty.styles.capacity);
+        assert_eq!(0, empty.grapheme_bytes.used);
+        assert_eq!(
+            page.grapheme_alloc.capacity_bytes(),
+            empty.grapheme_bytes.capacity
+        );
+        assert_eq!(0, empty.string_bytes.used);
+        assert_eq!(0, empty.hyperlink_set.used);
+        assert_eq!(0, empty.hyperlink_map.used);
+
+        // One style.
+        let mut style = style::Style::DEFAULT;
+        style.set_bold(true);
+        // SAFETY: the set was initialized over this page's memory.
+        unsafe { page.styles.add(page.memory, style) }.unwrap();
+        assert_eq!(1, page.usage().styles.used);
+
+        // One hyperlink on one cell. The link's URI is string data.
+        let link = hyperlink::Hyperlink {
+            id: hyperlink::HyperlinkId::Implicit(0),
+            uri: b"https://example.com".to_vec(),
+        };
+        let id = page.insert_hyperlink(&link).unwrap();
+        {
+            let rac = page.get_row_and_cell(0, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.hyperlink_set.use_ref(page.memory, id);
+            }
+            unsafe { page.set_hyperlink(rac.row, rac.cell, id) }.unwrap();
+        }
+
+        let linked = page.usage();
+        assert!(linked.string_bytes.used > 0);
+        assert_eq!(1, linked.hyperlink_set.used);
+        assert_eq!(page.hyperlink_set.capacity(), linked.hyperlink_set.capacity);
+        assert_eq!(1, linked.hyperlink_map.used);
+        assert_eq!(page.hyperlink_capacity(), linked.hyperlink_map.capacity);
+
+        // The same link on half the map's capacity fills the map and not the
+        // set: the two tables are measured independently.
+        let half_map = page.hyperlink_capacity() / 2;
+        for i in 1..half_map {
+            let x = i % usize::from(page.size.cols);
+            let y = i / usize::from(page.size.cols);
+            let rac = page.get_row_and_cell(x, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.hyperlink_set.use_ref(page.memory, id);
+            }
+            unsafe { page.set_hyperlink(rac.row, rac.cell, id) }.unwrap();
+        }
+        let spread = page.usage();
+        assert_eq!(half_map, spread.hyperlink_map.used);
+        assert_eq!(1, spread.hyperlink_set.used);
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_append_grapheme_small() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init(0x09));
+
+            // One.
+            page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            assert!((*rac.row).grapheme());
+            assert!((*rac.cell).has_grapheme());
+            assert_eq!(&[0x0A], page.lookup_grapheme(rac.cell).unwrap());
+
+            // Two.
+            page.append_grapheme(rac.row, rac.cell, 0x0B).unwrap();
+            assert!((*rac.row).grapheme());
+            assert!((*rac.cell).has_grapheme());
+            assert_eq!(&[0x0A, 0x0B], page.lookup_grapheme(rac.cell).unwrap());
+
+            // Clear it.
+            page.clear_grapheme(rac.cell);
+            page.update_row_grapheme_flag(rac.row);
+            assert!(!(*rac.row).grapheme());
+            assert!(!(*rac.cell).has_grapheme());
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_append_grapheme_larger_than_chunk() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+
+        let count = GRAPHEME_CHUNK_LEN * 10;
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init(0x09));
+            for i in 0..count {
+                page.append_grapheme(rac.row, rac.cell, 0x0A + i as u32)
+                    .unwrap();
+            }
+
+            let cps = page.lookup_grapheme(rac.cell).unwrap();
+            assert_eq!(count, cps.len());
+            for (i, &cp) in cps.iter().enumerate() {
+                assert_eq!(0x0A + i as u32, cp);
+            }
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_append_grapheme_caps_codepoints_per_cell() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init('A' as u32));
+            for i in 0..GRAPHEME_MAX_LEN + 16 {
+                page.append_grapheme(rac.row, rac.cell, 0x0300 + i as u32)
+                    .unwrap();
+            }
+
+            let cps = page.lookup_grapheme(rac.cell).unwrap();
+            assert_eq!(GRAPHEME_MAX_LEN, cps.len());
+            for (i, &cp) in cps.iter().enumerate() {
+                assert_eq!(0x0300 + i as u32, cp);
+            }
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_set_graphemes_caps_codepoints_per_cell() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let input: Vec<u32> = (0..GRAPHEME_MAX_LEN + 16)
+            .map(|i| 0x0300 + i as u32)
+            .collect();
+
+        let rac = page.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init('A' as u32));
+            page.set_graphemes(rac.row, rac.cell, &input).unwrap();
+            assert_eq!(
+                GRAPHEME_MAX_LEN,
+                page.lookup_grapheme(rac.cell).unwrap().len()
+            );
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clear_grapheme_not_all_cells() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+        let rac2 = page.get_row_and_cell(1, 0);
+
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init(0x09));
+            page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+
+            rac2.cell.write(Cell::init(0x09));
+            page.append_grapheme(rac2.row, rac2.cell, 0x0A).unwrap();
+
+            // Clear the first one.
+            page.clear_grapheme(rac.cell);
+            page.update_row_grapheme_flag(rac.row);
+            assert!((*rac.row).grapheme());
+            assert!(!(*rac.cell).has_grapheme());
+            assert!((*rac2.cell).has_grapheme());
+        }
+
+        page.deinit();
     }
 }

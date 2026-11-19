@@ -289,6 +289,11 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
         RefCountedSetLayout::init(cap)
     }
 
+    /// The number of items this set can hold.
+    pub fn capacity(&self) -> usize {
+        self.layout.cap
+    }
+
     /// Initialize the set in the given backing buffer.
     ///
     /// # Safety
@@ -296,7 +301,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
     /// `base` must point to a live allocation containing at least
     /// `l.total_size` writable bytes.
     pub unsafe fn init(base: OffsetBuf, l: RefCountedSetLayout<T, Id, Ref>, context: C) -> Self {
-        assert!((base.base() as usize).is_multiple_of(Self::BASE_ALIGN));
+        assert!((base.start() as usize).is_multiple_of(Self::BASE_ALIGN));
 
         let table = base.member::<Id>(l.table_start);
         let items = base.member::<Item<T, Id, Ref>>(l.items_start);
@@ -325,7 +330,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
         l: RefCountedSetLayout<T, Id, Ref>,
         context: C,
     ) -> Self {
-        assert!((base.base() as usize).is_multiple_of(Self::BASE_ALIGN));
+        assert!((base.start() as usize).is_multiple_of(Self::BASE_ALIGN));
 
         Self::from_parts(
             base.member::<Id>(l.table_start),
