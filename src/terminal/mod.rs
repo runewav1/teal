@@ -5,3 +5,4 @@
 
 pub mod apc;
 pub mod compress;
+pub mod size;

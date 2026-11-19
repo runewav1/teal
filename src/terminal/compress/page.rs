@@ -78,6 +78,20 @@ pub struct Page<P: PageBuffer> {
     encoded: Box<[u8]>,
 }
 
+/// The size of the allocation context Ghostty stores in its compressed page.
+///
+/// Ghostty's compressed page keeps the allocator used for the encoded block,
+/// so its representation overhead is a slice (two words) plus an allocator
+/// (two words). Rust uses the global allocator implicitly, so [`Page`] only
+/// stores a boxed slice. We still account for the allocator context here so
+/// the compression break-even policy is semantically identical.
+const ALLOCATOR_CONTEXT_SIZE: usize = 2 * size_of::<usize>();
+
+/// Return the number of bytes [`Page<P>`] adds beyond the embedded page value.
+fn representation_overhead<P: PageBuffer>() -> usize {
+    (size_of::<Page<P>>() - size_of::<P>()) + ALLOCATOR_CONTEXT_SIZE
+}
+
 /// Return the largest scratch buffer that can produce a useful compressed
 /// representation for `raw_len` bytes.
 ///
@@ -95,7 +109,7 @@ pub fn required_scratch<P: PageBuffer>(raw_len: usize) -> Result<usize, Compress
     // raw size. The bound itself is intentionally not returned; see above.
     let _ = lz4::compress_bound(raw_len)?;
 
-    let representation_overhead = size_of::<Page<P>>() - size_of::<P>();
+    let representation_overhead = representation_overhead::<P>();
     if raw_len <= representation_overhead {
         return Ok(0);
     }
@@ -364,7 +378,10 @@ mod tests {
 
         let required = Page::<TestPage>::required_scratch(resident_memory.len()).unwrap();
         assert_eq!(
-            resident_memory.len() - (size_of::<Page<TestPage>>() - size_of::<TestPage>()) - 1,
+            resident_memory.len()
+                - (size_of::<Page<TestPage>>() - size_of::<TestPage>())
+                - ALLOCATOR_CONTEXT_SIZE
+                - 1,
             required
         );
         assert!(required < lz4::compress_bound(resident_memory.len()).unwrap());
