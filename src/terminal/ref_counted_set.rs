@@ -263,6 +263,16 @@ pub struct RefCountedSet<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> {
     context: C,
 }
 
+impl<T: Copy, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> Clone
+    for RefCountedSet<T, Id, Ref, C>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Copy, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> Copy for RefCountedSet<T, Id, Ref, C> {}
+
 impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref, C> {
     pub const LOAD_FACTOR: f64 = 0.8125;
 

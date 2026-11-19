@@ -14,10 +14,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 
+use super::bitmap_allocator::AllocError;
 use super::hash_map::AutoOffsetHashMap;
 use super::page::{Cell, Page};
 use super::ref_counted_set::{Context, Item, RefCountedSet};
-use super::size::{Offset, OffsetInt, OffsetSlice};
+use super::size::{Offset, OffsetInt, OffsetSlice, get_offset};
 
 /// The unique identifier for a hyperlink.
 ///
@@ -161,6 +162,79 @@ impl PageEntry {
             unsafe { page.string_alloc.free(page.memory, bytes) };
         }
     }
+
+    /// Duplicate this entry from `self_page` into `dst_page`.
+    ///
+    /// The strings are copied into the destination page's string allocator.
+    /// If the pages are the same, this is a shallow copy.
+    pub fn dupe(&self, self_page: &Page, dst_page: &mut Page) -> Result<PageEntry, AllocError> {
+        let mut copy = *self;
+
+        if std::ptr::eq(self_page, dst_page as *const Page) {
+            return Ok(copy);
+        }
+
+        // SAFETY: the URI lives in `self_page` and is copied into `dst_page`.
+        let uri = unsafe { self.uri.slice(self_page.memory) };
+        // SAFETY: `dst_page` owns its string allocator.
+        copy.uri = unsafe { copy_string(dst_page, uri)? };
+
+        match self.id {
+            PageEntryId::Implicit(id) => {
+                copy.id = PageEntryId::Implicit(id);
+            }
+            PageEntryId::Explicit(slice) => {
+                // SAFETY: the explicit ID lives in `self_page`.
+                let id = unsafe { slice.slice(self_page.memory) };
+                match unsafe { copy_string(dst_page, id) } {
+                    Ok(slice) => copy.id = PageEntryId::Explicit(slice),
+                    Err(err) => {
+                        unsafe { free_string(dst_page, copy.uri) };
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        Ok(copy)
+    }
+}
+
+/// Copy `bytes` into a page's string allocator.
+///
+/// # Safety
+///
+/// `dst_page` must own a live string allocator.
+unsafe fn copy_string(dst_page: &mut Page, bytes: &[u8]) -> Result<OffsetSlice<u8>, AllocError> {
+    if bytes.is_empty() {
+        return Ok(OffsetSlice::default());
+    }
+
+    // SAFETY: the allocator was initialized over this page's memory.
+    let buf = unsafe {
+        dst_page
+            .string_alloc
+            .alloc::<u8>(dst_page.memory, bytes.len())?
+    };
+    buf.copy_from_slice(bytes);
+    Ok(OffsetSlice::new(
+        get_offset(dst_page.memory, buf.as_ptr()),
+        buf.len(),
+    ))
+}
+
+/// Free a string slice from a page.
+///
+/// # Safety
+///
+/// `slice` must have been allocated from `page`'s string allocator.
+unsafe fn free_string(page: &mut Page, slice: OffsetSlice<u8>) {
+    if slice.len == 0 {
+        return;
+    }
+
+    let bytes = unsafe { slice.slice(page.memory) };
+    unsafe { page.string_alloc.free(page.memory, bytes) };
 }
 
 /// The context for a page's hyperlink set.

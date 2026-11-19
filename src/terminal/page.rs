@@ -1,8 +1,22 @@
-//! Terminal page cell and row representations.
+//! Terminal page storage.
 //!
-//! This begins the port of `src/terminal/page.zig`. It currently contains the
-//! fixed-layout [`Cell`] and [`Row`] types; the page arena, style/hyperlink
-//! sets, and grapheme storage will follow.
+//! This is a port of `src/terminal/page.zig`. A page is a single
+//! page-aligned, zero-filled allocation holding the row headers, the cell
+//! grid, and all managed storage (styles, graphemes, strings, and hyperlinks)
+//! as offsets from the page base. That makes a page self-contained and lets a
+//! whole page be cloned with one linear copy.
+//!
+//! The fixed-layout [`Cell`] and [`Row`] types are at the top, followed by the
+//! capacity and layout calculation, and then the [`Page`] operations.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Backing memory comes from [`super::page_alloc::PageAlloc`], which uses the
+//!   global allocator instead of calling `mmap`/`VirtualAlloc` directly.
+//! - Calls that take raw row/cell pointers are marked `unsafe`, since the
+//!   caller must guarantee that they belong to the page.
+//! - Integrity checks are not run automatically on every operation; call
+//!   [`Page::verify_integrity`] explicitly.
 
 use super::bitmap_allocator::BitmapAllocator;
 use super::hash_map::AutoOffsetHashMap;
@@ -917,6 +931,29 @@ pub enum CapacityError {
     OutOfMemory,
 }
 
+/// Errors found by [`Page::verify_integrity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityError {
+    ZeroRowCount,
+    ZeroColCount,
+    UnmarkedGraphemeRow,
+    MissingGraphemeData,
+    InvalidGraphemeCount,
+    UnmarkedGraphemeCell,
+    MissingStyle,
+    UnmarkedStyleRow,
+    MismatchedStyleRef,
+    InvalidStyleCount,
+    MissingHyperlinkData,
+    MismatchedHyperlinkRef,
+    UnmarkedHyperlinkCell,
+    UnmarkedHyperlinkRow,
+    InvalidSpacerTailLocation,
+    InvalidSpacerHeadLocation,
+    UnwrappedSpacerHead,
+    BlankRowHasContent,
+}
+
 /// Errors creating a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageError {
@@ -945,6 +982,78 @@ pub enum GraphemeError {
 
     /// The page's grapheme map is full.
     GraphemeMapOutOfMemory,
+}
+
+/// Errors cloning rows from another page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneFromError {
+    StyleSetOutOfMemory,
+    StyleSetNeedsRehash,
+    StringAllocOutOfMemory,
+    HyperlinkSetOutOfMemory,
+    HyperlinkSetNeedsRehash,
+    HyperlinkMapOutOfMemory,
+    GraphemeAllocOutOfMemory,
+    GraphemeMapOutOfMemory,
+}
+
+impl CloneFromError {
+    fn from_add(err: super::ref_counted_set::AddError) -> Self {
+        match err {
+            super::ref_counted_set::AddError::OutOfMemory => CloneFromError::StyleSetOutOfMemory,
+            super::ref_counted_set::AddError::NeedsRehash => CloneFromError::StyleSetNeedsRehash,
+        }
+    }
+
+    fn from_hyperlink_add(err: super::ref_counted_set::AddError) -> Self {
+        match err {
+            super::ref_counted_set::AddError::OutOfMemory => {
+                CloneFromError::HyperlinkSetOutOfMemory
+            }
+            super::ref_counted_set::AddError::NeedsRehash => {
+                CloneFromError::HyperlinkSetNeedsRehash
+            }
+        }
+    }
+}
+
+impl From<GraphemeError> for CloneFromError {
+    fn from(err: GraphemeError) -> Self {
+        match err {
+            GraphemeError::GraphemeAllocOutOfMemory => CloneFromError::GraphemeAllocOutOfMemory,
+            GraphemeError::GraphemeMapOutOfMemory => CloneFromError::GraphemeMapOutOfMemory,
+        }
+    }
+}
+
+/// A bitset over every possible cell-count ID (styles and hyperlinks).
+struct IdBitSet {
+    // `CellCountInt` is u16, so there are 65,536 possible IDs.
+    words: [u64; 1024],
+}
+
+impl IdBitSet {
+    fn new() -> Self {
+        Self { words: [0; 1024] }
+    }
+
+    fn set(&mut self, id: u16) {
+        let id = id as usize;
+        self.words[id / 64] |= 1 << (id % 64);
+    }
+
+    fn is_set(&self, id: u16) -> bool {
+        let id = id as usize;
+        self.words[id / 64] & (1 << (id % 64)) != 0
+    }
+
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    fn count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
 }
 
 /// The standard capacity for a page without special requirements.
@@ -1170,6 +1279,377 @@ impl Page {
 
         // SAFETY: memory is zero-filled and owned by this page.
         *self = unsafe { Page::init_buf(OffsetBuf::init(self.memory), l) };
+    }
+
+    /// Clone the page into newly allocated backing memory.
+    ///
+    /// The result owns its memory and must be freed with [`Page::deinit`].
+    pub fn duplicate(&self) -> Result<Page, PageError> {
+        let size = Page::layout(self.capacity).total_size;
+        let memory = PageAlloc::alloc(size, PAGE_SIZE_MIN).ok_or(PageError::OutOfMemory)?;
+
+        // SAFETY: the allocation is large enough and page-aligned.
+        Ok(unsafe { self.clone_buf(memory.as_ptr()) })
+    }
+
+    /// Clone the page's contents into caller-provided backing memory.
+    ///
+    /// This is a linear copy: every member is stored as an offset from the
+    /// page base, so the copy is fully self-contained. The caller owns `buf`
+    /// and must not call [`Page::deinit`] on the result.
+    ///
+    /// # Safety
+    ///
+    /// `buf` must point to at least `Page::layout(self.capacity).total_size`
+    /// writable bytes aligned to [`PAGE_SIZE_MIN`].
+    pub unsafe fn clone_buf(&self, buf: *mut u8) -> Page {
+        let size = Page::layout(self.capacity).total_size;
+        // SAFETY: guaranteed by the caller; source and destination are
+        // distinct pages.
+        unsafe { std::ptr::copy_nonoverlapping(self.memory, buf, size) };
+
+        Page {
+            memory: buf,
+            rows: self.rows,
+            cells: self.cells,
+            dirty: self.dirty,
+            string_alloc: self.string_alloc,
+            grapheme_alloc: self.grapheme_alloc,
+            grapheme_map: self.grapheme_map,
+            styles: self.styles,
+            hyperlink_map: self.hyperlink_map,
+            hyperlink_set: self.hyperlink_set,
+            size: self.size,
+            capacity: self.capacity,
+        }
+    }
+
+    /// Return the smallest `Capacity.hyperlink_bytes` whose set can store
+    /// `unique` distinct hyperlinks.
+    pub fn hyperlink_bytes_for_count(unique: usize) -> usize {
+        hyperlink::Set::capacity_for_count(unique) * hyperlink::SET_ITEM_SIZE
+    }
+
+    /// Compute the exact capacity needed to store a range of rows.
+    ///
+    /// The returned capacity has this page's column count and `y_end -
+    /// y_start` rows, and is at most this page's capacity.
+    ///
+    /// # Safety
+    ///
+    /// `y_start < y_end <= self.size.rows`.
+    pub unsafe fn exact_row_capacity(&self, y_start: usize, y_end: usize) -> Capacity {
+        assert!(y_start < y_end);
+        assert!(y_end <= usize::from(self.size.rows));
+
+        let mut ids = IdBitSet::new();
+        let mut grapheme_bytes = 0;
+        let mut string_bytes = 0;
+
+        // First pass: styles and grapheme bytes.
+        for y in y_start..y_end {
+            // SAFETY: `y` is in bounds.
+            let cells = unsafe { self.get_cells(self.get_row(y)) };
+            for cell in cells {
+                if cell.style_id() != style::DEFAULT_ID {
+                    ids.set(cell.style_id());
+                }
+
+                if cell.has_grapheme()
+                    && let Some(cps) = unsafe { self.lookup_grapheme(cell) }
+                {
+                    grapheme_bytes += GraphemeAlloc::bytes_required::<u32>(cps.len());
+                }
+            }
+        }
+        let styles_cap = style::Set::capacity_for_count(ids.count());
+
+        // Second pass: hyperlinks and string bytes.
+        ids.clear();
+        let mut hyperlink_cells = 0usize;
+        for y in y_start..y_end {
+            // SAFETY: `y` is in bounds.
+            let cells = unsafe { self.get_cells(self.get_row(y)) };
+            for cell in cells {
+                if !cell.is_hyperlink() {
+                    continue;
+                }
+                hyperlink_cells += 1;
+
+                let Some(id) = (unsafe { self.lookup_hyperlink(cell) }) else {
+                    continue;
+                };
+                if ids.is_set(id) {
+                    continue;
+                }
+                ids.set(id);
+
+                // SAFETY: `id` is live in this page's hyperlink set.
+                let entry = unsafe { self.hyperlink_set.get(self.memory, id) };
+                string_bytes += StringAlloc::bytes_required::<u8>(entry.uri.len);
+                if let hyperlink::PageEntryId::Explicit(slice) = entry.id {
+                    string_bytes += StringAlloc::bytes_required::<u8>(slice.len);
+                }
+            }
+        }
+
+        let hyperlink_bytes = Page::hyperlink_bytes_for_count(ids.count());
+
+        // Every cast is safe because the result cannot exceed this page's
+        // capacity. The linked cell count is clamped because the map rounds
+        // its slot count up; the rounding still leaves room for the clamped
+        // count.
+        Capacity {
+            cols: self.size.cols,
+            rows: u16::try_from(y_end - y_start).expect("exact row capacity overflow"),
+            styles: u16::try_from(styles_cap).expect("exact row capacity overflow"),
+            hyperlink_bytes: u16::try_from(hyperlink_bytes).expect("exact row capacity overflow"),
+            hyperlink_cells: hyperlink_cells.min(usize::from(u16::MAX)) as u16,
+            grapheme_bytes: u32::try_from(grapheme_bytes).expect("exact row capacity overflow"),
+            string_bytes: u32::try_from(string_bytes).expect("exact row capacity overflow"),
+        }
+    }
+
+    /// Clone the contents of another page into this page.
+    ///
+    /// The capacities may differ, but the requested rows must fit. The
+    /// column count is this page's: extra source columns are truncated and
+    /// missing columns stay zero.
+    ///
+    /// # Safety
+    ///
+    /// `other` must be a live page. It may be this same page.
+    pub unsafe fn clone_from(
+        &mut self,
+        other: *const Page,
+        y_start: usize,
+        y_end: usize,
+    ) -> Result<(), CloneFromError> {
+        assert!(y_start <= y_end);
+        assert!(y_end <= usize::from(unsafe { (*other).size.rows }));
+        assert!(y_end - y_start <= usize::from(self.size.rows));
+
+        for i in 0..(y_end - y_start) {
+            // SAFETY: the ranges are in bounds.
+            let src_row = unsafe { (*other).get_row(y_start + i) };
+            let dst_row = self.get_row(i);
+            unsafe { self.clone_row_from(other, dst_row, src_row)? };
+        }
+
+        Ok(())
+    }
+
+    /// Clone a single row from another page.
+    ///
+    /// # Safety
+    ///
+    /// `dst_row` must belong to this page and `src_row` to `other`.
+    pub unsafe fn clone_row_from(
+        &mut self,
+        other: *const Page,
+        dst_row: *mut Row,
+        src_row: *const Row,
+    ) -> Result<(), CloneFromError> {
+        unsafe {
+            self.clone_partial_row_from(other, dst_row, src_row, 0, usize::from(self.size.cols))
+        }
+    }
+
+    /// Clone part of a row from another page into this page.
+    ///
+    /// Rows outside the copied range keep their existing metadata. If the
+    /// copy is partial, the destination row's wrap, grapheme, hyperlink, and
+    /// styled flags are preserved, `blank` is set only if both parts were
+    /// blank, and `dirty` is the union of both rows.
+    ///
+    /// # Safety
+    ///
+    /// `dst_row` must belong to this page and `src_row` to `other`.
+    pub unsafe fn clone_partial_row_from(
+        &mut self,
+        other: *const Page,
+        dst_row: *mut Row,
+        src_row: *const Row,
+        x_start: usize,
+        x_end_req: usize,
+    ) -> Result<(), CloneFromError> {
+        let cell_len = usize::from(self.size.cols.min(unsafe { (*other).size.cols }));
+        let x_end = x_end_req.min(cell_len);
+        assert!(x_start <= x_end);
+
+        let len = x_end - x_start;
+        let same_page = std::ptr::eq(self as *const Page, other);
+        let self_ptr = self as *mut Page;
+
+        // SAFETY: the rows belong to their pages and the range is in bounds.
+        let src_cells = unsafe { (*src_row).cells().ptr((*other).memory).add(x_start) };
+        let dst_cells = unsafe { (*dst_row).cells().ptr(self.memory).add(x_start) };
+        let dst_cells_offset = unsafe { (*dst_row).cells() };
+        let src_managed = unsafe { (*src_row).managed_memory() };
+
+        // Release the destination's managed storage in the copied range.
+        if unsafe { (*dst_row).managed_memory() } {
+            unsafe {
+                self.clear_cells(dst_row, x_start, x_end, Cell::default());
+            }
+        }
+
+        // Copy row metadata, keeping our cells offset.
+        // SAFETY: the row pointers are valid.
+        let mut copy = unsafe { *src_row };
+        let partial = len < usize::from(self.size.cols);
+        if partial {
+            // SAFETY: the row pointers are valid.
+            unsafe {
+                copy.set_wrap((*dst_row).wrap());
+                copy.set_wrap_continuation((*dst_row).wrap_continuation());
+                copy.set_grapheme((*dst_row).grapheme());
+                copy.set_hyperlink((*dst_row).hyperlink());
+                copy.set_styled((*dst_row).styled());
+                copy.set_blank((*dst_row).blank() && (*src_row).blank());
+                copy.set_dirty(copy.dirty() || (*dst_row).dirty());
+            }
+        }
+        copy.set_cells(dst_cells_offset);
+        unsafe { dst_row.write(copy) };
+
+        if !src_managed {
+            // SAFETY: the source row claims no managed memory, so a plain
+            // copy is enough.
+            unsafe { std::ptr::copy(src_cells, dst_cells, len) };
+        } else {
+            for i in 0..len {
+                // SAFETY: `i < len` and both ranges are in bounds.
+                let s = unsafe { src_cells.add(i) };
+                let d = unsafe { dst_cells.add(i) };
+                unsafe { *d = *s };
+
+                // Reset managed-memory markers so a later error leaves the
+                // cells in a consistent state.
+                unsafe {
+                    (*d).set_hyperlink(false);
+                    (*d).set_style_id(style::DEFAULT_ID);
+                    if (*d).content_tag() == ContentTag::CodepointGrapheme {
+                        (*d).set_content_tag(ContentTag::Codepoint);
+                    }
+                }
+
+                if unsafe { (*s).has_grapheme() } {
+                    // Copy out of the page before mutating this one, which
+                    // also keeps same-page clones sound.
+                    let mut buf = [0u32; GRAPHEME_MAX_LEN];
+                    // SAFETY: the source cell has grapheme data.
+                    let cps =
+                        unsafe { (*other).lookup_grapheme(s) }.expect("missing grapheme data");
+                    debug_assert!(cps.len() <= GRAPHEME_MAX_LEN);
+                    buf[..cps.len()].copy_from_slice(cps);
+
+                    unsafe {
+                        self.set_graphemes(dst_row, d, &buf[..cps.len()])
+                            .map_err(CloneFromError::from)?;
+                    }
+                }
+
+                if unsafe { (*s).is_hyperlink() } {
+                    // SAFETY: the source cell has a hyperlink.
+                    let id = unsafe { (*other).lookup_hyperlink(s) }.expect("missing hyperlink ID");
+
+                    if same_page {
+                        unsafe {
+                            self.hyperlink_set.use_ref(self.memory, id);
+                            self.set_hyperlink(dst_row, d, id)
+                                .map_err(|_| CloneFromError::HyperlinkMapOutOfMemory)?;
+                        }
+                    } else {
+                        if self.hyperlink_count() >= self.hyperlink_capacity() {
+                            return Err(CloneFromError::HyperlinkMapOutOfMemory);
+                        }
+
+                        // SAFETY: `id` is live in the other page's set.
+                        let other_link =
+                            unsafe { *(*other).hyperlink_set.get((*other).memory, id) };
+
+                        let dst_id = if let Some(existing) = unsafe {
+                            self.hyperlink_set.lookup_context(
+                                self.memory,
+                                &other_link,
+                                hyperlink::SetContext {
+                                    page: Some(self_ptr),
+                                    src_page: Some(other),
+                                },
+                            )
+                        } {
+                            // SAFETY: the existing ID is live.
+                            unsafe { self.hyperlink_set.use_ref(self.memory, existing) };
+                            existing
+                        } else {
+                            // SAFETY: `other` is a different page.
+                            let dst_link = unsafe { other_link.dupe(&*other, self) }
+                                .map_err(|_| CloneFromError::StringAllocOutOfMemory)?;
+
+                            let added = unsafe {
+                                self.hyperlink_set.add_with_id_context(
+                                    self.memory,
+                                    dst_link,
+                                    id,
+                                    hyperlink::SetContext {
+                                        page: Some(self_ptr),
+                                        src_page: None,
+                                    },
+                                )
+                            };
+
+                            match added {
+                                Ok(added) => added.unwrap_or(id),
+                                Err(err) => {
+                                    dst_link.free(self);
+                                    return Err(CloneFromError::from_hyperlink_add(err));
+                                }
+                            }
+                        };
+
+                        unsafe {
+                            self.set_hyperlink(dst_row, d, dst_id)
+                                .map_err(|_| CloneFromError::HyperlinkMapOutOfMemory)?;
+                        }
+                    }
+                }
+
+                let src_style = unsafe { (*s).style_id() };
+                if src_style != style::DEFAULT_ID {
+                    unsafe { (*dst_row).set_styled(true) };
+
+                    if same_page {
+                        unsafe {
+                            (*d).set_style_id(src_style);
+                            self.styles.use_ref(self.memory, src_style);
+                        }
+                    } else {
+                        // SAFETY: `src_style` is live in the other page's set.
+                        let other_style =
+                            unsafe { *(*other).styles.get((*other).memory, src_style) };
+                        let dst_style = match unsafe {
+                            self.styles.add_with_id(self.memory, other_style, src_style)
+                        } {
+                            Ok(id) => id.unwrap_or(src_style),
+                            Err(err) => return Err(CloneFromError::from_add(err)),
+                        };
+                        unsafe { (*d).set_style_id(dst_style) };
+                    }
+                }
+            }
+        }
+
+        // Growing columns can leave a spacer head at the end of the source
+        // row without its wide character.
+        if self.size.cols > unsafe { (*other).size.cols } {
+            let last = unsafe { dst_cells.add(usize::from((*other).size.cols) - 1) };
+            if unsafe { (*last).wide() } == Wide::SpacerHead {
+                unsafe { (*last).set_wide(Wide::Narrow) };
+            }
+        }
+
+        Ok(())
     }
 
     /// Get a single row. `y` must be a valid row.
@@ -2015,6 +2495,143 @@ impl Page {
         // SAFETY: the map was initialized over this page's memory.
         let map = unsafe { self.hyperlink_map.map(self.memory, Default::default()) };
         map.max_load() as usize
+    }
+
+    /// Verify the internal consistency of the page.
+    ///
+    /// This is not fast: it scans every cell and builds maps of the styles
+    /// and hyperlinks in use. It is meant for assertions, tests, and
+    /// deserialization, not for hot paths.
+    ///
+    /// Unlike Ghostty, this does not log warnings; it simply returns the
+    /// first error found.
+    pub fn verify_integrity(&self) -> Result<(), IntegrityError> {
+        use std::collections::HashMap;
+
+        if self.size.rows == 0 {
+            return Err(IntegrityError::ZeroRowCount);
+        }
+        if self.size.cols == 0 {
+            return Err(IntegrityError::ZeroColCount);
+        }
+
+        let cols = usize::from(self.size.cols);
+        let rows = usize::from(self.size.rows);
+        let grapheme_count = self.grapheme_count();
+
+        let mut graphemes_seen = 0usize;
+        let mut styles_seen: HashMap<u16, usize> = HashMap::new();
+        let mut hyperlinks_seen: HashMap<hyperlink::Id, usize> = HashMap::new();
+
+        for y in 0..rows {
+            let row = self.get_row(y);
+            // SAFETY: `row` belongs to this page.
+            let cells = unsafe { self.get_cells(row) };
+            let row_graphemes_start = graphemes_seen;
+
+            // A blank row must be entirely zero and use no managed memory.
+            if unsafe { (*row).blank() } {
+                if unsafe { (*row).managed_memory() } {
+                    return Err(IntegrityError::BlankRowHasContent);
+                }
+                if cells.iter().any(|cell| !cell.is_zero()) {
+                    return Err(IntegrityError::BlankRowHasContent);
+                }
+            }
+
+            for (x, cell) in cells.iter().enumerate() {
+                if cell.has_grapheme() {
+                    // Grapheme data must exist when the cell says it does.
+                    if unsafe { self.lookup_grapheme(cell) }.is_none() {
+                        return Err(IntegrityError::MissingGraphemeData);
+                    }
+                    graphemes_seen += 1;
+                } else if grapheme_count > 0 && unsafe { self.lookup_grapheme(cell) }.is_some() {
+                    return Err(IntegrityError::UnmarkedGraphemeCell);
+                }
+
+                if cell.style_id() != style::DEFAULT_ID {
+                    // `get` asserts that the ID is live in the set.
+                    let _ = unsafe { self.styles.get(self.memory, cell.style_id()) };
+
+                    if !unsafe { (*row).styled() } {
+                        return Err(IntegrityError::UnmarkedStyleRow);
+                    }
+
+                    *styles_seen.entry(cell.style_id()).or_insert(0) += 1;
+                }
+
+                if cell.is_hyperlink() {
+                    let Some(id) = (unsafe { self.lookup_hyperlink(cell) }) else {
+                        return Err(IntegrityError::MissingHyperlinkData);
+                    };
+
+                    if !unsafe { (*row).hyperlink() } {
+                        return Err(IntegrityError::UnmarkedHyperlinkRow);
+                    }
+
+                    *hyperlinks_seen.entry(id).or_insert(0) += 1;
+
+                    // `get` asserts that the ID is live in the set.
+                    let _ = unsafe { self.hyperlink_set.get(self.memory, id) };
+                } else if unsafe { self.lookup_hyperlink(cell) }.is_some() {
+                    return Err(IntegrityError::UnmarkedHyperlinkCell);
+                }
+
+                match cell.wide() {
+                    Wide::Narrow | Wide::Wide => {}
+                    Wide::SpacerTail => {
+                        if x == 0 {
+                            return Err(IntegrityError::InvalidSpacerTailLocation);
+                        }
+                        if cells[x - 1].wide() != Wide::Wide {
+                            return Err(IntegrityError::InvalidSpacerTailLocation);
+                        }
+                    }
+                    Wide::SpacerHead => {
+                        if x != cols - 1 {
+                            return Err(IntegrityError::InvalidSpacerHeadLocation);
+                        }
+                        if !unsafe { (*row).wrap() } {
+                            return Err(IntegrityError::UnwrappedSpacerHead);
+                        }
+                    }
+                }
+            }
+
+            if graphemes_seen > row_graphemes_start && !unsafe { (*row).grapheme() } {
+                return Err(IntegrityError::UnmarkedGraphemeRow);
+            }
+        }
+
+        // A page can retain grapheme memory from trimmed rows, so we only
+        // check that we did not see more than the allocator reports.
+        if graphemes_seen > grapheme_count {
+            return Err(IntegrityError::InvalidGraphemeCount);
+        }
+
+        for (&id, &seen) in &styles_seen {
+            // SAFETY: `id` was observed on a cell and `get` above asserted it
+            // is live.
+            let refs = unsafe { self.styles.ref_count(self.memory, id) };
+            if (refs as usize) < seen {
+                return Err(IntegrityError::MismatchedStyleRef);
+            }
+        }
+
+        for (&id, &seen) in &hyperlinks_seen {
+            // SAFETY: `id` was observed on a cell and `get` above asserted it
+            // is live.
+            let refs = unsafe { self.hyperlink_set.ref_count(self.memory, id) };
+            if (refs as usize) < seen {
+                return Err(IntegrityError::MismatchedHyperlinkRef);
+            }
+        }
+
+        // Ghostty also computes zombie styles here, but its check is
+        // disabled, so there is nothing to verify.
+
+        Ok(())
     }
 
     /// How much managed memory the page is using.
@@ -3001,5 +3618,1320 @@ mod tests {
         }
 
         page.deinit();
+    }
+
+    #[test]
+    fn page_clone() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(y as u32)) };
+        }
+
+        let mut page2 = page.duplicate().unwrap();
+        assert_eq!(page2.capacity, page.capacity);
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+
+        // Writing to the original must not affect the clone.
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(0)) };
+        }
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(0, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_graphemes() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init(0x09));
+            page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            page.append_grapheme(rac.row, rac.cell, 0x0B).unwrap();
+        }
+
+        let page2 = page.duplicate().unwrap();
+        let rac2 = page2.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to the clone.
+        unsafe {
+            assert!((*rac2.row).grapheme());
+            assert!((*rac2.cell).has_grapheme());
+            assert_eq!(&[0x0A, 0x0B], page2.lookup_grapheme(rac2.cell).unwrap());
+        }
+
+        let mut page2 = page2;
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_styles() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        let mut style = style::Style::DEFAULT;
+        style.set_bold(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let id = unsafe { page.styles.add(page.memory, style) }.unwrap();
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                (*rac.row).set_styled(true);
+                let mut cell = Cell::init(x as u32 + 1);
+                cell.set_style_id(id);
+                rac.cell.write(cell);
+                page.styles.use_ref(page.memory, id);
+            }
+        }
+
+        let mut page2 = page.duplicate().unwrap();
+        let cloned_id = unsafe { (*page2.get_row_and_cell(0, 0).cell).style_id() };
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert!((*rac.row).styled());
+                assert_eq!(cloned_id, (*rac.cell).style_id());
+            }
+        }
+
+        // The set is shared by the linear clone, so the ID resolves in the
+        // original page too.
+        let stored = unsafe { *page.styles.get(page.memory, cloned_id) };
+        assert!(style.eql(stored));
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(y as u32)) };
+        }
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe {
+            page2
+                .clone_from(&page as *const Page, 0, usize::from(page.size.rows))
+                .unwrap();
+        }
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+
+        // Writing to the original must not affect the clone.
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(0)) };
+        }
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from_shrink_columns() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(y as u32)) };
+        }
+
+        let mut page2 = Page::init(test_capacity(5, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe {
+            page2
+                .clone_from(&page as *const Page, 0, usize::from(page.size.rows))
+                .unwrap();
+        }
+        assert_eq!(5, page2.size.cols);
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from_partial() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(y as u32)) };
+        }
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe { page2.clone_from(&page as *const Page, 0, 5).unwrap() };
+
+        for y in 0..5 {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(y as u32, unsafe { (*rac.cell).codepoint() });
+        }
+        for y in 5..usize::from(page2.size.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(0, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from_hyperlinks_exact_capacity() {
+        let mut page = Page::init(test_capacity(50, 50, 8)).unwrap();
+
+        let hyperlink_cap = page.hyperlink_capacity();
+        assert!(hyperlink_cap <= usize::from(page.size.cols) * usize::from(page.size.rows));
+
+        let link = hyperlink::Hyperlink {
+            id: hyperlink::HyperlinkId::Implicit(0),
+            uri: b"https://example.com".to_vec(),
+        };
+        let hyperlink_id = page.insert_hyperlink(&link).unwrap();
+
+        // Fill exactly the hyperlink map's capacity with linked cells.
+        'fill: for x in 0..usize::from(page.size.cols) {
+            for y in 0..usize::from(page.size.rows) {
+                let rac = page.get_row_and_cell(x, y);
+                // SAFETY: the pointers belong to this page.
+                unsafe {
+                    rac.cell.write(Cell::init(42));
+                    page.set_hyperlink(rac.row, rac.cell, hyperlink_id).unwrap();
+                    page.hyperlink_set.use_ref(page.memory, hyperlink_id);
+                }
+                if page.hyperlink_count() == hyperlink_cap {
+                    break 'fill;
+                }
+            }
+        }
+        assert_eq!(page.hyperlink_count(), page.hyperlink_capacity());
+
+        // Clone the full page.
+        let mut page2 = Page::init(page.capacity).unwrap();
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe {
+            page2
+                .clone_from(&page as *const Page, 0, usize::from(page.size.rows))
+                .unwrap();
+        }
+        assert_eq!(page2.hyperlink_count(), page.hyperlink_count());
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from_graphemes() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init(y as u32 + 1));
+                page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            }
+        }
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe {
+            page2
+                .clone_from(&page as *const Page, 0, usize::from(page.size.rows))
+                .unwrap();
+        }
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(y as u32 + 1, (*rac.cell).codepoint());
+                assert!((*rac.row).grapheme());
+                assert!((*rac.cell).has_grapheme());
+                assert_eq!(&[0x0A], page2.lookup_grapheme(rac.cell).unwrap());
+            }
+        }
+
+        // Clearing the source must not affect the clone.
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                page.clear_grapheme(rac.cell);
+                page.update_row_grapheme_flag(rac.row);
+                rac.cell.write(Cell::init(0));
+            }
+        }
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(y as u32 + 1, (*rac.cell).codepoint());
+                assert_eq!(&[0x0A], page2.lookup_grapheme(rac.cell).unwrap());
+            }
+        }
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(0, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_from_frees_dst_graphemes() {
+        // The source has cells but no graphemes.
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for y in 0..usize::from(page.capacity.rows) {
+            let rac = page.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(y as u32 + 1)) };
+        }
+
+        // The destination starts with graphemes on every row.
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init(y as u32 + 1));
+                page2.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            }
+        }
+
+        // SAFETY: both pages are live and the row range is in bounds.
+        unsafe {
+            page2
+                .clone_from(&page as *const Page, 0, usize::from(page.size.rows))
+                .unwrap();
+        }
+
+        for y in 0..usize::from(page2.capacity.rows) {
+            let rac = page2.get_row_and_cell(1, y);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(y as u32 + 1, (*rac.cell).codepoint());
+                assert!(!(*rac.row).grapheme());
+                assert!(!(*rac.cell).has_grapheme());
+            }
+        }
+        assert_eq!(0, page2.grapheme_count());
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_row_from_partial() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the rows belong to them.
+        unsafe {
+            page2
+                .clone_partial_row_from(
+                    &page as *const Page,
+                    page2.get_row(0),
+                    page.get_row(0) as *const Row,
+                    2,
+                    8,
+                )
+                .unwrap();
+        }
+
+        for x in 0..usize::from(page2.size.cols) {
+            let rac = page2.get_row_and_cell(x, 0);
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(expected, unsafe { (*rac.cell).codepoint() });
+        }
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_row_from_partial_grapheme_in_non_copied_source_region() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+        for x in [0, 9] {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap() };
+        }
+        assert_eq!(2, page.grapheme_count());
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        // SAFETY: both pages are live and the rows belong to them.
+        unsafe {
+            page2
+                .clone_partial_row_from(
+                    &page as *const Page,
+                    page2.get_row(0),
+                    page.get_row(0) as *const Row,
+                    2,
+                    8,
+                )
+                .unwrap();
+        }
+
+        for x in 0..usize::from(page2.size.cols) {
+            let rac = page2.get_row_and_cell(x, 0);
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(expected, (*rac.cell).codepoint());
+                assert!(!(*rac.cell).has_grapheme());
+            }
+        }
+        let rac = page2.get_row_and_cell(9, 0);
+        // SAFETY: the pointers belong to this page.
+        assert!(!unsafe { (*rac.row).grapheme() });
+        assert_eq!(0, page2.grapheme_count());
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_row_from_partial_grapheme_in_non_copied_dest_region() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+        assert_eq!(0, page.grapheme_count());
+
+        let mut page2 = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page2.size.cols) {
+            let rac = page2.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(0xBB)) };
+        }
+        for x in [0, 9] {
+            let rac = page2.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { page2.append_grapheme(rac.row, rac.cell, 0x0A).unwrap() };
+        }
+
+        // SAFETY: both pages are live and the rows belong to them.
+        unsafe {
+            page2
+                .clone_partial_row_from(
+                    &page as *const Page,
+                    page2.get_row(0),
+                    page.get_row(0) as *const Row,
+                    2,
+                    8,
+                )
+                .unwrap();
+        }
+
+        for x in 0..usize::from(page2.size.cols) {
+            let rac = page2.get_row_and_cell(x, 0);
+            let expected = if (2..8).contains(&x) {
+                x as u32 + 1
+            } else {
+                0xBB
+            };
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(expected, unsafe { (*rac.cell).codepoint() });
+        }
+        let rac = page2.get_row_and_cell(9, 0);
+        // SAFETY: the pointers belong to this page.
+        assert!(unsafe { (*rac.row).grapheme() });
+        assert_eq!(2, page2.grapheme_count());
+
+        page2.deinit();
+        page.deinit();
+    }
+
+    fn add_test_hyperlink(page: &mut Page) -> hyperlink::Id {
+        let entry = hyperlink::PageEntry {
+            id: hyperlink::PageEntryId::Implicit(0),
+            uri: OffsetSlice::default(),
+        };
+        let page_ptr = page as *mut Page;
+        // SAFETY: the set was initialized over this page's memory.
+        unsafe {
+            page.hyperlink_set
+                .add_context(
+                    page.memory,
+                    entry,
+                    hyperlink::SetContext {
+                        page: Some(page_ptr),
+                        src_page: None,
+                    },
+                )
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn page_clone_row_from_partial_hyperlink_in_same_page_copy() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let hyperlink_id = add_test_hyperlink(&mut page);
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+        {
+            let rac = page.get_row_and_cell(7, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { page.set_hyperlink(rac.row, rac.cell, hyperlink_id) }.unwrap();
+        }
+        assert_eq!(1, page.hyperlink_count());
+
+        // Clone into the same page.
+        let page_ptr = &page as *const Page;
+        // SAFETY: the rows belong to this page.
+        unsafe {
+            page.clone_partial_row_from(
+                page_ptr,
+                page.get_row(1),
+                page.get_row(0) as *const Row,
+                2,
+                8,
+            )
+            .unwrap();
+        }
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 1);
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(expected, unsafe { (*rac.cell).codepoint() });
+        }
+        {
+            let rac = page.get_row_and_cell(7, 1);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert!((*rac.row).hyperlink());
+                assert!((*rac.cell).is_hyperlink());
+            }
+        }
+        assert_eq!(2, page.hyperlink_count());
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_row_from_partial_hyperlink_in_same_page_omit() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let hyperlink_id = add_test_hyperlink(&mut page);
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { rac.cell.write(Cell::init(x as u32 + 1)) };
+        }
+        {
+            let rac = page.get_row_and_cell(7, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { page.set_hyperlink(rac.row, rac.cell, hyperlink_id) }.unwrap();
+        }
+        assert_eq!(1, page.hyperlink_count());
+
+        // Clone a range that excludes the linked cell.
+        let page_ptr = &page as *const Page;
+        // SAFETY: the rows belong to this page.
+        unsafe {
+            page.clone_partial_row_from(
+                page_ptr,
+                page.get_row(1),
+                page.get_row(0) as *const Row,
+                2,
+                6,
+            )
+            .unwrap();
+        }
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 1);
+            let expected = if (2..6).contains(&x) { x as u32 + 1 } else { 0 };
+            // SAFETY: the pointers belong to this page.
+            assert_eq!(expected, unsafe { (*rac.cell).codepoint() });
+        }
+        {
+            let rac = page.get_row_and_cell(7, 1);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert!(!(*rac.row).hyperlink());
+                assert!(!(*rac.cell).is_hyperlink());
+            }
+        }
+        assert_eq!(1, page.hyperlink_count());
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_graphemes_good() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init(x as u32 + 1));
+                page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            }
+        }
+
+        assert_eq!(Ok(()), page.verify_integrity());
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_grapheme_row_not_marked() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init(x as u32 + 1));
+                page.append_grapheme(rac.row, rac.cell, 0x0A).unwrap();
+            }
+        }
+
+        // Invalidate the page by unmarking the row.
+        unsafe { (*page.get_row(0)).set_grapheme(false) };
+
+        assert_eq!(
+            Err(IntegrityError::UnmarkedGraphemeRow),
+            page.verify_integrity()
+        );
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_styles_good() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        let mut style = style::Style::DEFAULT;
+        style.set_bold(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let id = unsafe { page.styles.add(page.memory, style) }.unwrap();
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                (*rac.row).set_styled(true);
+                let mut cell = Cell::init(x as u32 + 1);
+                cell.set_style_id(id);
+                rac.cell.write(cell);
+                page.styles.use_ref(page.memory, id);
+            }
+        }
+
+        // Balance the reference taken by `add`.
+        unsafe { page.styles.release(page.memory, id) };
+
+        assert_eq!(Ok(()), page.verify_integrity());
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_styles_ref_count_mismatch() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        let mut style = style::Style::DEFAULT;
+        style.set_bold(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let id = unsafe { page.styles.add(page.memory, style) }.unwrap();
+
+        for x in 0..usize::from(page.size.cols) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                (*rac.row).set_styled(true);
+                let mut cell = Cell::init(x as u32 + 1);
+                cell.set_style_id(id);
+                rac.cell.write(cell);
+                page.styles.use_ref(page.memory, id);
+            }
+        }
+
+        // Balance `add`, then drop one more reference.
+        unsafe {
+            page.styles.release(page.memory, id);
+            page.styles.release(page.memory, id);
+        }
+
+        assert_eq!(
+            Err(IntegrityError::MismatchedStyleRef),
+            page.verify_integrity()
+        );
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_zero_rows() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        page.size.rows = 0;
+        assert_eq!(Err(IntegrityError::ZeroRowCount), page.verify_integrity());
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_zero_cols() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        page.size.cols = 0;
+        assert_eq!(Err(IntegrityError::ZeroColCount), page.verify_integrity());
+        page.deinit();
+    }
+
+    #[test]
+    fn page_verify_integrity_blank_row_with_content() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // An empty row may be marked blank.
+        unsafe { (*page.get_row(0)).set_blank(true) };
+        assert_eq!(Ok(()), page.verify_integrity());
+
+        // A row with content may not.
+        let rac = page.get_row_and_cell(3, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe { rac.cell.write(Cell::init('A' as u32)) };
+        assert_eq!(
+            Err(IntegrityError::BlankRowHasContent),
+            page.verify_integrity()
+        );
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_exact_row_capacity_empty_rows() {
+        let page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // SAFETY: the row range is in bounds.
+        let exact = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(10, exact.cols);
+        assert_eq!(5, exact.rows);
+        assert_eq!(0, exact.styles);
+        assert_eq!(0, exact.grapheme_bytes);
+        assert_eq!(0, exact.hyperlink_bytes);
+        assert_eq!(0, exact.string_bytes);
+
+        let mut page = page;
+        page.deinit();
+    }
+
+    fn clone_rows_exact(page: &mut Page, y_start: usize, y_end: usize) {
+        // SAFETY: the range is in bounds.
+        let cap = unsafe { page.exact_row_capacity(y_start, y_end) };
+        let mut cloned = Page::init(cap).unwrap();
+        for y in 0..(y_end - y_start) {
+            // SAFETY: both pages are live.
+            unsafe {
+                cloned
+                    .clone_row_from(
+                        page as *const Page,
+                        cloned.get_row(y),
+                        page.get_row(y_start + y) as *const Row,
+                    )
+                    .unwrap();
+            }
+        }
+        // SAFETY: the range is in bounds.
+        assert_eq!(cap, unsafe {
+            cloned.exact_row_capacity(0, y_end - y_start)
+        });
+        cloned.deinit();
+    }
+
+    #[test]
+    fn page_exact_row_capacity_styles() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // SAFETY: the row range is in bounds.
+        assert_eq!(0, unsafe { page.exact_row_capacity(0, 5) }.styles);
+
+        let mut style1 = style::Style::DEFAULT;
+        style1.set_bold(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let style1_id = unsafe { page.styles.add(page.memory, style1) }.unwrap();
+        {
+            let rac = page.get_row_and_cell(0, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                (*rac.row).set_styled(true);
+                (*rac.cell).set_style_id(style1_id);
+            }
+        }
+
+        // SAFETY: the row range is in bounds.
+        let cap_one = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(style::Set::capacity_for_count(1) as u16, cap_one.styles);
+
+        // The same style on another cell does not change the capacity.
+        {
+            let rac = page.get_row_and_cell(1, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { (*rac.cell).set_style_id(style1_id) };
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            cap_one.styles,
+            unsafe { page.exact_row_capacity(0, 5) }.styles
+        );
+
+        // A different style increases it.
+        let mut style2 = style::Style::DEFAULT;
+        style2.set_italic(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let style2_id = unsafe { page.styles.add(page.memory, style2) }.unwrap();
+        {
+            let rac = page.get_row_and_cell(2, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { (*rac.cell).set_style_id(style2_id) };
+        }
+        // SAFETY: the row range is in bounds.
+        let cap_two = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(style::Set::capacity_for_count(2) as u16, cap_two.styles);
+        assert!(cap_two.styles > cap_one.styles);
+
+        // A style outside the range is not counted.
+        let mut style3 = style::Style::DEFAULT;
+        style3.set_strikethrough(true);
+        // SAFETY: the set was initialized over this page's memory.
+        let style3_id = unsafe { page.styles.add(page.memory, style3) }.unwrap();
+        {
+            let rac = page.get_row_and_cell(0, 7);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                (*rac.row).set_styled(true);
+                (*rac.cell).set_style_id(style3_id);
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            cap_two.styles,
+            unsafe { page.exact_row_capacity(0, 5) }.styles
+        );
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            style::Set::capacity_for_count(3) as u16,
+            unsafe { page.exact_row_capacity(0, 10) }.styles
+        );
+
+        clone_rows_exact(&mut page, 0, 5);
+        page.deinit();
+    }
+
+    #[test]
+    fn page_exact_row_capacity_grapheme_bytes() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // SAFETY: the row range is in bounds.
+        assert_eq!(0, unsafe { page.exact_row_capacity(0, 5) }.grapheme_bytes);
+
+        // One codepoint rounds up to one chunk.
+        {
+            let rac = page.get_row_and_cell(0, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('a' as u32));
+                page.append_grapheme(rac.row, rac.cell, 0x0301).unwrap();
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            GRAPHEME_CHUNK,
+            unsafe { page.exact_row_capacity(0, 5) }.grapheme_bytes as usize
+        );
+
+        // A second grapheme sums.
+        {
+            let rac = page.get_row_and_cell(1, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('e' as u32));
+                page.append_grapheme(rac.row, rac.cell, 0x0300).unwrap();
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            GRAPHEME_CHUNK * 2,
+            unsafe { page.exact_row_capacity(0, 5) }.grapheme_bytes as usize
+        );
+
+        // Three codepoints still fit in one chunk.
+        {
+            let rac = page.get_row_and_cell(2, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('o' as u32));
+                page.append_grapheme(rac.row, rac.cell, 0x0301).unwrap();
+                page.append_grapheme(rac.row, rac.cell, 0x0302).unwrap();
+                page.append_grapheme(rac.row, rac.cell, 0x0303).unwrap();
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            GRAPHEME_CHUNK * 3,
+            unsafe { page.exact_row_capacity(0, 5) }.grapheme_bytes as usize
+        );
+
+        // A grapheme outside the range is not counted.
+        {
+            let rac = page.get_row_and_cell(0, 7);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('x' as u32));
+                page.append_grapheme(rac.row, rac.cell, 0x0304).unwrap();
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            GRAPHEME_CHUNK * 3,
+            unsafe { page.exact_row_capacity(0, 5) }.grapheme_bytes as usize
+        );
+        // SAFETY: the row range is in bounds.
+        assert_eq!(
+            GRAPHEME_CHUNK * 4,
+            unsafe { page.exact_row_capacity(0, 10) }.grapheme_bytes as usize
+        );
+
+        clone_rows_exact(&mut page, 0, 5);
+        page.deinit();
+    }
+
+    #[test]
+    fn page_exact_row_capacity_grapheme_bytes_larger_than_chunk() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let rac = page.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init('a' as u32));
+            for i in 0..6 {
+                page.append_grapheme(rac.row, rac.cell, 0x0300 + i).unwrap();
+            }
+        }
+
+        // Six codepoints = 24 bytes, rounded up to two chunks.
+        // SAFETY: the row range is in bounds.
+        let cap = unsafe { page.exact_row_capacity(0, 1) };
+        assert_eq!(32, cap.grapheme_bytes);
+
+        let mut cloned = Page::init(cap).unwrap();
+        // SAFETY: both pages are live.
+        unsafe {
+            cloned
+                .clone_row_from(
+                    &page as *const Page,
+                    cloned.get_row(0),
+                    page.get_row(0) as *const Row,
+                )
+                .unwrap();
+        }
+        // SAFETY: the row range is in bounds.
+        assert_eq!(cap, unsafe { cloned.exact_row_capacity(0, 1) });
+
+        cloned.deinit();
+        page.deinit();
+    }
+
+    #[test]
+    fn page_exact_row_capacity_hyperlinks() {
+        let mut page = Page::init(Capacity {
+            cols: 10,
+            rows: 10,
+            styles: 8,
+            hyperlink_bytes: (32 * hyperlink::SET_ITEM_SIZE) as u16,
+            hyperlink_cells: 64,
+            grapheme_bytes: GRAPHEME_BYTES_DEFAULT as u32,
+            string_bytes: 512,
+        })
+        .unwrap();
+
+        // SAFETY: the row range is in bounds.
+        let empty = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(0, empty.hyperlink_bytes);
+        assert_eq!(0, empty.string_bytes);
+
+        let link1 = hyperlink::Hyperlink {
+            id: hyperlink::HyperlinkId::Implicit(1),
+            uri: b"https://example.com".to_vec(),
+        };
+        let id1 = page.insert_hyperlink(&link1).unwrap();
+        {
+            let rac = page.get_row_and_cell(0, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.set_hyperlink(rac.row, rac.cell, id1).unwrap();
+            }
+        }
+
+        // SAFETY: the row range is in bounds.
+        let one = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(
+            (hyperlink::Set::capacity_for_count(1) * hyperlink::SET_ITEM_SIZE) as u16,
+            one.hyperlink_bytes
+        );
+        assert_eq!(STRING_CHUNK as u32, one.string_bytes);
+
+        // The same link on another cell changes neither count.
+        {
+            let rac = page.get_row_and_cell(1, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.hyperlink_set.use_ref(page.memory, id1);
+                page.set_hyperlink(rac.row, rac.cell, id1).unwrap();
+            }
+        }
+        // SAFETY: the row range is in bounds.
+        let same = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(one.hyperlink_bytes, same.hyperlink_bytes);
+        assert_eq!(one.string_bytes, same.string_bytes);
+
+        // A second link with an explicit ID adds both strings.
+        let link2 = hyperlink::Hyperlink {
+            id: hyperlink::HyperlinkId::Explicit(b"my-link-id".to_vec()),
+            uri: b"https://other.example.org/path".to_vec(),
+        };
+        let id2 = page.insert_hyperlink(&link2).unwrap();
+        {
+            let rac = page.get_row_and_cell(2, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.set_hyperlink(rac.row, rac.cell, id2).unwrap();
+            }
+        }
+
+        // SAFETY: the row range is in bounds.
+        let two = unsafe { page.exact_row_capacity(0, 5) };
+        assert_eq!(
+            (hyperlink::Set::capacity_for_count(2) * hyperlink::SET_ITEM_SIZE) as u16,
+            two.hyperlink_bytes
+        );
+        assert_eq!(STRING_CHUNK as u32 * 3, two.string_bytes);
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_move_cells_clears_blank_on_the_destination_row() {
+        let mut page = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let src = page.get_row_and_cell(0, 0);
+        // SAFETY: the pointers belong to this page.
+        unsafe { src.cell.write(Cell::init('A' as u32)) };
+
+        let dst = page.get_row(1);
+        unsafe { (*dst).set_blank(true) };
+
+        // SAFETY: the rows belong to this page and the range is in bounds.
+        unsafe { page.move_cells(src.row, 0, dst, 2, 3) };
+        assert!(!unsafe { (*dst).blank() });
+        assert_eq!(Ok(()), page.verify_integrity());
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_clone_row_from_partial_keeps_blank_only_if_both_parts_are_blank() {
+        let mut src = Page::init(test_capacity(10, 10, 8)).unwrap();
+        let mut dst = Page::init(test_capacity(10, 10, 8)).unwrap();
+
+        // Both blank: the result is blank.
+        unsafe {
+            (*src.get_row(0)).set_blank(true);
+            (*dst.get_row(0)).set_blank(true);
+            dst.clone_partial_row_from(
+                &src as *const Page,
+                dst.get_row(0),
+                src.get_row(0) as *const Row,
+                2,
+                8,
+            )
+            .unwrap();
+        }
+        assert!(unsafe { (*dst.get_row(0)).blank() });
+
+        // The copied part has content: the result is not blank.
+        let rac = src.get_row_and_cell(4, 1);
+        // SAFETY: the pointers belong to this page.
+        unsafe {
+            rac.cell.write(Cell::init('A' as u32));
+            (*dst.get_row(1)).set_blank(true);
+            dst.clone_partial_row_from(
+                &src as *const Page,
+                dst.get_row(1),
+                src.get_row(1) as *const Row,
+                2,
+                8,
+            )
+            .unwrap();
+        }
+        assert!(!unsafe { (*dst.get_row(1)).blank() });
+
+        // The kept part may have content: the result is not blank.
+        unsafe {
+            (*src.get_row(2)).set_blank(true);
+            dst.clone_partial_row_from(
+                &src as *const Page,
+                dst.get_row(2),
+                src.get_row(2) as *const Row,
+                2,
+                8,
+            )
+            .unwrap();
+        }
+        assert!(!unsafe { (*dst.get_row(2)).blank() });
+
+        dst.deinit();
+        src.deinit();
+    }
+
+    #[test]
+    fn page_insert_hyperlink_reclaims_dead_ids_once_ids_run_out() {
+        let mut page = Page::init(Capacity {
+            cols: 20,
+            rows: 1,
+            styles: 8,
+            hyperlink_bytes: (16 * hyperlink::SET_ITEM_SIZE) as u16,
+            hyperlink_cells: HYPERLINK_CELLS_DEFAULT as u16,
+            grapheme_bytes: GRAPHEME_BYTES_DEFAULT as u32,
+            string_bytes: 1024,
+        })
+        .unwrap();
+
+        // Hand out every ID, one link per cell. Every link has an explicit
+        // ID, so it owns two strings of equal length.
+        let n = page.hyperlink_set.capacity() - 1;
+        let mut ids: [hyperlink::Id; 32] = [0; 32];
+        for (x, id_slot) in ids.iter_mut().take(n).enumerate() {
+            let uri = format!("https://example.com/{x:02}");
+            let link_id = format!("a{x:02}");
+            *id_slot = page
+                .insert_hyperlink(&hyperlink::Hyperlink {
+                    id: hyperlink::HyperlinkId::Explicit(link_id.into_bytes()),
+                    uri: uri.as_bytes().to_vec(),
+                })
+                .unwrap();
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                rac.cell.write(Cell::init('X' as u32));
+                page.set_hyperlink(rac.row, rac.cell, *id_slot).unwrap();
+            }
+        }
+        assert_eq!(n + 1, usize::from(page.hyperlink_set.next_id));
+        // SAFETY: the allocator was initialized over this page's memory.
+        let link_bytes = unsafe { page.string_alloc.used_bytes(page.memory) } / n;
+
+        // Clear the even cells. Their items are dead but still in the table;
+        // the last cell keeps its link so `add` can't just free IDs from the
+        // end.
+        for x in (0..n).step_by(2) {
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe { page.clear_hyperlink(rac.cell) };
+        }
+        // SAFETY: the allocator was initialized over this page's memory.
+        let strings_used = unsafe { page.string_alloc.used_bytes(page.memory) };
+
+        // New links reuse dead IDs; removing a dead item frees both of its
+        // strings, so string memory never grows.
+        for x in (0..8).step_by(2) {
+            let uri = format!("https://example.org/{x:02}");
+            let link_id = format!("b{x:02}");
+            let id = page
+                .insert_hyperlink(&hyperlink::Hyperlink {
+                    id: hyperlink::HyperlinkId::Explicit(link_id.into_bytes()),
+                    uri: uri.as_bytes().to_vec(),
+                })
+                .unwrap();
+            let rac = page.get_row_and_cell(x, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                page.set_hyperlink(rac.row, rac.cell, id).unwrap();
+                let stored = page.hyperlink_set.get(page.memory, id);
+                assert_eq!(uri.as_bytes(), stored.uri.slice(page.memory));
+                assert!(page.string_alloc.used_bytes(page.memory) <= strings_used);
+            }
+        }
+
+        // Live links' strings were not freed.
+        // SAFETY: the allocator was initialized over this page's memory.
+        assert!(
+            unsafe { page.string_alloc.used_bytes(page.memory) }
+                >= page.hyperlink_set.count() * link_bytes
+        );
+
+        // Cells that kept their links still have the same ID and URI.
+        for cx in (0..n).step_by(2).map(|x| x + 1) {
+            let rac = page.get_row_and_cell(cx, 0);
+            // SAFETY: the pointers belong to this page.
+            unsafe {
+                assert_eq!(Some(ids[cx]), page.lookup_hyperlink(rac.cell));
+                let uri = format!("https://example.com/{cx:02}");
+                let stored = page.hyperlink_set.get(page.memory, ids[cx]);
+                assert_eq!(uri.as_bytes(), stored.uri.slice(page.memory));
+            }
+        }
+
+        page.deinit();
+    }
+
+    #[test]
+    fn page_layout_avoids_double_rounding_hyperlink_map_capacity() {
+        let layout = Page::layout(Capacity {
+            cols: 1,
+            rows: 1,
+            hyperlink_cells: 48,
+            ..Capacity::default()
+        });
+
+        // 48 usable entries at the 80% load factor need 60 raw slots, which
+        // round once to 64. Rounding the request first would allocate 128.
+        assert_eq!(64, layout.hyperlink_map_layout.capacity);
+    }
+
+    #[test]
+    fn page_layout_sizes_hyperlink_map_and_set_independently() {
+        // Many linked cells with few unique links: a large map, a small set.
+        {
+            let page = Page::init(Capacity {
+                cols: 10,
+                rows: 10,
+                hyperlink_bytes: (2 * hyperlink::SET_ITEM_SIZE) as u16,
+                hyperlink_cells: 4000,
+                ..Capacity::default()
+            })
+            .unwrap();
+
+            assert!(page.hyperlink_capacity() >= 4000);
+            assert!(page.hyperlink_set.capacity() <= 2);
+            let layout = Page::layout(page.capacity);
+            assert!(
+                layout.hyperlink_set_layout.total_size < layout.hyperlink_map_layout.total_size
+            );
+
+            let mut page = page;
+            page.deinit();
+        }
+
+        // Many unique links on few cells: a large set, a small map.
+        {
+            let page = Page::init(Capacity {
+                cols: 10,
+                rows: 10,
+                hyperlink_bytes: (512 * hyperlink::SET_ITEM_SIZE) as u16,
+                hyperlink_cells: 8,
+                ..Capacity::default()
+            })
+            .unwrap();
+
+            assert!(page.hyperlink_set.capacity() >= 400);
+            assert!(page.hyperlink_capacity() >= 8);
+            assert!(page.hyperlink_capacity() < 64);
+
+            let mut page = page;
+            page.deinit();
+        }
+
+        // The default capacity still has room for 64 linked cells, which is
+        // 80 raw slots rounded up to 128.
+        {
+            let layout = Page::layout(Capacity {
+                cols: 1,
+                rows: 1,
+                ..Capacity::default()
+            });
+            assert_eq!(128, layout.hyperlink_map_layout.capacity);
+        }
+
+        // A zero map with a non-zero set and the reverse both lay out.
+        {
+            let no_map = Page::layout(Capacity {
+                cols: 1,
+                rows: 1,
+                hyperlink_cells: 0,
+                ..Capacity::default()
+            });
+            assert_eq!(0, no_map.hyperlink_map_layout.capacity);
+            assert!(no_map.hyperlink_set_layout.total_size > 0);
+
+            let no_set = Page::layout(Capacity {
+                cols: 1,
+                rows: 1,
+                hyperlink_bytes: 0,
+                ..Capacity::default()
+            });
+            assert_eq!(128, no_set.hyperlink_map_layout.capacity);
+        }
     }
 }
