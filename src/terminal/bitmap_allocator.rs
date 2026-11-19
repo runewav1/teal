@@ -553,9 +553,12 @@ mod tests {
         assert_ne!(ptr.as_ptr(), ptr2.as_ptr());
         assert_eq!(ptr.as_ptr() as usize + 4, ptr2.as_ptr() as usize);
 
+        // Capture the address before freeing: the reference is invalidated if
+        // a later allocation reuses the chunk.
+        let ptr_addr = ptr.as_ptr();
         unsafe { bm.free(base, ptr) };
         let ptr3 = unsafe { bm.alloc::<u8>(base, 1).unwrap() };
-        assert_eq!(ptr.as_ptr(), ptr3.as_ptr());
+        assert_eq!(ptr_addr, ptr3.as_ptr());
     }
 
     #[test]
@@ -573,9 +576,10 @@ mod tests {
         assert_ne!(ptr.as_ptr(), ptr2.as_ptr());
         assert_eq!(ptr.as_ptr() as usize + 4, ptr2.as_ptr() as usize);
 
+        let ptr_addr = ptr.as_ptr();
         unsafe { bm.free(base, ptr) };
         let ptr3 = unsafe { bm.alloc::<u32>(base, 1).unwrap() };
-        assert_eq!(ptr.as_ptr(), ptr3.as_ptr());
+        assert_eq!(ptr_addr, ptr3.as_ptr());
     }
 
     #[test]
@@ -597,9 +601,10 @@ mod tests {
             ptr2.as_ptr() as usize
         );
 
+        let ptr_addr = ptr.as_ptr();
         unsafe { bm.free(base, ptr) };
         let ptr3 = unsafe { bm.alloc::<u32>(base, 1).unwrap() };
-        assert_eq!(ptr.as_ptr(), ptr3.as_ptr());
+        assert_eq!(ptr_addr, ptr3.as_ptr());
     }
 
     #[test]
@@ -660,10 +665,11 @@ mod tests {
             next.as_ptr() as usize
         );
 
+        let first_addr = first.as_ptr();
         unsafe { bm.free(base, first) };
         assert_eq!(0, bm.search_start);
         let again = unsafe { bm.alloc::<u8>(base, 1).unwrap() };
-        assert_eq!(first.as_ptr(), again.as_ptr());
+        assert_eq!(first_addr, again.as_ptr());
     }
 
     #[test]

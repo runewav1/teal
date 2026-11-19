@@ -6,5 +6,6 @@
 pub mod apc;
 pub mod bitmap_allocator;
 pub mod compress;
+pub mod hash_map;
 pub mod ref_counted_set;
 pub mod size;

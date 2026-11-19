@@ -61,9 +61,11 @@ impl<T> Offset<T> {
     /// `base` must point to the start of the backing allocation used to
     /// compute this offset.
     pub unsafe fn ptr(self, base: *mut u8) -> *mut T {
-        let addr = base as usize + self.offset as usize;
-        assert!(addr.is_multiple_of(align_of::<T>()));
-        addr as *mut T
+        // Preserve pointer provenance: do the arithmetic on the pointer rather
+        // than round-tripping through `usize`.
+        let ptr = unsafe { base.add(self.offset as usize) }.cast::<T>();
+        assert!((ptr as usize).is_multiple_of(align_of::<T>()));
+        ptr
     }
 
     /// Return a const pointer to the start of the data.
@@ -97,6 +99,13 @@ impl<T> PartialEq for Offset<T> {
 }
 
 impl<T> Eq for Offset<T> {}
+
+impl<T> std::hash::Hash for Offset<T> {
+    /// Hashes only the raw offset. The type marker is not part of the value.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.offset.hash(state);
+    }
+}
 
 impl<T> std::fmt::Debug for Offset<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -268,7 +277,8 @@ mod tests {
     #[test]
     fn offset_ptr_u8() {
         let offset: Offset<u8> = Offset::new(42);
-        let base = &offset as *const Offset<u8> as *mut u8;
+        let mut buf = [0u8; 64];
+        let base = buf.as_mut_ptr();
         let actual = unsafe { offset.ptr(base) };
         assert_eq!(actual as usize, base as usize + 42);
     }
@@ -276,19 +286,17 @@ mod tests {
     #[test]
     fn offset_ptr_structural() {
         #[repr(C)]
+        #[derive(Clone, Copy)]
         struct Widget {
             x: u32,
             y: u32,
         }
 
         let offset: Offset<Widget> = Offset::new((align_of::<Widget>() * 4) as u32);
-        let base_int = align_forward(
-            &offset as *const Offset<Widget> as usize,
-            align_of::<Widget>(),
-        );
-        let base = base_int as *mut u8;
+        let mut widgets = [Widget { x: 0, y: 0 }; 16];
+        let base = widgets.as_mut_ptr().cast::<u8>();
         let actual = unsafe { offset.ptr(base) };
-        assert_eq!(actual as usize, base_int + offset.offset as usize);
+        assert_eq!(actual as usize, base as usize + offset.offset as usize);
     }
 
     #[test]
@@ -318,10 +326,5 @@ mod tests {
             OffsetInt::from((size_of::<Widget>() * 2) as u32),
             offset.offset
         );
-    }
-
-    fn align_forward(value: usize, alignment: usize) -> usize {
-        let mask = alignment - 1;
-        (value + mask) & !mask
     }
 }
