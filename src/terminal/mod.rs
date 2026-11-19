@@ -1,0 +1,7 @@
+//! Terminal state and protocols.
+//!
+//! Modules in this directory are ported from the corresponding files under
+//! Ghostty's `src/terminal/`.
+
+pub mod apc;
+pub mod compress;
