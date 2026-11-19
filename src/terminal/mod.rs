@@ -9,6 +9,8 @@ pub mod color;
 pub mod compress;
 pub mod fraction;
 pub mod hash_map;
+pub mod parser;
 pub mod ref_counted_set;
+pub mod sgr;
 pub mod size;
 pub mod x11_color;
