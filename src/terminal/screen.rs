@@ -45,6 +45,7 @@ use super::pagelist::{
     self, CellSubset, Direction, NodeId, PageList, Pin, PinId, Scroll as PageScroll,
 };
 use super::point::{Coordinate, Point, Tag};
+use super::selection::{Bounds, Selection};
 use super::size::{self, CellCountInt};
 use super::style;
 
@@ -480,6 +481,9 @@ pub struct Screen {
     /// The saved cursor, if any.
     pub saved_cursor: Option<SavedCursor>,
 
+    /// The active selection, if any. Use [`Screen::select`] to set it.
+    pub selection: Option<Selection>,
+
     /// The charset state.
     pub charset: CharsetState,
 
@@ -520,6 +524,7 @@ impl Screen {
             no_scrollback: opts.max_scrollback_bytes == Some(0),
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
+            selection: None,
             charset: CharsetState::default(),
             protected_mode: ansi::ProtectedMode::Off,
             kitty_keyboard: kitty::key::FlagStack::default(),
@@ -595,7 +600,7 @@ impl Screen {
         self.kitty_keyboard = kitty::key::FlagStack::default();
         self.protected_mode = ansi::ProtectedMode::Off;
         self.semantic_prompt = SemanticPrompt::DISABLED;
-        // Selection clearing is deferred with the Selection port.
+        self.clear_selection();
     }
 
     /// Clone the screen contents between two points.
@@ -642,6 +647,7 @@ impl Screen {
             no_scrollback: self.no_scrollback,
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
+            selection: None,
             charset: CharsetState::default(),
             protected_mode: ansi::ProtectedMode::Off,
             kitty_keyboard: kitty::key::FlagStack::default(),
@@ -5631,5 +5637,857 @@ mod tests_resize_refs {
         assert_eq!(4, unsafe {
             page.hyperlink_set.ref_count(mem, s.cursor.hyperlink_id)
         });
+    }
+}
+
+impl Screen {
+    // ---------------------------------------------------------------------
+    // Selection
+    // ---------------------------------------------------------------------
+
+    /// Set or clear the active selection.
+    ///
+    /// Untracked selections are converted to tracked selections owned by the
+    /// page list. Any previous selection is released, except for tracked pins
+    /// that are reused by the replacement.
+    pub fn select(&mut self, selection: Option<Selection>) {
+        let Some(selection) = selection else {
+            self.clear_selection();
+            return;
+        };
+
+        let tracked = if selection.tracked() {
+            selection
+        } else {
+            selection.track(&mut self.pages)
+        };
+        let new_bounds = match tracked.bounds {
+            Bounds::Tracked { start, end } => (start, end),
+            Bounds::Untracked { .. } => unreachable!("tracked selection is untracked"),
+        };
+
+        if let Some(old) = self.selection {
+            match old.bounds {
+                Bounds::Untracked { .. } => old.deinit(&mut self.pages),
+                Bounds::Tracked { start, end } => {
+                    if start != new_bounds.0 && start != new_bounds.1 {
+                        self.pages.untrack_pin(start);
+                    }
+                    if end != new_bounds.0 && end != new_bounds.1 {
+                        self.pages.untrack_pin(end);
+                    }
+                }
+            }
+        }
+
+        self.selection = Some(tracked);
+        self.dirty.selection = true;
+    }
+
+    /// Clear the active selection without failing.
+    pub fn clear_selection(&mut self) {
+        if let Some(selection) = self.selection {
+            selection.deinit(&mut self.pages);
+            self.dirty.selection = true;
+        }
+        self.selection = None;
+    }
+
+    /// Select all written text on the screen, trimming surrounding whitespace.
+    pub fn select_all(&mut self) -> Option<Selection> {
+        let whitespace = [0u32, u32::from(b' '), u32::from(b'\t')];
+
+        let start = {
+            let mut it = self.pages.cell_iterator(
+                Direction::RightDown,
+                Point::Screen(Coordinate::default()),
+                None,
+            );
+            loop {
+                let pin = it.next(&self.pages)?;
+                let cell = unsafe { *self.pages.pin_row_and_cell(pin).cell };
+                if !cell.has_text() {
+                    continue;
+                }
+                if whitespace.contains(&cell.codepoint()) {
+                    continue;
+                }
+                break pin;
+            }
+        };
+
+        let end = {
+            let mut it = self.pages.cell_iterator(
+                Direction::LeftUp,
+                Point::Screen(Coordinate::default()),
+                None,
+            );
+            loop {
+                let pin = it.next(&self.pages)?;
+                let cell = unsafe { *self.pages.pin_row_and_cell(pin).cell };
+                if !cell.has_text() {
+                    continue;
+                }
+                if whitespace.contains(&cell.codepoint()) {
+                    continue;
+                }
+                break pin;
+            }
+        };
+
+        Some(Selection::init(start, end, false))
+    }
+
+    /// Select the word under `pin`.
+    ///
+    /// `boundary_codepoints` are the codepoints that separate words. A word
+    /// can span soft-wrapped rows.
+    pub fn select_word(&mut self, pin: Pin, boundary_codepoints: &[u32]) -> Option<Selection> {
+        let start_codepoint = self.select_word_codepoint(pin)?;
+        let expect_boundary = boundary_codepoints.contains(&start_codepoint);
+
+        let end = {
+            let mut it = self
+                .pages
+                .pin_cell_iterator(pin, Direction::RightDown, None);
+            let mut prev = it.next(&self.pages)?;
+            loop {
+                let Some(p) = it.next(&self.pages) else {
+                    break prev;
+                };
+
+                let row = unsafe { *self.pages.pin_row_and_cell(prev).row };
+                if prev.x == self.pages.node_cols(prev.node) as u16 - 1 && !row.wrap() {
+                    break prev;
+                }
+
+                let Some(codepoint) = self.select_word_codepoint(p) else {
+                    break prev;
+                };
+                if boundary_codepoints.contains(&codepoint) != expect_boundary {
+                    break prev;
+                }
+                prev = p;
+            }
+        };
+
+        let start = {
+            let mut it = self.pages.pin_cell_iterator(pin, Direction::LeftUp, None);
+            let mut prev = it.next(&self.pages)?;
+            loop {
+                let Some(p) = it.next(&self.pages) else {
+                    break prev;
+                };
+
+                let row = unsafe { *self.pages.pin_row_and_cell(p).row };
+                if p.x == self.pages.node_cols(p.node) as u16 - 1 && !row.wrap() {
+                    break prev;
+                }
+
+                let Some(codepoint) = self.select_word_codepoint(p) else {
+                    break prev;
+                };
+                if boundary_codepoints.contains(&codepoint) != expect_boundary {
+                    break prev;
+                }
+                prev = p;
+            }
+        };
+
+        Some(Selection::init(start, end, false))
+    }
+
+    /// Select the nearest word between `start` and `end`, inclusive.
+    pub fn select_word_between(
+        &mut self,
+        start: Pin,
+        end: Pin,
+        boundary_codepoints: &[u32],
+    ) -> Option<Selection> {
+        let dir = if self.pages.pin_before(start, end) {
+            Direction::RightDown
+        } else {
+            Direction::LeftUp
+        };
+        let mut it = self.pages.pin_cell_iterator(start, dir, Some(end));
+        while let Some(pin) = it.next(&self.pages) {
+            match dir {
+                Direction::RightDown => {
+                    if self.pages.pin_before(end, pin) {
+                        return None;
+                    }
+                }
+                Direction::LeftUp => {
+                    if self.pages.pin_before(pin, end) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(sel) = self.select_word(pin, boundary_codepoints) {
+                return Some(sel);
+            }
+        }
+        None
+    }
+
+    /// Select the command output under `pin`, using semantic prompt marks.
+    pub fn select_output(&mut self, pin: Pin) -> Option<Selection> {
+        let cell = unsafe { *self.pages.pin_row_and_cell(pin).cell };
+        if cell.semantic_content() != page::SemanticContent::Output {
+            return None;
+        }
+
+        let prompt_pin = {
+            let mut it = self.pages.pin_prompt_iterator(pin, Direction::LeftUp, None);
+            if let Some(p) = it.next(&self.pages) {
+                p
+            } else {
+                let mut it = self
+                    .pages
+                    .pin_prompt_iterator(pin, Direction::RightDown, None);
+                let next = it.next(&self.pages)?;
+
+                let start = self.pages.get_top_left(Tag::Screen);
+                let mut end = self.pages.pin_up(next, 1)?;
+                end.x = self.pages.node_cols(end.node) as u16 - 1;
+
+                let mut it = self
+                    .pages
+                    .pin_cell_iterator(end, Direction::LeftUp, Some(start));
+                while let Some(p) = it.next(&self.pages) {
+                    end = p;
+                    let cell = unsafe { *self.pages.pin_row_and_cell(p).cell };
+                    if cell.has_text() {
+                        break;
+                    }
+                }
+
+                return Some(Selection::init(start, end, false));
+            }
+        };
+
+        let mut hl = self
+            .pages
+            .highlight_semantic_content(prompt_pin, page::SemanticContent::Output)?;
+
+        let mut it = self
+            .pages
+            .pin_cell_iterator(hl.end, Direction::LeftUp, Some(hl.start));
+        while let Some(p) = it.next(&self.pages) {
+            hl.end = p;
+            let cell = unsafe { *self.pages.pin_row_and_cell(p).cell };
+            if cell.has_text() {
+                break;
+            }
+        }
+
+        Some(Selection::init(hl.start, hl.end, false))
+    }
+
+    fn select_word_codepoint(&mut self, pin: Pin) -> Option<u32> {
+        let cell = unsafe { *self.pages.pin_row_and_cell(pin).cell };
+        let cell = match cell.wide() {
+            Wide::Narrow | Wide::Wide => cell,
+            Wide::SpacerTail => {
+                let pin = self.pages.pin_left_clamp(pin, 1);
+                unsafe { *self.pages.pin_row_and_cell(pin).cell }
+            }
+            Wide::SpacerHead => {
+                let next = self.pages.pin_down(pin, 1)?;
+                let cells = self.pages.pin_cells(next, CellSubset::All);
+                if cells[0].wide() != Wide::Wide {
+                    return None;
+                }
+                cells[0]
+            }
+        };
+
+        if cell.has_text() {
+            Some(cell.codepoint())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_selection {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn scrolling_moves_selection() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            s.pages.pin(Point::Active(Coordinate::new(0, 1))).unwrap(),
+            s.pages
+                .pin(Point::Active(Coordinate::new(s.pages.cols - 1, 1)))
+                .unwrap(),
+            false,
+        )));
+
+        s.cursor_down_scroll().unwrap();
+
+        {
+            let sel = s.selection.unwrap();
+            assert_eq!(
+                Point::Active(Coordinate::new(0, 0)),
+                s.pages
+                    .point_from_pin(Tag::Active, sel.start(&s.pages))
+                    .unwrap()
+            );
+            assert_eq!(
+                Point::Active(Coordinate::new(s.pages.cols - 1, 0)),
+                s.pages
+                    .point_from_pin(Tag::Active, sel.end(&s.pages))
+                    .unwrap()
+            );
+        }
+        assert_eq!("2EFGH\n3IJKL", s.dump_string_alloc(Tag::Viewport));
+
+        s.scroll(ScreenScroll::Active);
+        {
+            let sel = s.selection.unwrap();
+            assert_eq!(
+                Point::Active(Coordinate::new(0, 0)),
+                s.pages
+                    .point_from_pin(Tag::Active, sel.start(&s.pages))
+                    .unwrap()
+            );
+        }
+        assert_eq!("2EFGH\n3IJKL", s.dump_string_alloc(Tag::Viewport));
+
+        s.cursor_down_scroll().unwrap();
+        assert_eq!("3IJKL", s.dump_string_alloc(Tag::Viewport));
+        let sel = s.selection.unwrap();
+        assert!(
+            s.pages
+                .point_from_pin(Tag::Active, sel.start(&s.pages))
+                .is_none()
+        );
+        assert!(
+            s.pages
+                .point_from_pin(Tag::Active, sel.end(&s.pages))
+                .is_none()
+        );
+    }
+}
+
+/// Options for selecting a logical line.
+pub struct SelectLine<'a> {
+    /// A pin on the line to select.
+    pub pin: Pin,
+    /// Codepoints trimmed from the ends. `None` keeps the untrimmed range.
+    pub whitespace: Option<&'a [u32]>,
+    /// Whether semantic prompt state changes are selection boundaries.
+    pub semantic_prompt_boundary: bool,
+}
+
+impl<'a> SelectLine<'a> {
+    /// Select the line under `pin` with the default boundary behavior.
+    pub fn new(pin: Pin) -> Self {
+        Self {
+            pin,
+            whitespace: Some(&crate::terminal::selection_codepoints::DEFAULT_LINE_WHITESPACE),
+            semantic_prompt_boundary: true,
+        }
+    }
+}
+
+impl Screen {
+    /// Select the logical line under `opts.pin`, across soft wraps.
+    pub fn select_line(&mut self, opts: SelectLine<'_>) -> Option<Selection> {
+        let semantic_state = if opts.semantic_prompt_boundary {
+            let cell = unsafe { *self.pages.pin_row_and_cell(opts.pin).cell };
+            Some(cell.semantic_content())
+        } else {
+            None
+        };
+
+        // Find the first row of the soft-wrapped line.
+        let start_pin = 'start: {
+            let mut it = self
+                .pages
+                .pin_row_iterator(opts.pin, Direction::LeftUp, None);
+            let mut it_prev = it.next(&self.pages)?;
+
+            if let Some(v) = semantic_state {
+                let mismatch = {
+                    let cells = self.pages.pin_cells(it_prev, CellSubset::All);
+                    let mut result = None;
+                    for i in 0..=usize::from(opts.pin.x) {
+                        let x_rev = usize::from(opts.pin.x) - i;
+                        if cells[x_rev].semantic_content() != v {
+                            result = Some(x_rev + 1);
+                            break;
+                        }
+                    }
+                    result
+                };
+                if let Some(x) = mismatch {
+                    let mut copy = it_prev;
+                    copy.x = x as CellCountInt;
+                    break 'start copy;
+                }
+            }
+
+            while let Some(p) = it.next(&self.pages) {
+                let wrap = {
+                    let row = unsafe { *self.pages.pin_row_and_cell(p).row };
+                    row.wrap()
+                };
+
+                if !wrap {
+                    let mut copy = it_prev;
+                    copy.x = 0;
+                    break 'start copy;
+                }
+
+                if let Some(v) = semantic_state {
+                    let boundary = {
+                        let cells = self.pages.pin_cells(p, CellSubset::All);
+                        let mut boundary = false;
+                        for x in 0..cells.len() {
+                            let x_rev = cells.len() - 1 - x;
+                            if cells[x_rev].semantic_content() != v {
+                                boundary = true;
+                                break;
+                            }
+                            it_prev = p;
+                            it_prev.x = x_rev as CellCountInt;
+                        }
+                        boundary
+                    };
+                    if boundary {
+                        break 'start it_prev;
+                    }
+                    continue;
+                }
+
+                it_prev = p;
+            }
+
+            let mut copy = it_prev;
+            copy.x = 0;
+            break 'start copy;
+        };
+
+        // Find the last row of the soft-wrapped line.
+        let end_pin = 'end: {
+            let mut it = self
+                .pages
+                .pin_row_iterator(opts.pin, Direction::RightDown, None);
+            while let Some(p) = it.next(&self.pages) {
+                let wrap = {
+                    let row = unsafe { *self.pages.pin_row_and_cell(p).row };
+                    row.wrap()
+                };
+
+                if let Some(v) = semantic_state {
+                    let start_offset = if p.node == opts.pin.node && p.y == opts.pin.y {
+                        usize::from(opts.pin.x)
+                    } else {
+                        0
+                    };
+
+                    let first_mismatch = {
+                        let cells = self.pages.pin_cells(p, CellSubset::All);
+                        start_offset == 0 && cells[0].semantic_content() != v
+                    };
+                    if first_mismatch {
+                        let mut prev = self.pages.pin_up(p, 1)?;
+                        prev.x = self.pages.node_cols(prev.node) as CellCountInt - 1;
+                        break 'end prev;
+                    }
+
+                    let mismatch = {
+                        let cells = self.pages.pin_cells(p, CellSubset::All);
+                        let mut result = None;
+                        for (x, cell) in cells.iter().enumerate().skip(start_offset) {
+                            if cell.semantic_content() != v {
+                                result = Some(x);
+                                break;
+                            }
+                        }
+                        result
+                    };
+                    if let Some(x) = mismatch {
+                        let mut copy = p;
+                        copy.x = (x - 1) as CellCountInt;
+                        break 'end copy;
+                    }
+                }
+
+                if !wrap {
+                    let mut copy = p;
+                    copy.x = self.pages.node_cols(p.node) as CellCountInt - 1;
+                    break 'end copy;
+                }
+            }
+            return None;
+        };
+
+        // Trim leading whitespace.
+        let start = 'trim_start: {
+            let Some(whitespace) = opts.whitespace else {
+                break 'trim_start start_pin;
+            };
+            let mut it =
+                self.pages
+                    .pin_cell_iterator(start_pin, Direction::RightDown, Some(end_pin));
+            while let Some(p) = it.next(&self.pages) {
+                if self.pages.pin_before(end_pin, p) {
+                    return None;
+                }
+                let cell = unsafe { *self.pages.pin_row_and_cell(p).cell };
+                if !cell.has_text() || whitespace.contains(&cell.codepoint()) {
+                    continue;
+                }
+                break 'trim_start p;
+            }
+            return None;
+        };
+
+        // Trim trailing whitespace.
+        let end = 'trim_end: {
+            let Some(whitespace) = opts.whitespace else {
+                break 'trim_end end_pin;
+            };
+            let mut it = self
+                .pages
+                .pin_cell_iterator(end_pin, Direction::LeftUp, Some(start_pin));
+            while let Some(p) = it.next(&self.pages) {
+                let cell = unsafe { *self.pages.pin_row_and_cell(p).cell };
+                if !cell.has_text() || whitespace.contains(&cell.codepoint()) {
+                    continue;
+                }
+                break 'trim_end p;
+            }
+            return None;
+        };
+
+        Some(Selection::init(start, end, false))
+    }
+
+    /// Iterate over logical lines starting at `start`.
+    pub fn line_iterator(&mut self, start: Pin) -> LineIterator<'_> {
+        LineIterator {
+            screen: self,
+            current: Some(start),
+        }
+    }
+}
+
+/// Iterator over logical lines. See [`Screen::line_iterator`].
+pub struct LineIterator<'a> {
+    screen: &'a mut Screen,
+    current: Option<Pin>,
+}
+
+impl Iterator for LineIterator<'_> {
+    type Item = Selection;
+
+    /// Return the next logical line selection.
+    fn next(&mut self) -> Option<Selection> {
+        let current = self.current?;
+        let result = self.screen.select_line(SelectLine {
+            pin: current,
+            whitespace: None,
+            semantic_prompt_boundary: false,
+        })?;
+        self.current = self
+            .screen
+            .pages
+            .pin_down(result.end(&self.screen.pages), 1);
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_api {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    #[test]
+    fn select_untracked() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("ABC  DEF\n 123\n456").unwrap();
+
+        assert!(s.selection.is_none());
+        let tracked = s.pages.count_tracked_pins();
+        s.select(Some(Selection::init(
+            active(&s, 0, 0),
+            active(&s, 3, 0),
+            false,
+        )));
+        assert_eq!(tracked + 2, s.pages.count_tracked_pins());
+        s.select(None);
+        assert_eq!(tracked, s.pages.count_tracked_pins());
+    }
+
+    #[test]
+    fn select_replaces_existing_pins() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("ABC  DEF\n 123\n456").unwrap();
+
+        let tracked = s.pages.count_tracked_pins();
+        s.select(Some(Selection::init(
+            active(&s, 0, 0),
+            active(&s, 3, 0),
+            false,
+        )));
+        assert_eq!(tracked + 2, s.pages.count_tracked_pins());
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 1),
+            active(&s, 2, 1),
+            false,
+        )));
+        assert_eq!(tracked + 2, s.pages.count_tracked_pins());
+    }
+
+    #[test]
+    fn reselecting_tracked_selection_preserves_its_pins() {
+        let mut s = screen(10, 2, 0);
+        s.select(Some(Selection::init(
+            active(&s, 1, 0),
+            active(&s, 3, 0),
+            false,
+        )));
+
+        let selection = s.selection.unwrap();
+        s.select(Some(selection));
+        assert_eq!(
+            super::super::selection::Order::Forward,
+            s.selection.unwrap().order(&s.pages)
+        );
+    }
+
+    #[test]
+    fn select_all_test() {
+        let mut s = screen(10, 10, 0);
+
+        s.test_write_string("ABC  DEF\n 123\n456").unwrap();
+        let sel = s.select_all().unwrap();
+        assert_eq!(
+            Point::Screen(Coordinate::new(0, 0)),
+            s.pages
+                .point_from_pin(Tag::Screen, sel.start(&s.pages))
+                .unwrap()
+        );
+        assert_eq!(
+            Point::Screen(Coordinate::new(2, 2)),
+            s.pages
+                .point_from_pin(Tag::Screen, sel.end(&s.pages))
+                .unwrap()
+        );
+
+        s.test_write_string("\nFOO\n BAR\n BAZ\n QWERTY\n 12345678")
+            .unwrap();
+        let sel = s.select_all().unwrap();
+        assert_eq!(
+            Point::Screen(Coordinate::new(0, 0)),
+            s.pages
+                .point_from_pin(Tag::Screen, sel.start(&s.pages))
+                .unwrap()
+        );
+        assert_eq!(
+            Point::Screen(Coordinate::new(8, 7)),
+            s.pages
+                .point_from_pin(Tag::Screen, sel.end(&s.pages))
+                .unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_lines {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(0),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((u16, u32), (u16, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Screen, pin).unwrap() {
+            Point::Screen(c) => (c.x, c.y),
+            _ => panic!("screen point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    #[test]
+    fn select_line() {
+        let mut s = screen(10, 10);
+        s.test_write_string("ABC  DEF\n 123\n456").unwrap();
+
+        for x in [0, 7, 3, 9] {
+            let sel = s.select_line(SelectLine::new(active(&s, x, 0))).unwrap();
+            assert_eq!(((0, 0), (7, 0)), bounds(&s, sel), "x={x}");
+        }
+    }
+
+    #[test]
+    fn select_line_across_soft_wrap() {
+        let mut s = screen(5, 10);
+        s.test_write_string(" 12 34012   \n 123").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 1, 0))).unwrap();
+        assert_eq!(((1, 0), (3, 1)), bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_across_full_soft_wrap() {
+        let mut s = screen(5, 5);
+        s.test_write_string("1ABCD2EFGH\n3IJKL").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 1))).unwrap();
+        assert_eq!(((0, 0), (4, 1)), bounds(&s, sel));
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_words {
+    use super::*;
+    use crate::terminal::selection_codepoints::DEFAULT_WORD_BOUNDARIES;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(0),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((u16, u32), (u16, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Screen, pin).unwrap() {
+            Point::Screen(c) => (c.x, c.y),
+            _ => panic!("screen point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    #[test]
+    fn select_word() {
+        let mut s = screen(10, 10);
+        s.test_write_string("ABC  DEF\n 123\n456").unwrap();
+        let b = &DEFAULT_WORD_BOUNDARIES;
+
+        let cases = [
+            (0, 0, (0, 0), (2, 0)),
+            (2, 0, (0, 0), (2, 0)),
+            (1, 0, (0, 0), (2, 0)),
+            (3, 0, (3, 0), (4, 0)),
+            (0, 1, (0, 1), (0, 1)),
+            (1, 2, (0, 2), (2, 2)),
+        ];
+        for (x, y, start, end) in cases {
+            let sel = s.select_word(active(&s, x, y), b).unwrap();
+            assert_eq!((start, end), bounds(&s, sel), "x={x} y={y}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_output {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(0),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((u16, u32), (u16, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Active, pin).unwrap() {
+            Point::Active(c) => (c.x, c.y),
+            _ => panic!("active point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    #[test]
+    fn select_output_semantic_regions() {
+        let mut s = screen(10, 15);
+
+        s.cursor_set_semantic_content(SemanticContentUpdate::Output);
+        s.test_write_string("output1\n").unwrap();
+        s.test_write_string("output1\n").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Prompt(
+            semantic_prompt::PromptKind::Initial,
+        ));
+        s.test_write_string("prompt2\n").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Input(SemanticClear::Explicit));
+        s.test_write_string("input2\n").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Output);
+        s.test_write_string("output2output2output2output2\n")
+            .unwrap();
+        s.test_write_string("output2\n").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Prompt(
+            semantic_prompt::PromptKind::Initial,
+        ));
+        s.test_write_string("$ ").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Input(SemanticClear::Explicit));
+        s.test_write_string("input3\n").unwrap();
+        s.cursor_set_semantic_content(SemanticContentUpdate::Output);
+        s.test_write_string("output3\n").unwrap();
+        s.test_write_string("output3\n").unwrap();
+        s.test_write_string("output3").unwrap();
+
+        let sel = s
+            .select_output(active(&s, 2, 10))
+            .expect("third output region");
+        assert_eq!(((0, 9), (6, 11)), bounds(&s, sel));
+
+        assert!(s.select_output(active(&s, 1, 8)).is_none());
+        assert!(s.select_output(active(&s, 5, 8)).is_none());
     }
 }

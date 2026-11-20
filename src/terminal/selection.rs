@@ -594,3 +594,453 @@ pub enum Adjustment {
     /// Move the end to the end of its line.
     EndOfLine,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::screen::{Options, Screen};
+    use crate::terminal::size::CellCountInt;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn pin(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages
+            .pin(Point::Screen(Coordinate::new(x, y)))
+            .expect("point is in bounds")
+    }
+
+    fn point(s: &Screen, p: Pin) -> (CellCountInt, u32) {
+        match s.pages.point_from_pin(Tag::Screen, p).unwrap() {
+            Point::Screen(c) => (c.x, c.y),
+            _ => panic!("expected a screen point"),
+        }
+    }
+
+    fn selection(s: &Screen, start: (u16, u32), end: (u16, u32), rect: bool) -> Selection {
+        Selection::init(pin(s, start.0, start.1), pin(s, end.0, end.1), rect)
+    }
+
+    fn assert_bounds(s: &Screen, sel: &Selection, start: (u16, u32), end: (u16, u32)) {
+        assert_eq!(start, point(s, sel.start(&s.pages)));
+        assert_eq!(end, point(s, sel.end(&s.pages)));
+    }
+
+    #[test]
+    fn adjust_right() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A1234\nB5678\nC1234\nD5678").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (3, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Right);
+        assert_bounds(&s, &sel, (5, 1), (4, 3));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (4, 1), (4, 2), false);
+        sel.adjust(&mut s.pages, Adjustment::Right);
+        assert_bounds(&s, &sel, (4, 1), (0, 3));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (5, 1), (4, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Right);
+        assert_bounds(&s, &sel, (5, 1), (4, 3));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_left() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A1234\nB5678\nC1234\nD5678").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (3, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Left);
+        assert_bounds(&s, &sel, (5, 1), (2, 3));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (5, 1), (0, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Left);
+        assert_bounds(&s, &sel, (5, 1), (4, 2));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_left_skips_blanks() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A1234\nB5678\nC12\nD56").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (5, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Left);
+        assert_bounds(&s, &sel, (5, 1), (2, 3));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (5, 1), (0, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Left);
+        assert_bounds(&s, &sel, (5, 1), (2, 2));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_up() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A\nB\nC\nD\nE").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (3, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Up);
+        assert_bounds(&s, &sel, (5, 1), (3, 2));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (5, 1), (3, 0), false);
+        sel.adjust(&mut s.pages, Adjustment::Up);
+        assert_bounds(&s, &sel, (5, 1), (0, 0));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_down() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A\nB\nC\nD\nE").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (3, 3), false);
+        sel.adjust(&mut s.pages, Adjustment::Down);
+        assert_bounds(&s, &sel, (5, 1), (3, 4));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (4, 1), (3, 4), false);
+        sel.adjust(&mut s.pages, Adjustment::Down);
+        assert_bounds(&s, &sel, (4, 1), (9, 4));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_down_with_not_full_screen() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A\nB\nC").unwrap();
+
+        let mut sel = selection(&s, (4, 1), (3, 2), false);
+        sel.adjust(&mut s.pages, Adjustment::Down);
+        assert_bounds(&s, &sel, (4, 1), (9, 2));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_home() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A\nB\nC").unwrap();
+
+        let mut sel = selection(&s, (4, 1), (1, 2), false);
+        sel.adjust(&mut s.pages, Adjustment::Home);
+        assert_bounds(&s, &sel, (4, 1), (0, 0));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_end_with_not_full_screen() {
+        let mut s = screen(10, 10, 0);
+        s.test_write_string("A\nB\nC").unwrap();
+
+        let mut sel = selection(&s, (4, 0), (1, 1), false);
+        sel.adjust(&mut s.pages, Adjustment::End);
+        assert_bounds(&s, &sel, (4, 0), (9, 2));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_beginning_of_line() {
+        let mut s = screen(8, 10, 0);
+        s.test_write_string("A12 B34\nC12 D34").unwrap();
+
+        let mut sel = selection(&s, (5, 1), (5, 1), false);
+        sel.adjust(&mut s.pages, Adjustment::BeginningOfLine);
+        assert_bounds(&s, &sel, (5, 1), (0, 1));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (5, 1), (0, 1), false);
+        sel.adjust(&mut s.pages, Adjustment::BeginningOfLine);
+        assert_bounds(&s, &sel, (5, 1), (0, 1));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (0, 1), (5, 1), false);
+        sel.adjust(&mut s.pages, Adjustment::BeginningOfLine);
+        assert_bounds(&s, &sel, (0, 1), (0, 1));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn adjust_end_of_line() {
+        let mut s = screen(8, 10, 0);
+        s.test_write_string("A12 B34\nC12 D34").unwrap();
+
+        let mut sel = selection(&s, (1, 0), (1, 0), false);
+        sel.adjust(&mut s.pages, Adjustment::EndOfLine);
+        assert_bounds(&s, &sel, (1, 0), (7, 0));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (1, 0), (7, 0), false);
+        sel.adjust(&mut s.pages, Adjustment::EndOfLine);
+        assert_bounds(&s, &sel, (1, 0), (7, 0));
+        sel.deinit(&mut s.pages);
+
+        let mut sel = selection(&s, (7, 0), (1, 0), false);
+        sel.adjust(&mut s.pages, Adjustment::EndOfLine);
+        assert_bounds(&s, &sel, (7, 0), (7, 0));
+        sel.deinit(&mut s.pages);
+    }
+
+    #[test]
+    fn order_standard() {
+        let s = screen(100, 100, 1);
+        let cases = [
+            ((2, 1), (2, 2), false, Order::Forward),
+            ((2, 2), (2, 1), false, Order::Reverse),
+            ((2, 1), (3, 1), false, Order::Forward),
+            ((2, 1), (2, 1), false, Order::Forward),
+            ((2, 1), (1, 1), false, Order::Reverse),
+        ];
+        for (start, end, rect, expected) in cases {
+            let sel = selection(&s, start, end, rect);
+            assert_eq!(expected, sel.order(&s.pages));
+        }
+    }
+
+    #[test]
+    fn rectangle_corners_clamp_across_mixed_width_pages() {
+        let mut s = screen(4, 2, 0);
+        let first = s.pages.first().unwrap();
+        s.pages.split(Pin::at(first, 0, 1)).unwrap();
+        let second = s.pages.node(first).next().unwrap();
+        s.pages.page(second).size.cols = 2;
+
+        let sel = Selection::init(Pin::at(first, 3, 0), Pin::at(second, 1, 0), true);
+        assert_eq!(Order::MirroredForward, sel.order(&s.pages));
+        let bottom_right = sel.bottom_right(&s.pages);
+        assert!(Pin::at(second, 1, 0).eql(bottom_right));
+    }
+
+    #[test]
+    fn order_rectangle() {
+        let s = screen(100, 100, 1);
+        let cases = [
+            ((1, 1), (2, 2), Order::Forward),
+            ((2, 2), (1, 1), Order::Reverse),
+            ((3, 1), (1, 3), Order::MirroredForward),
+            ((1, 3), (3, 1), Order::MirroredReverse),
+            ((1, 1), (3, 1), Order::Forward),
+            ((3, 1), (1, 1), Order::Reverse),
+            ((2, 1), (2, 3), Order::Forward),
+            ((2, 3), (2, 1), Order::Reverse),
+            ((1, 1), (1, 1), Order::Forward),
+        ];
+        for (start, end, expected) in cases {
+            let sel = selection(&s, start, end, true);
+            assert_eq!(expected, sel.order(&s.pages));
+        }
+    }
+
+    #[test]
+    fn top_left_test() {
+        let s = screen(10, 10, 0);
+        let cases = [
+            ((1, 1), (3, 1), true, (1, 1)),
+            ((3, 1), (1, 1), true, (1, 1)),
+            ((3, 1), (1, 3), true, (1, 1)),
+            ((1, 3), (3, 1), true, (1, 1)),
+        ];
+        for (start, end, rect, expected) in cases {
+            let sel = selection(&s, start, end, rect);
+            assert_eq!(expected, point(&s, sel.top_left(&s.pages)));
+        }
+    }
+
+    #[test]
+    fn bottom_right_test() {
+        let s = screen(10, 10, 0);
+        let cases = [
+            ((1, 1), (3, 1), false, (3, 1)),
+            ((3, 1), (1, 1), false, (3, 1)),
+            ((3, 1), (1, 3), true, (3, 3)),
+            ((1, 3), (3, 1), true, (3, 3)),
+        ];
+        for (start, end, rect, expected) in cases {
+            let sel = selection(&s, start, end, rect);
+            assert_eq!(expected, point(&s, sel.bottom_right(&s.pages)));
+        }
+    }
+
+    #[test]
+    fn ordered_test() {
+        let s = screen(10, 10, 0);
+
+        let sel = selection(&s, (1, 1), (3, 1), false);
+        let rev = selection(&s, (3, 1), (1, 1), false);
+        assert!(sel.ordered(&s.pages, Order::Forward).eql(sel, &s.pages));
+        assert!(sel.ordered(&s.pages, Order::Reverse).eql(rev, &s.pages));
+        assert!(
+            sel.ordered(&s.pages, Order::MirroredForward)
+                .eql(sel, &s.pages)
+        );
+
+        let sel = selection(&s, (3, 1), (1, 1), false);
+        let fwd = selection(&s, (1, 1), (3, 1), false);
+        assert!(sel.ordered(&s.pages, Order::Forward).eql(fwd, &s.pages));
+        assert!(sel.ordered(&s.pages, Order::Reverse).eql(sel, &s.pages));
+        assert!(
+            sel.ordered(&s.pages, Order::MirroredForward)
+                .eql(fwd, &s.pages)
+        );
+
+        let sel = selection(&s, (3, 1), (1, 3), true);
+        let fwd = selection(&s, (1, 1), (3, 3), true);
+        let rev = selection(&s, (3, 3), (1, 1), true);
+        assert!(sel.ordered(&s.pages, Order::Forward).eql(fwd, &s.pages));
+        assert!(sel.ordered(&s.pages, Order::Reverse).eql(rev, &s.pages));
+        assert!(
+            sel.ordered(&s.pages, Order::MirroredReverse)
+                .eql(fwd, &s.pages)
+        );
+
+        let sel = selection(&s, (1, 3), (3, 1), true);
+        assert!(sel.ordered(&s.pages, Order::Forward).eql(fwd, &s.pages));
+        assert!(sel.ordered(&s.pages, Order::Reverse).eql(rev, &s.pages));
+        assert!(
+            sel.ordered(&s.pages, Order::MirroredForward)
+                .eql(fwd, &s.pages)
+        );
+    }
+
+    #[test]
+    fn contains_test() {
+        let s = screen(10, 10, 0);
+
+        for (start, end) in [((5, 1), (3, 2)), ((3, 2), (5, 1))] {
+            let sel = selection(&s, start, end, false);
+            assert!(sel.contains(&s.pages, pin(&s, 6, 1)));
+            assert!(sel.contains(&s.pages, pin(&s, 1, 2)));
+            assert!(!sel.contains(&s.pages, pin(&s, 1, 1)));
+            assert!(!sel.contains(&s.pages, pin(&s, 5, 2)));
+        }
+
+        let sel = selection(&s, (5, 1), (8, 1), false);
+        assert!(sel.contains(&s.pages, pin(&s, 6, 1)));
+        assert!(!sel.contains(&s.pages, pin(&s, 2, 1)));
+        assert!(!sel.contains(&s.pages, pin(&s, 9, 1)));
+    }
+
+    #[test]
+    fn contains_rectangle() {
+        let s = screen(15, 15, 0);
+
+        for (start, end) in [((3, 3), (7, 9)), ((7, 9), (3, 3))] {
+            let sel = selection(&s, start, end, true);
+            for (x, y, expected) in [
+                (5, 6, true),
+                (3, 6, true),
+                (7, 6, true),
+                (5, 3, true),
+                (5, 9, true),
+                (5, 2, false),
+                (5, 10, false),
+                (2, 6, false),
+                (8, 6, false),
+                (8, 3, false),
+                (2, 9, false),
+            ] {
+                assert_eq!(
+                    expected,
+                    sel.contains(&s.pages, pin(&s, x, y)),
+                    "x={x} y={y}"
+                );
+            }
+        }
+
+        let sel = selection(&s, (5, 1), (10, 1), true);
+        assert!(sel.contains(&s.pages, pin(&s, 6, 1)));
+        assert!(!sel.contains(&s.pages, pin(&s, 2, 1)));
+        assert!(!sel.contains(&s.pages, pin(&s, 12, 1)));
+    }
+
+    #[test]
+    fn contained_row_test() {
+        let s = screen(10, 5, 0);
+
+        let sel = selection(&s, (5, 1), (3, 3), false);
+        assert!(sel.contained_row(&s.pages, pin(&s, 1, 4)).is_none());
+
+        let expected = Selection::init(sel.start(&s.pages), pin(&s, s.pages.cols - 1, 1), false);
+        assert!(
+            sel.contained_row(&s.pages, pin(&s, 1, 1))
+                .unwrap()
+                .eql(expected, &s.pages)
+        );
+
+        let expected = Selection::init(pin(&s, 0, 3), sel.end(&s.pages), false);
+        assert!(
+            sel.contained_row(&s.pages, pin(&s, 2, 3))
+                .unwrap()
+                .eql(expected, &s.pages)
+        );
+
+        let expected = Selection::init(pin(&s, 0, 2), pin(&s, s.pages.cols - 1, 2), false);
+        assert!(
+            sel.contained_row(&s.pages, pin(&s, 2, 2))
+                .unwrap()
+                .eql(expected, &s.pages)
+        );
+
+        let sel = selection(&s, (3, 1), (6, 3), true);
+        assert!(sel.contained_row(&s.pages, pin(&s, 1, 4)).is_none());
+        for (row, expected_start, expected_end) in [
+            (1, (3, 1), (6, 1)),
+            (3, (3, 3), (6, 3)),
+            (2, (3, 2), (6, 2)),
+        ] {
+            let expected = selection(&s, expected_start, expected_end, true);
+            assert!(
+                sel.contained_row(&s.pages, pin(&s, 2, row))
+                    .unwrap()
+                    .eql(expected, &s.pages)
+            );
+        }
+
+        let sel = selection(&s, (2, 1), (6, 1), false);
+        assert!(sel.contained_row(&s.pages, pin(&s, 1, 0)).is_none());
+        assert!(sel.contained_row(&s.pages, pin(&s, 1, 2)).is_none());
+        assert!(
+            sel.contained_row(&s.pages, pin(&s, 1, 1))
+                .unwrap()
+                .eql(sel, &s.pages)
+        );
+    }
+
+    #[test]
+    fn contained_row_clamps_mixed_width_pages() {
+        let mut s = screen(4, 3, 0);
+
+        let first = s.pages.first().unwrap();
+        s.pages.split(Pin::at(first, 0, 2)).unwrap();
+        s.pages.split(Pin::at(first, 0, 1)).unwrap();
+        let middle = s.pages.node(first).next().unwrap();
+        let last = s.pages.node(middle).next().unwrap();
+        s.pages.page(middle).size.cols = 2;
+
+        let linear = Selection::init(Pin::at(first, 1, 0), Pin::at(last, 1, 0), false);
+        let linear_row = linear
+            .contained_row(&s.pages, Pin::at(middle, 0, 0))
+            .unwrap();
+        assert!(Pin::at(middle, 0, 0).eql(linear_row.start(&s.pages)));
+        assert!(Pin::at(middle, 1, 0).eql(linear_row.end(&s.pages)));
+
+        let rectangle = Selection::init(Pin::at(first, 1, 0), Pin::at(last, 3, 0), true);
+        let rectangle_row = rectangle
+            .contained_row(&s.pages, Pin::at(middle, 0, 0))
+            .unwrap();
+        assert!(Pin::at(middle, 1, 0).eql(rectangle_row.start(&s.pages)));
+        assert!(Pin::at(middle, 1, 0).eql(rectangle_row.end(&s.pages)));
+    }
+}
