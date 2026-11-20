@@ -9,6 +9,8 @@
 //! heaps, and frame fence are the pieces that survive unchanged once glyph
 //! atlases and instanced cell quads are added.
 
+mod text;
+
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
@@ -41,8 +43,13 @@ use windows::core::{IUnknown, Interface, PCWSTR};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::font::{FontStack, GlyphCache};
+
+use self::text::TextPipeline;
+
 const FRAME_COUNT: usize = 2;
 const CLEAR_COLOR: [f32; 4] = [0.055, 0.065, 0.09, 1.0];
+const SAMPLE_TEXT: &str = "Mina — Hello, World! 你好 😀 é";
 
 pub struct Renderer {
     device: ID3D12Device,
@@ -59,6 +66,9 @@ pub struct Renderer {
     fence: ID3D12Fence,
     fence_value: u64,
     fence_event: HANDLE,
+    text: TextPipeline,
+    glyph_cache: GlyphCache,
+    scale_factor: f32,
     width: u32,
     height: u32,
 }
@@ -160,6 +170,14 @@ impl Renderer {
         let fence_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .context("failed to create the frame fence event")?;
 
+        let scale_factor = window.scale_factor() as f32;
+        let font_px = 20.0 * scale_factor;
+        let font_stack =
+            FontStack::load(None, font_px).context("failed to load a terminal font")?;
+        let glyph_cache = GlyphCache::new(font_stack);
+        let mut text = TextPipeline::new(&device)?;
+        text.set_viewport(width, height);
+
         Ok(Self {
             device,
             queue,
@@ -175,6 +193,9 @@ impl Renderer {
             fence,
             fence_value: 0,
             fence_event,
+            text,
+            glyph_cache,
+            scale_factor,
             width,
             height,
         })
@@ -212,12 +233,25 @@ impl Renderer {
         self.buffer_states = vec![D3D12_RESOURCE_STATE_COMMON; FRAME_COUNT];
         self.width = width;
         self.height = height;
+        self.text.set_viewport(width, height);
         Ok(())
     }
 
     pub fn render(&mut self) -> Result<()> {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
+
+        let metrics = *self.glyph_cache.metrics();
+        let margin = 16.0 * self.scale_factor;
+        let baseline = margin + (metrics.cell_height - metrics.cell_baseline) as f32;
+        self.text.build(
+            &mut self.glyph_cache,
+            SAMPLE_TEXT,
+            margin,
+            baseline,
+            [255, 255, 255, 255],
+            false,
+        )?;
 
         unsafe {
             self.command_allocator
@@ -227,6 +261,10 @@ impl Renderer {
                 .Reset(&self.command_allocator, None::<&ID3D12PipelineState>)
                 .context("failed to reset the command list")?;
         }
+
+        let _atlas_keepalive = self
+            .text
+            .upload_atlases(&self.command_list, &self.glyph_cache)?;
 
         self.transition(
             &self.back_buffers[index],
@@ -245,6 +283,8 @@ impl Renderer {
             self.command_list
                 .ClearRenderTargetView(rtv, &CLEAR_COLOR, None);
         }
+
+        self.text.draw(&self.command_list);
 
         self.transition(
             &self.back_buffers[index],

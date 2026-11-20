@@ -15,13 +15,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+fontdb = "0.24"
 portable-pty = { path = "vendor/portable-pty" }
+rustybuzz = "0.20"
+swash = "0.2"
 winit = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
