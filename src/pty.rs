@@ -1,0 +1,137 @@
+//! Cross-platform pseudo-terminal ownership.
+//!
+//! This is the application-facing wrapper around the vendored `portable-pty`
+//! stack. It owns the master side, the child process, and (until taken) the
+//! writer, while handing out cloned reader handles for a dedicated output
+//! thread.
+//!
+//! The wrapper is intentionally platform-neutral: ConPTY on Windows and the
+//! Unix PTY backend are selected by `portable-pty` at compile time. Terminal
+//! identity (for example `TERM`) is the caller's responsibility, because the
+//! eventual config layer owns it.
+
+use std::io::{self, Read, Write};
+
+use portable_pty::{Child, ChildKiller, MasterPty, native_pty_system};
+
+pub use portable_pty::{CommandBuilder, ExitStatus, PtySize};
+
+/// A spawned process attached to a pseudo-terminal.
+///
+/// The child is killed on drop if it has not already exited, matching the
+/// lifetime semantics a terminal surface needs.
+pub struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    writer: Option<Box<dyn Write + Send>>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl Pty {
+    /// Open a new PTY and spawn `command` inside it.
+    pub fn spawn(command: CommandBuilder, size: PtySize) -> anyhow::Result<Self> {
+        let pair = native_pty_system().openpty(size)?;
+        let child = pair.slave.spawn_command(command)?;
+
+        // The child owns the slave after spawning; keeping it open would keep
+        // the PTY from reporting EOF when the child exits.
+        drop(pair.slave);
+
+        let writer = pair.master.take_writer()?;
+        Ok(Self {
+            master: pair.master,
+            writer: Some(writer),
+            child,
+        })
+    }
+
+    /// Open a new PTY and spawn the platform default program.
+    ///
+    /// On Windows this is `%ComSpec%`; on Unix it is `$SHELL`, falling back to
+    /// the password database.
+    pub fn spawn_default(size: PtySize) -> anyhow::Result<Self> {
+        Self::spawn(CommandBuilder::new_default_prog(), size)
+    }
+
+    /// Clone the output side of the PTY.
+    ///
+    /// Reading blocks until data or EOF. Move the returned handle to a
+    /// dedicated reader thread; the PTY can still be resized and its child
+    /// waited on from another thread.
+    pub fn reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+        self.master.try_clone_reader()
+    }
+
+    /// Write to the PTY input.
+    ///
+    /// Fails with [`io::ErrorKind::BrokenPipe`] once the writer has been taken.
+    pub fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.write_all(buf),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pty writer has already been taken",
+            )),
+        }
+    }
+
+    /// Flush the PTY input.
+    pub fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+
+    /// Take ownership of the writer, for example to move it to an input thread.
+    ///
+    /// Dropping the returned writer sends EOF to the child.
+    pub fn take_writer(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.writer.take()
+    }
+
+    /// Resize the PTY. This delivers `SIGWINCH` on Unix and resizes ConPTY on
+    /// Windows.
+    pub fn resize(&self, size: PtySize) -> anyhow::Result<()> {
+        self.master.resize(size)
+    }
+
+    /// The size currently known to the PTY backend.
+    pub fn size(&self) -> anyhow::Result<PtySize> {
+        self.master.get_size()
+    }
+
+    /// Poll the child without blocking.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Wait for the child to exit.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// Terminate the child.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    /// The operating-system process id, if available.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    /// Clone a handle that can kill the child from another thread.
+    pub fn killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        self.child.clone_killer()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // The vendored children do not terminate the process on drop. A
+        // terminal closing must not leave the shell running.
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+        }
+    }
+}
