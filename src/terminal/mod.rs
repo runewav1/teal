@@ -52,6 +52,9 @@ pub mod string_map;
 pub mod style;
 pub mod sys;
 pub mod tabstops;
+// The upstream file is `Terminal.zig`, so this module's name matches its
+// containing module. Keep the name for path parity with the port.
+#[allow(clippy::module_inception)]
 pub mod terminal;
 pub mod terminfo;
 pub mod tmux;

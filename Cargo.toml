@@ -1,0 +1,21 @@
+[package]
+name = "mina"
+version = "0.1.0"
+edition = "2024"
+description = "Mina terminal emulator"
+license = "MIT"
+
+[lib]
+name = "mina"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mina"
+path = "src/main.rs"
+
+[dependencies]
+portable-pty = { path = "vendor/portable-pty" }
+
+[workspace]
+resolver = "3"
+exclude = ["vendor/portable-pty", "vendor/filedescriptor"]
