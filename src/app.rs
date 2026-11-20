@@ -21,6 +21,7 @@ use crate::renderer::Renderer;
 use crate::session::{Session, SessionEvent};
 use crate::terminal::focus;
 use crate::terminal::modes::Mode;
+use crate::terminal::point::Coordinate;
 
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
@@ -47,7 +48,10 @@ struct App {
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
-    any_button_pressed: bool,
+    /// Buttons currently held, in press order.
+    pressed_buttons: Vec<mouse::Button>,
+    /// Last cell reported to the PTY, for motion de-duplication.
+    last_mouse_cell: Option<Coordinate>,
 }
 
 impl App {
@@ -59,7 +63,60 @@ impl App {
             proxy,
             modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
-            any_button_pressed: false,
+            pressed_buttons: Vec::new(),
+            last_mouse_cell: None,
+        }
+    }
+
+    /// Encode one mouse event and write it to the PTY.
+    fn write_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>) {
+        let (Some(session), Some(window), Some(renderer)) = (
+            self.session.as_mut(),
+            self.window.as_ref(),
+            self.renderer.as_ref(),
+        ) else {
+            return;
+        };
+        let size = window.inner_size();
+        let (cell_width, cell_height) = session.cell_size();
+        let padding = renderer.padding();
+        let options = mouse_encode::Options {
+            event: session.terminal().flags.mouse_event,
+            format: session.terminal().flags.mouse_format,
+            size: mouse_encode::Size {
+                screen: mouse_encode::ScreenSize {
+                    width: size.width,
+                    height: size.height,
+                },
+                cell: mouse_encode::CellSize {
+                    width: cell_width,
+                    height: cell_height,
+                },
+                padding: mouse_encode::Padding {
+                    top: padding,
+                    right: padding,
+                    bottom: padding,
+                    left: padding,
+                },
+            },
+            any_button_pressed: !self.pressed_buttons.is_empty(),
+            last_cell: Some(&mut self.last_mouse_cell),
+        };
+        let event = mouse_encode::Event {
+            action,
+            button,
+            mods: winit_bridge::mods_from_winit(self.modifiers),
+            pos: mouse_encode::Pos {
+                x: self.mouse_position.x as f32,
+                y: self.mouse_position.y as f32,
+            },
+        };
+        let mut bytes = Vec::new();
+        mouse_encode::encode(event, options, &mut bytes);
+        if !bytes.is_empty()
+            && let Err(err) = session.write_input(&bytes)
+        {
+            eprintln!("mina: mouse write failed: {err}");
         }
     }
 
@@ -78,54 +135,6 @@ impl App {
         let (cell_width, cell_height) = renderer.cell_size();
         let session = Session::spawn(cols, rows, cell_width, cell_height, self.proxy.clone())?;
         Ok((window, renderer, session))
-    }
-}
-
-fn mouse_options(
-    session: &Session,
-    window: &Window,
-    any_button_pressed: bool,
-) -> mouse_encode::Options<'static> {
-    let size = window.inner_size();
-    let (cell_width, cell_height) = session.cell_size();
-    let margin = (8.0 * window.scale_factor()).round() as u32;
-    mouse_encode::Options {
-        event: session.terminal().flags.mouse_event,
-        format: session.terminal().flags.mouse_format,
-        size: mouse_encode::Size {
-            screen: mouse_encode::ScreenSize {
-                width: size.width,
-                height: size.height,
-            },
-            cell: mouse_encode::CellSize {
-                width: cell_width,
-                height: cell_height,
-            },
-            padding: mouse_encode::Padding {
-                top: margin,
-                right: margin,
-                bottom: margin,
-                left: margin,
-            },
-        },
-        any_button_pressed,
-        last_cell: None,
-    }
-}
-
-fn write_mouse(
-    session: &mut Session,
-    window: &Window,
-    any_button_pressed: bool,
-    event: mouse_encode::Event,
-) {
-    let options = mouse_options(session, window, any_button_pressed);
-    let mut bytes = Vec::new();
-    mouse_encode::encode(event, options, &mut bytes);
-    if !bytes.is_empty()
-        && let Err(err) = session.write_input(&bytes)
-    {
-        eprintln!("mina: mouse write failed: {err}");
     }
 }
 
@@ -183,6 +192,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::Resized(size) => {
+                // Minimizing reports 0x0; resizing the grid then would
+                // shrink the terminal and the shell to a single cell.
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
                 let Some(renderer) = self.renderer.as_mut() else {
                     return;
                 };
@@ -222,45 +236,28 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_position = position;
+                let button = self.pressed_buttons.first().copied();
+                self.write_mouse(mouse::Action::Motion, button);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
-                self.any_button_pressed = state == ElementState::Pressed;
-                let (Some(session), Some(window)) = (self.session.as_mut(), self.window.as_ref())
-                else {
-                    return;
-                };
-                let event = mouse_encode::Event {
-                    action: winit_bridge::mouse_action_from_winit(state),
-                    button: Some(button),
-                    mods: winit_bridge::mods_from_winit(self.modifiers),
-                    pos: mouse_encode::Pos {
-                        x: self.mouse_position.x as f32,
-                        y: self.mouse_position.y as f32,
-                    },
-                };
-                write_mouse(session, window, self.any_button_pressed, event);
+                match state {
+                    ElementState::Pressed => {
+                        if !self.pressed_buttons.contains(&button) {
+                            self.pressed_buttons.push(button);
+                        }
+                    }
+                    ElementState::Released => self.pressed_buttons.retain(|&b| b != button),
+                }
+                self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (vertical, horizontal) = winit_bridge::scroll_buttons(delta);
-                let (Some(session), Some(window)) = (self.session.as_mut(), self.window.as_ref())
-                else {
-                    return;
-                };
                 for (button, count) in [vertical, horizontal].into_iter().flatten() {
                     for _ in 0..count {
-                        let event = mouse_encode::Event {
-                            action: mouse::Action::Press,
-                            button: Some(button),
-                            mods: winit_bridge::mods_from_winit(self.modifiers),
-                            pos: mouse_encode::Pos {
-                                x: self.mouse_position.x as f32,
-                                y: self.mouse_position.y as f32,
-                            },
-                        };
-                        write_mouse(session, window, self.any_button_pressed, event);
+                        self.write_mouse(mouse::Action::Press, Some(button));
                     }
                 }
             }

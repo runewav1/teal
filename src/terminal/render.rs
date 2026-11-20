@@ -991,6 +991,10 @@ impl RenderState {
             }
 
             let row = &mut self.row_data[index];
+            // Cells outside the new runs must not keep a previous style.
+            for cell in &mut row.cells {
+                cell.style = Style::DEFAULT;
+            }
             for run in segment {
                 let end = usize::from(run.end).min(row.cells.len());
                 let start = usize::from(run.start).min(end);
@@ -1260,9 +1264,11 @@ fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row
         }
 
         if !page_row.managed_memory() && !placeholder_row {
+            reset_row_styles(row);
             return;
         }
 
+        let runs_before = state.pending_styles.len();
         let mut stale = false;
         let mut decoder = PlaceholderDecoder::default();
         let mut x = 0;
@@ -1316,7 +1322,21 @@ fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row
         if stale {
             state.kitty.stale = true;
         }
+
+        // `end_update` only visits rows with style runs, so a row that no
+        // longer has any must drop its previously applied styles here.
+        if state.pending_styles.len() == runs_before {
+            reset_row_styles(row);
+        }
     }
+}
+
+/// Reset every captured cell style in a row to the default style.
+fn reset_row_styles(row: &mut RenderRow) {
+    for cell in &mut row.cells {
+        cell.style = Style::DEFAULT;
+    }
+    row.applied_styles.clear();
 }
 
 /// Copy grapheme data and feed placeholder cells for one cell.

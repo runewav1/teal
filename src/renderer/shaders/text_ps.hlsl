@@ -34,5 +34,7 @@ float4 main(PSInput input) : SV_Target
         return float4(input.color.rgb, sample.r * input.color.a);
     }
 
-    return sample * input.color;
+    // Color glyphs keep their own colors; only the instance alpha (faint)
+    // applies.
+    return float4(sample.rgb, sample.a * input.color.a);
 }

@@ -1416,35 +1416,93 @@ impl Screen {
     }
 
     /// Write a cell under the cursor without changing the cursor position.
+    ///
+    /// This mirrors `Terminal.printCell`: the overwritten cell's wide pair,
+    /// grapheme, style reference, and hyperlink are released before the new
+    /// value is written, keeping the page-local side tables in sync.
     fn write_cell(&mut self, cp: u32, wide: Wide) {
         let pin = self.cursor_pin();
+        let cols = self.pages.node_cols(pin.node);
+        let x = usize::from(pin.x);
+        let y = usize::from(pin.y);
+
         let rac = self.pages.pin_row_and_cell(pin);
+        // SAFETY: `rac.cell` belongs to the cursor page.
+        let old_wide = unsafe { (*rac.cell).wide() };
+        if old_wide != wide {
+            match old_wide {
+                Wide::Narrow | Wide::SpacerHead => {}
+                Wide::Wide => {
+                    if x + 1 < cols {
+                        self.clear_cells_at(pin.node, y, x + 1, 1);
+                        if self.cursor.y > 0 && self.cursor.x <= 1 {
+                            let head = self.cursor_cell_end_of_prev();
+                            // SAFETY: `head` is the last cell of the previous row.
+                            unsafe { (*head).set_wide(Wide::Narrow) };
+                        }
+                    }
+                }
+                Wide::SpacerTail => {
+                    assert!(x > 0);
+                    // SAFETY: `rac.cell` belongs to the cursor page. Narrow it
+                    // first so clearing its head does not see an orphan tail.
+                    unsafe { (*rac.cell).set_wide(Wide::Narrow) };
+                    self.clear_cells_at(pin.node, y, x - 1, 1);
+                    if self.cursor.y > 0 && self.cursor.x <= 1 {
+                        let head = self.cursor_cell_end_of_prev();
+                        // SAFETY: `head` is the last cell of the previous row.
+                        unsafe { (*head).set_wide(Wide::Narrow) };
+                    }
+                }
+            }
+        }
+
         let style_id = self.cursor.style_id;
-        let protected = self.cursor.protected;
-        let semantic = self.cursor.semantic_content;
         let hyperlink_id = self.cursor.hyperlink_id;
 
         let mut cell = Cell::init(cp);
         cell.set_style_id(style_id);
         cell.set_wide(wide);
-        cell.set_protected(protected);
-        cell.set_semantic_content(semantic);
+        cell.set_protected(self.cursor.protected);
+        cell.set_semantic_content(self.cursor.semantic_content);
 
+        let rac = self.pages.pin_row_and_cell(pin);
         let page = self.pages.page(pin.node);
         let mem = page.memory;
-        // SAFETY: `rac.cell` belongs to this page's row.
-        unsafe { *rac.cell = cell };
-        // SAFETY: `rac.row` belongs to this page.
+        // SAFETY: `rac.cell` and `rac.row` belong to this page.
+        let old = unsafe { *rac.cell };
         unsafe {
+            if old.has_grapheme() {
+                page.clear_grapheme(rac.cell);
+                page.update_row_grapheme_flag(rac.row);
+            }
+
+            let style_changed = old.style_id() != style_id;
+            if style_changed && old.style_id() != style::DEFAULT_ID {
+                page.styles.release(mem, old.style_id());
+            }
+
+            *rac.cell = cell;
             (*rac.row).mark_written();
-            if style_id != style::DEFAULT_ID {
+
+            if style_changed && style_id != style::DEFAULT_ID {
                 page.styles.use_ref(mem, style_id);
+            }
+            if style_id != style::DEFAULT_ID {
                 (*rac.row).set_styled(true);
             }
         }
 
         if hyperlink_id > 0 {
             let _ = self.cursor_set_hyperlink();
+        } else if old.is_hyperlink() {
+            let page = self.pages.page(pin.node);
+            // SAFETY: the cell and row belong to this page; the map entry is
+            // keyed by the cell offset, which the overwrite did not change.
+            unsafe {
+                page.clear_hyperlink(rac.cell);
+                page.update_row_hyperlink_flag(rac.row);
+            }
         }
     }
 

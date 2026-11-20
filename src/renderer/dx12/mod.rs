@@ -207,10 +207,16 @@ impl Renderer {
         (metrics.cell_width.max(1), metrics.cell_height.max(1))
     }
 
+    /// Padding between the surface edge and the grid, in whole physical
+    /// pixels so glyphs stay pixel-aligned.
+    pub fn padding(&self) -> u32 {
+        (TERMINAL_MARGIN * self.scale_factor).round() as u32
+    }
+
     /// Grid dimensions that fit the given surface size.
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
         let (cell_width, cell_height) = self.cell_size();
-        let margin = TERMINAL_MARGIN * self.scale_factor;
+        let margin = self.padding() as f32;
         let usable_width = (width as f32 - 2.0 * margin).max(1.0);
         let usable_height = (height as f32 - 2.0 * margin).max(1.0);
         let cols = (usable_width / cell_width as f32).floor() as u32;
@@ -261,7 +267,7 @@ impl Renderer {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
 
-        let margin = TERMINAL_MARGIN * self.scale_factor;
+        let margin = self.padding() as f32;
         self.text
             .build(&mut self.glyph_cache, state, margin, margin)?;
 
@@ -274,7 +280,38 @@ impl Renderer {
                 .context("failed to reset the command list")?;
         }
 
-        let _atlas_keepalive = self
+        // The list must be closed even when recording fails, or every later
+        // `Reset` fails too.
+        let recorded = self.record(index, state_before, state);
+        let closed = unsafe { self.command_list.Close() }.context("failed to close the command list");
+        let _atlas_keepalive = recorded?;
+        closed?;
+
+        unsafe {
+            self.queue
+                .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
+            let present = self
+                .swap_chain
+                .Present(1, DXGI_PRESENT(0))
+                .ok()
+                .context("failed to present the swap chain");
+            self.wait_for_gpu()?;
+            present?;
+        }
+        self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
+
+        Ok(())
+    }
+
+    /// Record one frame into the open command list. The returned upload
+    /// buffers must stay alive until the frame fence has been signaled.
+    fn record(
+        &mut self,
+        index: usize,
+        state_before: D3D12_RESOURCE_STATES,
+        state: &RenderState,
+    ) -> Result<Vec<ID3D12Resource>> {
+        let atlas_keepalive = self
             .text
             .upload_atlases(&self.command_list, &self.glyph_cache)?;
 
@@ -311,23 +348,7 @@ impl Renderer {
             D3D12_RESOURCE_STATE_PRESENT,
         );
 
-        unsafe {
-            self.command_list
-                .Close()
-                .context("failed to close the command list")?;
-            self.queue
-                .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
-            let present = self
-                .swap_chain
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .context("failed to present the swap chain");
-            self.wait_for_gpu()?;
-            present?;
-        }
-        self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
-
-        Ok(())
+        Ok(atlas_keepalive)
     }
 
     fn transition(

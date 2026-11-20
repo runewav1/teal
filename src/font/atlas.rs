@@ -108,6 +108,9 @@ impl AtlasPage {
     }
 
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if width > PAGE_SIZE || height > PAGE_SIZE {
+            return None;
+        }
         for shelf in &mut self.shelves {
             if height <= shelf.height && shelf.next_x + width <= PAGE_SIZE {
                 let x = shelf.next_x;

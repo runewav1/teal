@@ -19,6 +19,10 @@ impl Renderer {
         (8, 16)
     }
 
+    pub fn padding(&self) -> u32 {
+        0
+    }
+
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
         let cols = (width / 8).max(1);
         let rows = (height / 16).max(1);

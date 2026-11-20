@@ -39,7 +39,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
     D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_TEX2D_SRV,
     D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_SAMPLER_DESC, D3D12_SUBRESOURCE_FOOTPRINT,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -150,6 +153,25 @@ impl TextPipeline {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         };
 
+        // Slot 0 is a null SRV so the pixel-shader table is always bound,
+        // including for solid-only batches.
+        let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        unsafe {
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_srv), srv_cpu_start)
+        };
+
         let (instance_buffer, instance_capacity) =
             create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY)?;
 
@@ -161,7 +183,7 @@ impl TextPipeline {
             srv_cpu_start,
             srv_gpu_start,
             srv_descriptor_size,
-            next_srv: 0,
+            next_srv: 1,
             pages: Vec::new(),
             pending_uploads: Vec::new(),
             instance_buffer,
@@ -310,9 +332,13 @@ impl TextPipeline {
                                     region.kind,
                                     region.page,
                                     Instance {
+                                        // The atlas is point-sampled, so
+                                        // quads must sit on whole pixels.
                                         position: [
-                                            pen_x + glyph.x_offset + region.left as f32,
-                                            baseline - glyph.y_offset - region.top as f32,
+                                            (pen_x + glyph.x_offset).round()
+                                                + region.left as f32,
+                                            (baseline - glyph.y_offset).round()
+                                                - region.top as f32,
                                         ],
                                         size: [region.width as f32, region.height as f32],
                                         uv: region.uv(),
@@ -524,6 +550,7 @@ impl TextPipeline {
             command_list.IASetVertexBuffers(0, Some(&[view]));
             command_list.RSSetViewports(&[viewport]);
             command_list.RSSetScissorRects(&[self.scissor]);
+            command_list.SetGraphicsRootDescriptorTable(0, self.srv_gpu_start);
 
             for batch in &self.batches {
                 let (mode, descriptor) = match batch.kind {
