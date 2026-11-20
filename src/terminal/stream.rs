@@ -1,0 +1,4773 @@
+//! The terminal VT action stream.
+//!
+//! This turns raw PTY bytes into [`Action`] values for a terminal
+//! implementation. It handles the VT parser state machine, UTF-8 decoding,
+//! and the mapping from CSI, ESC, OSC, DCS, and APC sequences to semantic
+//! actions.
+//!
+//! This is a port of `src/terminal/stream.zig`.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Ghostty uses Zig `comptime` tags so a handler only implements the
+//!   actions it cares about. Rust uses a [`Handler`] trait. Every method has a
+//!   default implementation, so a handler can override only the callbacks it
+//!   needs. The default [`Handler::vt`] is empty; the typed callbacks default
+//!   to forwarding to [`Handler::vt`] with an owned [`Action`]. Handlers that
+//!   only implement `vt` therefore still observe every action, while handlers
+//!   that override a typed callback avoid building the corresponding action.
+//! - Ghostty's optional `vtRaw` hook and `vtPrintAscii` hook are represented
+//!   by [`Handler::vt_raw`] (default: not intercepted) and
+//!   [`Handler::print_ascii`] (default: per-codepoint prints). Rust cannot
+//!   detect whether a handler overrides `vt_raw` at compile time, so the bulk
+//!   APC and OSC paths are always used; a raw-action handler sees scalar
+//!   actions for everything the bulk paths do not dispatch directly, and sees
+//!   APC/OSC payloads through `apc_put_slice`/the OSC parser rather than as
+//!   raw `apc_put`/`osc_put` parser actions.
+//! - Action payload slices are owned (`Vec<u32>`, `Vec<u8>`) because the
+//!   stream cannot borrow its input buffers across a handler call in Rust.
+//!   The parser already owns its CSI/ESC/DCS payloads, so those are moved in.
+//! - The SIMD run scanners and the parser-internal `csi_param` fast paths are
+//!   replaced by scalar loops. The action stream is identical. APC and OSC
+//!   payloads are still delivered in bulk (`apc_put_slice`) so large payloads
+//!   do not degrade to one callback per byte.
+//! - Continuation output goes to a `Vec<u8>` because partial UTF-8 bytes
+//!   cannot be stored in a Rust `String`.
+//! - Ghostty's "log unsupported once" counters are omitted; unsupported input
+//!   is simply ignored.
+
+use crate::terminal::ansi;
+use crate::terminal::charsets;
+use crate::terminal::csi;
+use crate::terminal::device_attributes;
+use crate::terminal::device_status;
+use crate::terminal::kitty;
+use crate::terminal::modes;
+use crate::terminal::mouse;
+use crate::terminal::osc;
+use crate::terminal::parser;
+use crate::terminal::sgr;
+use crate::terminal::stream_continuation::{Pending, Tracker};
+use crate::terminal::utf8_decoder::Utf8Decoder;
+use crate::terminal::xt_checksum;
+
+use parser::State;
+
+/// The possible actions emitted by [`Stream`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Print(u32),
+    PrintSlice(PrintSlice),
+    PrintRepeat(usize),
+    Bell,
+    Backspace,
+    HorizontalTab(u16),
+    HorizontalTabBack(u16),
+    Linefeed,
+    CarriageReturn,
+    Enquiry,
+    InvokeCharset(InvokeCharset),
+    CursorUp(CursorMovement),
+    CursorDown(CursorMovement),
+    CursorLeft(CursorMovement),
+    CursorRight(CursorMovement),
+    CursorCol(CursorMovement),
+    CursorRow(CursorMovement),
+    CursorColRelative(CursorMovement),
+    CursorRowRelative(CursorMovement),
+    CursorPos(CursorPos),
+    CursorStyle(ansi::CursorStyle),
+    EraseDisplayBelow(bool),
+    EraseDisplayAbove(bool),
+    EraseDisplayComplete(bool),
+    EraseDisplayScrollback(bool),
+    EraseDisplayScrollComplete(bool),
+    EraseLineRight(bool),
+    EraseLineLeft(bool),
+    EraseLineComplete(bool),
+    EraseLineRightUnlessPendingWrap(bool),
+    DeleteChars(usize),
+    EraseChars(usize),
+    InsertLines(usize),
+    InsertBlanks(usize),
+    DeleteLines(usize),
+    ScrollUp(usize),
+    ScrollDown(usize),
+    TabClearCurrent,
+    TabClearAll,
+    TabSet,
+    TabReset,
+    Index,
+    NextLine,
+    ReverseIndex,
+    FullReset,
+    SetMode(modes::Mode),
+    ResetMode(modes::Mode),
+    SaveMode(modes::Mode),
+    RestoreMode(modes::Mode),
+    RequestMode(modes::Mode),
+    RequestModeUnknown(RawMode),
+    TopAndBottomMargin(Margin),
+    LeftAndRightMargin(Margin),
+    LeftAndRightMarginAmbiguous,
+    SaveCursor,
+    RestoreCursor,
+    ModifyKeyFormat(ansi::ModifyKeyFormat),
+    MouseShiftCapture(bool),
+    ProtectedModeOff,
+    ProtectedModeIso,
+    ProtectedModeDec,
+    SizeReport(csi::SizeReportStyle),
+    TitlePush(u16),
+    TitlePop(u16),
+    Xtversion,
+    DeviceAttributes(device_attributes::Req),
+    DeviceStatus(device_status::Request),
+    KittyKeyboardQuery,
+    KittyKeyboardPush(KittyKeyboardFlags),
+    KittyKeyboardPop(u16),
+    KittyKeyboardSet(KittyKeyboardFlags),
+    KittyKeyboardSetOr(KittyKeyboardFlags),
+    KittyKeyboardSetNot(KittyKeyboardFlags),
+    DcsHook(parser::DCS),
+    DcsPut(u8),
+    DcsUnhook,
+    ApcStart,
+    ApcEnd(ApcEnd),
+    ApcPut(u8),
+    ApcPutSlice(ApcPutSlice),
+    EndHyperlink,
+    ActiveStatusDisplay(ansi::StatusDisplay),
+    Decaln,
+    WindowTitle(WindowTitle),
+    ReportPwd(ReportPwd),
+    ShowDesktopNotification(ShowDesktopNotification),
+    ProgressReport(osc::ProgressReport),
+    StartHyperlink(StartHyperlink),
+    ClipboardContents(ClipboardContents),
+    MouseShape(mouse::Shape),
+    ConfigureCharset(ConfigureCharset),
+    SetAttributes(SetAttributes),
+    KittyColorReport(kitty::color::OSC),
+    ColorOperation(ColorOperation),
+    SemanticPrompt(SemanticPrompt),
+    KittyClipboard(KittyClipboard),
+    KittyDnd(KittyDnd),
+    ResizeWindow(ResizeWindow),
+    OscUnknown(osc::Unknown),
+    MouseShapeReset,
+    RequestXtChecksum(xt_checksum::Request),
+    XtChecksumExtension(XtChecksumExtension),
+    ProgramStatus(ProgramStatus),
+    SoftReset,
+    BackIndex,
+    ForwardIndex,
+    InsertColumns(usize),
+    DeleteColumns(usize),
+}
+
+impl Action {
+    /// The tag identifying this action's variant.
+    pub fn key(&self) -> ActionKey {
+        match self {
+            Action::Print(_) => ActionKey::Print,
+            Action::PrintSlice(_) => ActionKey::PrintSlice,
+            Action::PrintRepeat(_) => ActionKey::PrintRepeat,
+            Action::Bell => ActionKey::Bell,
+            Action::Backspace => ActionKey::Backspace,
+            Action::HorizontalTab(_) => ActionKey::HorizontalTab,
+            Action::HorizontalTabBack(_) => ActionKey::HorizontalTabBack,
+            Action::Linefeed => ActionKey::Linefeed,
+            Action::CarriageReturn => ActionKey::CarriageReturn,
+            Action::Enquiry => ActionKey::Enquiry,
+            Action::InvokeCharset(_) => ActionKey::InvokeCharset,
+            Action::CursorUp(_) => ActionKey::CursorUp,
+            Action::CursorDown(_) => ActionKey::CursorDown,
+            Action::CursorLeft(_) => ActionKey::CursorLeft,
+            Action::CursorRight(_) => ActionKey::CursorRight,
+            Action::CursorCol(_) => ActionKey::CursorCol,
+            Action::CursorRow(_) => ActionKey::CursorRow,
+            Action::CursorColRelative(_) => ActionKey::CursorColRelative,
+            Action::CursorRowRelative(_) => ActionKey::CursorRowRelative,
+            Action::CursorPos(_) => ActionKey::CursorPos,
+            Action::CursorStyle(_) => ActionKey::CursorStyle,
+            Action::EraseDisplayBelow(_) => ActionKey::EraseDisplayBelow,
+            Action::EraseDisplayAbove(_) => ActionKey::EraseDisplayAbove,
+            Action::EraseDisplayComplete(_) => ActionKey::EraseDisplayComplete,
+            Action::EraseDisplayScrollback(_) => ActionKey::EraseDisplayScrollback,
+            Action::EraseDisplayScrollComplete(_) => ActionKey::EraseDisplayScrollComplete,
+            Action::EraseLineRight(_) => ActionKey::EraseLineRight,
+            Action::EraseLineLeft(_) => ActionKey::EraseLineLeft,
+            Action::EraseLineComplete(_) => ActionKey::EraseLineComplete,
+            Action::EraseLineRightUnlessPendingWrap(_) => {
+                ActionKey::EraseLineRightUnlessPendingWrap
+            }
+            Action::DeleteChars(_) => ActionKey::DeleteChars,
+            Action::EraseChars(_) => ActionKey::EraseChars,
+            Action::InsertLines(_) => ActionKey::InsertLines,
+            Action::InsertBlanks(_) => ActionKey::InsertBlanks,
+            Action::DeleteLines(_) => ActionKey::DeleteLines,
+            Action::ScrollUp(_) => ActionKey::ScrollUp,
+            Action::ScrollDown(_) => ActionKey::ScrollDown,
+            Action::TabClearCurrent => ActionKey::TabClearCurrent,
+            Action::TabClearAll => ActionKey::TabClearAll,
+            Action::TabSet => ActionKey::TabSet,
+            Action::TabReset => ActionKey::TabReset,
+            Action::Index => ActionKey::Index,
+            Action::NextLine => ActionKey::NextLine,
+            Action::ReverseIndex => ActionKey::ReverseIndex,
+            Action::FullReset => ActionKey::FullReset,
+            Action::SetMode(_) => ActionKey::SetMode,
+            Action::ResetMode(_) => ActionKey::ResetMode,
+            Action::SaveMode(_) => ActionKey::SaveMode,
+            Action::RestoreMode(_) => ActionKey::RestoreMode,
+            Action::RequestMode(_) => ActionKey::RequestMode,
+            Action::RequestModeUnknown(_) => ActionKey::RequestModeUnknown,
+            Action::TopAndBottomMargin(_) => ActionKey::TopAndBottomMargin,
+            Action::LeftAndRightMargin(_) => ActionKey::LeftAndRightMargin,
+            Action::LeftAndRightMarginAmbiguous => ActionKey::LeftAndRightMarginAmbiguous,
+            Action::SaveCursor => ActionKey::SaveCursor,
+            Action::RestoreCursor => ActionKey::RestoreCursor,
+            Action::ModifyKeyFormat(_) => ActionKey::ModifyKeyFormat,
+            Action::MouseShiftCapture(_) => ActionKey::MouseShiftCapture,
+            Action::ProtectedModeOff => ActionKey::ProtectedModeOff,
+            Action::ProtectedModeIso => ActionKey::ProtectedModeIso,
+            Action::ProtectedModeDec => ActionKey::ProtectedModeDec,
+            Action::SizeReport(_) => ActionKey::SizeReport,
+            Action::TitlePush(_) => ActionKey::TitlePush,
+            Action::TitlePop(_) => ActionKey::TitlePop,
+            Action::Xtversion => ActionKey::Xtversion,
+            Action::DeviceAttributes(_) => ActionKey::DeviceAttributes,
+            Action::DeviceStatus(_) => ActionKey::DeviceStatus,
+            Action::KittyKeyboardQuery => ActionKey::KittyKeyboardQuery,
+            Action::KittyKeyboardPush(_) => ActionKey::KittyKeyboardPush,
+            Action::KittyKeyboardPop(_) => ActionKey::KittyKeyboardPop,
+            Action::KittyKeyboardSet(_) => ActionKey::KittyKeyboardSet,
+            Action::KittyKeyboardSetOr(_) => ActionKey::KittyKeyboardSetOr,
+            Action::KittyKeyboardSetNot(_) => ActionKey::KittyKeyboardSetNot,
+            Action::DcsHook(_) => ActionKey::DcsHook,
+            Action::DcsPut(_) => ActionKey::DcsPut,
+            Action::DcsUnhook => ActionKey::DcsUnhook,
+            Action::ApcStart => ActionKey::ApcStart,
+            Action::ApcEnd(_) => ActionKey::ApcEnd,
+            Action::ApcPut(_) => ActionKey::ApcPut,
+            Action::ApcPutSlice(_) => ActionKey::ApcPutSlice,
+            Action::EndHyperlink => ActionKey::EndHyperlink,
+            Action::ActiveStatusDisplay(_) => ActionKey::ActiveStatusDisplay,
+            Action::Decaln => ActionKey::Decaln,
+            Action::WindowTitle(_) => ActionKey::WindowTitle,
+            Action::ReportPwd(_) => ActionKey::ReportPwd,
+            Action::ShowDesktopNotification(_) => ActionKey::ShowDesktopNotification,
+            Action::ProgressReport(_) => ActionKey::ProgressReport,
+            Action::StartHyperlink(_) => ActionKey::StartHyperlink,
+            Action::ClipboardContents(_) => ActionKey::ClipboardContents,
+            Action::MouseShape(_) => ActionKey::MouseShape,
+            Action::ConfigureCharset(_) => ActionKey::ConfigureCharset,
+            Action::SetAttributes(_) => ActionKey::SetAttributes,
+            Action::KittyColorReport(_) => ActionKey::KittyColorReport,
+            Action::ColorOperation(_) => ActionKey::ColorOperation,
+            Action::SemanticPrompt(_) => ActionKey::SemanticPrompt,
+            Action::KittyClipboard(_) => ActionKey::KittyClipboard,
+            Action::KittyDnd(_) => ActionKey::KittyDnd,
+            Action::ResizeWindow(_) => ActionKey::ResizeWindow,
+            Action::OscUnknown(_) => ActionKey::OscUnknown,
+            Action::MouseShapeReset => ActionKey::MouseShapeReset,
+            Action::RequestXtChecksum(_) => ActionKey::RequestXtChecksum,
+            Action::XtChecksumExtension(_) => ActionKey::XtChecksumExtension,
+            Action::ProgramStatus(_) => ActionKey::ProgramStatus,
+            Action::SoftReset => ActionKey::SoftReset,
+            Action::BackIndex => ActionKey::BackIndex,
+            Action::ForwardIndex => ActionKey::ForwardIndex,
+            Action::InsertColumns(_) => ActionKey::InsertColumns,
+            Action::DeleteColumns(_) => ActionKey::DeleteColumns,
+        }
+    }
+}
+
+/// The tag of an [`Action`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionKey {
+    Print,
+    PrintSlice,
+    PrintRepeat,
+    Bell,
+    Backspace,
+    HorizontalTab,
+    HorizontalTabBack,
+    Linefeed,
+    CarriageReturn,
+    Enquiry,
+    InvokeCharset,
+    CursorUp,
+    CursorDown,
+    CursorLeft,
+    CursorRight,
+    CursorCol,
+    CursorRow,
+    CursorColRelative,
+    CursorRowRelative,
+    CursorPos,
+    CursorStyle,
+    EraseDisplayBelow,
+    EraseDisplayAbove,
+    EraseDisplayComplete,
+    EraseDisplayScrollback,
+    EraseDisplayScrollComplete,
+    EraseLineRight,
+    EraseLineLeft,
+    EraseLineComplete,
+    EraseLineRightUnlessPendingWrap,
+    DeleteChars,
+    EraseChars,
+    InsertLines,
+    InsertBlanks,
+    DeleteLines,
+    ScrollUp,
+    ScrollDown,
+    TabClearCurrent,
+    TabClearAll,
+    TabSet,
+    TabReset,
+    Index,
+    NextLine,
+    ReverseIndex,
+    FullReset,
+    SetMode,
+    ResetMode,
+    SaveMode,
+    RestoreMode,
+    RequestMode,
+    RequestModeUnknown,
+    TopAndBottomMargin,
+    LeftAndRightMargin,
+    LeftAndRightMarginAmbiguous,
+    SaveCursor,
+    RestoreCursor,
+    ModifyKeyFormat,
+    MouseShiftCapture,
+    ProtectedModeOff,
+    ProtectedModeIso,
+    ProtectedModeDec,
+    SizeReport,
+    TitlePush,
+    TitlePop,
+    Xtversion,
+    DeviceAttributes,
+    DeviceStatus,
+    KittyKeyboardQuery,
+    KittyKeyboardPush,
+    KittyKeyboardPop,
+    KittyKeyboardSet,
+    KittyKeyboardSetOr,
+    KittyKeyboardSetNot,
+    DcsHook,
+    DcsPut,
+    DcsUnhook,
+    ApcStart,
+    ApcEnd,
+    ApcPut,
+    ApcPutSlice,
+    EndHyperlink,
+    ActiveStatusDisplay,
+    Decaln,
+    WindowTitle,
+    ReportPwd,
+    ShowDesktopNotification,
+    ProgressReport,
+    StartHyperlink,
+    ClipboardContents,
+    MouseShape,
+    ConfigureCharset,
+    SetAttributes,
+    KittyColorReport,
+    ColorOperation,
+    SemanticPrompt,
+    KittyClipboard,
+    KittyDnd,
+    ResizeWindow,
+    OscUnknown,
+    MouseShapeReset,
+    RequestXtChecksum,
+    XtChecksumExtension,
+    ProgramStatus,
+    SoftReset,
+    BackIndex,
+    ForwardIndex,
+    InsertColumns,
+    DeleteColumns,
+}
+
+/// A run of printable codepoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintSlice {
+    pub cps: Vec<u32>,
+}
+
+/// All the attributes of one SGR sequence, as its raw parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAttributes {
+    pub params: Vec<u16>,
+    pub params_sep: parser::SepList,
+}
+
+impl SetAttributes {
+    /// A parser over the attributes of this sequence.
+    pub fn parser(&self) -> sgr::Parser<'_> {
+        sgr::Parser {
+            params: &self.params,
+            params_sep: self.params_sep,
+            idx: 0,
+        }
+    }
+}
+
+/// A run of APC payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApcPutSlice {
+    pub bytes: Vec<u8>,
+}
+
+/// Sent when an APC string ends, for any reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApcEnd {
+    /// True when the string terminator ended the APC. False when the
+    /// APC was cancelled or aborted, in which case its contents
+    /// should be discarded.
+    pub terminated: bool,
+}
+
+/// A request to switch a charset slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvokeCharset {
+    pub bank: charsets::ActiveSlot,
+    pub charset: charsets::Slots,
+    pub locking: bool,
+}
+
+/// A cursor movement amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorMovement {
+    pub value: u16,
+}
+
+/// An absolute cursor position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPos {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// A raw mode number and whether it is an ANSI mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawMode {
+    pub mode: u16,
+    pub ansi: bool,
+}
+
+/// A two-value margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Margin {
+    pub top_left: u16,
+    pub bottom_right: u16,
+}
+
+/// A request to resize the window's text area (CSI 8 t).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeWindow {
+    pub rows: u16,
+    pub columns: u16,
+}
+
+/// The XTCHECKSUM extension bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XtChecksumExtension {
+    pub flags: xt_checksum::Flags,
+}
+
+/// Kitty keyboard protocol flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyKeyboardFlags {
+    pub flags: kitty::key::Flags,
+}
+
+/// A window title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTitle {
+    pub title: Vec<u8>,
+}
+
+/// A reported working directory URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportPwd {
+    pub url: Vec<u8>,
+}
+
+/// A desktop notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowDesktopNotification {
+    pub title: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// A hyperlink start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartHyperlink {
+    pub uri: Vec<u8>,
+    pub id: Option<Vec<u8>>,
+}
+
+/// Clipboard contents from OSC 52.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardContents {
+    pub kind: u8,
+    pub data: Vec<u8>,
+    pub terminator: osc::Terminator,
+}
+
+/// A charset configuration from ESC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigureCharset {
+    pub slot: charsets::Slots,
+    pub charset: charsets::Charset,
+}
+
+/// A color operation from OSC 4/5/10-19/104/105/110-119.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorOperation {
+    pub op: osc::color::Operation,
+    pub requests: osc::color::List,
+    pub terminator: osc::Terminator,
+}
+
+pub type SemanticPrompt = osc::semantic_prompt::Command;
+pub type KittyClipboard = osc::parsers::kitty_clipboard_protocol::OSC;
+pub type KittyDnd = osc::parsers::kitty_dnd_protocol::OSC;
+pub type ProgramStatus = osc::program_status::Command;
+
+/// The callbacks a [`Stream`] dispatches to.
+///
+/// Every method has a default implementation. Override the typed methods for
+/// efficiency, or only [`Handler::vt`] to receive every action as an owned
+/// value.
+pub trait Handler {
+    /// Release handler resources.
+    fn deinit(&mut self) {}
+
+    /// Receive an action as an owned value. The default is a no-op.
+    fn vt(&mut self, _action: Action) {}
+
+    /// Return `true` to suppress the stream's normal handling of a parsed
+    /// action. The default does not intercept anything.
+    fn vt_raw(&mut self, _action: &parser::Action) -> bool {
+        false
+    }
+
+    fn print(&mut self, cp: u32) {
+        self.vt(Action::Print(cp));
+    }
+
+    fn print_slice(&mut self, cps: &[u32]) {
+        for &cp in cps {
+            self.print(cp);
+        }
+    }
+
+    /// Receive a run the stream knows is printable ASCII. The bytes are the
+    /// original input bytes.
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.print(u32::from(b));
+        }
+    }
+
+    /// Execute a C0 control. C1 controls are converted to their ESC form by
+    /// the stream before this is called.
+    fn execute(&mut self, c: u8) {
+        match ansi::C0(c) {
+            ansi::C0::NUL | ansi::C0::SOH | ansi::C0::STX => {}
+            ansi::C0::ENQ => self.vt(Action::Enquiry),
+            ansi::C0::BEL => self.vt(Action::Bell),
+            ansi::C0::BS => self.vt(Action::Backspace),
+            ansi::C0::HT => self.vt(Action::HorizontalTab(1)),
+            ansi::C0::LF | ansi::C0::VT | ansi::C0::FF => self.vt(Action::Linefeed),
+            ansi::C0::CR => self.vt(Action::CarriageReturn),
+            ansi::C0::SO => self.vt(Action::InvokeCharset(InvokeCharset {
+                bank: charsets::ActiveSlot::GL,
+                charset: charsets::Slots::G1,
+                locking: false,
+            })),
+            ansi::C0::SI => self.vt(Action::InvokeCharset(InvokeCharset {
+                bank: charsets::ActiveSlot::GL,
+                charset: charsets::Slots::G0,
+                locking: false,
+            })),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, csi: &parser::CSI) {
+        for action in csi_actions(csi) {
+            self.vt(action);
+        }
+    }
+
+    fn esc_dispatch(&mut self, esc: &parser::ESC) {
+        for action in esc_actions(esc) {
+            self.vt(action);
+        }
+    }
+
+    fn osc_dispatch(&mut self, cmd: &osc::Command) {
+        for action in osc_actions(cmd) {
+            self.vt(action);
+        }
+    }
+
+    fn dcs_hook(&mut self, dcs: &parser::DCS) {
+        self.vt(Action::DcsHook(dcs.clone()));
+    }
+
+    fn dcs_put(&mut self, byte: u8) {
+        self.vt(Action::DcsPut(byte));
+    }
+
+    fn dcs_unhook(&mut self) {
+        self.vt(Action::DcsUnhook);
+    }
+
+    fn apc_start(&mut self) {
+        self.vt(Action::ApcStart);
+    }
+
+    fn apc_put(&mut self, byte: u8) {
+        self.vt(Action::ApcPut(byte));
+    }
+
+    fn apc_put_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.apc_put(byte);
+        }
+    }
+
+    fn apc_end(&mut self, terminated: bool) {
+        self.vt(Action::ApcEnd(ApcEnd { terminated }));
+    }
+}
+
+/// A point in the byte stream where [`Stream::next_slice_until`] can stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    /// The stream is not inside any escape sequence or partial UTF-8
+    /// character. Ground is a state, not an event.
+    Ground,
+    /// The byte that started an APC, SOS, or PM string.
+    ApcStart,
+    /// The byte that ended an APC, SOS, or PM string.
+    ApcEnd,
+    /// The byte that started a DCS string.
+    DcsStart,
+    /// The byte that ended a DCS string.
+    DcsEnd,
+    /// The byte that started an OSC string.
+    OscStart,
+    /// The byte that ended an OSC string.
+    OscEnd,
+}
+
+impl Boundary {
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// A set of boundaries to stop at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoundarySet(u8);
+
+impl BoundarySet {
+    pub const EMPTY: Self = Self(0);
+
+    pub fn single(boundary: Boundary) -> Self {
+        Self(boundary.bit())
+    }
+
+    pub fn many(boundaries: &[Boundary]) -> Self {
+        let mut set = Self::EMPTY;
+        for &boundary in boundaries {
+            set.insert(boundary);
+        }
+        set
+    }
+
+    pub fn insert(&mut self, boundary: Boundary) {
+        self.0 |= boundary.bit();
+    }
+
+    pub fn remove(&mut self, boundary: Boundary) {
+        self.0 &= !boundary.bit();
+    }
+
+    pub fn contains(self, boundary: Boundary) -> bool {
+        self.0 & boundary.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn eql(self, other: Self) -> bool {
+        self == other
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// The kind of control string that started or ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringKind {
+    /// Covers SOS and PM too.
+    Apc,
+    Dcs,
+    Osc,
+}
+
+/// How a control string started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Introducer {
+    /// ESC followed by the final byte.
+    Esc,
+    /// A single 8-bit byte.
+    C1,
+}
+
+/// How a control string ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// ESC, the first byte of `ESC \`.
+    StEsc,
+    /// 0x9C.
+    StC1,
+    /// CAN (0x18) or SUB (0x1A).
+    Cancelled,
+    /// Any other aborting 8-bit control byte.
+    Aborted,
+    /// BEL (0x07); only an OSC ends this way.
+    Bel,
+}
+
+/// Where [`Stream::next_slice_until`] stopped and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    /// The number of input bytes consumed, including the boundary byte.
+    pub consumed: usize,
+    /// Every requested boundary that the stopping byte reached.
+    pub reached: BoundarySet,
+    /// Set when `reached` contains a string start.
+    pub start: Option<Start>,
+    /// Set when `reached` contains a string end.
+    pub end: Option<End>,
+}
+
+/// A string start reported by [`Stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub kind: StringKind,
+    pub introducer: Introducer,
+    pub byte: u8,
+}
+
+/// A string end reported by [`Stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct End {
+    pub kind: StringKind,
+    pub reason: EndReason,
+    pub byte: u8,
+}
+
+/// Stream creation options.
+pub struct Options<H> {
+    /// The handler initial value.
+    pub handler: H,
+
+    /// If true, OSC captures that require allocation are enabled, matching
+    /// Ghostty's non-null allocator. Rust can always allocate, but this keeps
+    /// the upstream behavior for OSC 52 and the unknown-OSC capture limit.
+    pub allocator: bool,
+
+    /// Maximum continuation suffix size. `None` or zero disables tracking.
+    /// Tracking is also disabled without `allocator`.
+    pub continuation_max_bytes: Option<usize>,
+
+    /// The most bytes to keep from each unknown OSC sequence. Zero discards
+    /// them.
+    pub osc_unknown_max_bytes: usize,
+}
+
+impl<H> Options<H> {
+    /// Options for a handler with allocation-free defaults.
+    pub fn new(handler: H) -> Self {
+        Self {
+            handler,
+            allocator: false,
+            continuation_max_bytes: None,
+            osc_unknown_max_bytes: 0,
+        }
+    }
+}
+
+/// Errors returned when exporting a continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuationError {
+    /// Continuation tracking was not enabled.
+    Disabled,
+    /// The tracker lost its suffix (cap exceeded) and cannot replay.
+    Unavailable,
+}
+
+/// A stream of terminal control characters.
+pub struct Stream<H: Handler> {
+    pub handler: H,
+    pub parser: parser::Parser,
+    pub utf8decoder: Utf8Decoder,
+    utf8_pending: bool,
+    continuation: Option<Tracker>,
+}
+
+impl<H: Handler> Stream<H> {
+    /// A string family represented by a parser state.
+    fn family(state: State) -> Option<StringKind> {
+        match state {
+            State::SosPmApcString => Some(StringKind::Apc),
+            State::DcsEntry
+            | State::DcsParam
+            | State::DcsIntermediate
+            | State::DcsPassthrough
+            | State::DcsIgnore => Some(StringKind::Dcs),
+            State::OscString => Some(StringKind::Osc),
+            _ => None,
+        }
+    }
+
+    /// Initialize a stream.
+    pub fn new(options: Options<H>) -> Self {
+        let mut parser = parser::Parser::new();
+        parser.osc_parser.has_allocator = options.allocator;
+        parser.osc_parser.unknown_max_bytes = options.osc_unknown_max_bytes;
+
+        let continuation = if options.allocator {
+            options
+                .continuation_max_bytes
+                .filter(|&max| max > 0)
+                .map(Tracker::new)
+        } else {
+            None
+        };
+
+        Self {
+            handler: options.handler,
+            parser,
+            utf8decoder: Utf8Decoder::default(),
+            utf8_pending: false,
+            continuation,
+        }
+    }
+
+    /// Initialize a stream. This mirrors Zig's `Stream.init`.
+    pub fn init(options: Options<H>) -> Self {
+        Self::new(options)
+    }
+
+    /// Release the handler, parser, and continuation tracker.
+    pub fn deinit(&mut self) {
+        if let Some(tracker) = &mut self.continuation {
+            tracker.deinit();
+        }
+        self.parser.deinit();
+        self.handler.deinit();
+    }
+
+    /// True when no continuation suffix is needed to reproduce the stream's
+    /// parsing state.
+    pub fn ground(&self) -> bool {
+        self.parser.state == State::Ground && !self.utf8_pending
+    }
+
+    /// True when the UTF-8 decoder is in the middle of a codepoint.
+    pub fn utf8_pending(&self) -> bool {
+        self.utf8_pending
+    }
+
+    /// Write the current continuation suffix to `out`.
+    pub fn write_continuation(&self, out: &mut Vec<u8>) -> Result<(), ContinuationError> {
+        let tracker = self
+            .continuation
+            .as_ref()
+            .ok_or(ContinuationError::Disabled)?;
+        if tracker.is_broken() {
+            return Err(ContinuationError::Unavailable);
+        }
+        tracker.write(out);
+        Ok(())
+    }
+
+    /// Update the continuation suffix after one complete feed.
+    fn track_continuation(&mut self, input: &[u8]) {
+        if self.continuation.is_none() {
+            return;
+        }
+        let ground = self.ground();
+        let pending = if self.parser.state != State::Ground {
+            Pending::Vt
+        } else {
+            Pending::Utf8
+        };
+        let tracker = self.continuation.as_mut().expect("checked above");
+        if ground {
+            tracker.reset();
+        } else {
+            tracker.append(pending, input);
+        }
+    }
+
+    /// Process a string of characters.
+    pub fn next_slice(&mut self, input: &[u8]) {
+        let mut offset = 0;
+        while offset < input.len() {
+            if self.parser.state != State::Ground {
+                offset += self.consume_escape(&input[offset..]);
+            } else {
+                offset += self.consume_ground(&input[offset..]);
+            }
+        }
+        self.track_continuation(input);
+    }
+
+    /// Process input until the first byte that reaches one of `boundaries`,
+    /// and stop right after that byte.
+    pub fn next_slice_until(&mut self, input: &[u8], boundaries: BoundarySet) -> Option<Stop> {
+        if boundaries.contains(Boundary::Ground) && self.ground() {
+            let mut reached = BoundarySet::EMPTY;
+            reached.insert(Boundary::Ground);
+            return Some(Stop {
+                consumed: 0,
+                reached,
+                start: None,
+                end: None,
+            });
+        }
+
+        let mut stop: Option<Stop> = None;
+
+        for (i, &c) in input.iter().enumerate() {
+            let before = self.parser.state;
+            self.next_byte(c);
+            let after = self.parser.state;
+
+            if before != after {
+                let from = Self::family(before);
+                let to = Self::family(after);
+                if let Some(kind) = from
+                    && to != Some(kind)
+                {
+                    record_string_end(&mut stop, kind, c, boundaries);
+                }
+                if let Some(kind) = to
+                    && from != Some(kind)
+                {
+                    record_string_start(&mut stop, kind, c, boundaries);
+                }
+            }
+
+            if boundaries.contains(Boundary::Ground) && self.ground() {
+                let stop = stop.get_or_insert(Stop {
+                    consumed: 0,
+                    reached: BoundarySet::EMPTY,
+                    start: None,
+                    end: None,
+                });
+                stop.reached.insert(Boundary::Ground);
+            }
+
+            if let Some(current) = &mut stop
+                && !current.reached.is_empty()
+            {
+                current.consumed = i + 1;
+                self.track_continuation(&input[..i + 1]);
+                return Some(*current);
+            }
+        }
+
+        self.track_continuation(input);
+        None
+    }
+
+    /// Process a single byte.
+    pub fn next(&mut self, c: u8) {
+        self.next_byte(c);
+        self.track_continuation(&[c]);
+    }
+
+    fn next_byte(&mut self, c: u8) {
+        if self.parser.state == State::Ground {
+            self.next_utf8(c);
+        } else {
+            self.next_non_utf8(c);
+        }
+    }
+
+    fn decode(&mut self, c: u8) -> (Option<u32>, bool) {
+        let result = self.utf8decoder.next(c);
+        self.utf8_pending = result.0.is_none();
+        result
+    }
+
+    /// Process the next byte and print as necessary, assuming ground.
+    fn next_utf8(&mut self, c: u8) {
+        debug_assert_eq!(self.parser.state, State::Ground);
+
+        let (cp, consumed) = self.decode(c);
+        if let Some(cp) = cp {
+            self.handle_codepoint(cp);
+        }
+        if !consumed {
+            let (cp, consumed) = self.decode(c);
+            debug_assert!(consumed);
+            if let Some(cp) = cp {
+                self.handle_codepoint(cp);
+            }
+        }
+    }
+
+    /// Handle a codepoint from the UTF-8 decoder.
+    fn handle_codepoint(&mut self, c: u32) {
+        // C0 or a C1 control decoded from UTF-8: exactly the codepoints with
+        // no bit set outside 0x9F.
+        if (c & !0x9Fu32) == 0 {
+            // ESC
+            if c == 0x1B {
+                self.parser.state = State::Escape;
+                self.parser.clear();
+                return;
+            }
+
+            // Ignore C1 that came via UTF-8 decoding, matching xterm.
+            if c > 0x1F {
+                return;
+            }
+
+            self.execute(c as u8);
+            return;
+        }
+        self.print(c);
+    }
+
+    /// Process the next byte, assuming we are not at ground.
+    fn next_non_utf8(&mut self, c: u8) {
+        debug_assert_ne!(self.parser.state, State::Ground);
+
+        // Fast path for CSI entry.
+        if self.parser.state == State::Escape && c == b'[' {
+            self.parser.state = State::CsiEntry;
+            return;
+        }
+
+        let actions = self.parser.next(c);
+        for action in actions.into_iter().flatten() {
+            if self.handler.vt_raw(&action) {
+                continue;
+            }
+            self.dispatch(action, c);
+        }
+    }
+
+    fn dispatch(&mut self, action: parser::Action, c: u8) {
+        match action {
+            parser::Action::Print(p) => self.print(p),
+            parser::Action::Execute(code) => self.execute(code),
+            parser::Action::CsiDispatch(csi) => self.handler.csi_dispatch(&csi),
+            parser::Action::EscDispatch(esc) => self.handler.esc_dispatch(&esc),
+            parser::Action::OscDispatch(cmd) => self.handler.osc_dispatch(&cmd),
+            parser::Action::DcsHook(dcs) => self.handler.dcs_hook(&dcs),
+            parser::Action::DcsPut(code) => self.handler.dcs_put(code),
+            parser::Action::DcsUnhook => self.handler.dcs_unhook(),
+            parser::Action::ApcStart => self.handler.apc_start(),
+            parser::Action::ApcPut(code) => self.handler.apc_put(code),
+            parser::Action::ApcEnd => {
+                self.handler.apc_end(c == 0x1B || c == 0x9C);
+            }
+        }
+    }
+
+    /// Process ground-state input, batching printable runs.
+    fn consume_ground(&mut self, input: &[u8]) -> usize {
+        let mut cps: Vec<u32> = Vec::new();
+        let mut ascii_start: Option<usize> = None;
+        let mut ascii_end = 0usize;
+
+        let mut i = 0;
+        while i < input.len() {
+            let byte_start = i;
+            let was_pending = self.utf8_pending;
+            let (cp, consumed) = self.decode(input[i]);
+            i += 1;
+
+            if let Some(cp) = cp {
+                self.ground_codepoint(
+                    cp,
+                    was_pending,
+                    byte_start,
+                    i,
+                    input,
+                    &mut cps,
+                    &mut ascii_start,
+                    &mut ascii_end,
+                );
+            }
+
+            if !consumed {
+                let (cp, consumed) = self.decode(input[i - 1]);
+                debug_assert!(consumed);
+                let retry_was_pending = self.utf8_pending;
+                if let Some(cp) = cp {
+                    self.ground_codepoint(
+                        cp,
+                        retry_was_pending,
+                        byte_start,
+                        i,
+                        input,
+                        &mut cps,
+                        &mut ascii_start,
+                        &mut ascii_end,
+                    );
+                }
+            }
+
+            // Ground was left behind by ESC or a control execution.
+            if self.parser.state != State::Ground {
+                self.flush_print_runs(input, &mut cps, &mut ascii_start, ascii_end);
+                return i;
+            }
+        }
+
+        self.flush_print_runs(input, &mut cps, &mut ascii_start, ascii_end);
+        i
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ground_codepoint(
+        &mut self,
+        cp: u32,
+        was_pending: bool,
+        byte_start: usize,
+        byte_end: usize,
+        input: &[u8],
+        cps: &mut Vec<u32>,
+        ascii_start: &mut Option<usize>,
+        ascii_end: &mut usize,
+    ) {
+        // A C0 or UTF-8-decoded C1 control. ESC starts an escape sequence.
+        if (cp & !0x9Fu32) == 0 {
+            self.flush_print_runs(input, cps, ascii_start, *ascii_end);
+            if cp == 0x1B {
+                self.parser.state = State::Escape;
+                self.parser.clear();
+            } else if cp <= 0x1F {
+                self.execute(cp as u8);
+            }
+            // Other C1 controls decoded from UTF-8 are ignored.
+            return;
+        }
+
+        let ascii_byte = !was_pending && cp <= 0x7F && byte_end == byte_start + 1 && cps.is_empty();
+        if ascii_byte {
+            if ascii_start.is_none() {
+                *ascii_start = Some(byte_start);
+            }
+            *ascii_end = byte_end;
+            return;
+        }
+
+        // A non-ASCII printable (or a codepoint that crossed a feed
+        // boundary): flush any pending ASCII run first.
+        self.flush_print_runs(input, cps, ascii_start, *ascii_end);
+        cps.push(cp);
+    }
+
+    fn flush_print_runs(
+        &mut self,
+        input: &[u8],
+        cps: &mut Vec<u32>,
+        ascii_start: &mut Option<usize>,
+        ascii_end: usize,
+    ) {
+        if let Some(start) = ascii_start.take()
+            && start < ascii_end
+        {
+            self.handler.print_ascii(&input[start..ascii_end]);
+        }
+        if !cps.is_empty() {
+            self.handler.print_slice(cps);
+            cps.clear();
+        }
+    }
+
+    /// Process escape-sequence input. Returns the number of bytes consumed.
+    fn consume_escape(&mut self, input: &[u8]) -> usize {
+        let mut offset = 0;
+        while self.parser.state != State::Ground && offset < input.len() {
+            let c = input[offset];
+
+            // Fast path for CSI entry.
+            if self.parser.state == State::Escape && c == b'[' {
+                self.parser.state = State::CsiEntry;
+                offset += 1;
+                continue;
+            }
+
+            // Bulk APC payload.
+            if self.parser.state == State::SosPmApcString {
+                let end = apc_payload_len(input, offset);
+                if end > offset {
+                    self.handler.apc_put_slice(&input[offset..end]);
+                    offset = end;
+                    continue;
+                }
+
+                match c {
+                    0x1B => {
+                        self.parser.clear();
+                        self.parser.state = State::Escape;
+                        self.handler.apc_end(true);
+                        offset += 1;
+                        continue;
+                    }
+                    0x9C => {
+                        self.parser.state = State::Ground;
+                        self.handler.apc_end(true);
+                        offset += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Bulk OSC payload.
+            if self.parser.state == State::OscString {
+                let end = osc_payload_len(input, offset);
+                if end > offset {
+                    self.parser.osc_parser.next_slice(&input[offset..end]);
+                    offset = end;
+                    continue;
+                }
+
+                match c {
+                    0x1B => {
+                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x1B)).cloned() {
+                            self.handler.osc_dispatch(&cmd);
+                        }
+                        self.parser.clear();
+                        self.parser.state = State::Escape;
+                        offset += 1;
+                        continue;
+                    }
+                    0x07 => {
+                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
+                            self.handler.osc_dispatch(&cmd);
+                        }
+                        self.parser.state = State::Ground;
+                        offset += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            self.next_non_utf8(c);
+            offset += 1;
+        }
+        offset
+    }
+
+    fn print(&mut self, c: u32) {
+        self.handler.print(c);
+    }
+
+    fn execute(&mut self, c: u8) {
+        // If the character is > 0x7F, it's a C1 (8-bit) control, which is
+        // strictly equivalent to `ESC` plus `c - 0x40`.
+        if c > 0x7F {
+            self.handler.esc_dispatch(&parser::ESC {
+                intermediates: Vec::new(),
+                final_: c - 0x40,
+            });
+            return;
+        }
+
+        self.handler.execute(c);
+    }
+}
+fn record_string_start(stop: &mut Option<Stop>, kind: StringKind, c: u8, boundaries: BoundarySet) {
+    let boundary = match kind {
+        StringKind::Apc => Boundary::ApcStart,
+        StringKind::Dcs => Boundary::DcsStart,
+        StringKind::Osc => Boundary::OscStart,
+    };
+    if !boundaries.contains(boundary) {
+        return;
+    }
+    let stop = stop.get_or_insert(Stop {
+        consumed: 0,
+        reached: BoundarySet::EMPTY,
+        start: None,
+        end: None,
+    });
+    stop.reached.insert(boundary);
+    stop.start = Some(Start {
+        kind,
+        introducer: if c >= 0x80 {
+            Introducer::C1
+        } else {
+            Introducer::Esc
+        },
+        byte: c,
+    });
+}
+
+fn record_string_end(stop: &mut Option<Stop>, kind: StringKind, c: u8, boundaries: BoundarySet) {
+    let boundary = match kind {
+        StringKind::Apc => Boundary::ApcEnd,
+        StringKind::Dcs => Boundary::DcsEnd,
+        StringKind::Osc => Boundary::OscEnd,
+    };
+    if !boundaries.contains(boundary) {
+        return;
+    }
+    let stop = stop.get_or_insert(Stop {
+        consumed: 0,
+        reached: BoundarySet::EMPTY,
+        start: None,
+        end: None,
+    });
+    stop.reached.insert(boundary);
+    stop.end = Some(End {
+        kind,
+        reason: match c {
+            0x07 => EndReason::Bel,
+            0x18 | 0x1A => EndReason::Cancelled,
+            0x1B => EndReason::StEsc,
+            0x9C => EndReason::StC1,
+            _ => EndReason::Aborted,
+        },
+        byte: c,
+    });
+}
+
+fn apc_payload_len(input: &[u8], offset: usize) -> usize {
+    let mut end = offset;
+    while end < input.len() {
+        match input[end] {
+            0x18 | 0x1A | 0x1B | 0x80..=0xFF => break,
+            _ => end += 1,
+        }
+    }
+    end
+}
+
+fn osc_payload_len(input: &[u8], offset: usize) -> usize {
+    let mut end = offset;
+    while end < input.len() {
+        if input[end] < 0x20 {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn erase_display_from_int(value: u16) -> Option<csi::EraseDisplay> {
+    Some(match value {
+        0 => csi::EraseDisplay::Below,
+        1 => csi::EraseDisplay::Above,
+        2 => csi::EraseDisplay::Complete,
+        3 => csi::EraseDisplay::Scrollback,
+        22 => csi::EraseDisplay::ScrollComplete,
+        _ => return None,
+    })
+}
+
+fn tab_clear_from_int(value: u16) -> csi::TabClear {
+    match value {
+        0 => csi::TabClear::Current,
+        3 => csi::TabClear::All,
+        _ => csi::TabClear::Other,
+    }
+}
+
+fn kitty_flags(bits: u16) -> Option<kitty::key::Flags> {
+    if bits > 0x1F {
+        return None;
+    }
+    let bits = bits as u8;
+    Some(kitty::key::Flags {
+        disambiguate: bits & 0b00001 != 0,
+        report_events: bits & 0b00010 != 0,
+        report_alternates: bits & 0b00100 != 0,
+        report_all: bits & 0b01000 != 0,
+        report_associated: bits & 0b10000 != 0,
+    })
+}
+
+fn osc_actions(cmd: &osc::Command) -> Vec<Action> {
+    let mut actions: Vec<Action> = Vec::new();
+    match cmd {
+        osc::Command::SemanticPrompt(sp) => actions.push(Action::SemanticPrompt(sp.clone())),
+        osc::Command::ChangeWindowTitle { title } => {
+            if std::str::from_utf8(title).is_err() {
+                return actions;
+            }
+            actions.push(Action::WindowTitle(WindowTitle {
+                title: title.clone(),
+            }));
+        }
+        osc::Command::ChangeWindowIcon { .. } => {}
+        osc::Command::ClipboardContents {
+            kind,
+            data,
+            terminator,
+        } => {
+            actions.push(Action::ClipboardContents(ClipboardContents {
+                kind: *kind,
+                data: data.clone(),
+                terminator: *terminator,
+            }));
+        }
+        osc::Command::ReportPwd { value } => {
+            actions.push(Action::ReportPwd(ReportPwd { url: value.clone() }));
+        }
+        osc::Command::MouseShape { value } => {
+            if value.is_empty() {
+                actions.push(Action::MouseShapeReset);
+                return actions;
+            }
+            let Ok(value) = std::str::from_utf8(value) else {
+                return actions;
+            };
+            if let Some(shape) = mouse::Shape::from_string(value) {
+                actions.push(Action::MouseShape(shape));
+            }
+        }
+        osc::Command::ColorOperation {
+            op,
+            requests,
+            terminator,
+        } => {
+            actions.push(Action::ColorOperation(ColorOperation {
+                op: *op,
+                requests: requests.clone(),
+                terminator: *terminator,
+            }));
+        }
+        osc::Command::KittyColorProtocol(v) => actions.push(Action::KittyColorReport(v.clone())),
+        osc::Command::ShowDesktopNotification { title, body } => {
+            actions.push(Action::ShowDesktopNotification(ShowDesktopNotification {
+                title: title.clone(),
+                body: body.clone(),
+            }));
+        }
+        osc::Command::HyperlinkStart { id, uri } => {
+            actions.push(Action::StartHyperlink(StartHyperlink {
+                uri: uri.clone(),
+                id: id.clone(),
+            }));
+        }
+        osc::Command::HyperlinkEnd => actions.push(Action::EndHyperlink),
+        osc::Command::ConemuProgressReport(v) => actions.push(Action::ProgressReport(*v)),
+        osc::Command::KittyClipboardProtocol(v) => actions.push(Action::KittyClipboard(v.clone())),
+        osc::Command::KittyDndProtocol(v) => actions.push(Action::KittyDnd(v.clone())),
+        osc::Command::ProgramStatus(v) => actions.push(Action::ProgramStatus(v.clone())),
+        osc::Command::Unknown(v) => actions.push(Action::OscUnknown(v.clone())),
+        _ => {}
+    }
+
+    actions
+}
+fn configure_charset_actions(
+    actions: &mut Vec<Action>,
+    intermediates: &[u8],
+    set: charsets::Charset,
+) {
+    let slot = match intermediates {
+        [b'('] => charsets::Slots::G0,
+        [b')'] => charsets::Slots::G1,
+        [b'*'] => charsets::Slots::G2,
+        [b'+'] => charsets::Slots::G3,
+        _ => return,
+    };
+    actions.push(Action::ConfigureCharset(ConfigureCharset {
+        slot,
+        charset: set,
+    }));
+}
+fn csi_actions(input: &parser::CSI) -> Vec<Action> {
+    let mut actions: Vec<Action> = Vec::new();
+    let params = &input.params;
+    let inter = &input.intermediates;
+    let one = |default: u16| -> Option<u16> {
+        match params.len() {
+            0 => Some(default),
+            1 => Some(params[0]),
+            _ => None,
+        }
+    };
+
+    match input.final_ {
+        b'A' | b'k' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorUp(CursorMovement { value }));
+            }
+        }
+        b'B' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorDown(CursorMovement { value }));
+            }
+        }
+        b'C' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorRight(CursorMovement { value }));
+            }
+        }
+        b'D' | b'j' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorLeft(CursorMovement { value }));
+            }
+        }
+        b'E' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorDown(CursorMovement { value }));
+                actions.push(Action::CarriageReturn);
+            }
+        }
+        b'F' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorUp(CursorMovement { value }));
+                actions.push(Action::CarriageReturn);
+            }
+        }
+        b'G' | b'`' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorCol(CursorMovement { value }));
+            }
+        }
+        b'H' | b'f' => {
+            if inter.is_empty() {
+                let pos = match params.len() {
+                    0 => Some(CursorPos { row: 1, col: 1 }),
+                    1 => Some(CursorPos {
+                        row: params[0],
+                        col: 1,
+                    }),
+                    2 => Some(CursorPos {
+                        row: params[0],
+                        col: params[1],
+                    }),
+                    _ => None,
+                };
+                if let Some(pos) = pos {
+                    actions.push(Action::CursorPos(pos));
+                }
+            }
+        }
+        b'I' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::HorizontalTab(value));
+            }
+        }
+        b'J' => {
+            let protected = match inter.len() {
+                0 => Some(false),
+                1 if inter[0] == b'?' => Some(true),
+                _ => None,
+            };
+            let Some(protected) = protected else {
+                return actions;
+            };
+            let mode = match params.len() {
+                0 => Some(csi::EraseDisplay::Below),
+                1 => erase_display_from_int(params[0]),
+                _ => None,
+            };
+            let Some(mode) = mode else {
+                return actions;
+            };
+            match mode {
+                csi::EraseDisplay::Below => actions.push(Action::EraseDisplayBelow(protected)),
+                csi::EraseDisplay::Above => actions.push(Action::EraseDisplayAbove(protected)),
+                csi::EraseDisplay::Complete => {
+                    actions.push(Action::EraseDisplayComplete(protected))
+                }
+                csi::EraseDisplay::Scrollback => {
+                    actions.push(Action::EraseDisplayScrollback(protected))
+                }
+                csi::EraseDisplay::ScrollComplete => {
+                    actions.push(Action::EraseDisplayScrollComplete(protected))
+                }
+            }
+        }
+        b'K' => {
+            let protected = match inter.len() {
+                0 => Some(false),
+                1 if inter[0] == b'?' => Some(true),
+                _ => None,
+            };
+            let Some(protected) = protected else {
+                return actions;
+            };
+            let mode = match params.len() {
+                0 => Some(csi::EraseLine::Right),
+                1 if params[0] < 3 => match params[0] {
+                    0 => Some(csi::EraseLine::Right),
+                    1 => Some(csi::EraseLine::Left),
+                    2 => Some(csi::EraseLine::Complete),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(mode) = mode else {
+                return actions;
+            };
+            match mode {
+                csi::EraseLine::Right => actions.push(Action::EraseLineRight(protected)),
+                csi::EraseLine::Left => actions.push(Action::EraseLineLeft(protected)),
+                csi::EraseLine::Complete => actions.push(Action::EraseLineComplete(protected)),
+                csi::EraseLine::RightUnlessPendingWrap => {
+                    actions.push(Action::EraseLineRightUnlessPendingWrap(protected))
+                }
+                csi::EraseLine::Other => {}
+            }
+        }
+        b'L' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::InsertLines(usize::from(value)));
+            }
+        }
+        b'M' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::DeleteLines(usize::from(value)));
+            }
+        }
+        b'P' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::DeleteChars(usize::from(value)));
+            }
+        }
+        b'S' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::ScrollUp(usize::from(value)));
+            }
+        }
+        b'T' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::ScrollDown(usize::from(value)));
+            }
+        }
+        b'W' => {
+            if inter.is_empty() {
+                if params.is_empty() || (params.len() == 1 && params[0] == 0) {
+                    actions.push(Action::TabSet);
+                    return actions;
+                }
+                if params.len() == 1 {
+                    match params[0] {
+                        2 => actions.push(Action::TabClearCurrent),
+                        5 => actions.push(Action::TabClearAll),
+                        _ => {}
+                    }
+                }
+            } else if inter.len() == 1 && inter[0] == b'?' && params.len() == 1 && params[0] == 5 {
+                actions.push(Action::TabReset);
+            }
+        }
+        b'X' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::EraseChars(usize::from(value)));
+            }
+        }
+        b'Z' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::HorizontalTabBack(value));
+            }
+        }
+        b'a' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorColRelative(CursorMovement { value }));
+            }
+        }
+        b'b' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::PrintRepeat(usize::from(value)));
+            }
+        }
+        b'c' => {
+            let req = match inter.len() {
+                0 => Some(device_attributes::Req::Primary),
+                1 if inter[0] == b'>' => Some(device_attributes::Req::Secondary),
+                1 if inter[0] == b'=' => Some(device_attributes::Req::Tertiary),
+                _ => None,
+            };
+            if let Some(req) = req {
+                actions.push(Action::DeviceAttributes(req));
+            }
+        }
+        b'd' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorRow(CursorMovement { value }));
+            }
+        }
+        b'e' => {
+            if inter.is_empty()
+                && let Some(value) = one(1)
+            {
+                actions.push(Action::CursorRowRelative(CursorMovement { value }));
+            }
+        }
+        b'g' => {
+            if inter.is_empty() {
+                let mode = match params.len() {
+                    0 => Some(csi::TabClear::Current),
+                    1 => Some(tab_clear_from_int(params[0])),
+                    _ => None,
+                };
+                match mode {
+                    Some(csi::TabClear::Current) => actions.push(Action::TabClearCurrent),
+                    Some(csi::TabClear::All) => actions.push(Action::TabClearAll),
+                    Some(csi::TabClear::Other) | None => {}
+                }
+            }
+        }
+        b'h' => {
+            let ansi_mode = match inter.len() {
+                0 => Some(true),
+                1 if inter[0] == b'?' => Some(false),
+                _ => None,
+            };
+            let Some(ansi_mode) = ansi_mode else {
+                return actions;
+            };
+            for &mode_int in params {
+                if let Some(mode) = modes::mode_from_int(mode_int, ansi_mode) {
+                    actions.push(Action::SetMode(mode));
+                }
+            }
+        }
+        b'l' => {
+            let ansi_mode = match inter.len() {
+                0 => Some(true),
+                1 if inter[0] == b'?' => Some(false),
+                _ => None,
+            };
+            let Some(ansi_mode) = ansi_mode else {
+                return actions;
+            };
+            for &mode_int in params {
+                if let Some(mode) = modes::mode_from_int(mode_int, ansi_mode) {
+                    actions.push(Action::ResetMode(mode));
+                }
+            }
+        }
+        b'm' => match inter.len() {
+            0 => {
+                actions.push(Action::SetAttributes(SetAttributes {
+                    params: params.clone(),
+                    params_sep: input.params_sep,
+                }));
+            }
+            1 if inter[0] == b'>' => {
+                if params.is_empty() {
+                    actions.push(Action::ModifyKeyFormat(ansi::ModifyKeyFormat::Legacy));
+                    return actions;
+                }
+
+                let mut format = match params[0] {
+                    0 => Some(ansi::ModifyKeyFormat::Legacy),
+                    1 => Some(ansi::ModifyKeyFormat::CursorKeys),
+                    2 => Some(ansi::ModifyKeyFormat::FunctionKeys),
+                    4 => Some(ansi::ModifyKeyFormat::OtherKeysNone),
+                    _ => None,
+                };
+                let Some(mut format_value) = format.take() else {
+                    return actions;
+                };
+
+                if params.len() > 2 {
+                    return actions;
+                }
+
+                if params.len() == 2 {
+                    match format_value {
+                        ansi::ModifyKeyFormat::Legacy
+                        | ansi::ModifyKeyFormat::CursorKeys
+                        | ansi::ModifyKeyFormat::FunctionKeys => {}
+                        ansi::ModifyKeyFormat::OtherKeysNone => {
+                            if params[1] == 2 {
+                                format_value = ansi::ModifyKeyFormat::OtherKeysNumeric;
+                            }
+                        }
+                        ansi::ModifyKeyFormat::OtherKeysNumericExcept
+                        | ansi::ModifyKeyFormat::OtherKeysNumeric => {}
+                    }
+                }
+
+                actions.push(Action::ModifyKeyFormat(format_value));
+            }
+            _ => {}
+        },
+        b'n' => {
+            if inter.is_empty() || (inter.len() == 1 && inter[0] == b'?') {
+                if params.len() != 1 {
+                    return actions;
+                }
+                let question = !inter.is_empty();
+                let Some(req) = device_status::req_from_int(params[0], question) else {
+                    return actions;
+                };
+                actions.push(Action::DeviceStatus(req));
+                return actions;
+            }
+
+            if inter.len() == 1 && inter[0] == b'>' {
+                actions.push(Action::ModifyKeyFormat(
+                    ansi::ModifyKeyFormat::OtherKeysNumericExcept,
+                ));
+            }
+        }
+        b'p' => {
+            // DECSTR
+            if inter.len() == 1 && inter[0] == b'!' {
+                if params.is_empty() {
+                    actions.push(Action::SoftReset);
+                }
+                return actions;
+            }
+
+            let ansi_mode = match inter.len() {
+                1 if inter[0] == b'$' => Some(true),
+                2 if inter[0] == b'?' && inter[1] == b'$' => Some(false),
+                _ => None,
+            };
+            let Some(ansi_mode) = ansi_mode else {
+                return actions;
+            };
+            if params.len() != 1 {
+                return actions;
+            }
+            let mode_raw = params[0];
+            if let Some(mode) = modes::mode_from_int(mode_raw, ansi_mode) {
+                actions.push(Action::RequestMode(mode));
+            } else {
+                actions.push(Action::RequestModeUnknown(RawMode {
+                    mode: mode_raw,
+                    ansi: ansi_mode,
+                }));
+            }
+        }
+        b'q' => {
+            if inter.len() != 1 {
+                return actions;
+            }
+            match inter[0] {
+                // DECSCUSR
+                b' ' => {
+                    let style = match params.len() {
+                        0 => Some(ansi::CursorStyle::Default),
+                        1 => match params[0] {
+                            0 => Some(ansi::CursorStyle::Default),
+                            1 => Some(ansi::CursorStyle::BlinkingBlock),
+                            2 => Some(ansi::CursorStyle::SteadyBlock),
+                            3 => Some(ansi::CursorStyle::BlinkingUnderline),
+                            4 => Some(ansi::CursorStyle::SteadyUnderline),
+                            5 => Some(ansi::CursorStyle::BlinkingBar),
+                            6 => Some(ansi::CursorStyle::SteadyBar),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(style) = style {
+                        actions.push(Action::CursorStyle(style));
+                    }
+                }
+                // DECSCA
+                b'"' => {
+                    let mode = match params.len() {
+                        0 => Some(ansi::ProtectedMode::Off),
+                        1 => match params[0] {
+                            0 | 2 => Some(ansi::ProtectedMode::Off),
+                            1 => Some(ansi::ProtectedMode::Dec),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match mode {
+                        Some(ansi::ProtectedMode::Off) => actions.push(Action::ProtectedModeOff),
+                        Some(ansi::ProtectedMode::Iso) => actions.push(Action::ProtectedModeIso),
+                        Some(ansi::ProtectedMode::Dec) => actions.push(Action::ProtectedModeDec),
+                        None => {}
+                    }
+                }
+                // XTVERSION
+                b'>' => actions.push(Action::Xtversion),
+                _ => {}
+            }
+        }
+        b'r' => {
+            if inter.is_empty() {
+                match params.len() {
+                    0 => actions.push(Action::TopAndBottomMargin(Margin {
+                        top_left: 0,
+                        bottom_right: 0,
+                    })),
+                    1 => actions.push(Action::TopAndBottomMargin(Margin {
+                        top_left: params[0],
+                        bottom_right: 0,
+                    })),
+                    2 => actions.push(Action::TopAndBottomMargin(Margin {
+                        top_left: params[0],
+                        bottom_right: params[1],
+                    })),
+                    _ => {}
+                }
+            } else if inter.len() == 1 && inter[0] == b'?' {
+                for &mode_int in params {
+                    if let Some(mode) = modes::mode_from_int(mode_int, false) {
+                        actions.push(Action::RestoreMode(mode));
+                    }
+                }
+            }
+        }
+        b's' => {
+            if inter.is_empty() {
+                match params.len() {
+                    0 => actions.push(Action::LeftAndRightMarginAmbiguous),
+                    1 => actions.push(Action::LeftAndRightMargin(Margin {
+                        top_left: params[0],
+                        bottom_right: 0,
+                    })),
+                    2 => actions.push(Action::LeftAndRightMargin(Margin {
+                        top_left: params[0],
+                        bottom_right: params[1],
+                    })),
+                    _ => {}
+                }
+            } else if inter.len() == 1 {
+                match inter[0] {
+                    b'?' => {
+                        for &mode_int in params {
+                            if let Some(mode) = modes::mode_from_int(mode_int, false) {
+                                actions.push(Action::SaveMode(mode));
+                            }
+                        }
+                    }
+                    // XTSHIFTESCAPE
+                    b'>' => {
+                        let capture = match params.len() {
+                            0 => Some(false),
+                            1 => match params[0] {
+                                0 => Some(false),
+                                1 => Some(true),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(capture) = capture {
+                            actions.push(Action::MouseShiftCapture(capture));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        b't' => {
+            if !inter.is_empty() {
+                return actions;
+            }
+            if params.is_empty() {
+                return actions;
+            }
+            match params[0] {
+                8 => {
+                    if params.len() <= 3 {
+                        actions.push(Action::ResizeWindow(ResizeWindow {
+                            rows: if params.len() > 1 { params[1] } else { 0 },
+                            columns: if params.len() > 2 { params[2] } else { 0 },
+                        }));
+                    }
+                }
+                14 if params.len() == 1 => {
+                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi14T))
+                }
+                16 if params.len() == 1 => {
+                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi16T))
+                }
+                18 if params.len() == 1 => {
+                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi18T))
+                }
+                19 if params.len() == 1 => {
+                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi19T))
+                }
+                21 if params.len() == 1 => {
+                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi21T))
+                }
+                22 | 23
+                    if (params.len() == 2 || params.len() == 3)
+                        && (params[1] == 0 || params[1] == 2) =>
+                {
+                    let index = if params.len() == 3 { params[2] } else { 0 };
+                    if params[0] == 22 {
+                        actions.push(Action::TitlePush(index));
+                    } else {
+                        actions.push(Action::TitlePop(index));
+                    }
+                }
+                _ => {}
+            }
+        }
+        b'u' => {
+            if inter.is_empty() {
+                actions.push(Action::RestoreCursor);
+            } else if inter.len() == 1 {
+                match inter[0] {
+                    b'?' => actions.push(Action::KittyKeyboardQuery),
+                    b'>' => {
+                        let flags = if params.len() == 1 {
+                            match kitty_flags(params[0]) {
+                                Some(flags) => flags,
+                                None => return actions,
+                            }
+                        } else {
+                            kitty::key::Flags::DISABLED
+                        };
+                        actions.push(Action::KittyKeyboardPush(KittyKeyboardFlags { flags }));
+                    }
+                    b'<' => {
+                        let number = if params.len() == 1 { params[0] } else { 1 };
+                        actions.push(Action::KittyKeyboardPop(number));
+                    }
+                    b'=' => {
+                        let flags = if !params.is_empty() {
+                            match kitty_flags(params[0]) {
+                                Some(flags) => flags,
+                                None => return actions,
+                            }
+                        } else {
+                            kitty::key::Flags::DISABLED
+                        };
+                        let number = if params.len() >= 2 { params[1] } else { 1 };
+                        let action = match number {
+                            1 => Action::KittyKeyboardSet(KittyKeyboardFlags { flags }),
+                            2 => Action::KittyKeyboardSetOr(KittyKeyboardFlags { flags }),
+                            3 => Action::KittyKeyboardSetNot(KittyKeyboardFlags { flags }),
+                            _ => return actions,
+                        };
+                        actions.push(action);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        b'@' => {
+            if inter.is_empty() {
+                let value = match params.len() {
+                    0 => Some(1),
+                    1 => Some(params[0].max(1)),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    actions.push(Action::InsertBlanks(usize::from(value)));
+                }
+            }
+        }
+        b'y' => {
+            if inter.len() == 1 {
+                match inter[0] {
+                    // DECRQCRA
+                    b'*' => {
+                        if params.len() > 6 {
+                            return actions;
+                        }
+                        let mut p = [0u16; 6];
+                        p[..params.len()].copy_from_slice(params);
+                        actions.push(Action::RequestXtChecksum(xt_checksum::Request {
+                            id: p[0],
+                            top: p[2],
+                            left: p[3],
+                            bottom: p[4],
+                            right: p[5],
+                        }));
+                    }
+                    // XTCHECKSUM
+                    b'#' => {
+                        if params.len() > 1 {
+                            return actions;
+                        }
+                        let bits = if params.len() == 1 { params[0] } else { 0 };
+                        actions.push(Action::XtChecksumExtension(XtChecksumExtension {
+                            flags: xt_checksum::Flags::from_bits(bits),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        b'}' => {
+            if inter.len() != 1 {
+                return actions;
+            }
+            match inter[0] {
+                // DECSASD
+                b'$' => {
+                    if params.len() != 1 {
+                        return actions;
+                    }
+                    let display = match params[0] {
+                        0 => Some(ansi::StatusDisplay::Main),
+                        1 => Some(ansi::StatusDisplay::StatusLine),
+                        _ => None,
+                    };
+                    if let Some(display) = display {
+                        actions.push(Action::ActiveStatusDisplay(display));
+                    }
+                }
+                // DECIC
+                b'\'' => {
+                    let value = match params.len() {
+                        0 => Some(1),
+                        1 => Some(params[0].max(1)),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        actions.push(Action::InsertColumns(usize::from(value)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        b'~' if inter.len() == 1 && inter[0] == b'\'' => {
+            let value = match params.len() {
+                0 => Some(1),
+                1 => Some(params[0].max(1)),
+                _ => None,
+            };
+            if let Some(value) = value {
+                actions.push(Action::DeleteColumns(usize::from(value)));
+            }
+        }
+        _ => {}
+    }
+    actions
+}
+fn esc_actions(action: &parser::ESC) -> Vec<Action> {
+    let mut actions: Vec<Action> = Vec::new();
+    let inter = &action.intermediates;
+    match action.final_ {
+        b'B' => configure_charset_actions(&mut actions, inter, charsets::Charset::Ascii),
+        b'A' => configure_charset_actions(&mut actions, inter, charsets::Charset::British),
+        b'0' => configure_charset_actions(&mut actions, inter, charsets::Charset::DecSpecial),
+        b'7' => {
+            if inter.is_empty() {
+                actions.push(Action::SaveCursor);
+            }
+        }
+        b'8' => {
+            if inter.is_empty() {
+                actions.push(Action::RestoreCursor);
+            } else if inter.len() == 1 && inter[0] == b'#' {
+                actions.push(Action::Decaln);
+            }
+        }
+        b'6' => {
+            if inter.is_empty() {
+                actions.push(Action::BackIndex);
+            }
+        }
+        b'9' => {
+            if inter.is_empty() {
+                actions.push(Action::ForwardIndex);
+            }
+        }
+        b'D' => {
+            if inter.is_empty() {
+                actions.push(Action::Index);
+            }
+        }
+        b'E' => {
+            if inter.is_empty() {
+                actions.push(Action::NextLine);
+            }
+        }
+        b'H' => {
+            if inter.is_empty() {
+                actions.push(Action::TabSet);
+            }
+        }
+        b'M' => {
+            if inter.is_empty() {
+                actions.push(Action::ReverseIndex);
+            }
+        }
+        b'N' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GL,
+                    charset: charsets::Slots::G2,
+                    locking: true,
+                }));
+            }
+        }
+        b'O' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GL,
+                    charset: charsets::Slots::G3,
+                    locking: true,
+                }));
+            }
+        }
+        b'V' => {
+            if inter.is_empty() {
+                actions.push(Action::ProtectedModeIso);
+            }
+        }
+        b'W' => {
+            if inter.is_empty() {
+                actions.push(Action::ProtectedModeOff);
+            }
+        }
+        b'Z' => {
+            if inter.is_empty() {
+                actions.push(Action::DeviceAttributes(device_attributes::Req::Primary));
+            }
+        }
+        b'c' => {
+            if inter.is_empty() {
+                actions.push(Action::FullReset);
+            }
+        }
+        b'n' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GL,
+                    charset: charsets::Slots::G2,
+                    locking: false,
+                }));
+            }
+        }
+        b'o' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GL,
+                    charset: charsets::Slots::G3,
+                    locking: false,
+                }));
+            }
+        }
+        b'~' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GR,
+                    charset: charsets::Slots::G1,
+                    locking: false,
+                }));
+            }
+        }
+        b'}' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GR,
+                    charset: charsets::Slots::G2,
+                    locking: false,
+                }));
+            }
+        }
+        b'|' => {
+            if inter.is_empty() {
+                actions.push(Action::InvokeCharset(InvokeCharset {
+                    bank: charsets::ActiveSlot::GR,
+                    charset: charsets::Slots::G3,
+                    locking: false,
+                }));
+            }
+        }
+        b'=' => {
+            if inter.is_empty() {
+                actions.push(Action::SetMode(modes::Mode::KeypadKeys));
+            }
+        }
+        b'>' => {
+            if inter.is_empty() {
+                actions.push(Action::ResetMode(modes::Mode::KeypadKeys));
+            }
+        }
+        // ST: the parser always accepts it, so there is nothing to do.
+        b'\\' => {}
+        _ => {}
+    }
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    pub struct Recorder {
+        actions: Vec<Action>,
+    }
+
+    impl Handler for Recorder {
+        fn vt(&mut self, action: Action) {
+            self.actions.push(action);
+        }
+    }
+
+    impl Recorder {
+        fn count(&self, key: ActionKey) -> usize {
+            self.actions.iter().filter(|a| a.key() == key).count()
+        }
+
+        pub fn has(&self, key: ActionKey) -> bool {
+            self.count(key) > 0
+        }
+
+        fn last(&self) -> Option<&Action> {
+            self.actions.last()
+        }
+
+        fn last_of(&self, key: ActionKey) -> Option<&Action> {
+            self.actions.iter().rev().find(|a| a.key() == key)
+        }
+
+        fn prints(&self) -> Vec<u32> {
+            let mut out = Vec::new();
+            for action in &self.actions {
+                match action {
+                    Action::Print(cp) => out.push(*cp),
+                    Action::PrintSlice(slice) => out.extend_from_slice(&slice.cps),
+                    _ => {}
+                }
+            }
+            out
+        }
+    }
+
+    fn stream() -> Stream<Recorder> {
+        Stream::init(Options::new(Recorder::default()))
+    }
+
+    pub fn run(input: &[u8]) -> Stream<Recorder> {
+        let mut s = stream();
+        s.next_slice(input);
+        s
+    }
+
+    fn run_alloc(input: &[u8]) -> Stream<Recorder> {
+        let mut s = Stream::init(Options {
+            handler: Recorder::default(),
+            allocator: true,
+            continuation_max_bytes: None,
+            osc_unknown_max_bytes: 0,
+        });
+        s.next_slice(input);
+        s
+    }
+
+    #[test]
+    fn action_is_a_union() {
+        // Forces every payload type to be reified.
+        let action = Action::ApcEnd(ApcEnd { terminated: true });
+        assert_eq!(ActionKey::ApcEnd, action.key());
+    }
+
+    #[test]
+    fn print_one() {
+        let s = run(b"x");
+        assert_eq!(vec![u32::from(b'x')], s.handler.prints());
+    }
+
+    #[test]
+    fn print_invalid_utf8() {
+        let s = run(&[0xFF]);
+        assert_eq!(vec![0xFFFD], s.handler.prints());
+    }
+
+    #[test]
+    fn complete_incomplete_utf8() {
+        let mut s = stream();
+        s.next_slice(&[0xE0]);
+        assert!(!s.handler.has(ActionKey::Print));
+        s.next_slice(&[0xA0]);
+        assert!(!s.handler.has(ActionKey::Print));
+        s.next_slice(&[0x80]);
+        assert_eq!(vec![0x800], s.handler.prints());
+    }
+
+    #[test]
+    fn ground_c0_controls_are_executed_not_printed() {
+        for c in 0u8..0x20 {
+            if c == 0x1B {
+                continue;
+            }
+
+            // Scalar path.
+            {
+                let mut s = stream();
+                s.next(b'A');
+                s.next(c);
+                s.next(b'B');
+                assert_eq!(vec![u32::from(b'A'), u32::from(b'B')], s.handler.prints());
+            }
+
+            // Batched path.
+            {
+                let s = run(&[b'A', b'B', c, b'C', b'D']);
+                assert_eq!(
+                    vec![
+                        u32::from(b'A'),
+                        u32::from(b'B'),
+                        u32::from(b'C'),
+                        u32::from(b'D')
+                    ],
+                    s.handler.prints()
+                );
+            }
+
+            // A run long enough to exercise a printable-run scan on both
+            // sides of the control.
+            {
+                let mut input = [b'A'; 65];
+                input[32] = c;
+                let s = run(&input);
+                assert_eq!(64, s.handler.prints().len());
+                assert!(s.handler.prints().iter().all(|&cp| cp == u32::from(b'A')));
+            }
+        }
+    }
+
+    #[test]
+    fn ground_utf8_decoded_c1_controls_are_ignored() {
+        for c in 0x80u8..0xA0 {
+            let enc = [0xC2, c];
+
+            {
+                let mut s = stream();
+                s.next(b'A');
+                s.next(enc[0]);
+                s.next(enc[1]);
+                s.next(b'B');
+                assert_eq!(vec![u32::from(b'A'), u32::from(b'B')], s.handler.prints());
+            }
+
+            {
+                let s = run(&[b'A', b'B', enc[0], enc[1], b'C', b'D']);
+                assert_eq!(
+                    vec![
+                        u32::from(b'A'),
+                        u32::from(b'B'),
+                        u32::from(b'C'),
+                        u32::from(b'D')
+                    ],
+                    s.handler.prints()
+                );
+            }
+        }
+
+        // NBSP, just past the C1 range, still prints.
+        assert_eq!(vec![0xA0], run(&[0xC2, 0xA0]).handler.prints());
+
+        // A continuation byte in the C1 range still prints.
+        assert_eq!(vec![0xDC], run("Ü".as_bytes()).handler.prints());
+
+        // A raw C1 byte is ill-formed UTF-8, not a decoded C1.
+        assert_eq!(vec![0xFFFD], run(&[0x9B]).handler.prints());
+    }
+
+    #[test]
+    fn cursor_right() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[C");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::CursorRight),
+            Some(Action::CursorRight(CursorMovement { value: 1 }))
+        ));
+        s.next_slice(b"\x1B[5C");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::CursorRight),
+            Some(Action::CursorRight(CursorMovement { value: 5 }))
+        ));
+        let before = s.handler.count(ActionKey::CursorRight);
+        s.next_slice(b"\x1B[5;4C");
+        assert_eq!(before, s.handler.count(ActionKey::CursorRight));
+        s.next_slice(b"\x1b[?3C");
+        assert_eq!(before, s.handler.count(ActionKey::CursorRight));
+    }
+
+    #[test]
+    fn dec_set_and_reset_mode() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[?6h");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::SetMode),
+            Some(Action::SetMode(modes::Mode::Origin))
+        ));
+        s.next_slice(b"\x1B[?6l");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResetMode),
+            Some(Action::ResetMode(modes::Mode::Origin))
+        ));
+        let before = s.handler.actions.len();
+        s.next_slice(b"\x1B[6 h");
+        assert_eq!(before, s.handler.actions.len());
+    }
+
+    #[test]
+    fn ansi_set_and_reset_mode() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[4h");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::SetMode),
+            Some(Action::SetMode(modes::Mode::Insert))
+        ));
+        s.next_slice(b"\x1B[4l");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResetMode),
+            Some(Action::ResetMode(modes::Mode::Insert))
+        ));
+        let before = s.handler.actions.len();
+        s.next_slice(b"\x1B[>5h");
+        assert_eq!(before, s.handler.actions.len());
+    }
+
+    #[test]
+    fn decstr_dispatch() {
+        let cases: &[(&[u8], usize)] = &[
+            (b"\x1b[!p", 1),
+            (b"\x1b[1!p", 0),
+            (b"\x1b[?!p", 0),
+            (b"\x1b[$p", 0),
+        ];
+        for (input, calls) in cases {
+            let s = run(input);
+            assert_eq!(*calls, s.handler.count(ActionKey::SoftReset));
+        }
+    }
+
+    #[test]
+    fn decrqcra_dispatch() {
+        let cases: &[(&[u8], Option<xt_checksum::Request>)] = &[
+            (
+                b"\x1b[7;1;2;3;4;5*y",
+                Some(xt_checksum::Request {
+                    id: 7,
+                    top: 2,
+                    left: 3,
+                    bottom: 4,
+                    right: 5,
+                }),
+            ),
+            (
+                b"\x1b[7*y",
+                Some(xt_checksum::Request {
+                    id: 7,
+                    ..xt_checksum::Request::default()
+                }),
+            ),
+            (b"\x1b[*y", Some(xt_checksum::Request::default())),
+            (
+                b"\x1b[1;1;2;3*y",
+                Some(xt_checksum::Request {
+                    id: 1,
+                    top: 2,
+                    left: 3,
+                    ..xt_checksum::Request::default()
+                }),
+            ),
+            (b"\x1b[1;1;1;1;1;1;1*y", None),
+            (b"\x1b[1;1;1;1;1;1y", None),
+            (b"\x1b[1;1;1;1;1;1\"y", None),
+        ];
+        for (input, req) in cases {
+            let s = run(input);
+            match req {
+                Some(req) => {
+                    assert_eq!(1, s.handler.count(ActionKey::RequestXtChecksum));
+                    assert!(matches!(
+                        s.handler.last_of(ActionKey::RequestXtChecksum),
+                        Some(Action::RequestXtChecksum(got)) if got == req
+                    ));
+                }
+                None => assert_eq!(0, s.handler.count(ActionKey::RequestXtChecksum)),
+            }
+        }
+    }
+
+    #[test]
+    fn xtchecksum_dispatch() {
+        let cases: &[(&[u8], Option<xt_checksum::Flags>)] = &[
+            (b"\x1b[#y", Some(xt_checksum::Flags::default())),
+            (b"\x1b[0#y", Some(xt_checksum::Flags::default())),
+            (
+                b"\x1b[5#y",
+                Some(xt_checksum::Flags {
+                    positive: true,
+                    no_trim: true,
+                    ..xt_checksum::Flags::default()
+                }),
+            ),
+            (
+                b"\x1b[48#y",
+                Some(xt_checksum::Flags {
+                    full: true,
+                    ..xt_checksum::Flags::default()
+                }),
+            ),
+            (b"\x1b[1;2#y", None),
+        ];
+        for (input, flags) in cases {
+            let s = run(input);
+            match flags {
+                Some(flags) => {
+                    assert_eq!(1, s.handler.count(ActionKey::XtChecksumExtension));
+                    assert!(matches!(
+                        s.handler.last_of(ActionKey::XtChecksumExtension),
+                        Some(Action::XtChecksumExtension(XtChecksumExtension { flags: got }))
+                            if got == flags
+                    ));
+                }
+                None => assert_eq!(0, s.handler.count(ActionKey::XtChecksumExtension)),
+            }
+        }
+    }
+
+    #[test]
+    fn decrqm_dispatch() {
+        let cases: &[(&[u8], Option<modes::Mode>, Option<RawMode>)] = &[
+            (b"\x1b[4$p", Some(modes::Mode::Insert), None),
+            (b"\x1b[?4$p", Some(modes::Mode::SlowScroll), None),
+            (
+                b"\x1b[9999$p",
+                None,
+                Some(RawMode {
+                    mode: 9999,
+                    ansi: true,
+                }),
+            ),
+            (
+                b"\x1b[?9999$p",
+                None,
+                Some(RawMode {
+                    mode: 9999,
+                    ansi: false,
+                }),
+            ),
+            (b"\x1b[4p", None, None),
+            (b"\x1b[?4p", None, None),
+            (b"\x1b[4!p", None, None),
+            (b"\x1b[4 p", None, None),
+            (b"\x1b[>4$p", None, None),
+            (b"\x1b[?4!p", None, None),
+            (b"\x1b[$p", None, None),
+            (b"\x1b[?$p", None, None),
+            (b"\x1b[4;20$p", None, None),
+            (b"\x1b[?4;7$p", None, None),
+            (b"\x1b[4:20$p", None, None),
+        ];
+        for (input, mode, raw) in cases {
+            for split in 0..=input.len() {
+                let mut s = stream();
+                s.next_slice(&input[..split]);
+                if split < input.len() {
+                    assert_eq!(0, s.handler.count(ActionKey::RequestMode));
+                    assert_eq!(0, s.handler.count(ActionKey::RequestModeUnknown));
+                }
+                s.next_slice(&input[split..]);
+                let expected = usize::from(mode.is_some() || raw.is_some());
+                assert_eq!(
+                    expected,
+                    s.handler.count(ActionKey::RequestMode)
+                        + s.handler.count(ActionKey::RequestModeUnknown)
+                );
+                match (mode, raw) {
+                    (Some(mode), _) => assert!(matches!(
+                        s.handler.last_of(ActionKey::RequestMode),
+                        Some(Action::RequestMode(got)) if got == mode
+                    )),
+                    (_, Some(raw)) => assert!(matches!(
+                        s.handler.last_of(ActionKey::RequestModeUnknown),
+                        Some(Action::RequestModeUnknown(got)) if got == raw
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_mode_ignores_bad_intermediate() {
+        let s = run(b"\x1B[?42r");
+        assert!(!s.handler.has(ActionKey::TopAndBottomMargin));
+    }
+
+    #[test]
+    fn pop_kitty_keyboard_with_no_params_defaults_to_one() {
+        let s = run(b"\x1B[<u");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::KittyKeyboardPop),
+            Some(Action::KittyKeyboardPop(1))
+        ));
+    }
+
+    #[test]
+    fn decsca() {
+        let mut s = stream();
+        for (input, expected) in [
+            (&b"\x1B[\"q"[..], ansi::ProtectedMode::Off),
+            (&b"\x1B[0\"q"[..], ansi::ProtectedMode::Off),
+            (&b"\x1B[2\"q"[..], ansi::ProtectedMode::Off),
+            (&b"\x1B[1\"q"[..], ansi::ProtectedMode::Dec),
+        ] {
+            for &c in input {
+                s.next(c);
+            }
+            let got = match s.handler.last() {
+                Some(Action::ProtectedModeOff) => ansi::ProtectedMode::Off,
+                Some(Action::ProtectedModeIso) => ansi::ProtectedMode::Iso,
+                Some(Action::ProtectedModeDec) => ansi::ProtectedMode::Dec,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(expected, got);
+        }
+    }
+
+    fn erase_display_cases() -> Vec<(&'static [u8], csi::EraseDisplay, bool)> {
+        vec![
+            (b"\x1B[?J", csi::EraseDisplay::Below, true),
+            (b"\x1B[?0J", csi::EraseDisplay::Below, true),
+            (b"\x1B[?1J", csi::EraseDisplay::Above, true),
+            (b"\x1B[?2J", csi::EraseDisplay::Complete, true),
+            (b"\x1B[?3J", csi::EraseDisplay::Scrollback, true),
+            (b"\x1B[J", csi::EraseDisplay::Below, false),
+            (b"\x1B[0J", csi::EraseDisplay::Below, false),
+            (b"\x1B[1J", csi::EraseDisplay::Above, false),
+            (b"\x1B[2J", csi::EraseDisplay::Complete, false),
+            (b"\x1B[3J", csi::EraseDisplay::Scrollback, false),
+        ]
+    }
+
+    #[test]
+    fn deced_decsed() {
+        let mut s = stream();
+        for (input, mode, protected) in erase_display_cases() {
+            for &c in input {
+                s.next(c);
+            }
+            let got = match s.handler.last() {
+                Some(Action::EraseDisplayBelow(p)) => (csi::EraseDisplay::Below, *p),
+                Some(Action::EraseDisplayAbove(p)) => (csi::EraseDisplay::Above, *p),
+                Some(Action::EraseDisplayComplete(p)) => (csi::EraseDisplay::Complete, *p),
+                Some(Action::EraseDisplayScrollback(p)) => (csi::EraseDisplay::Scrollback, *p),
+                Some(Action::EraseDisplayScrollComplete(p)) => {
+                    (csi::EraseDisplay::ScrollComplete, *p)
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!((mode, protected), got);
+        }
+
+        // Invalid and ignored by the handler.
+        for &c in b"\x1B[>0J" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last(),
+            Some(Action::EraseDisplayScrollback(false))
+        ));
+    }
+
+    #[test]
+    fn decel_decsel() {
+        let mut s = stream();
+        for (input, mode, protected) in [
+            (b"\x1B[?K" as &[u8], csi::EraseLine::Right, true),
+            (b"\x1B[?0K", csi::EraseLine::Right, true),
+            (b"\x1B[?1K", csi::EraseLine::Left, true),
+            (b"\x1B[?2K", csi::EraseLine::Complete, true),
+            (b"\x1B[K", csi::EraseLine::Right, false),
+            (b"\x1B[0K", csi::EraseLine::Right, false),
+            (b"\x1B[1K", csi::EraseLine::Left, false),
+            (b"\x1B[2K", csi::EraseLine::Complete, false),
+        ] {
+            for &c in input {
+                s.next(c);
+            }
+            let got = match s.handler.last() {
+                Some(Action::EraseLineRight(p)) => (csi::EraseLine::Right, *p),
+                Some(Action::EraseLineLeft(p)) => (csi::EraseLine::Left, *p),
+                Some(Action::EraseLineComplete(p)) => (csi::EraseLine::Complete, *p),
+                Some(Action::EraseLineRightUnlessPendingWrap(p)) => {
+                    (csi::EraseLine::RightUnlessPendingWrap, *p)
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!((mode, protected), got);
+        }
+
+        for &c in b"\x1B[<1K" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last(),
+            Some(Action::EraseLineComplete(false))
+        ));
+    }
+
+    #[test]
+    fn decscusr() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[ q");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::CursorStyle),
+            Some(Action::CursorStyle(ansi::CursorStyle::Default))
+        ));
+        s.next_slice(b"\x1B[1 q");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::CursorStyle),
+            Some(Action::CursorStyle(ansi::CursorStyle::BlinkingBlock))
+        ));
+        s.next_slice(b"\x1B[?0 q");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::CursorStyle),
+            Some(Action::CursorStyle(ansi::CursorStyle::BlinkingBlock))
+        ));
+    }
+
+    #[test]
+    fn decscusr_without_space() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[q");
+        assert!(!s.handler.has(ActionKey::CursorStyle));
+        s.next_slice(b"\x1B[1q");
+        assert!(!s.handler.has(ActionKey::CursorStyle));
+    }
+
+    #[test]
+    fn xtshiftescape() {
+        let mut s = stream();
+        s.next_slice(b"\x1B[>2s");
+        assert!(!s.handler.has(ActionKey::MouseShiftCapture));
+        s.next_slice(b"\x1B[>s");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::MouseShiftCapture),
+            Some(Action::MouseShiftCapture(false))
+        ));
+        s.next_slice(b"\x1B[>0s");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::MouseShiftCapture),
+            Some(Action::MouseShiftCapture(false))
+        ));
+        s.next_slice(b"\x1B[>1s");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::MouseShiftCapture),
+            Some(Action::MouseShiftCapture(true))
+        ));
+        s.next_slice(b"\x1B[1 s");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::MouseShiftCapture),
+            Some(Action::MouseShiftCapture(true))
+        ));
+    }
+
+    #[test]
+    fn change_window_title_with_invalid_utf8() {
+        assert!(run(b"\x1b]2;abc\x1b\\").handler.has(ActionKey::WindowTitle));
+        assert!(
+            !run(b"\x1b]2;abc\xc0\x1b\\")
+                .handler
+                .has(ActionKey::WindowTitle)
+        );
+    }
+
+    #[test]
+    fn osc52_large_payload_in_chunks() {
+        let prefix = b"\x1b]52;c;";
+        let payload_len = 150_000;
+        let mut input = Vec::new();
+        input.extend_from_slice(prefix);
+        for i in 0..payload_len {
+            input.push(b'A' + (i % 26) as u8);
+        }
+        input.extend_from_slice(b"\x1b\\");
+
+        let mut s = Stream::init(Options {
+            handler: Recorder::default(),
+            allocator: true,
+            continuation_max_bytes: None,
+            osc_unknown_max_bytes: 0,
+        });
+        let mut i = 0;
+        while i < input.len() {
+            let end = (i + 4093).min(input.len());
+            s.next_slice(&input[i..end]);
+            i = end;
+        }
+
+        assert_eq!(1, s.handler.count(ActionKey::ClipboardContents));
+        match s.handler.last_of(ActionKey::ClipboardContents) {
+            Some(Action::ClipboardContents(clip)) => {
+                assert_eq!(b'c', clip.kind);
+                assert_eq!(osc::Terminator::St, clip.terminator);
+                assert_eq!(&input[prefix.len()..prefix.len() + payload_len], clip.data);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc_bulk_path_matches_per_byte_path() {
+        let ys = vec![b'y'; 3000];
+        let xs = vec![b'x'; 3000];
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"\x1b]52;c;aGVsbG8=\x1b\\".to_vec(),
+            b"\x1b]52;c;aGVsbG8=\x07".to_vec(),
+            b"\x1b]52;;aGVsbG8=\x07".to_vec(),
+            b"\x1b]52;c;aGVs\x01bG8=\x07".to_vec(),
+            b"\x1b]52;c;aGVsbG8=\x18".to_vec(),
+            b"\x1b]52;c;aGVsbG8=\x1a".to_vec(),
+            b"\x1b]0;ab\x9ccd\x07".to_vec(),
+            b"\x1b]0;a title\x07x".to_vec(),
+            b"\x1b]2;another title\x1b\\\x1b]0;t2\x07".to_vec(),
+            b"\x1b]5522;type=write;aGVsbG8=\x1b\\".to_vec(),
+            b"\x1b]999;junk\x07".to_vec(),
+        ];
+        let mut big = b"\x1b]52;c;".to_vec();
+        big.extend_from_slice(&ys);
+        big.extend_from_slice(b"\x1b\\");
+        cases.push(big);
+        let mut overflow = b"\x1b]0;".to_vec();
+        overflow.extend_from_slice(&xs);
+        overflow.push(0x07);
+        cases.push(overflow);
+
+        for case in cases {
+            let reference = run_alloc(&case).handler.actions;
+
+            let whole = run_alloc(&case);
+            assert_eq!(reference, whole.handler.actions, "case {case:?}");
+
+            for split in 0..=case.len() {
+                let mut s = Stream::init(Options {
+                    handler: Recorder::default(),
+                    allocator: true,
+                    continuation_max_bytes: None,
+                    osc_unknown_max_bytes: 0,
+                });
+                s.next_slice(&case[..split]);
+                s.next_slice(&case[split..]);
+                assert_eq!(reference, s.handler.actions, "case {case:?} split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn insert_characters() {
+        let s = run(b"\x1B[42@");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::InsertBlanks),
+            Some(Action::InsertBlanks(42))
+        ));
+        let s = run(b"\x1B[?42@");
+        assert!(!s.handler.has(ActionKey::InsertBlanks));
+    }
+
+    #[test]
+    fn insert_characters_explicit_zero_clamps_to_one() {
+        let s = run(b"\x1B[0@");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::InsertBlanks),
+            Some(Action::InsertBlanks(1))
+        ));
+    }
+
+    #[test]
+    fn decic_and_decdc() {
+        let mut s = stream();
+        for &c in b"\x1B['}" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last_of(ActionKey::InsertColumns),
+            Some(Action::InsertColumns(1))
+        ));
+        for &c in b"\x1B[3'}" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last_of(ActionKey::InsertColumns),
+            Some(Action::InsertColumns(3))
+        ));
+        for &c in b"\x1B[0'~" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last_of(ActionKey::DeleteColumns),
+            Some(Action::DeleteColumns(1))
+        ));
+        for &c in b"\x1B[5'~" {
+            s.next(c);
+        }
+        assert!(matches!(
+            s.handler.last_of(ActionKey::DeleteColumns),
+            Some(Action::DeleteColumns(5))
+        ));
+
+        let mut s = stream();
+        s.next_slice(b"\x1B[3}\x1B[3~");
+        assert!(!s.handler.has(ActionKey::InsertColumns));
+        assert!(!s.handler.has(ActionKey::DeleteColumns));
+    }
+
+    #[test]
+    fn decbi_and_decfi() {
+        let s = run(b"\x1B6\x1B9\x1B9");
+        assert_eq!(1, s.handler.count(ActionKey::BackIndex));
+        assert_eq!(2, s.handler.count(ActionKey::ForwardIndex));
+    }
+
+    #[test]
+    fn scosc_and_scorc() {
+        let s = run(b"\x1B[s");
+        assert_eq!(1, s.handler.count(ActionKey::LeftAndRightMarginAmbiguous));
+        let s = run(b"\x1B[u");
+        assert_eq!(1, s.handler.count(ActionKey::RestoreCursor));
+    }
+
+    #[test]
+    fn too_many_csi_params() {
+        let s = run(b"\x1B[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1C");
+        assert!(!s.handler.has(ActionKey::CursorRight));
+    }
+
+    #[test]
+    fn csi_param_too_long() {
+        let mut input = b"\x1B[".to_vec();
+        input.extend_from_slice(&[b'1'; 300]);
+        input.push(b'C');
+        let _ = run(&input);
+    }
+
+    #[test]
+    fn send_report_with_csi_t() {
+        let mut s = stream();
+        for (input, style) in [
+            (b"\x1b[14t" as &[u8], csi::SizeReportStyle::Csi14T),
+            (b"\x1b[16t", csi::SizeReportStyle::Csi16T),
+            (b"\x1b[18t", csi::SizeReportStyle::Csi18T),
+            (b"\x1b[19t", csi::SizeReportStyle::Csi19T),
+            (b"\x1b[21t", csi::SizeReportStyle::Csi21T),
+        ] {
+            s.next_slice(input);
+            assert!(matches!(
+                s.handler.last_of(ActionKey::SizeReport),
+                Some(Action::SizeReport(got)) if *got == style
+            ));
+        }
+    }
+
+    #[test]
+    fn csi_8_t_resize_window() {
+        let mut s = stream();
+        s.next_slice(b"\x1b[8;40;120t");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResizeWindow),
+            Some(Action::ResizeWindow(ResizeWindow {
+                rows: 40,
+                columns: 120
+            }))
+        ));
+        s.next_slice(b"\x1b[8;;100t");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResizeWindow),
+            Some(Action::ResizeWindow(ResizeWindow {
+                rows: 0,
+                columns: 100
+            }))
+        ));
+        s.next_slice(b"\x1b[8;30t");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResizeWindow),
+            Some(Action::ResizeWindow(ResizeWindow {
+                rows: 30,
+                columns: 0
+            }))
+        ));
+        s.next_slice(b"\x1b[8t");
+        assert!(matches!(
+            s.handler.last_of(ActionKey::ResizeWindow),
+            Some(Action::ResizeWindow(ResizeWindow {
+                rows: 0,
+                columns: 0
+            }))
+        ));
+        s.handler.actions.clear();
+        s.next_slice(b"\x1b[8;30;100;1t");
+        assert!(!s.handler.has(ActionKey::ResizeWindow));
+    }
+
+    #[test]
+    fn csi_19_t_size_report() {
+        let s = run(b"\x1b[19t");
+        assert!(s.handler.has(ActionKey::SizeReport));
+    }
+
+    fn title_cases(key: ActionKey, inputs: &[(&[u8], Option<u16>)]) {
+        for (input, index) in inputs {
+            let mut s = stream();
+            s.next_slice(input);
+            match index {
+                Some(index) => assert!(matches!(
+                    s.handler.last_of(key),
+                    Some(Action::TitlePush(got) | Action::TitlePop(got)) if got == index
+                )),
+                None => assert!(!s.handler.has(key)),
+            }
+        }
+    }
+
+    #[test]
+    fn csi_t_push_and_pop_title() {
+        title_cases(
+            ActionKey::TitlePush,
+            &[
+                (b"\x1b[22;0t", Some(0)),
+                (b"\x1b[22;2t", Some(0)),
+                (b"\x1b[22;1t", None),
+                (b"\x1b[22;0;5t", Some(5)),
+            ],
+        );
+        title_cases(
+            ActionKey::TitlePop,
+            &[
+                (b"\x1b[23;0t", Some(0)),
+                (b"\x1b[23;2t", Some(0)),
+                (b"\x1b[23;1t", None),
+                (b"\x1b[23;0;5t", Some(5)),
+            ],
+        );
+    }
+
+    #[test]
+    fn csi_w_tab_controls() {
+        let s = run(b"\x1b[2W");
+        assert_eq!(
+            1,
+            s.handler.count(ActionKey::TabClearCurrent),
+            "{:?}",
+            s.handler.actions
+        );
+        let s = run(b"\x1b[5W");
+        assert_eq!(1, s.handler.count(ActionKey::TabClearAll));
+        let s = run(b"\x1b[W");
+        assert_eq!(1, s.handler.count(ActionKey::TabSet));
+        let s = run(b"\x1b[0W");
+        assert_eq!(1, s.handler.count(ActionKey::TabSet));
+        let s = run(b"\x1b[>W");
+        assert!(!s.handler.has(ActionKey::TabSet));
+        let s = run(b"\x1b[99W");
+        assert!(!s.handler.has(ActionKey::TabSet));
+        let s = run(b"\x1b[?2W");
+        assert!(!s.handler.has(ActionKey::TabReset));
+        let s = run(b"\x1b[?5W");
+        assert_eq!(1, s.handler.count(ActionKey::TabReset));
+        let s = run(b"\x1b[?1;2;3W");
+        assert!(!s.handler.has(ActionKey::TabReset));
+    }
+
+    #[test]
+    fn sgr_with_17_plus_parameters_for_underline_color() {
+        let s = run(b"\x1b[4:3;38;2;51;51;51;48;2;170;170;170;58;2;255;97;136;0m");
+        assert_eq!(1, s.handler.count(ActionKey::SetAttributes));
+        match s.handler.last_of(ActionKey::SetAttributes) {
+            Some(Action::SetAttributes(attrs)) => {
+                let mut parser = attrs.parser();
+                let mut attrs_count = 0;
+                let mut last = None;
+                for attr in parser.by_ref() {
+                    attrs_count += 1;
+                    last = Some(attr);
+                }
+                assert_eq!(5, attrs_count);
+                assert!(matches!(last, Some(sgr::Attribute::Unset)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tab_clear_with_no_param_and_overflow() {
+        let s = run(b"\x1b[g");
+        assert_eq!(1, s.handler.count(ActionKey::TabClearCurrent));
+        let s = run(b"\x1b[0g");
+        assert_eq!(1, s.handler.count(ActionKey::TabClearCurrent));
+        let s = run(b"\x1b[3g");
+        assert_eq!(1, s.handler.count(ActionKey::TabClearAll));
+        let s = run(b"\x1b[388888888888888888888888888888888888g\x1b[0m");
+        assert!(!s.handler.has(ActionKey::TabClearCurrent));
+        assert!(!s.handler.has(ActionKey::TabClearAll));
+    }
+
+    #[derive(Debug, Default)]
+    struct ApcRecorder {
+        buf: Vec<u8>,
+        slices: usize,
+        puts: usize,
+        started: usize,
+        ended: usize,
+    }
+
+    impl Handler for ApcRecorder {
+        fn apc_start(&mut self) {
+            self.started += 1;
+        }
+
+        fn apc_end(&mut self, _terminated: bool) {
+            self.ended += 1;
+        }
+
+        fn apc_put(&mut self, byte: u8) {
+            self.buf.push(byte);
+            self.puts += 1;
+        }
+
+        fn apc_put_slice(&mut self, bytes: &[u8]) {
+            self.buf.extend_from_slice(bytes);
+            self.slices += 1;
+        }
+    }
+
+    fn apc_stream() -> Stream<ApcRecorder> {
+        Stream::init(Options::new(ApcRecorder::default()))
+    }
+
+    #[test]
+    fn apc_bulk_slice() {
+        let mut s = apc_stream();
+        s.next_slice(b"\x1b_Gf=24,s=10,v=20;aGVsbG8=\x1b\\");
+        assert_eq!(1, s.handler.started);
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"Gf=24,s=10,v=20;aGVsbG8=", s.handler.buf.as_slice());
+        assert_eq!(1, s.handler.slices);
+        assert_eq!(0, s.handler.puts);
+    }
+
+    #[test]
+    fn apc_bulk_slice_c1_st() {
+        let mut s = apc_stream();
+        s.next_slice(b"\x1b_Gpayload\x9c");
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"Gpayload", s.handler.buf.as_slice());
+    }
+
+    #[test]
+    fn apc_bulk_slice_split_across_inputs() {
+        let mut s = apc_stream();
+        s.next_slice(b"\x1b_Gf=24,s=10");
+        s.next_slice(b",v=20;aGVs");
+        s.next_slice(b"bG8=\x1b\\");
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"Gf=24,s=10,v=20;aGVsbG8=", s.handler.buf.as_slice());
+    }
+
+    #[test]
+    fn apc_bulk_slice_keeps_c0_bytes_as_data() {
+        let mut s = apc_stream();
+        s.next_slice(b"\x1b_Gx\x07y\x1b\\");
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"Gx\x07y", s.handler.buf.as_slice());
+    }
+
+    #[test]
+    fn apc_aborted_by_can() {
+        let mut s = apc_stream();
+        s.next_slice(b"\x1b_Gabcdefghijklmnopqrstuvwxyz0123456789\x18def");
+        assert_eq!(1, s.handler.started);
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(
+            b"Gabcdefghijklmnopqrstuvwxyz0123456789",
+            s.handler.buf.as_slice()
+        );
+    }
+
+    #[test]
+    fn apc_scalar_path_matches() {
+        let mut s = apc_stream();
+        for &c in b"\x1b_Gf=24;aGVsbG8=\x1b\\" {
+            s.next(c);
+        }
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"Gf=24;aGVsbG8=", s.handler.buf.as_slice());
+    }
+
+    #[test]
+    fn apc_vector_boundaries_match_scalar_path() {
+        for position in [15usize, 16, 17, 31, 32, 33, 63, 64, 65] {
+            for control in [0x18u8, 0x1A, 0x1B, 0x80, 0xFF] {
+                let mut input = Vec::new();
+                input.extend_from_slice(b"\x1b_G");
+                input.extend(std::iter::repeat_n(b'a', position));
+                input.push(control);
+                input.push(b'\\');
+
+                let mut bulk = apc_stream();
+                bulk.next_slice(&input);
+                let mut scalar = apc_stream();
+                for &byte in &input {
+                    scalar.next(byte);
+                }
+
+                assert_eq!(scalar.handler.started, bulk.handler.started);
+                assert_eq!(scalar.handler.ended, bulk.handler.ended);
+                assert_eq!(scalar.handler.buf, bulk.handler.buf);
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ContinuationHandler {
+        committed: usize,
+        apc_active: bool,
+        apc_buf: Vec<u8>,
+        dcs_active: bool,
+    }
+
+    impl Handler for ContinuationHandler {
+        fn vt(&mut self, action: Action) {
+            match action {
+                Action::ApcStart => self.apc_active = true,
+                Action::ApcPut(b) => self.apc_buf.push(b),
+                Action::ApcPutSlice(s) => self.apc_buf.extend_from_slice(&s.bytes),
+                Action::DcsHook(_) => self.dcs_active = true,
+                Action::DcsPut(_) => {}
+                Action::ApcEnd(_) => {
+                    self.apc_active = false;
+                    self.apc_buf.clear();
+                    self.committed += 1;
+                }
+                Action::DcsUnhook => {
+                    self.dcs_active = false;
+                    self.committed += 1;
+                }
+                Action::Print(_) => self.committed += 1,
+                Action::PrintSlice(s) => self.committed += s.cps.len(),
+                Action::PrintRepeat(n) => self.committed += n,
+                _ => self.committed += 1,
+            }
+        }
+    }
+
+    fn continuation_stream(max_bytes: usize) -> Stream<ContinuationHandler> {
+        Stream::init(Options {
+            handler: ContinuationHandler::default(),
+            allocator: true,
+            continuation_max_bytes: Some(max_bytes),
+            osc_unknown_max_bytes: 0,
+        })
+    }
+
+    #[test]
+    fn continuation_suffixes_are_replay_safe() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"text\x1b", b"\x1b"),
+            (b"text\x1b[12;", b"\x1b[12;"),
+            (b"text\x1b[1\x07;2", b"\x1b[1;2"),
+            (b"text\x1b]2;hello", b"\x1b]2;hello"),
+            (b"text\x1b_Gabc", b"\x1b_Gabc"),
+            (b"text\x1bP+qabc", b"\x1bP+qabc"),
+            (b"text\xE0\xA0\xF0", b"\xF0"),
+            (b"text\x1b[12\x1b", b"\x1b"),
+            (b"text\x1b[12\x9D2;title", b"\x1b]2;title"),
+            (b"text\x1b_Gabc\x9B1", b"\x1b[1"),
+        ];
+
+        for (input, expected) in cases {
+            let mut stream = continuation_stream(1024);
+            stream.next_slice(input);
+            let mut out = Vec::new();
+            stream.write_continuation(&mut out).unwrap();
+            assert_eq!(*expected, out.as_slice(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn continuation_reconstructs_every_unfinished_vt_state() {
+        let cases: &[(&[u8], State)] = &[
+            (b"\x1b", State::Escape),
+            (b"\x1b(", State::EscapeIntermediate),
+            (b"\x1b[", State::CsiEntry),
+            (b"\x1b[1", State::CsiParam),
+            (b"\x1b[1$", State::CsiIntermediate),
+            (b"\x1b[:", State::CsiIgnore),
+            (b"\x1bP", State::DcsEntry),
+            (b"\x1bP1", State::DcsParam),
+            (b"\x1bP1$", State::DcsIntermediate),
+            (b"\x1bP1q", State::DcsPassthrough),
+            (b"\x1bP:", State::DcsIgnore),
+            (b"\x1b]2;title", State::OscString),
+            (b"\x1b_Gpayload", State::SosPmApcString),
+        ];
+
+        for (input, state) in cases {
+            let mut source = continuation_stream(1024);
+            source.next_slice(input);
+            assert_eq!(*state, source.parser.state);
+
+            let mut out = Vec::new();
+            source.write_continuation(&mut out).unwrap();
+
+            let mut restored = continuation_stream(1024);
+            restored.next_slice(&out);
+            assert_eq!(0, restored.handler.committed);
+            assert_eq!(source.parser.state, restored.parser.state);
+            assert_eq!(source.utf8_pending(), restored.utf8_pending());
+        }
+
+        let mut utf8 = continuation_stream(4);
+        utf8.next(0xF0);
+        assert_eq!(State::Ground, utf8.parser.state);
+        assert!(utf8.utf8_pending());
+        let mut out = Vec::new();
+        utf8.write_continuation(&mut out).unwrap();
+        assert_eq!(&[0xF0], out.as_slice());
+    }
+
+    #[test]
+    fn continuation_is_chunking_independent_and_idempotent() {
+        let input = b"committed\x1b[1\x07;2";
+        let mut bulk = continuation_stream(1024);
+        bulk.next_slice(input);
+        let mut scalar = continuation_stream(1024);
+        for &c in input {
+            scalar.next(c);
+        }
+
+        let mut bulk_out = Vec::new();
+        bulk.write_continuation(&mut bulk_out).unwrap();
+        let mut scalar_out = Vec::new();
+        scalar.write_continuation(&mut scalar_out).unwrap();
+        assert_eq!(bulk_out, scalar_out);
+
+        let mut restored = continuation_stream(1024);
+        restored.next_slice(&bulk_out);
+        assert_eq!(0, restored.handler.committed);
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(bulk_out, reexport);
+
+        bulk.handler.committed = 0;
+        restored.handler.committed = 0;
+        bulk.next_slice(b"mZ");
+        restored.next(b'm');
+        restored.next(b'Z');
+        assert_eq!(bulk.handler.committed, restored.handler.committed);
+    }
+
+    #[test]
+    fn continuation_rebuilds_apc_handler_input() {
+        let mut source = continuation_stream(1024);
+        source.next_slice(b"committed\x1b_Gabc");
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+
+        let mut restored = continuation_stream(1024);
+        restored.next_slice(&continuation);
+        assert_eq!(0, restored.handler.committed);
+        assert!(restored.handler.apc_active);
+        assert_eq!(source.handler.apc_buf, restored.handler.apc_buf);
+
+        source.handler.committed = 0;
+        restored.handler.committed = 0;
+        source.next_slice(b"\x1b\\");
+        restored.next_slice(b"\x1b\\");
+        assert_eq!(source.handler.committed, restored.handler.committed);
+        assert!(!source.handler.apc_active);
+        assert!(!restored.handler.apc_active);
+    }
+
+    #[test]
+    fn continuation_cap_and_recovery() {
+        let mut seeded = continuation_stream(4);
+        seeded.next_slice(b"committed text\x1b[1");
+        let mut out = Vec::new();
+        seeded.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[1", out.as_slice());
+
+        let mut exceeded = continuation_stream(4);
+        exceeded.next_slice(b"\x1b[123");
+        let mut out = Vec::new();
+        assert_eq!(
+            Err(ContinuationError::Unavailable),
+            exceeded.write_continuation(&mut out)
+        );
+
+        exceeded.next_slice(b"mtext\x1b[");
+        let mut out = Vec::new();
+        exceeded.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[", out.as_slice());
+
+        exceeded.next_slice(b"\x1b[123");
+        let mut out = Vec::new();
+        assert_eq!(
+            Err(ContinuationError::Unavailable),
+            exceeded.write_continuation(&mut out)
+        );
+        exceeded.next_slice(b"\x1b]0;");
+        let mut out = Vec::new();
+        exceeded.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b]0;", out.as_slice());
+    }
+
+    #[test]
+    fn continuation_lifecycle() {
+        let disabled = Stream::init(Options::new(ContinuationHandler::default()));
+        let mut out = Vec::new();
+        assert_eq!(
+            Err(ContinuationError::Disabled),
+            disabled.write_continuation(&mut out)
+        );
+
+        let mut tracked = continuation_stream(64);
+        tracked.next_slice(b"complete input");
+        let mut out = Vec::new();
+        tracked.write_continuation(&mut out).unwrap();
+        assert!(out.is_empty());
+
+        tracked.next_slice(b"\x1b[");
+        let mut out = Vec::new();
+        tracked.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[", out.as_slice());
+    }
+
+    #[test]
+    fn continuation_spans_multiple_bulk_feeds() {
+        let mut apc = continuation_stream(1024);
+        apc.next_slice(b"text\x1b_Gab");
+        apc.next_slice(b"cd");
+        apc.next_slice(b"ef");
+        let mut out = Vec::new();
+        apc.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b_Gabcdef", out.as_slice());
+
+        let mut utf8 = continuation_stream(1024);
+        utf8.next_slice(b"text\xF0");
+        utf8.next_slice(b"\x9F");
+        let mut out = Vec::new();
+        utf8.write_continuation(&mut out).unwrap();
+        assert_eq!(&[0xF0u8, 0x9F], out.as_slice());
+
+        utf8.next_slice(b"\x98\x84 done \x1b[38;5");
+        let mut out = Vec::new();
+        utf8.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[38;5", out.as_slice());
+    }
+
+    #[test]
+    fn continuation_exact_cap_and_large_unfinished_string() {
+        let mut exact = continuation_stream(5);
+        exact.next_slice(b"\x1b[123");
+        let mut out = Vec::new();
+        exact.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[123", out.as_slice());
+
+        let payload_len = 12 * 1024;
+        let mut input = vec![b'A'; payload_len];
+        input[..3].copy_from_slice(b"\x1b_G");
+
+        let mut large = continuation_stream(payload_len);
+        large.next_slice(&input);
+        let mut out = Vec::new();
+        large.write_continuation(&mut out).unwrap();
+        assert_eq!(input, out);
+    }
+
+    #[test]
+    fn continuation_every_byte_cut_preserves_future_behavior() {
+        let corpora: &[&[u8]] = &[
+            b"plain \xF0\x9F\x98\x84 utf8",
+            b"bad \xE0\xA0\xF0\x9F\x98\x84 utf8",
+            b"\x1b[1\x07;2mstyled\x1b[0m",
+            b"\x1b]2;window title\x1b\\text",
+            b"\x1bP$qm\x1b\\text",
+            b"\x1b_Ga=q;payload\x1b\\text",
+            b"\x1b_25a1;s\x1b\\text",
+            b"\x1b]2;first\x1b\\\x1b_Gsecond",
+            b"\x1b[12\x9D2;title\x1b\\text",
+            b"\x1b[12\x18text\x1b[1\x1Atext",
+        ];
+
+        for corpus in corpora {
+            for cut in 0..=corpus.len() {
+                let mut source = continuation_stream(64 * 1024);
+                source.next_slice(&corpus[..cut]);
+
+                let mut continuation = Vec::new();
+                source.write_continuation(&mut continuation).unwrap();
+
+                let mut restored = continuation_stream(64 * 1024);
+                restored.next_slice(&continuation);
+                assert_eq!(
+                    0, restored.handler.committed,
+                    "corpus {corpus:?} cut {cut} continuation {continuation:?}"
+                );
+                assert_eq!(source.handler.apc_active, restored.handler.apc_active);
+                assert_eq!(source.handler.dcs_active, restored.handler.dcs_active);
+                if source.handler.apc_active {
+                    assert_eq!(source.handler.apc_buf, restored.handler.apc_buf);
+                }
+
+                let mut reexport = Vec::new();
+                restored.write_continuation(&mut reexport).unwrap();
+                assert_eq!(continuation, reexport);
+
+                source.handler.committed = 0;
+                restored.handler.committed = 0;
+                source.next_slice(&corpus[cut..]);
+                let mut offset = cut;
+                let mut partition = cut.wrapping_add(corpus.len()).wrapping_add(1);
+                while offset < corpus.len() {
+                    partition = partition.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let len = (1 + partition % 7).min(corpus.len() - offset);
+                    restored.next_slice(&corpus[offset..offset + len]);
+                    offset += len;
+                }
+                assert_eq!(source.handler.committed, restored.handler.committed);
+                assert_eq!(source.handler.apc_active, restored.handler.apc_active);
+                assert_eq!(source.handler.dcs_active, restored.handler.dcs_active);
+            }
+        }
+    }
+
+    #[test]
+    fn next_slice_until_ground_stops_at_the_earliest_boundary() {
+        let mut stream = continuation_stream(64);
+        stream.next_slice(b"\x1b[31");
+        assert!(!stream.ground());
+        stream.handler.committed = 0;
+
+        let input = b"mABC\x1b[";
+        let stop = stream
+            .next_slice_until(input, BoundarySet::single(Boundary::Ground))
+            .unwrap();
+        assert_eq!(1, stop.consumed);
+        assert!(stop.reached.eql(BoundarySet::single(Boundary::Ground)));
+        assert!(stop.start.is_none());
+        assert!(stop.end.is_none());
+        assert!(stream.ground());
+        assert_eq!(1, stream.handler.committed);
+
+        stream.next_slice(&input[stop.consumed..]);
+        assert!(!stream.ground());
+        assert_eq!(State::CsiEntry, stream.parser.state);
+        assert_eq!(4, stream.handler.committed);
+    }
+
+    #[test]
+    fn next_slice_until_ground_consumes_all_input_without_a_boundary() {
+        let mut stream = continuation_stream(64);
+        assert_eq!(
+            Some(0),
+            stream
+                .next_slice_until(b"unprocessed", BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(stream.ground());
+
+        stream.next_slice(b"\x1b[");
+        assert_eq!(
+            None,
+            stream.next_slice_until(b"123", BoundarySet::single(Boundary::Ground))
+        );
+        assert!(!stream.ground());
+
+        assert_eq!(
+            Some(1),
+            stream
+                .next_slice_until(b"m", BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(stream.ground());
+    }
+
+    #[test]
+    fn next_slice_until_ground_handles_utf8_boundaries() {
+        let mut valid = continuation_stream(64);
+        valid.next_slice(&[0xF0]);
+        assert_eq!(
+            Some(3),
+            valid
+                .next_slice_until(
+                    &[0x9F, 0x98, 0x84, b'X'],
+                    BoundarySet::single(Boundary::Ground)
+                )
+                .map(|s| s.consumed)
+        );
+        assert!(valid.ground());
+        assert_eq!(1, valid.handler.committed);
+
+        let mut malformed = continuation_stream(64);
+        malformed.next_slice(&[0xE0, 0xA0]);
+        assert_eq!(
+            Some(1),
+            malformed
+                .next_slice_until(b"A!", BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(malformed.ground());
+        assert_eq!(2, malformed.handler.committed);
+
+        let mut retry_escape = continuation_stream(64);
+        retry_escape.next_slice(&[0xE0, 0xA0]);
+        assert_eq!(
+            Some(3),
+            retry_escape
+                .next_slice_until(b"\x1b[mX", BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(retry_escape.ground());
+    }
+
+    #[test]
+    fn next_slice_until_ground_handles_aborts_and_bulk_strings() {
+        let mut aborted = continuation_stream(64);
+        aborted.next_slice(b"\x1b[123");
+        assert_eq!(
+            Some(1),
+            aborted
+                .next_slice_until(&[0x18, b'X'], BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(aborted.ground());
+
+        let mut apc = continuation_stream(64);
+        apc.next_slice(b"\x1b_Gseed");
+        let mut input = vec![b'a'; 128];
+        input.extend_from_slice(b"\x1b\\");
+        input.push(b'X');
+        assert_eq!(
+            Some(130),
+            apc.next_slice_until(&input, BoundarySet::single(Boundary::Ground))
+                .map(|s| s.consumed)
+        );
+        assert!(apc.ground());
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct BoundaryRecorder {
+        started: usize,
+        ended: usize,
+        last_terminated: Option<bool>,
+        buf: Vec<u8>,
+        prints: usize,
+        dcs_hooks: usize,
+        dcs_unhooks: usize,
+        titles: usize,
+        clipboards: usize,
+    }
+
+    impl Handler for BoundaryRecorder {
+        fn vt(&mut self, action: Action) {
+            match action {
+                Action::ApcStart => self.started += 1,
+                Action::ApcEnd(end) => {
+                    self.ended += 1;
+                    self.last_terminated = Some(end.terminated);
+                }
+                Action::ApcPut(b) => self.buf.push(b),
+                Action::ApcPutSlice(s) => self.buf.extend_from_slice(&s.bytes),
+                Action::Print(_) => self.prints += 1,
+                Action::PrintSlice(s) => self.prints += s.cps.len(),
+                Action::DcsHook(_) => self.dcs_hooks += 1,
+                Action::DcsUnhook => self.dcs_unhooks += 1,
+                Action::WindowTitle(_) => self.titles += 1,
+                Action::ClipboardContents(_) => self.clipboards += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn bs() -> Stream<BoundaryRecorder> {
+        Stream::init(Options::new(BoundaryRecorder::default()))
+    }
+
+    fn set(boundaries: &[Boundary]) -> BoundarySet {
+        BoundarySet::many(boundaries)
+    }
+
+    fn apc_end_set() -> BoundarySet {
+        BoundarySet::single(Boundary::ApcEnd)
+    }
+    fn apc_start_set() -> BoundarySet {
+        BoundarySet::single(Boundary::ApcStart)
+    }
+    fn osc_end_set() -> BoundarySet {
+        BoundarySet::single(Boundary::OscEnd)
+    }
+    fn dcs_end_set() -> BoundarySet {
+        BoundarySet::single(Boundary::DcsEnd)
+    }
+    fn apc_set() -> BoundarySet {
+        set(&[Boundary::ApcStart, Boundary::ApcEnd])
+    }
+    fn dcs_set() -> BoundarySet {
+        set(&[Boundary::DcsStart, Boundary::DcsEnd])
+    }
+    fn osc_set() -> BoundarySet {
+        set(&[Boundary::OscStart, Boundary::OscEnd])
+    }
+    fn strings_set() -> BoundarySet {
+        apc_set().union(dcs_set()).union(osc_set())
+    }
+    fn all_set() -> BoundarySet {
+        strings_set().union(BoundarySet::single(Boundary::Ground))
+    }
+
+    struct StringExit {
+        reason: Option<EndReason>,
+        state: State,
+    }
+
+    fn expected_apc_exit(c: u8) -> StringExit {
+        match c {
+            0x18 | 0x1A => StringExit {
+                reason: Some(EndReason::Cancelled),
+                state: State::Ground,
+            },
+            0x1B => StringExit {
+                reason: Some(EndReason::StEsc),
+                state: State::Escape,
+            },
+            0x9C => StringExit {
+                reason: Some(EndReason::StC1),
+                state: State::Ground,
+            },
+            0x90 => StringExit {
+                reason: Some(EndReason::Aborted),
+                state: State::DcsEntry,
+            },
+            0x9B => StringExit {
+                reason: Some(EndReason::Aborted),
+                state: State::CsiEntry,
+            },
+            0x9D => StringExit {
+                reason: Some(EndReason::Aborted),
+                state: State::OscString,
+            },
+            0x98 | 0x9E | 0x9F => StringExit {
+                reason: None,
+                state: State::SosPmApcString,
+            },
+            0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A => StringExit {
+                reason: Some(EndReason::Aborted),
+                state: State::Ground,
+            },
+            0xA0..=0xFF => StringExit {
+                reason: None,
+                state: State::SosPmApcString,
+            },
+            _ => StringExit {
+                reason: None,
+                state: State::SosPmApcString,
+            },
+        }
+    }
+
+    #[test]
+    fn next_slice_until_every_apc_exit() {
+        for c in 0u8..=0xFF {
+            let expected = expected_apc_exit(c);
+            let mut s = bs();
+            s.next_slice(b"\x1b_Gab");
+            assert_eq!(State::SosPmApcString, s.parser.state);
+            assert_eq!(1, s.handler.started);
+            assert_eq!(b"Gab", s.handler.buf.as_slice());
+
+            let stop = s.next_slice_until(&[c], apc_end_set());
+            assert_eq!(expected.state, s.parser.state, "byte {c:#x}");
+
+            if let Some(reason) = expected.reason {
+                let stop = stop.expect("expected stop");
+                assert_eq!(1, stop.consumed);
+                assert!(stop.reached.eql(apc_end_set()));
+                assert!(stop.start.is_none());
+                let end = stop.end.expect("expected end");
+                assert_eq!(StringKind::Apc, end.kind);
+                assert_eq!(reason, end.reason);
+                assert_eq!(c, end.byte);
+                assert_eq!(1, s.handler.ended);
+                let terminated =
+                    matches!(reason, EndReason::StEsc | EndReason::StC1 | EndReason::Bel);
+                assert_eq!(Some(terminated), s.handler.last_terminated);
+            } else {
+                assert!(stop.is_none(), "byte {c:#x}");
+                assert_eq!(0, s.handler.ended);
+                let data = matches!(c, 0x00..=0x17 | 0x19 | 0x1C..=0x7F);
+                let mut expected_buf = b"Gab".to_vec();
+                if data {
+                    expected_buf.push(c);
+                }
+                assert_eq!(expected_buf, s.handler.buf, "byte {c:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn next_slice_until_apc_st_esc_leaves_next_byte() {
+        let mut s = bs();
+        s.next_slice(b"\x1b_Gab");
+        let stop = s.next_slice_until(b"\x1b\\x", apc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(State::Escape, s.parser.state);
+        assert!(s.next_slice_until(b"\\x", apc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(1, s.handler.prints);
+        assert_eq!(b"Gab", s.handler.buf.as_slice());
+
+        let mut s = bs();
+        s.next_slice(b"\x1b_Gab");
+        let stop = s.next_slice_until(b"\x1b[1mx", apc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(Some(true), s.handler.last_terminated);
+        assert!(s.next_slice_until(b"[1mx", apc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(1, s.handler.prints);
+    }
+
+    #[test]
+    fn next_slice_until_apc_introducers() {
+        for final_ in *b"_X^" {
+            let mut s = bs();
+            let input = [0x1B, final_, b'G'];
+            let stop = s.next_slice_until(&input, apc_start_set()).unwrap();
+            assert_eq!(2, stop.consumed);
+            assert!(stop.reached.eql(apc_start_set()));
+            assert!(stop.end.is_none());
+            let start = stop.start.unwrap();
+            assert_eq!(StringKind::Apc, start.kind);
+            assert_eq!(Introducer::Esc, start.introducer);
+            assert_eq!(final_, start.byte);
+            assert_eq!(State::SosPmApcString, s.parser.state);
+            assert_eq!(1, s.handler.started);
+            assert!(s.handler.buf.is_empty());
+        }
+
+        // ESC consumed by an earlier call.
+        {
+            let mut s = bs();
+            assert!(s.next_slice_until(b"\x1b", apc_start_set()).is_none());
+            let stop = s.next_slice_until(b"_G", apc_start_set()).unwrap();
+            assert_eq!(1, stop.consumed);
+            assert_eq!(Introducer::Esc, stop.start.unwrap().introducer);
+            assert_eq!(b'_', stop.start.unwrap().byte);
+        }
+
+        for c1 in [0x98u8, 0x9E, 0x9F] {
+            for prime in [&b"\x1b[1"[..], &b"\x1b"[..]] {
+                let mut s = bs();
+                s.next_slice(prime);
+                assert!(!s.ground());
+                let stop = s.next_slice_until(&[c1, b'G'], apc_start_set()).unwrap();
+                assert_eq!(1, stop.consumed);
+                let start = stop.start.unwrap();
+                assert_eq!(StringKind::Apc, start.kind);
+                assert_eq!(Introducer::C1, start.introducer);
+                assert_eq!(c1, start.byte);
+                assert_eq!(State::SosPmApcString, s.parser.state);
+            }
+        }
+    }
+
+    fn expected_osc_exit(c: u8) -> StringExit {
+        match c {
+            0x07 => StringExit {
+                reason: Some(EndReason::Bel),
+                state: State::Ground,
+            },
+            0x18 | 0x1A => StringExit {
+                reason: Some(EndReason::Cancelled),
+                state: State::Ground,
+            },
+            0x1B => StringExit {
+                reason: Some(EndReason::StEsc),
+                state: State::Escape,
+            },
+            _ => StringExit {
+                reason: None,
+                state: State::OscString,
+            },
+        }
+    }
+
+    #[test]
+    fn next_slice_until_every_osc_exit() {
+        for c in 0u8..=0xFF {
+            let expected = expected_osc_exit(c);
+            let mut s = bs();
+            s.next_slice(b"\x1b]2;ab");
+            assert_eq!(State::OscString, s.parser.state);
+
+            let stop = s.next_slice_until(&[c], osc_end_set());
+            assert_eq!(expected.state, s.parser.state, "byte {c:#x}");
+
+            if let Some(reason) = expected.reason {
+                let stop = stop.expect("expected stop");
+                assert_eq!(1, stop.consumed);
+                assert!(stop.reached.eql(osc_end_set()));
+                assert!(stop.start.is_none());
+                let end = stop.end.unwrap();
+                assert_eq!(StringKind::Osc, end.kind);
+                assert_eq!(reason, end.reason);
+                assert_eq!(c, end.byte);
+                if matches!(reason, EndReason::Bel | EndReason::StEsc) {
+                    assert_eq!(1, s.handler.titles);
+                }
+            } else {
+                assert!(stop.is_none());
+                assert_eq!(0, s.handler.titles);
+            }
+        }
+    }
+
+    #[test]
+    fn next_slice_until_osc_end_without_dispatch() {
+        let mut s = bs();
+        let stop = s
+            .next_slice_until(b"\x1b]9999;ab\x07x", osc_end_set())
+            .unwrap();
+        assert_eq!(10, stop.consumed);
+        assert!(stop.reached.eql(osc_end_set()));
+        assert_eq!(StringKind::Osc, stop.end.unwrap().kind);
+        assert_eq!(EndReason::Bel, stop.end.unwrap().reason);
+        assert!(s.ground());
+        assert_eq!(0, s.handler.titles);
+        assert_eq!(0, s.handler.prints);
+    }
+
+    #[test]
+    fn next_slice_until_osc_st_esc_leaves_next_byte() {
+        for input in [&b"\x1b\\x"[..], &b"\x1b[1mx"[..]] {
+            let mut s = bs();
+            s.next_slice(b"\x1b]2;ab");
+            let stop = s.next_slice_until(input, osc_end_set()).unwrap();
+            assert_eq!(1, stop.consumed);
+            assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+            assert_eq!(State::Escape, s.parser.state);
+            assert!(s.next_slice_until(&input[1..], osc_end_set()).is_none());
+            assert!(s.ground());
+            assert_eq!(1, s.handler.titles);
+            assert_eq!(1, s.handler.prints);
+        }
+    }
+
+    struct DcsExit {
+        reason: Option<EndReason>,
+        state: Option<State>,
+    }
+
+    fn expected_dcs_exit(state: State, c: u8) -> DcsExit {
+        let header = matches!(
+            state,
+            State::DcsEntry | State::DcsParam | State::DcsIntermediate
+        );
+        let data = DcsExit {
+            reason: None,
+            state: Some(state),
+        };
+        match c {
+            0x18 | 0x1A => DcsExit {
+                reason: Some(EndReason::Cancelled),
+                state: Some(State::Ground),
+            },
+            0x1B => DcsExit {
+                reason: Some(EndReason::StEsc),
+                state: Some(State::Escape),
+            },
+            0x9C => {
+                if header {
+                    DcsExit {
+                        reason: Some(EndReason::StC1),
+                        state: Some(State::Ground),
+                    }
+                } else {
+                    data
+                }
+            }
+            0x9B => {
+                if header {
+                    DcsExit {
+                        reason: Some(EndReason::Aborted),
+                        state: Some(State::CsiEntry),
+                    }
+                } else {
+                    data
+                }
+            }
+            0x9D => {
+                if header {
+                    DcsExit {
+                        reason: Some(EndReason::Aborted),
+                        state: Some(State::OscString),
+                    }
+                } else {
+                    data
+                }
+            }
+            0x98 | 0x9E | 0x9F => {
+                if header {
+                    DcsExit {
+                        reason: Some(EndReason::Aborted),
+                        state: Some(State::SosPmApcString),
+                    }
+                } else {
+                    data
+                }
+            }
+            0x90 => {
+                if header {
+                    DcsExit {
+                        reason: None,
+                        state: Some(State::DcsEntry),
+                    }
+                } else {
+                    data
+                }
+            }
+            0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A => {
+                if header {
+                    DcsExit {
+                        reason: Some(EndReason::Aborted),
+                        state: Some(State::Ground),
+                    }
+                } else {
+                    data
+                }
+            }
+            _ => DcsExit {
+                reason: None,
+                state: None,
+            },
+        }
+    }
+
+    #[test]
+    fn next_slice_until_every_dcs_exit() {
+        let entries: &[(&[u8], State)] = &[
+            (b"\x1bP", State::DcsEntry),
+            (b"\x1bP1", State::DcsParam),
+            (b"\x1bP ", State::DcsIntermediate),
+            (b"\x1bP1q", State::DcsPassthrough),
+            (b"\x1bP:", State::DcsIgnore),
+        ];
+
+        for (input, entry_state) in entries {
+            for c in 0u8..=0xFF {
+                let expected = expected_dcs_exit(*entry_state, c);
+                let mut s = bs();
+                s.next_slice(input);
+                assert_eq!(*entry_state, s.parser.state);
+
+                let stop = s.next_slice_until(&[c], dcs_end_set());
+                match expected.state {
+                    Some(state) => assert_eq!(state, s.parser.state, "byte {c:#x}"),
+                    None => assert_eq!(
+                        Some(StringKind::Dcs),
+                        Stream::<BoundaryRecorder>::family(s.parser.state)
+                    ),
+                }
+
+                if let Some(reason) = expected.reason {
+                    let stop = stop.expect("expected stop");
+                    assert_eq!(1, stop.consumed);
+                    assert!(stop.reached.eql(dcs_end_set()));
+                    assert!(stop.start.is_none());
+                    let end = stop.end.unwrap();
+                    assert_eq!(StringKind::Dcs, end.kind);
+                    assert_eq!(reason, end.reason);
+                    assert_eq!(c, end.byte);
+                    let hooked = usize::from(*entry_state == State::DcsPassthrough);
+                    assert_eq!(hooked, s.handler.dcs_hooks);
+                    assert_eq!(hooked, s.handler.dcs_unhooks);
+                } else {
+                    assert!(stop.is_none());
+                    assert_eq!(0, s.handler.dcs_unhooks);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AbsoluteStop {
+        end: usize,
+        reached: BoundarySet,
+        start: Option<Start>,
+        end_info: Option<End>,
+    }
+
+    fn collect_stops(
+        stream: &mut Stream<BoundaryRecorder>,
+        input: &[u8],
+        base: usize,
+        boundaries: BoundarySet,
+        out: &mut Vec<AbsoluteStop>,
+    ) {
+        let mut offset = 0;
+        while offset < input.len() {
+            let mut call_set = boundaries;
+            if stream.ground() {
+                call_set.remove(Boundary::Ground);
+            }
+            let Some(stop) = stream.next_slice_until(&input[offset..], call_set) else {
+                break;
+            };
+            assert!(stop.consumed > 0);
+            assert!(stop.consumed <= input.len() - offset);
+            offset += stop.consumed;
+            out.push(AbsoluteStop {
+                end: base + offset,
+                reached: stop.reached,
+                start: stop.start,
+                end_info: stop.end,
+            });
+        }
+    }
+
+    #[test]
+    fn next_slice_until_stops_do_not_depend_on_split() {
+        let input = b"\x1b_Gf=100\x1b\\";
+        let mut reference = Vec::new();
+        {
+            let mut s = bs();
+            collect_stops(&mut s, input, 0, apc_set(), &mut reference);
+            assert!(s.ground());
+        }
+        assert_eq!(2, reference.len());
+        assert_eq!(2, reference[0].end);
+        assert!(reference[0].reached.eql(apc_start_set()));
+        assert_eq!(b'_', reference[0].start.unwrap().byte);
+        assert_eq!(9, reference[1].end);
+        assert!(reference[1].reached.eql(apc_end_set()));
+        assert_eq!(EndReason::StEsc, reference[1].end_info.unwrap().reason);
+
+        for split in 0..=input.len() {
+            let mut stops = Vec::new();
+            let mut s = bs();
+            collect_stops(&mut s, &input[..split], 0, apc_set(), &mut stops);
+            collect_stops(&mut s, &input[split..], split, apc_set(), &mut stops);
+            assert!(s.ground());
+            assert_eq!(reference, stops, "split {split}");
+            assert_eq!(1, s.handler.started);
+            assert_eq!(1, s.handler.ended);
+            assert_eq!(b"Gf=100", s.handler.buf.as_slice());
+        }
+    }
+
+    #[test]
+    fn next_slice_until_c1_inside_apc_is_dropped() {
+        let mut s = bs();
+        let input = b"\x1b_a\x9fb\x1b\\";
+        let mut stops = Vec::new();
+        collect_stops(&mut s, input, 0, apc_set(), &mut stops);
+        assert_eq!(2, stops.len());
+        assert_eq!(2, stops[0].end);
+        assert!(stops[0].reached.eql(apc_start_set()));
+        assert_eq!(6, stops[1].end);
+        assert!(stops[1].reached.eql(apc_end_set()));
+        assert_eq!(1, s.handler.started);
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(b"ab", s.handler.buf.as_slice());
+    }
+
+    #[test]
+    fn next_slice_until_combined_ground_and_string_end() {
+        // APC + CAN
+        let both = set(&[Boundary::Ground, Boundary::ApcEnd]);
+        let mut s = bs();
+        s.next_slice(b"\x1b_Gab");
+        let stop = s.next_slice_until(b"\x18x", both).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert!(stop.reached.eql(both));
+        assert_eq!(EndReason::Cancelled, stop.end.unwrap().reason);
+        assert!(s.ground());
+
+        // APC + 0x9C
+        let mut s = bs();
+        s.next_slice(b"\x1b_Gab");
+        let stop = s.next_slice_until(b"\x9cx", both).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StC1, stop.end.unwrap().reason);
+        assert!(s.ground());
+
+        // APC + ESC: end only, ground comes on the next byte.
+        let mut s = bs();
+        s.next_slice(b"\x1b_Gab");
+        let stop = s.next_slice_until(b"\x1b\\x", both).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert!(stop.reached.eql(apc_end_set()));
+        assert!(!s.ground());
+        let ground = s.next_slice_until(b"\\x", both).unwrap();
+        assert_eq!(1, ground.consumed);
+        assert!(ground.reached.eql(BoundarySet::single(Boundary::Ground)));
+
+        // OSC + BEL
+        let both = set(&[Boundary::Ground, Boundary::OscEnd]);
+        let mut s = bs();
+        s.next_slice(b"\x1b]2;ab");
+        let stop = s.next_slice_until(b"\x07x", both).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert!(stop.reached.eql(both));
+        assert_eq!(EndReason::Bel, stop.end.unwrap().reason);
+        assert!(s.ground());
+        assert_eq!(0, s.handler.prints);
+    }
+
+    #[test]
+    fn next_slice_until_string_end_also_start() {
+        // 0x9D inside an APC ends it and starts an OSC.
+        {
+            let mut s = bs();
+            let input = b"\x1b_a\x9d0;x\x07";
+            let mut stops = Vec::new();
+            collect_stops(&mut s, input, 0, strings_set(), &mut stops);
+            assert_eq!(3, stops.len());
+            assert!(stops[0].reached.eql(apc_start_set()));
+            let both = &stops[1];
+            assert_eq!(4, both.end);
+            assert!(
+                both.reached
+                    .eql(set(&[Boundary::ApcEnd, Boundary::OscStart]))
+            );
+            assert_eq!(StringKind::Apc, both.end_info.unwrap().kind);
+            assert_eq!(EndReason::Aborted, both.end_info.unwrap().reason);
+            assert_eq!(StringKind::Osc, both.start.unwrap().kind);
+            assert_eq!(Introducer::C1, both.start.unwrap().introducer);
+            assert_eq!(input.len(), stops[2].end);
+            assert_eq!(EndReason::Bel, stops[2].end_info.unwrap().reason);
+            assert!(s.ground());
+            assert_eq!(1, s.handler.ended);
+            assert_eq!(Some(false), s.handler.last_terminated);
+        }
+
+        // 0x9F inside a DCS header ends it and starts an APC.
+        {
+            let mut s = bs();
+            let input = b"\x1bP1\x9fb\x1b\\";
+            let mut stops = Vec::new();
+            collect_stops(&mut s, input, 0, strings_set(), &mut stops);
+            assert_eq!(3, stops.len());
+            assert!(
+                stops[0]
+                    .reached
+                    .eql(BoundarySet::single(Boundary::DcsStart))
+            );
+            let both = &stops[1];
+            assert_eq!(4, both.end);
+            assert!(
+                both.reached
+                    .eql(set(&[Boundary::DcsEnd, Boundary::ApcStart]))
+            );
+            assert_eq!(StringKind::Dcs, both.end_info.unwrap().kind);
+            assert_eq!(EndReason::Aborted, both.end_info.unwrap().reason);
+            assert_eq!(StringKind::Apc, both.start.unwrap().kind);
+            assert_eq!(input.len() - 1, stops[2].end);
+            assert!(s.ground());
+            assert_eq!(0, s.handler.dcs_hooks);
+            assert_eq!(0, s.handler.dcs_unhooks);
+            assert_eq!(1, s.handler.started);
+            assert_eq!(b"b", s.handler.buf.as_slice());
+        }
+
+        // 0x90 inside an APC ends it and starts a DCS.
+        {
+            let mut s = bs();
+            let input = b"\x1b_a\x90q\x1b\\";
+            let mut stops = Vec::new();
+            collect_stops(&mut s, input, 0, strings_set(), &mut stops);
+            assert_eq!(3, stops.len());
+            let both = &stops[1];
+            assert_eq!(4, both.end);
+            assert!(
+                both.reached
+                    .eql(set(&[Boundary::ApcEnd, Boundary::DcsStart]))
+            );
+            assert_eq!(StringKind::Apc, both.end_info.unwrap().kind);
+            assert_eq!(EndReason::Aborted, both.end_info.unwrap().reason);
+            assert_eq!(StringKind::Dcs, both.start.unwrap().kind);
+            assert_eq!(input.len() - 1, stops[2].end);
+            assert_eq!(EndReason::StEsc, stops[2].end_info.unwrap().reason);
+            assert!(s.ground());
+            assert_eq!(1, s.handler.dcs_hooks);
+            assert_eq!(1, s.handler.dcs_unhooks);
+        }
+    }
+
+    #[test]
+    fn next_slice_until_dcs_header_restart_is_not_a_boundary() {
+        let mut s = bs();
+        let input = b"\x1bP1\x902qx\x1b\\";
+        let mut stops = Vec::new();
+        collect_stops(&mut s, input, 0, dcs_set(), &mut stops);
+        assert_eq!(2, stops.len());
+        assert_eq!(2, stops[0].end);
+        assert_eq!(BoundarySet::single(Boundary::DcsStart), stops[0].reached);
+        assert_eq!(b'P', stops[0].start.unwrap().byte);
+        assert_eq!(input.len() - 1, stops[1].end);
+        assert!(stops[1].reached.eql(dcs_end_set()));
+        assert_eq!(EndReason::StEsc, stops[1].end_info.unwrap().reason);
+        assert!(s.ground());
+        assert_eq!(1, s.handler.dcs_hooks);
+        assert_eq!(1, s.handler.dcs_unhooks);
+    }
+
+    struct StartCase {
+        input: &'static [u8],
+        kind: StringKind,
+        introducer: Introducer,
+        byte: u8,
+        consumed: usize,
+        state: State,
+    }
+
+    #[test]
+    fn next_slice_until_dcs_and_osc_introducers() {
+        let cases = [
+            StartCase {
+                input: b"\x1bP1q",
+                kind: StringKind::Dcs,
+                introducer: Introducer::Esc,
+                byte: b'P',
+                consumed: 2,
+                state: State::DcsEntry,
+            },
+            StartCase {
+                input: b"\x1b]2;ab",
+                kind: StringKind::Osc,
+                introducer: Introducer::Esc,
+                byte: b']',
+                consumed: 2,
+                state: State::OscString,
+            },
+            StartCase {
+                input: b"\x1b[1\x1bP1q",
+                kind: StringKind::Dcs,
+                introducer: Introducer::Esc,
+                byte: b'P',
+                consumed: 5,
+                state: State::DcsEntry,
+            },
+            StartCase {
+                input: b"\x1b[1\x1b]2;ab",
+                kind: StringKind::Osc,
+                introducer: Introducer::Esc,
+                byte: b']',
+                consumed: 5,
+                state: State::OscString,
+            },
+            StartCase {
+                input: b"\x1b[1\x901q",
+                kind: StringKind::Dcs,
+                introducer: Introducer::C1,
+                byte: 0x90,
+                consumed: 4,
+                state: State::DcsEntry,
+            },
+            StartCase {
+                input: b"\x1b[1\x9d2;ab",
+                kind: StringKind::Osc,
+                introducer: Introducer::C1,
+                byte: 0x9D,
+                consumed: 4,
+                state: State::OscString,
+            },
+        ];
+
+        for case in cases {
+            let mut s = bs();
+            let stop = s.next_slice_until(case.input, strings_set()).unwrap();
+            assert_eq!(case.consumed, stop.consumed);
+            let start_boundary = match case.kind {
+                StringKind::Apc => Boundary::ApcStart,
+                StringKind::Dcs => Boundary::DcsStart,
+                StringKind::Osc => Boundary::OscStart,
+            };
+            assert!(stop.reached.eql(BoundarySet::single(start_boundary)));
+            assert!(stop.end.is_none());
+            let start = stop.start.unwrap();
+            assert_eq!(case.kind, start.kind);
+            assert_eq!(case.introducer, start.introducer);
+            assert_eq!(case.byte, start.byte);
+            assert_eq!(case.state, s.parser.state);
+        }
+    }
+
+    #[test]
+    fn next_slice_until_osc_and_dcs_stops_do_not_depend_on_split() {
+        let osc_input = b"\x1b]52;c;QUJD\x07";
+        for split in 0..=osc_input.len() {
+            let mut stops = Vec::new();
+            let mut s = bs();
+            collect_stops(&mut s, &osc_input[..split], 0, strings_set(), &mut stops);
+            collect_stops(
+                &mut s,
+                &osc_input[split..],
+                split,
+                strings_set(),
+                &mut stops,
+            );
+            assert!(s.ground());
+            assert_eq!(2, stops.len());
+            assert_eq!(2, stops[0].end);
+            assert!(
+                stops[0]
+                    .reached
+                    .eql(BoundarySet::single(Boundary::OscStart))
+            );
+            assert_eq!(osc_input.len(), stops[1].end);
+            assert!(stops[1].reached.eql(osc_end_set()));
+            assert_eq!(1, s.handler.clipboards);
+        }
+
+        for input in [&b"\x1bP$qm\x1b\\"[..], &b"\x1bP1;2|data\x1b\\"[..]] {
+            for split in 0..=input.len() {
+                let mut stops = Vec::new();
+                let mut s = bs();
+                collect_stops(&mut s, &input[..split], 0, strings_set(), &mut stops);
+                collect_stops(&mut s, &input[split..], split, strings_set(), &mut stops);
+                assert!(s.ground());
+                assert_eq!(2, stops.len());
+                assert_eq!(2, stops[0].end);
+                assert!(
+                    stops[0]
+                        .reached
+                        .eql(BoundarySet::single(Boundary::DcsStart))
+                );
+                assert_eq!(input.len() - 1, stops[1].end);
+                assert!(stops[1].reached.eql(dcs_end_set()));
+                assert_eq!(1, s.handler.dcs_hooks);
+                assert_eq!(1, s.handler.dcs_unhooks);
+            }
+        }
+    }
+
+    #[test]
+    fn next_slice_until_apc_start_with_ground_requested() {
+        let mut s = bs();
+        let stop = s.next_slice_until(b"\x1b_Gab\x1b\\", apc_set()).unwrap();
+        assert_eq!(2, stop.consumed);
+        assert!(stop.reached.eql(apc_start_set()));
+
+        let end = s.next_slice_until(b"Gab\x1b\\\x1b_x", all_set()).unwrap();
+        assert_eq!(4, end.consumed);
+        assert!(end.reached.eql(apc_end_set()));
+        let ground = s.next_slice_until(b"\\\x1b_x", all_set()).unwrap();
+        assert_eq!(1, ground.consumed);
+        assert!(ground.reached.eql(BoundarySet::single(Boundary::Ground)));
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn tracked_stream() -> Stream<tests::Recorder> {
+        Stream::init(Options {
+            handler: tests::Recorder::default(),
+            allocator: true,
+            continuation_max_bytes: Some(64),
+            osc_unknown_max_bytes: 0,
+        })
+    }
+
+    #[test]
+    fn next_slice_until_ground_tracks_only_the_consumed_prefix() {
+        let mut stream = tracked_stream();
+        stream.next_slice(b"\x1b[31");
+        let stop = stream
+            .next_slice_until(b"mX\x1b[", BoundarySet::single(Boundary::Ground))
+            .unwrap();
+        assert_eq!(1, stop.consumed);
+
+        let mut out = Vec::new();
+        stream.write_continuation(&mut out).unwrap();
+        assert!(out.is_empty());
+
+        stream.next_slice(b"\x1b[");
+        assert!(
+            stream
+                .next_slice_until(b"123", BoundarySet::single(Boundary::Ground))
+                .is_none()
+        );
+        let mut out = Vec::new();
+        stream.write_continuation(&mut out).unwrap();
+        assert_eq!(b"\x1b[123", out.as_slice());
+    }
+
+    #[test]
+    fn ansi_set_mode_unknown_value_is_ignored() {
+        let s = tests::run(b"\x1B[6h");
+        assert!(!s.handler.has(ActionKey::SetMode));
+        let s = tests::run(b"\x1B[6l");
+        assert!(!s.handler.has(ActionKey::ResetMode));
+    }
+    // Upstream's "nextSliceUntil differential on generated streams" and
+    // "nextSliceUntil differential on the fuzz corpus" tests are omitted:
+    // they need a random generator and the fuzz corpus directory, and this
+    // port has no external crates. The boundary parity tests above cover the
+    // same chunking-independent invariants for hand-written inputs.
+    //
+    // The "continuation allocation failure recovers" test is omitted because
+    // Rust has no test-only failing allocator.
+}
+
+#[cfg(test)]
+mod ascii_tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct AsciiRecorder {
+        prints: Vec<u32>,
+        controls: Vec<ActionKey>,
+        ascii_slices: usize,
+        wrong_hint: bool,
+    }
+
+    impl Handler for AsciiRecorder {
+        fn vt(&mut self, action: Action) {
+            match action {
+                Action::Print(cp) => self.prints.push(cp),
+                Action::PrintSlice(slice) => self.prints.extend_from_slice(&slice.cps),
+                other => self.controls.push(other.key()),
+            }
+        }
+
+        fn print_ascii(&mut self, bytes: &[u8]) {
+            self.ascii_slices += 1;
+            for &b in bytes {
+                if !(0x20..=0x7F).contains(&b) {
+                    self.wrong_hint = true;
+                }
+                self.prints.push(u32::from(b));
+            }
+        }
+    }
+
+    fn input() -> Vec<u8> {
+        let mut input: Vec<u8> = (0..4096 * 2 + 64)
+            .map(|i| 0x20 + (i % 0x60) as u8)
+            .collect();
+        let controls: &[(usize, &[u8])] = &[
+            (0, b"\x07"),
+            (1, b"\x08"),
+            (15, b"\t"),
+            (16, b"\r\n"),
+            (31, b"\n"),
+            (33, b"\r"),
+            (63, b"\x07"),
+            (64, b"\x08"),
+            (100, b"\r\x1b[m"),
+            (200, b"\n\xc3\xa9"),
+            (4094, b"\r\n"),
+            (4096, b"\t"),
+            (4097, b"\n"),
+            (4096 * 2 - 1, b"\r"),
+        ];
+        for (at, bytes) in controls {
+            let end = (*at + bytes.len()).min(input.len());
+            input[*at..end].copy_from_slice(&bytes[..end - *at]);
+        }
+        input
+    }
+
+    fn run(input: &[u8], scalar: bool) -> AsciiRecorder {
+        let mut stream = Stream::init(Options::new(AsciiRecorder::default()));
+        if scalar {
+            for &c in input {
+                stream.next(c);
+            }
+        } else {
+            stream.next_slice(input);
+        }
+        stream.handler
+    }
+
+    #[test]
+    fn printable_ascii_with_c0_controls_matches_per_byte_path() {
+        let input = input();
+        let reference = run(&input, true);
+
+        let whole = run(&input, false);
+        assert!(whole.ascii_slices > 0);
+        assert!(!whole.wrong_hint);
+        assert_eq!(reference.prints, whole.prints);
+        assert_eq!(reference.controls, whole.controls);
+
+        for split in [1usize, 15, 16, 32, 64, 100, 200, 4094, 4096, 4097, 8191] {
+            let mut stream = Stream::init(Options::new(AsciiRecorder::default()));
+            stream.next_slice(&input[..split]);
+            stream.next_slice(&input[split..]);
+            assert!(stream.handler.ascii_slices > 0);
+            assert!(!stream.handler.wrong_hint);
+            assert_eq!(reference.prints, stream.handler.prints, "split {split}");
+            assert_eq!(reference.controls, stream.handler.controls, "split {split}");
+        }
+    }
+}

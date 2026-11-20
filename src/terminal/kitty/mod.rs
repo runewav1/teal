@@ -26,3 +26,6 @@ pub mod graphics_storage;
 pub mod graphics_unicode;
 pub mod key;
 pub mod windows;
+
+// Names matching upstream `kitty.zig`.
+pub use key::{FlagStack as KeyFlagStack, Flags as KeyFlags, SetMode as KeySetMode};
