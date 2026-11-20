@@ -44,12 +44,12 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::font::{FontStack, GlyphCache};
+use crate::terminal::render::RenderState;
 
 use self::text::TextPipeline;
 
 const FRAME_COUNT: usize = 2;
-const CLEAR_COLOR: [f32; 4] = [0.055, 0.065, 0.09, 1.0];
-const SAMPLE_TEXT: &str = "Mina — Hello, World! 你好 😀 é";
+const TERMINAL_MARGIN: f32 = 8.0;
 
 pub struct Renderer {
     device: ID3D12Device,
@@ -171,7 +171,7 @@ impl Renderer {
             .context("failed to create the frame fence event")?;
 
         let scale_factor = window.scale_factor() as f32;
-        let font_px = 20.0 * scale_factor;
+        let font_px = 16.0 * scale_factor;
         let font_stack =
             FontStack::load(None, font_px).context("failed to load a terminal font")?;
         let glyph_cache = GlyphCache::new(font_stack);
@@ -199,6 +199,26 @@ impl Renderer {
             width,
             height,
         })
+    }
+
+    /// Cell dimensions in physical pixels.
+    pub fn cell_size(&self) -> (u32, u32) {
+        let metrics = self.glyph_cache.metrics();
+        (metrics.cell_width.max(1), metrics.cell_height.max(1))
+    }
+
+    /// Grid dimensions that fit the given surface size.
+    pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
+        let (cell_width, cell_height) = self.cell_size();
+        let margin = TERMINAL_MARGIN * self.scale_factor;
+        let usable_width = (width as f32 - 2.0 * margin).max(1.0);
+        let usable_height = (height as f32 - 2.0 * margin).max(1.0);
+        let cols = (usable_width / cell_width as f32).floor() as u32;
+        let rows = (usable_height / cell_height as f32).floor() as u32;
+        (
+            cols.clamp(1, u32::from(u16::MAX)) as u16,
+            rows.clamp(1, u32::from(u16::MAX)) as u16,
+        )
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -237,21 +257,13 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    pub fn render(&mut self, state: &RenderState) -> Result<()> {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
 
-        let metrics = *self.glyph_cache.metrics();
-        let margin = 16.0 * self.scale_factor;
-        let baseline = margin + (metrics.cell_height - metrics.cell_baseline) as f32;
-        self.text.build(
-            &mut self.glyph_cache,
-            SAMPLE_TEXT,
-            margin,
-            baseline,
-            [255, 255, 255, 255],
-            false,
-        )?;
+        let margin = TERMINAL_MARGIN * self.scale_factor;
+        self.text
+            .build(&mut self.glyph_cache, state, margin, margin)?;
 
         unsafe {
             self.command_allocator
@@ -272,6 +284,14 @@ impl Renderer {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
 
+        let background = state.colors.background;
+        let clear = [
+            f32::from(background.r) / 255.0,
+            f32::from(background.g) / 255.0,
+            f32::from(background.b) / 255.0,
+            1.0,
+        ];
+
         let rtv = self.rtv_handles[index];
         unsafe {
             self.command_list.OMSetRenderTargets(
@@ -280,8 +300,7 @@ impl Renderer {
                 false,
                 None,
             );
-            self.command_list
-                .ClearRenderTargetView(rtv, &CLEAR_COLOR, None);
+            self.command_list.ClearRenderTargetView(rtv, &clear, None);
         }
 
         self.text.draw(&self.command_list);

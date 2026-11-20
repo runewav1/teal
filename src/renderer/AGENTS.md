@@ -23,16 +23,30 @@ D2D code.
 
 ## Current pipeline
 
-1. `Terminal`/sample text is shaped by `font::GlyphCache`.
-2. Each visible glyph becomes one `Instance` (position, size, UV, color).
-3. Instances are grouped into batches keyed by `(AtlasKind, page)`.
-4. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
-5. One `DrawInstanced(6, count, 0, start)` per batch.
-6. Alpha pages use mode 0 in the PS; RGBA emoji pages use mode 1.
+1. `Session` feeds ConPTY bytes into `Terminal` and updates `RenderState`.
+2. `Renderer` walks `RenderState` rows and cells.
+3. Cell backgrounds, glyphs, decorations, and the cursor become instances.
+4. Instances are grouped by layer (background/text/overlay) and atlas page.
+5. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
+6. One `DrawInstanced(6, count, 0, start)` per batch.
+7. Alpha pages use mode 0, RGBA emoji pages mode 1, solid quads mode 2.
 
 The VS generates six quad corners from `SV_VertexID`, so there is no vertex or
 index buffer. The instance buffer is a persistently allocated upload heap
 resource.
+
+## Ghostty bridge decisions
+
+- Cell backgrounds come from `RenderState` cell styles, selection, and inverse
+  flags, matching Ghostty's `bg_cells` semantics. They are currently drawn as
+  solid quads; Windows Terminal's cell-color bitmap is the planned optimization.
+- Text is currently shaped per grapheme cell. Cross-cell run shaping and
+  ligatures are a follow-up; the cell positions and styles are already correct.
+- Underline/overline are drawn under glyphs and strikethrough over them,
+  matching Ghostty's layer order.
+- Block cursors are drawn before text and invert the cursor cell's glyph color;
+  hollow/bar/underline cursors are overlays. This follows Ghostty's cursor
+  ordering and Windows Terminal's cursor-part split.
 
 ## Differences from Windows Terminal
 
@@ -45,13 +59,25 @@ resource.
 - Runtime shader compilation via `D3DCompile` (`d3dcompiler_47.dll`). Prebuilt
   DXIL should replace this once the shader set stabilizes.
 
+## Implemented
+
+- Live ConPTY output through `Terminal` and `RenderState`
+- Keyboard input through `winit_bridge` and `key_encode`
+- Focus reporting when mode 1004 is enabled
+- Cell backgrounds, selection/inverse colors
+- Glyphs, CJK/emoji fallback, color emoji
+- Underline/overline/strikethrough (solid single-line forms)
+- Block, hollow-block, bar, and underline cursors
+
 ## Not yet implemented
 
-- Cell backgrounds / selection / cursor quads
-- Underline, strikethrough, and box-drawing decorations
-- Dirty-rectangle atlas uploads and atlas eviction
-- Multi-surface rendering and GPU frame pacing beyond one wait per frame
-- Live `Terminal::RenderState` input (the current line is a static sample)
+- Mouse input encoding from winit
+- Clipboard paste and IME/preedit
+- Selection gestures and search highlights
+- Underline variants (double, curly, dotted, dashed)
+- Cell-color bitmap upload, atlas eviction, dirty-rect uploads
+- Cross-cell run shaping and ligatures
+- Kitty graphics image rendering
 - DPI/font-size changes after startup
 - macOS Metal and Linux OpenGL/GTK backends
 
@@ -62,6 +88,6 @@ cargo run --bin mina
 $env:MINA_DX12_DEBUG = "1"; cargo run --bin mina
 ```
 
-The window should show `Mina — Hello, World! 你好 😀 é` with CJK fallback and a
-color emoji. Resize the window to exercise swap-chain recreation and the text
-viewport.
+The window should show the live ConPTY shell prompt. Type a command and resize
+the window to exercise keyboard input, terminal/PTY resize, swap-chain
+recreation, and the text viewport.

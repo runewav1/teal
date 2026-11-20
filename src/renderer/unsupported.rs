@@ -6,6 +6,8 @@
 use anyhow::{Result, bail};
 use winit::window::Window;
 
+use crate::terminal::render::RenderState;
+
 pub struct Renderer;
 
 impl Renderer {
@@ -13,11 +15,24 @@ impl Renderer {
         bail!("mina: no renderer backend for this platform yet")
     }
 
+    pub fn cell_size(&self) -> (u32, u32) {
+        (8, 16)
+    }
+
+    pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
+        let cols = (width / 8).max(1);
+        let rows = (height / 16).max(1);
+        (
+            cols.clamp(1, u32::from(u16::MAX)) as u16,
+            rows.clamp(1, u32::from(u16::MAX)) as u16,
+        )
+    }
+
     pub fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    pub fn render(&mut self, _state: &RenderState) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")
     }
 }

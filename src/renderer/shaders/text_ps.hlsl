@@ -22,6 +22,11 @@ struct PSInput
 
 float4 main(PSInput input) : SV_Target
 {
+    if (atlasMode == 2)
+    {
+        return input.color;
+    }
+
     float4 sample = glyphAtlas.Sample(glyphSampler, input.uv);
 
     if (atlasMode == 0)

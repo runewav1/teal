@@ -15,6 +15,7 @@ Ported:
 - `mouse.rs` — mouse buttons, actions, scroll modifiers
 - `mouse_encode.rs` — X10/UTF-8/SGR/urxvt/SGR-pixels encoding
 - `paste.rs` — bracketed paste and unsafe-byte sanitization
+- `winit_bridge.rs` — winit key/mouse/scroll conversions and key encoding
 
 Not yet ported:
 

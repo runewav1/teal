@@ -54,6 +54,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{PCSTR, s};
 
 use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE};
+use crate::terminal::color::RGB;
+use crate::terminal::cursor;
+use crate::terminal::page::Wide;
+use crate::terminal::render::{RenderCell, RenderState};
+use crate::terminal::style::Fg;
 
 const MAX_SRV_DESCRIPTORS: u32 = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
@@ -68,17 +73,29 @@ struct Instance {
     color: [u8; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Layer {
+    Background = 0,
+    Text = 1,
+    Overlay = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    Atlas { kind: AtlasKind, page: u32 },
+    Solid,
+}
+
 #[derive(Clone, Copy)]
 struct Batch {
-    kind: AtlasKind,
-    page: u32,
+    kind: BatchKind,
     start: u32,
     count: u32,
 }
 
 struct BatchBuilder {
-    kind: AtlasKind,
-    page: u32,
+    layer: Layer,
+    kind: BatchKind,
     instances: Vec<Instance>,
 }
 
@@ -175,51 +192,156 @@ impl TextPipeline {
         };
     }
 
-    /// Shape `text` and stage one instance per visible glyph.
+    /// Convert the terminal render state into background, glyph, decoration,
+    /// and cursor instances.
     pub(super) fn build(
         &mut self,
         cache: &mut GlyphCache,
-        text: &str,
+        state: &RenderState,
         origin_x: f32,
-        baseline_y: f32,
-        color: [u8; 4],
-        bold: bool,
+        origin_y: f32,
     ) -> Result<()> {
         self.instances.clear();
         self.batches.clear();
 
-        let mut builders: Vec<BatchBuilder> = Vec::new();
-        let mut pen_x = origin_x;
+        let metrics = *cache.metrics();
+        let cell_width = metrics.cell_width.max(1) as f32;
+        let cell_height = metrics.cell_height.max(1) as f32;
+        let baseline_in_cell = (metrics.cell_height - metrics.cell_baseline) as f32;
+        let default_bg = rgba(state.colors.background, 255);
 
-        for run in cache.shape(text) {
-            for glyph in &run.glyphs {
-                if let Some(region) = cache.glyph(run.face, glyph.glyph_id, bold) {
-                    let builder = match builders
-                        .iter()
-                        .position(|b| b.kind == region.kind && b.page == region.page)
-                    {
-                        Some(index) => index,
-                        None => {
-                            builders.push(BatchBuilder {
-                                kind: region.kind,
-                                page: region.page,
-                                instances: Vec::new(),
-                            });
-                            builders.len() - 1
-                        }
-                    };
-                    builders[builder].instances.push(Instance {
-                        position: [
-                            pen_x + glyph.x_offset + region.left as f32,
-                            baseline_y - glyph.y_offset - region.top as f32,
-                        ],
-                        size: [region.width as f32, region.height as f32],
-                        uv: region.uv(),
-                        color,
-                    });
-                }
-                pen_x += glyph.x_advance;
+        let cursor = CursorState::new(state, cell_width, cell_height, origin_x, origin_y);
+        let mut builders: Vec<BatchBuilder> = Vec::new();
+
+        let range = state.row_data_range();
+        for (row_index, row) in state.row_data[range.start..range.end].iter().enumerate() {
+            let y = state.viewport_y(range.start + row_index);
+            if y < 0 || y >= i32::from(state.rows) as isize {
+                continue;
             }
+            let y = y as u32;
+            let row_top = origin_y + y as f32 * cell_height;
+            let baseline = row_top + baseline_in_cell;
+
+            for (x, cell) in row.cells.iter().enumerate().take(usize::from(state.cols)) {
+                let x = x as u32;
+                let wide = cell.raw.wide();
+                if matches!(wide, Wide::SpacerTail | Wide::SpacerHead) {
+                    continue;
+                }
+                let width_cells = if matches!(wide, Wide::Wide) { 2 } else { 1 };
+                let selected = row
+                    .selection
+                    .map(|selection| x >= u32::from(selection[0]) && x <= u32::from(selection[1]))
+                    .unwrap_or(false);
+
+                let (mut bg, mut fg) = cell_colors(state, cell);
+                if cell.style.inverse() {
+                    std::mem::swap(&mut bg, &mut fg);
+                }
+                if selected {
+                    bg = state.colors.foreground;
+                    fg = state.colors.background;
+                }
+
+                let cursor_block = cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.is_block() && cursor.covers(x, y));
+                if cursor_block {
+                    fg = state.colors.background;
+                }
+
+                let alpha = if cell.style.faint() { 160 } else { 255 };
+                let bg = rgba(bg, 255);
+                let fg = rgba(fg, alpha);
+
+                if bg != default_bg {
+                    push_solid(
+                        &mut builders,
+                        Layer::Background,
+                        [origin_x + x as f32 * cell_width, row_top],
+                        [cell_width * width_cells as f32, cell_height],
+                        bg,
+                    );
+                }
+
+                if cell.style.invisible() {
+                    continue;
+                }
+
+                let cell_origin_x = origin_x + x as f32 * cell_width;
+                let cell_width_px = cell_width * width_cells as f32;
+
+                if cell.style.underline() != crate::terminal::sgr::Underline::None {
+                    let color = cell
+                        .style
+                        .resolved_underline_color(&state.colors.palette)
+                        .map(|color| rgba(color, alpha))
+                        .unwrap_or(fg);
+                    push_solid(
+                        &mut builders,
+                        Layer::Background,
+                        [cell_origin_x, row_top + metrics.underline_position as f32],
+                        [cell_width_px, metrics.underline_thickness.max(1) as f32],
+                        color,
+                    );
+                }
+                if cell.style.overline() {
+                    push_solid(
+                        &mut builders,
+                        Layer::Background,
+                        [cell_origin_x, row_top + metrics.overline_position as f32],
+                        [cell_width_px, metrics.overline_thickness.max(1) as f32],
+                        fg,
+                    );
+                }
+
+                let text = cell_text(cell);
+                if !text.is_empty() && text != "\u{20}" {
+                    let mut pen_x = cell_origin_x;
+                    for run in cache.shape(&text) {
+                        for glyph in &run.glyphs {
+                            if let Some(region) =
+                                cache.glyph(run.face, glyph.glyph_id, cell.style.bold())
+                            {
+                                push_atlas(
+                                    &mut builders,
+                                    Layer::Text,
+                                    region.kind,
+                                    region.page,
+                                    Instance {
+                                        position: [
+                                            pen_x + glyph.x_offset + region.left as f32,
+                                            baseline - glyph.y_offset - region.top as f32,
+                                        ],
+                                        size: [region.width as f32, region.height as f32],
+                                        uv: region.uv(),
+                                        color: fg,
+                                    },
+                                );
+                            }
+                            pen_x += glyph.x_advance;
+                        }
+                    }
+                }
+
+                if cell.style.strikethrough() {
+                    push_solid(
+                        &mut builders,
+                        Layer::Overlay,
+                        [
+                            cell_origin_x,
+                            row_top + metrics.strikethrough_position as f32,
+                        ],
+                        [cell_width_px, metrics.strikethrough_thickness.max(1) as f32],
+                        fg,
+                    );
+                }
+            }
+        }
+
+        if let Some(cursor) = cursor {
+            cursor.push(&mut builders);
         }
 
         // New glyphs mark their atlas pages dirty. Upload whole pages for now;
@@ -230,22 +352,32 @@ impl TextPipeline {
             }
         }
 
-        builders.sort_by_key(|b| {
+        builders.sort_by_key(|builder| {
             (
-                match b.kind {
-                    AtlasKind::Alpha => 0u8,
-                    AtlasKind::Color => 1u8,
+                builder.layer as u8,
+                match builder.kind {
+                    BatchKind::Atlas { kind, .. } => match kind {
+                        AtlasKind::Alpha => 0u8,
+                        AtlasKind::Color => 1u8,
+                    },
+                    BatchKind::Solid => 2u8,
                 },
-                b.page,
+                match builder.kind {
+                    BatchKind::Atlas { page, .. } => page,
+                    BatchKind::Solid => 0,
+                },
             )
         });
+
         for builder in builders {
             let start = self.instances.len() as u32;
             let count = builder.instances.len() as u32;
+            if count == 0 {
+                continue;
+            }
             self.instances.extend_from_slice(&builder.instances);
             self.batches.push(Batch {
                 kind: builder.kind,
-                page: builder.page,
                 start,
                 count,
             });
@@ -394,10 +526,28 @@ impl TextPipeline {
             command_list.RSSetScissorRects(&[self.scissor]);
 
             for batch in &self.batches {
-                let mode = match batch.kind {
-                    AtlasKind::Alpha => 0u32,
-                    AtlasKind::Color => 1u32,
+                let (mode, descriptor) = match batch.kind {
+                    BatchKind::Atlas { kind, page } => {
+                        let Some(page_entry) = self
+                            .pages
+                            .iter()
+                            .find(|entry| entry.kind == kind && entry.page == page)
+                        else {
+                            continue;
+                        };
+                        let mode = match kind {
+                            AtlasKind::Alpha => 0u32,
+                            AtlasKind::Color => 1u32,
+                        };
+                        let gpu_handle = D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: self.srv_gpu_start.ptr
+                                + page_entry.srv_index as u64 * self.srv_descriptor_size as u64,
+                        };
+                        (mode, Some(gpu_handle))
+                    }
+                    BatchKind::Solid => (2u32, None),
                 };
+
                 let constants = [
                     self.position_scale[0].to_bits(),
                     self.position_scale[1].to_bits(),
@@ -411,18 +561,9 @@ impl TextPipeline {
                     0,
                 );
 
-                let Some(page) = self
-                    .pages
-                    .iter()
-                    .find(|page| page.kind == batch.kind && page.page == batch.page)
-                else {
-                    continue;
-                };
-                let gpu_handle = D3D12_GPU_DESCRIPTOR_HANDLE {
-                    ptr: self.srv_gpu_start.ptr
-                        + page.srv_index as u64 * self.srv_descriptor_size as u64,
-                };
-                command_list.SetGraphicsRootDescriptorTable(0, gpu_handle);
+                if let Some(descriptor) = descriptor {
+                    command_list.SetGraphicsRootDescriptorTable(0, descriptor);
+                }
                 command_list.DrawInstanced(6, batch.count, 0, batch.start);
             }
         }
@@ -535,6 +676,208 @@ impl TextPipeline {
             state: D3D12_RESOURCE_STATE_COPY_DEST,
         });
         Ok(self.pages.len() - 1)
+    }
+}
+
+fn cell_colors(state: &RenderState, cell: &RenderCell) -> (RGB, RGB) {
+    let bg = cell
+        .style
+        .bg(&cell.raw, &state.colors.palette)
+        .unwrap_or(state.colors.background);
+    let fg = cell.style.fg(Fg {
+        default: state.colors.foreground,
+        palette: &state.colors.palette,
+        bold: None,
+    });
+    (bg, fg)
+}
+
+fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
+    [color.r, color.g, color.b, alpha]
+}
+
+fn cell_text(cell: &RenderCell) -> String {
+    let mut text = String::new();
+    let codepoint = cell.raw.codepoint();
+    if codepoint != 0
+        && let Some(ch) = char::from_u32(codepoint)
+    {
+        text.push(ch);
+    }
+    for codepoint in &cell.grapheme {
+        if let Some(ch) = char::from_u32(*codepoint) {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn builder_index(builders: &mut Vec<BatchBuilder>, layer: Layer, kind: BatchKind) -> usize {
+    match builders
+        .iter()
+        .position(|builder| builder.layer == layer && builder.kind == kind)
+    {
+        Some(index) => index,
+        None => {
+            builders.push(BatchBuilder {
+                layer,
+                kind,
+                instances: Vec::new(),
+            });
+            builders.len() - 1
+        }
+    }
+}
+
+fn push_solid(
+    builders: &mut Vec<BatchBuilder>,
+    layer: Layer,
+    position: [f32; 2],
+    size: [f32; 2],
+    color: [u8; 4],
+) {
+    let index = builder_index(builders, layer, BatchKind::Solid);
+    builders[index].instances.push(Instance {
+        position,
+        size,
+        uv: [0.0; 4],
+        color,
+    });
+}
+
+fn push_atlas(
+    builders: &mut Vec<BatchBuilder>,
+    layer: Layer,
+    kind: AtlasKind,
+    page: u32,
+    instance: Instance,
+) {
+    let index = builder_index(builders, layer, BatchKind::Atlas { kind, page });
+    builders[index].instances.push(instance);
+}
+
+struct CursorState {
+    x: u32,
+    y: u32,
+    width_cells: u32,
+    style: cursor::Style,
+    color: [u8; 4],
+    origin_x: f32,
+    origin_y: f32,
+    cell_width: f32,
+    cell_height: f32,
+}
+
+impl CursorState {
+    fn new(
+        state: &RenderState,
+        cell_width: f32,
+        cell_height: f32,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> Option<Self> {
+        if !state.cursor.visible {
+            return None;
+        }
+        let viewport = state.cursor.viewport?;
+        let width_cells = if viewport.wide_tail || matches!(state.cursor.cell.wide(), Wide::Wide) {
+            2
+        } else {
+            1
+        };
+        let x = if viewport.wide_tail {
+            viewport.x.saturating_sub(1)
+        } else {
+            viewport.x
+        };
+        Some(Self {
+            x: u32::from(x),
+            y: u32::from(viewport.y),
+            width_cells,
+            style: state.cursor.visual_style,
+            color: rgba(state.colors.cursor.unwrap_or(state.colors.foreground), 255),
+            origin_x,
+            origin_y,
+            cell_width,
+            cell_height,
+        })
+    }
+
+    fn is_block(&self) -> bool {
+        self.style == cursor::Style::Block
+    }
+
+    fn covers(&self, x: u32, y: u32) -> bool {
+        y == self.y && x >= self.x && x < self.x + self.width_cells
+    }
+
+    fn push(&self, builders: &mut Vec<BatchBuilder>) {
+        let x = self.origin_x + self.x as f32 * self.cell_width;
+        let y = self.origin_y + self.y as f32 * self.cell_height;
+        let width = self.cell_width * self.width_cells as f32;
+        let height = self.cell_height;
+
+        match self.style {
+            cursor::Style::Block => {
+                push_solid(
+                    builders,
+                    Layer::Background,
+                    [x, y],
+                    [width, height],
+                    self.color,
+                );
+            }
+            cursor::Style::BlockHollow => {
+                let thickness = 1.0;
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x, y],
+                    [width, thickness],
+                    self.color,
+                );
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x, y + height - thickness],
+                    [width, thickness],
+                    self.color,
+                );
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x, y],
+                    [thickness, height],
+                    self.color,
+                );
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x + width - thickness, y],
+                    [thickness, height],
+                    self.color,
+                );
+            }
+            cursor::Style::Bar => {
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x, y],
+                    [2.0f32.min(width), height],
+                    self.color,
+                );
+            }
+            cursor::Style::Underline => {
+                let thickness = 2.0f32.min(height);
+                push_solid(
+                    builders,
+                    Layer::Overlay,
+                    [x, y + height - thickness],
+                    [width, thickness],
+                    self.color,
+                );
+            }
+        }
     }
 }
 

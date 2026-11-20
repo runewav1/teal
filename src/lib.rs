@@ -8,4 +8,5 @@ pub mod font;
 pub mod input;
 pub mod pty;
 pub mod renderer;
+pub mod session;
 pub mod terminal;

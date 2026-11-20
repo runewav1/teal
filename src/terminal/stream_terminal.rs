@@ -265,6 +265,14 @@ impl sys::RandomIo for NoEntropy {
 
 static NO_ENTROPY: NoEntropy = NoEntropy;
 
+/// Optional host sink for PTY-bound effect output.
+///
+/// This port uses bare function pointers in [`Effects`], which cannot
+/// capture the PTY writer. The application installs this hook and points
+/// `effects.write_pty` at [`Handler::dispatch_write_pty`] so DSR/DA and
+/// clipboard replies reach the actual child process.
+pub type WritePtyHook = Box<dyn FnMut(&[u8])>;
+
 /// A stream handler that applies actions to a terminal.
 pub struct Handler {
     /// The terminal state to modify.
@@ -277,6 +285,9 @@ pub struct Handler {
 
     /// Outside-effect callbacks.
     pub effects: Effects,
+
+    /// Optional host sink for PTY-bound effect output.
+    pub write_pty_hook: Option<WritePtyHook>,
 
     /// Whether CSI 21 t may report the terminal title.
     pub title_report: bool,
@@ -339,6 +350,7 @@ impl Handler {
             terminal: terminal as *mut Terminal,
             semantic_failure: false,
             effects: Effects::READONLY,
+            write_pty_hook: None,
             title_report: false,
             xt_checksum_report: false,
             apc_handler: apc::Handler::new(),
@@ -356,6 +368,19 @@ impl Handler {
     #[allow(clippy::should_implement_trait)]
     pub fn init(terminal: &mut Terminal) -> Self {
         Self::new(terminal)
+    }
+
+    /// Effect callback that forwards PTY-bound output to [`Self::write_pty_hook`].
+    pub fn dispatch_write_pty(&mut self, data: &[u8]) {
+        if let Some(hook) = &mut self.write_pty_hook {
+            hook(data);
+        }
+    }
+
+    /// Install a PTY sink and route the `write_pty` effect through it.
+    pub fn set_write_pty_hook(&mut self, hook: impl FnMut(&[u8]) + 'static) {
+        self.write_pty_hook = Some(Box::new(hook));
+        self.effects.write_pty = Some(Self::dispatch_write_pty);
     }
 
     /// Release handler-owned state.

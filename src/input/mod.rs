@@ -14,3 +14,4 @@ pub mod kitty;
 pub mod mouse;
 pub mod mouse_encode;
 pub mod paste;
+pub mod winit_bridge;
