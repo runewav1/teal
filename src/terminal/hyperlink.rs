@@ -6,12 +6,7 @@
 //!
 //! [`Hyperlink`] owns its strings with [`Vec`] instead of using an allocator,
 //! so there is no `deinit`; dropping it releases the memory.
-//!
-//! Hashing uses the deterministic [`std::collections::hash_map::DefaultHasher`]
-//! rather than Wyhash, matching the `hash_map` module. Equality is unchanged.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 
 use super::bitmap_allocator::AllocError;
@@ -19,6 +14,7 @@ use super::hash_map::AutoOffsetHashMap;
 use super::page::{Cell, Page};
 use super::ref_counted_set::{Context, Item, RefCountedSet};
 use super::size::{Offset, OffsetInt, OffsetSlice, get_offset};
+use super::wyhash::{AutoHash, Wyhash, hash_bytes, hash_enum_tag};
 
 /// The unique identifier for a hyperlink.
 ///
@@ -99,21 +95,29 @@ impl PageEntry {
     /// `base` must be the base pointer of the page that owns the strings
     /// referenced by this entry.
     pub unsafe fn hash(&self, base: *mut u8) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = Wyhash::init(0);
+
+        // Zig's `PageEntry.Id` is `union(enum) { explicit, implicit }`, whose
+        // inferred tag type is `u1`; `std.meta.activeTag` hashes as one byte.
+        hash_enum_tag(
+            &mut hasher,
+            match self.id {
+                PageEntryId::Explicit(_) => 0,
+                PageEntryId::Implicit(_) => 1,
+            },
+        );
 
         match self.id {
-            PageEntryId::Implicit(value) => {
-                0u8.hash(&mut hasher);
-                value.hash(&mut hasher);
-            }
+            PageEntryId::Implicit(value) => value.auto_hash(&mut hasher),
             PageEntryId::Explicit(slice) => {
-                1u8.hash(&mut hasher);
-                unsafe { slice.slice(base) }.hash(&mut hasher);
+                let bytes = unsafe { slice.slice(base) };
+                hash_bytes(&mut hasher, bytes);
             }
         }
 
-        unsafe { self.uri.slice(base) }.hash(&mut hasher);
-        hasher.finish()
+        let uri = unsafe { self.uri.slice(base) };
+        hash_bytes(&mut hasher, uri);
+        hasher.finalize()
     }
 
     /// Return true if this entry equals `other`, whose strings live in the

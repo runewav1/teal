@@ -11,21 +11,24 @@
 //!   some extra page lookups in hot paths.
 //! - The allocator and I/O parameters are omitted. Values that Ghostty owns
 //!   through an allocator (hyperlinks) are owned Rust values.
-//! - `Selection`, selection-string helpers, `StringMap`, `ScreenFormatter`,
-//!   `PinMap`, and the C ABI types are not ported. The methods that depend on
-//!   them are omitted rather than stubbed.
-//! - Kitty graphics image storage is not ported. The `kitty_images` field and
-//!   all kitty graphics branches are omitted.
-//! - Unicode width and grapheme tables are not ported. [`codepoint_width`]
-//!   covers ASCII, common zero-width combining ranges, and the common wide /
-//!   CJK / emoji ranges. Grapheme clustering (mode 2027) is not implemented;
-//!   zero-width codepoints are attached to the previous cell as grapheme data,
-//!   matching Ghostty with clustering disabled.
+//! - [`Selection`], the selection-string helpers, [`StringMap`], and the
+//!   plain-text subset of [`formatter::ScreenFormatter`] are ported. Styled
+//!   (`vt`/`html`) formatter output, the `StringMap` regex search iterator,
+//!   and the C ABI types are not ported.
+//! - Kitty graphics image storage, placement, and placeholder rendering are
+//!   ported. Command execution is adapted to explicit `Screen`/cell metrics
+//!   because `Terminal` is not ported yet.
+//! - Unicode width and grapheme tables are ported from `uucode` in
+//!   [`super::unicode`], including Ghostty's `WidthComponent` and the
+//!   `src/unicode/grapheme.zig` width-effect API used by mode 2027.
+//!   [`Screen::print`] keeps the clustering-disabled path (zero-width
+//!   codepoints attach to the previous cell); [`Screen::print_with_options`]
+//!   adds the mode 2027 clustering branch. The per-mode state itself is
+//!   driven by `Terminal`, which is not ported yet.
 //! - The fastest scrolling special cases in Ghostty rotate rows in place. The
 //!   equivalent row rotations are performed here with safe slice rotations.
-//! - `dumpString`/`dumpStringAlloc` are formatter-backed upstream. A small
-//!   plain-text serializer is provided for tests and for callers that need the
-//!   same output. It is not the `ScreenFormatter`.
+//! - `dumpString`/`dumpStringAlloc` are formatter-backed upstream and use the
+//!   same plain-text [`formatter::ScreenFormatter`] here with trimming off.
 //!
 //! # Safety
 //!
@@ -37,209 +40,34 @@
 
 use super::ansi;
 use super::charsets;
+use super::formatter;
 use super::hyperlink;
 use super::kitty;
+use super::kitty::graphics_storage::ImageStorage;
 use super::osc::semantic_prompt;
 use super::page::{self, Cell, Page, Row, RowAndCell, Wide};
 use super::pagelist::{
     self, CellSubset, Direction, NodeId, PageList, Pin, PinId, Scroll as PageScroll,
 };
 use super::point::{Coordinate, Point, Tag};
-use super::selection::{Bounds, Selection};
+use super::selection::{Bounds, Order, Selection};
 use super::size::{self, CellCountInt};
+use super::string_map::StringMap;
 use super::style;
+use super::unicode;
 
 /// The visual cursor style.
 pub use super::cursor::Style as CursorStyle;
 
+/// The default per-screen Kitty image storage limit in bytes.
+pub const DEFAULT_KITTY_IMAGE_STORAGE_LIMIT: usize = 320 * 1000 * 1000;
+
 /// The width of a codepoint in terminal cells.
 ///
-/// This is a deliberately small replacement for Ghostty's generated Unicode
-/// table. It covers ASCII, the common combining/zero-width ranges, and the
-/// common wide, CJK, and emoji ranges. Codepoints outside those ranges are
-/// treated as width one. Tests that require the full Unicode tables are
-/// documented as deferred.
+/// This delegates to [`super::unicode::width`], which applies Ghostty's
+/// terminal `WidthComponent` rules over the generated Unicode tables.
 pub fn codepoint_width(c: u32) -> usize {
-    // ASCII. Controls have no width; printable ASCII is one cell.
-    if c < 0x20 || c == 0x7F {
-        return 0;
-    }
-    if c < 0x7F {
-        return 1;
-    }
-    if c < 0xA0 {
-        return 0;
-    }
-
-    // Zero-width combining and format characters.
-    if matches!(
-        c,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x05C4..=0x05C5
-            | 0x05C7
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06DC
-            | 0x06DF..=0x06E4
-            | 0x06E7..=0x06E8
-            | 0x06EA..=0x06ED
-            | 0x0711
-            | 0x0730..=0x074A
-            | 0x07A6..=0x07B0
-            | 0x07EB..=0x07F3
-            | 0x0816..=0x0819
-            | 0x081B..=0x0823
-            | 0x0825..=0x0827
-            | 0x0829..=0x082D
-            | 0x0859..=0x085B
-            | 0x08D3..=0x08E1
-            | 0x08E3..=0x0902
-            | 0x093A
-            | 0x093C
-            | 0x0941..=0x0948
-            | 0x094D
-            | 0x0951..=0x0957
-            | 0x0962..=0x0963
-            | 0x0981
-            | 0x09BC
-            | 0x09C1..=0x09C4
-            | 0x09CD
-            | 0x0A01..=0x0A02
-            | 0x0A3C
-            | 0x0A41..=0x0A42
-            | 0x0A47..=0x0A48
-            | 0x0A4B..=0x0A4D
-            | 0x0A70..=0x0A71
-            | 0x0A81..=0x0A82
-            | 0x0ABC
-            | 0x0AC1..=0x0AC5
-            | 0x0AC7..=0x0AC8
-            | 0x0ACD
-            | 0x0B01
-            | 0x0B3C
-            | 0x0B3F
-            | 0x0B41..=0x0B44
-            | 0x0B4D
-            | 0x0E31
-            | 0x0E34..=0x0E3A
-            | 0x0E47..=0x0E4E
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0xE0100..=0xE01EF
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-    ) {
-        return 0;
-    }
-
-    // Common wide, CJK, and emoji ranges.
-    if matches!(
-        c,
-        0x1100..=0x115F
-            | 0x231A..=0x231B
-            | 0x2329..=0x232A
-            | 0x23E9..=0x23EC
-            | 0x23F0
-            | 0x23F3
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xA000..=0xA4CF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F004
-            | 0x1F0CF
-            | 0x1F18E
-            | 0x1F191..=0x1F19A
-            | 0x1F200..=0x1F320
-            | 0x1F32D..=0x1F335
-            | 0x1F337..=0x1F37C
-            | 0x1F37E..=0x1F393
-            | 0x1F3A0..=0x1F3CA
-            | 0x1F3CF..=0x1F3D3
-            | 0x1F3E0..=0x1F3F0
-            | 0x1F3F4
-            | 0x1F3F8..=0x1F43E
-            | 0x1F440
-            | 0x1F442..=0x1F4FC
-            | 0x1F4FF..=0x1F53D
-            | 0x1F54B..=0x1F54E
-            | 0x1F550..=0x1F567
-            | 0x1F57A
-            | 0x1F595..=0x1F596
-            | 0x1F5A4
-            | 0x1F5FB..=0x1F64F
-            | 0x1F680..=0x1F6C5
-            | 0x1F6CC
-            | 0x1F6D0..=0x1F6D2
-            | 0x1F6D5..=0x1F6D7
-            | 0x1F6EB..=0x1F6EC
-            | 0x1F6F4..=0x1F6FC
-            | 0x1F7E0..=0x1F7EB
-            | 0x1F90C..=0x1F93A
-            | 0x1F93C..=0x1F945
-            | 0x1F947..=0x1F978
-            | 0x1F97A..=0x1F9CB
-            | 0x1F9CD..=0x1F9FF
-            | 0x1FA70..=0x1FA74
-            | 0x1FA78..=0x1FA7A
-            | 0x1FA80..=0x1FA86
-            | 0x1FA90..=0x1FAA8
-            | 0x1FAB0..=0x1FAB6
-            | 0x1FAC0..=0x1FAC2
-            | 0x1FAD0..=0x1FAD6
-            | 0x20000..=0x2FFFD
-            | 0x30000..=0x3FFFD
-    ) {
-        return 2;
-    }
-
-    1
+    super::unicode::width(c)
 }
 
 /// The screen dirty flags used by the renderer.
@@ -458,6 +286,31 @@ impl Default for Options {
     }
 }
 
+/// Mode state that affects a single [`Screen::print_with_options`] call.
+///
+/// These are the per-print terminal modes that upstream `Terminal.print`
+/// reads. They live outside `Screen` because the modes are owned by
+/// `Terminal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintOptions {
+    /// Cluster codepoints into extended grapheme clusters (DEC mode 2027).
+    pub grapheme_cluster: bool,
+
+    /// Wrap at the right edge (DECAWM). When false, a pending wrap is
+    /// consumed without moving the cursor and a wide character that cannot
+    /// fit is not printed, matching xterm.
+    pub wraparound: bool,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self {
+            grapheme_cluster: false,
+            wraparound: true,
+        }
+    }
+}
+
 /// Memory usage of a screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
@@ -493,6 +346,9 @@ pub struct Screen {
     /// The Kitty keyboard protocol stack.
     pub kitty_keyboard: kitty::key::FlagStack,
 
+    /// Kitty graphics protocol state.
+    pub kitty_images: ImageStorage,
+
     /// Semantic prompt state.
     pub semantic_prompt: SemanticPrompt,
 
@@ -519,6 +375,9 @@ impl Screen {
         let first = pages.first().expect("new page list is empty");
         let cursor_pin = pages.track_pin(Pin::new(first));
 
+        let mut kitty_images = ImageStorage::default();
+        kitty_images.set_limit(&mut pages, DEFAULT_KITTY_IMAGE_STORAGE_LIMIT);
+
         Ok(Self {
             pages,
             no_scrollback: opts.max_scrollback_bytes == Some(0),
@@ -528,13 +387,36 @@ impl Screen {
             charset: CharsetState::default(),
             protected_mode: ansi::ProtectedMode::Off,
             kitty_keyboard: kitty::key::FlagStack::default(),
+            kitty_images,
             semantic_prompt: SemanticPrompt::DISABLED,
             dirty: Dirty::default(),
         })
     }
 
     /// Release the screen. Owned Rust values are released on drop.
-    pub fn deinit(self) {}
+    pub fn deinit(mut self) {
+        self.kitty_images.deinit(&mut self.pages);
+    }
+
+    /// Set the total byte limit for Kitty image storage.
+    ///
+    /// A zero limit disables the protocol and clears all stored images.
+    pub fn set_kitty_image_limit(&mut self, limit: usize) {
+        self.kitty_images.set_limit(&mut self.pages, limit);
+    }
+
+    /// Execute a Kitty graphics command against this screen.
+    ///
+    /// The caller supplies the current cell metrics and scrolling region,
+    /// which would otherwise come from `Terminal`.
+    pub fn execute_kitty_graphics(
+        &mut self,
+        metrics: &super::kitty::graphics_storage::CellMetrics,
+        scroll_region: super::kitty::graphics_storage::ScrollRegion,
+        cmd: &super::kitty::graphics_command::Command,
+    ) -> Option<super::kitty::graphics_command::Response> {
+        super::kitty::graphics_exec::execute(self, metrics, scroll_region, cmd)
+    }
 
     /// Ensure screen-specific state is coherent.
     ///
@@ -558,7 +440,7 @@ impl Screen {
     pub fn memory_usage(&self) -> MemoryUsage {
         MemoryUsage {
             pages: self.pages.memory_usage(),
-            image_bytes: 0,
+            image_bytes: self.kitty_images.total_bytes,
         }
     }
 
@@ -595,6 +477,21 @@ impl Screen {
         *self.pages.pin_mut(self.cursor.page_pin) = Pin::new(pin.node);
 
         self.cursor = Cursor::new(self.cursor.page_pin);
+
+        // Reset Kitty graphics storage, carrying the limit and dirty counter
+        // over so consumers can observe the reset.
+        let image_limits = self.kitty_images.image_limits.clone();
+        let total_limit = self.kitty_images.total_limit;
+        let dirty = self.kitty_images.dirty;
+        self.kitty_images.deinit(&mut self.pages);
+        self.kitty_images = ImageStorage {
+            dirty,
+            image_limits,
+            total_limit,
+            ..ImageStorage::default()
+        };
+        self.kitty_images.mark_dirty();
+
         self.saved_cursor = None;
         self.charset = CharsetState::default();
         self.kitty_keyboard = kitty::key::FlagStack::default();
@@ -605,8 +502,8 @@ impl Screen {
 
     /// Clone the screen contents between two points.
     ///
-    /// The selection is not cloned because `Selection` is not ported. The
-    /// cursor and semantic prompt state are preserved when possible.
+    /// The cursor and selection are preserved when possible, and the
+    /// semantic prompt state is copied.
     pub fn clone_region(
         &mut self,
         top: Point,
@@ -642,15 +539,140 @@ impl Screen {
             None => pages.track_pin(pin),
         };
 
+        // Preserve the selection if we have one. The selection is always
+        // tracked while owned by a screen.
+        let selection = match self.selection {
+            None => None,
+            Some(sel) => {
+                debug_assert!(sel.tracked());
+                let (start_id, end_id) = match sel.bounds {
+                    Bounds::Tracked { start, end } => (start, end),
+                    Bounds::Untracked { .. } => unreachable!("screen selection is tracked"),
+                };
+                let start_pin = self.pages.tracked_pin(start_id);
+                let end_pin = self.pages.tracked_pin(end_id);
+
+                let (tl_id, tl_pin, br_id, br_pin) = match sel.order(&self.pages) {
+                    Order::Forward | Order::MirroredForward => {
+                        (start_id, start_pin, end_id, end_pin)
+                    }
+                    Order::Reverse | Order::MirroredReverse => {
+                        (end_id, end_pin, start_id, start_pin)
+                    }
+                };
+
+                let new_start_id = match remap.get(&tl_id) {
+                    Some(id) => *id,
+                    None => {
+                        // No start means it is outside the cloned area. If
+                        // neither pin is inside either the whole selection is
+                        // outside the clone or the clone is inside the
+                        // selection; decide which by comparing rows.
+                        if !remap.contains_key(&br_id) {
+                            let Some(clone_top) = self.pages.pin(top) else {
+                                return Ok(Screen::from_clone(
+                                    pages,
+                                    self.no_scrollback,
+                                    cursor_pin,
+                                    x,
+                                    y,
+                                    self.semantic_prompt,
+                                    self.dirty,
+                                    None,
+                                ));
+                            };
+                            let clone_top_y = self
+                                .pages
+                                .point_from_pin(Tag::Screen, clone_top)
+                                .expect("clone top is in the screen")
+                                .coord()
+                                .y;
+                            let br_y = self
+                                .pages
+                                .point_from_pin(Tag::Screen, br_pin)
+                                .expect("selection end is in the screen")
+                                .coord()
+                                .y;
+                            if br_y < clone_top_y {
+                                return Ok(Screen::from_clone(
+                                    pages,
+                                    self.no_scrollback,
+                                    cursor_pin,
+                                    x,
+                                    y,
+                                    self.semantic_prompt,
+                                    self.dirty,
+                                    None,
+                                ));
+                            }
+                            let tl_y = self
+                                .pages
+                                .point_from_pin(Tag::Screen, tl_pin)
+                                .expect("selection start is in the screen")
+                                .coord()
+                                .y;
+                            if tl_y > clone_top_y {
+                                return Ok(Screen::from_clone(
+                                    pages,
+                                    self.no_scrollback,
+                                    cursor_pin,
+                                    x,
+                                    y,
+                                    self.semantic_prompt,
+                                    self.dirty,
+                                    None,
+                                ));
+                            }
+                        }
+
+                        // Move the top pin back in bounds to the top row.
+                        let node = pages.first().expect("clone has no pages");
+                        let cols = pages.node_cols(node);
+                        let x = if sel.rectangle {
+                            tl_pin.x.min(cols as CellCountInt - 1)
+                        } else {
+                            0
+                        };
+                        pages.track_pin(Pin::at(node, x, 0))
+                    }
+                };
+
+                let new_end_id = match remap.get(&br_id) {
+                    Some(id) => *id,
+                    None => {
+                        // Move the bottom-right pin back in bounds.
+                        let node = pages.last().expect("clone has no pages");
+                        let cols = pages.node_cols(node);
+                        let rows = pages.node_rows(node);
+                        let x = if sel.rectangle {
+                            br_pin.x.min(cols as CellCountInt - 1)
+                        } else {
+                            cols as CellCountInt - 1
+                        };
+                        pages.track_pin(Pin::at(node, x, rows as CellCountInt - 1))
+                    }
+                };
+
+                Some(Selection {
+                    bounds: Bounds::Tracked {
+                        start: new_start_id,
+                        end: new_end_id,
+                    },
+                    rectangle: sel.rectangle,
+                })
+            }
+        };
+
         let mut result = Screen {
             pages,
             no_scrollback: self.no_scrollback,
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
-            selection: None,
+            selection,
             charset: CharsetState::default(),
             protected_mode: ansi::ProtectedMode::Off,
             kitty_keyboard: kitty::key::FlagStack::default(),
+            kitty_images: ImageStorage::default(),
             semantic_prompt: self.semantic_prompt,
             dirty: self.dirty,
         };
@@ -658,6 +680,36 @@ impl Screen {
         result.cursor.y = y;
         let _ = old_pin;
         Ok(result)
+    }
+
+    /// Build a cloned screen result.
+    #[allow(clippy::too_many_arguments)]
+    fn from_clone(
+        pages: PageList,
+        no_scrollback: bool,
+        cursor_pin: PinId,
+        x: CellCountInt,
+        y: CellCountInt,
+        semantic_prompt: SemanticPrompt,
+        dirty: Dirty,
+        selection: Option<Selection>,
+    ) -> Screen {
+        let mut result = Screen {
+            pages,
+            no_scrollback,
+            cursor: Cursor::new(cursor_pin),
+            saved_cursor: None,
+            selection,
+            charset: CharsetState::default(),
+            protected_mode: ansi::ProtectedMode::Off,
+            kitty_keyboard: kitty::key::FlagStack::default(),
+            kitty_images: ImageStorage::default(),
+            semantic_prompt,
+            dirty,
+        };
+        result.cursor.x = x;
+        result.cursor.y = y;
+        result
     }
 
     /// Increase a page's capacity, keeping cursor style/hyperlink references
@@ -1408,26 +1460,293 @@ impl Screen {
 
     /// Print one codepoint at the cursor using the full screen width.
     ///
-    /// This is the Screen-level subset of `Terminal.print`. Per-screen margins
-    /// and scrolling regions live in `Terminal` and are not part of `Screen`.
-    /// Charset translation, pending wrap, wide-cell spacers, and zero-width
-    /// grapheme attachment are preserved.
+    /// This is the Screen-level subset of `Terminal.print` with the default
+    /// mode state: grapheme clustering disabled and wraparound enabled.
+    /// Per-screen margins and scrolling regions live in `Terminal` and are
+    /// not part of `Screen`.
     pub fn print(&mut self, c: u32) -> Result<(), pagelist::IncreaseCapacityError> {
-        // A single shift applies to exactly one character.
+        self.print_with_options(c, PrintOptions::default())
+    }
+
+    /// Print one codepoint at the cursor with explicit mode state.
+    ///
+    /// This is the `Screen`-level subset of `Terminal.print`. Per-screen
+    /// margins and scrolling regions live in `Terminal` and are not part of
+    /// `Screen`, so the right limit is always the last column.
+    ///
+    /// Charset translation, pending wrap, wide-cell spacers, zero-width
+    /// grapheme attachment, and the DEC mode 2027 clustering branch are
+    /// preserved.
+    pub fn print_with_options(
+        &mut self,
+        c: u32,
+        opts: PrintOptions,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        // A single shift applies to exactly one character. It is consumed
+        // whether this codepoint starts a cell or attaches to the previous
+        // one, matching xterm.
         let charset = {
             let state = &mut self.charset;
             let key = state.single_shift.take().unwrap_or(state.gl);
             state.charsets.get(key)
         };
 
+        let cols = self.pages.cols;
+        // `Screen` has no margins, so printing always extends to the screen
+        // edge. This mirrors `right_limit` in `Terminal.print`.
+        let right_limit = cols;
+
+        // Perform grapheme clustering if the mode is enabled. The conditions
+        // are ordered least-likely first, matching upstream.
+        if c > 255 && opts.grapheme_cluster && self.cursor.x > 0 {
+            // The previous cell is where a continuation would attach. With
+            // wraparound it is the cell before the cursor unless a wrap is
+            // pending, in which case the previous content is still under the
+            // cursor. Without wraparound the right edge is special: attach to
+            // the previous column, or to the current cell when it is empty.
+            let left: CellCountInt = if opts.wraparound {
+                if self.cursor.pending_wrap { 0 } else { 1 }
+            } else if self.cursor.x != right_limit - 1 {
+                1
+            } else {
+                let pin = self.cursor_pin();
+                let rac = self.pages.pin_row_and_cell(pin);
+                // SAFETY: `rac.cell` belongs to the cursor page.
+                if unsafe { (*rac.cell).codepoint() } == 0 {
+                    1
+                } else {
+                    0
+                }
+            };
+
+            // A wide spacer tail has no content of its own, so step one more
+            // cell left to the wide base that holds the grapheme.
+            let pin = self.cursor_pin();
+            let mut prev_left = left;
+            let immediate = self.pages.pin_left_clamp(pin, prev_left);
+            let rac = self.pages.pin_row_and_cell(immediate);
+            // SAFETY: `rac.cell` belongs to the pin's page.
+            if unsafe { (*rac.cell).wide() } == Wide::SpacerTail {
+                prev_left += 1;
+            }
+
+            let prev_pin = self.pages.pin_left_clamp(pin, prev_left);
+            let prev_rac = self.pages.pin_row_and_cell(prev_pin);
+            // SAFETY: `prev_rac.cell` belongs to the pin's page.
+            let prev_cell = prev_rac.cell;
+
+            // A cell with no content starts a new grapheme, so this is
+            // necessarily a break: fall through to the normal print path.
+            // SAFETY: `prev_cell` belongs to `prev_pin`'s page.
+            if unsafe { (*prev_cell).codepoint() } != 0 {
+                // SAFETY: `prev_cell` belongs to `prev_pin`'s page.
+                let mut previous_codepoint = unsafe { (*prev_cell).codepoint() };
+                let grapheme_break = {
+                    let mut state = unicode::BreakState::default();
+
+                    // With mode 2027 disabled, zero-width codepoints are
+                    // attached without applying grapheme boundary rules. If
+                    // the mode is enabled later, an existing cell can
+                    // therefore contain one or more breaks. Feed those
+                    // through the state machine so it can reset its context
+                    // and determine the boundary for the new codepoint.
+                    // SAFETY: `prev_cell` belongs to `prev_pin`'s page.
+                    if unsafe { (*prev_cell).has_grapheme() } {
+                        let page = self.pages.page(prev_pin.node);
+                        // SAFETY: the cell belongs to this page and has a
+                        // grapheme entry.
+                        let cps = unsafe { page.lookup_grapheme(prev_cell) }
+                            .expect("cell has grapheme but no entry");
+                        for &cp2 in cps {
+                            let _ = unicode::grapheme_break_no_control(
+                                unicode::properties(previous_codepoint).grapheme_break,
+                                unicode::properties(cp2).grapheme_break,
+                                &mut state,
+                            );
+                            previous_codepoint = cp2;
+                        }
+                    }
+
+                    unicode::grapheme_break_no_control(
+                        unicode::properties(previous_codepoint).grapheme_break,
+                        unicode::properties(c).grapheme_break,
+                        &mut state,
+                    )
+                };
+
+                // If there is no break, `c` is part of the grapheme in the
+                // previous cell.
+                if !grapheme_break {
+                    match unicode::grapheme_width_effect(previous_codepoint, c) {
+                        unicode::GraphemeWidthEffect::Ignore => return Ok(()),
+                        unicode::GraphemeWidthEffect::Wide => {
+                            // SAFETY: `prev_cell` belongs to `prev_pin`'s page.
+                            if unsafe { (*prev_cell).wide() } != Wide::Wide {
+                                // Move the cursor to the previous cell. All
+                                // cursor moves below keep `prev_left` as the
+                                // distance from the cursor to the wide base.
+                                self.cursor_left(prev_left);
+
+                                // If there is no room for the spacer tail,
+                                // write a spacer head at the edge, wrap, and
+                                // re-write the glyph on the next row.
+                                if self.cursor.x == right_limit - 1 {
+                                    if !opts.wraparound {
+                                        return Ok(());
+                                    }
+
+                                    let pin = self.cursor_pin();
+                                    let rac = self.pages.pin_row_and_cell(pin);
+                                    // Mark the wrap before writing the spacer
+                                    // head so intermediate state stays valid.
+                                    // SAFETY: `rac.row` belongs to the cursor
+                                    // page.
+                                    unsafe { (*rac.row).set_wrap(true) };
+
+                                    // Capture the codepoint and cluster
+                                    // before overwriting the cell; `write_cell`
+                                    // replaces its contents and `set_graphemes`
+                                    // needs the original codepoints.
+                                    // SAFETY: `prev_cell` belongs to the
+                                    // cursor page and is non-empty.
+                                    let prev_cp = unsafe { (*prev_cell).codepoint() };
+                                    let mut prev_grapheme_buf = [0u32; page::GRAPHEME_MAX_LEN];
+                                    let prev_grapheme_len =
+                                        // SAFETY: `prev_cell` belongs to the
+                                        // cursor page.
+                                        if unsafe { (*prev_cell).has_grapheme() } {
+                                            let page = self.pages.page(pin.node);
+                                            // SAFETY: the cell belongs to this
+                                            // page and has a grapheme entry.
+                                            let cps =
+                                                unsafe { page.lookup_grapheme(prev_cell) }
+                                                    .expect("cell has grapheme but no entry");
+                                            let len =
+                                                cps.len().min(page::GRAPHEME_MAX_LEN);
+                                            prev_grapheme_buf[..len]
+                                                .copy_from_slice(&cps[..len]);
+                                            len
+                                        } else {
+                                            0
+                                        };
+
+                                    self.clear_cursor_grapheme();
+                                    self.write_cell(0, Wide::SpacerHead);
+                                    self.print_wrap()?;
+
+                                    // Re-derive the destination from the
+                                    // cursor: the wrap may have replaced a
+                                    // page.
+                                    self.clear_cursor_grapheme();
+                                    self.write_cell(prev_cp, Wide::Wide);
+                                    if prev_grapheme_len > 0 {
+                                        let cell = self.cursor_cell_left(0);
+                                        // SAFETY: `cell` is the wide base under
+                                        // the cursor.
+                                        unsafe {
+                                            self.set_graphemes(
+                                                cell,
+                                                &prev_grapheme_buf[..prev_grapheme_len],
+                                            )?;
+                                        }
+                                    }
+                                } else {
+                                    // SAFETY: `prev_cell` belongs to
+                                    // `prev_pin`'s page.
+                                    unsafe { (*prev_cell).set_wide(Wide::Wide) };
+                                }
+
+                                // Write the spacer tail. The cursor is one
+                                // cell right of the wide base, including after
+                                // a wrap.
+                                self.cursor_right(1);
+                                prev_left = 1;
+                                self.clear_cursor_grapheme();
+                                self.write_cell(0, Wide::SpacerTail);
+
+                                // `write_cell` can grow and replace the cursor
+                                // page. `prev_left` tracks the base relative
+                                // to the cursor, so it stays valid and is
+                                // re-derived before appending below.
+                                if self.cursor.x == right_limit - 1 {
+                                    self.cursor.pending_wrap = true;
+                                } else {
+                                    self.cursor_right(1);
+                                    prev_left = 2;
+                                }
+                            }
+                        }
+                        unicode::GraphemeWidthEffect::Narrow => {
+                            // SAFETY: `prev_cell` belongs to `prev_pin`'s page.
+                            if unsafe { (*prev_cell).wide() } == Wide::Wide {
+                                // The base is no longer wide.
+                                // SAFETY: `prev_cell` belongs to `prev_pin`'s
+                                // page.
+                                unsafe { (*prev_cell).set_wide(Wide::Narrow) };
+
+                                // Remove the wide spacer tail. The base may be
+                                // under the cursor, so locate the tail from the
+                                // base column rather than by subtracting from
+                                // the cursor distance.
+                                let prev_x = self.cursor.x - prev_left;
+                                if prev_x < cols - 1 {
+                                    let mut tail_pin = prev_pin;
+                                    tail_pin.x = prev_x + 1;
+                                    let tail_rac = self.pages.pin_row_and_cell(tail_pin);
+                                    // SAFETY: the tail is the next cell in the
+                                    // same row and `prev_x < cols - 1`.
+                                    unsafe { (*tail_rac.cell).set_wide(Wide::Narrow) };
+                                }
+
+                                // Place the cursor one cell after the
+                                // now-narrow base, clamped to the right edge.
+                                self.cursor.pending_wrap = false;
+                                let new_x = (prev_x + 1).min(right_limit - 1);
+                                self.cursor_horizontal_absolute(new_x);
+                                prev_left = new_x - prev_x;
+                            }
+                        }
+                        unicode::GraphemeWidthEffect::NoChange => {}
+                    }
+
+                    self.cursor_mark_dirty();
+
+                    // Re-derive the cell pointer immediately before
+                    // appending. Any write above may have grown or replaced
+                    // the cursor page, and the cursor may have moved, so a
+                    // saved `*mut Cell` cannot be trusted.
+                    let cell = self.cursor_cell_left(prev_left);
+                    // SAFETY: `cell` is within the cursor row.
+                    unsafe { self.append_grapheme(cell, c)? };
+                    return Ok(());
+                }
+            }
+        }
+
         let width = codepoint_width(c);
 
         if width == 0 {
-            if self.cursor.x == 0 && !self.cursor.pending_wrap {
+            // With grapheme clustering enabled, a zero-width codepoint that
+            // reaches this point has no previous cell to join, so it is
+            // ignored instead of blindly attached.
+            if opts.grapheme_cluster {
                 return Ok(());
             }
 
-            let left = if self.cursor.pending_wrap { 0 } else { 1 };
+            // The cell to attach to is under the cursor only for a pending
+            // wrap with wraparound enabled. Otherwise it is the cell left of
+            // the cursor.
+            let left: CellCountInt = if opts.wraparound && self.cursor.pending_wrap {
+                0
+            } else {
+                1
+            };
+
+            // At cell zero there is no prior character to attach to.
+            if self.cursor.x == 0 && left == 1 {
+                return Ok(());
+            }
+
             let pin = self.cursor_pin();
             let mut prev = if left == 0 {
                 pin
@@ -1435,12 +1754,10 @@ impl Screen {
                 self.pages.pin_left_clamp(pin, left)
             };
 
-            if left > 0 {
-                let rac = self.pages.pin_row_and_cell(prev);
-                // SAFETY: `rac.row`/`rac.cell` belong to the pin's page.
-                if unsafe { (*rac.cell).wide() } == Wide::SpacerTail {
-                    prev = self.pages.pin_left_clamp(pin, left + 1);
-                }
+            let rac = self.pages.pin_row_and_cell(prev);
+            // SAFETY: `rac.cell` belongs to the pin's page.
+            if unsafe { (*rac.cell).wide() } == Wide::SpacerTail {
+                prev = self.pages.pin_left_clamp(pin, left + 1);
             }
 
             let rac = self.pages.pin_row_and_cell(prev);
@@ -1479,21 +1796,14 @@ impl Screen {
         let mapped = map_charset(c, charset);
 
         if self.cursor.pending_wrap {
-            let pin = self.cursor_pin();
-            let rac = self.pages.pin_row_and_cell(pin);
-            // SAFETY: `rac.row` belongs to the cursor page.
-            unsafe { (*rac.row).set_wrap(true) };
-            self.cursor.pending_wrap = false;
-            self.cursor_down_or_scroll()?;
-            self.cursor_horizontal_absolute(0);
-            let pin = self.cursor_pin();
-            let rac = self.pages.pin_row_and_cell(pin);
-            // SAFETY: `rac.row` belongs to the cursor page.
-            unsafe { (*rac.row).set_wrap_continuation(true) };
-            self.apply_wrap_semantic(pin);
+            if opts.wraparound {
+                self.print_wrap()?;
+            } else {
+                // Match xterm's consumption of a pending wrap.
+                self.cursor.pending_wrap = false;
+            }
         }
 
-        let cols = self.pages.cols;
         match width {
             1 => {
                 self.write_cell(mapped, Wide::Narrow);
@@ -1514,7 +1824,13 @@ impl Screen {
                     return Ok(());
                 }
 
-                if self.cursor.x == cols - 1 {
+                if self.cursor.x == right_limit - 1 {
+                    // xterm does not print a wide character that cannot fit
+                    // when wraparound is disabled.
+                    if !opts.wraparound {
+                        return Ok(());
+                    }
+
                     let pin = self.cursor_pin();
                     let rac = self.pages.pin_row_and_cell(pin);
                     // SAFETY: `rac.row` belongs to the cursor page.
@@ -1543,6 +1859,58 @@ impl Screen {
         }
 
         Ok(())
+    }
+
+    /// Wrap the cursor to the start of the next line.
+    ///
+    /// This is the `Screen` subset of `Terminal.printWrap`. The row is marked
+    /// soft-wrapped only at the real screen edge; because `Screen` has no
+    /// margins, that is when the cursor is in the last column.
+    fn print_wrap(&mut self) -> Result<(), pagelist::IncreaseCapacityError> {
+        let mark_wrap = self.cursor.x == self.pages.cols - 1;
+        if mark_wrap {
+            let pin = self.cursor_pin();
+            let rac = self.pages.pin_row_and_cell(pin);
+            // SAFETY: `rac.row` belongs to the cursor page.
+            unsafe { (*rac.row).set_wrap(true) };
+        }
+
+        self.cursor.pending_wrap = false;
+        self.cursor_down_or_scroll()?;
+        self.cursor_horizontal_absolute(0);
+
+        let pin = self.cursor_pin();
+        self.apply_wrap_semantic(pin);
+
+        if mark_wrap {
+            let rac = self.pages.pin_row_and_cell(pin);
+            // SAFETY: `rac.row` belongs to the cursor page.
+            unsafe { (*rac.row).set_wrap_continuation(true) };
+        }
+
+        Ok(())
+    }
+
+    /// Release any grapheme data on the cell under the cursor.
+    ///
+    /// [`Screen::write_cell`] replaces a cell without touching the page's
+    /// grapheme map, while upstream `writeCell` releases existing graphemes
+    /// first. The clustering branch clears explicitly so `set_graphemes`
+    /// starts from a cell that has no graphemes.
+    fn clear_cursor_grapheme(&mut self) {
+        let pin = self.cursor_pin();
+        let rac = self.pages.pin_row_and_cell(pin);
+        // SAFETY: `rac.cell` belongs to the cursor page.
+        if !unsafe { (*rac.cell).has_grapheme() } {
+            return;
+        }
+
+        let page = self.pages.page(pin.node);
+        // SAFETY: the cell belongs to this page and has graphemes.
+        unsafe {
+            page.clear_grapheme(rac.cell);
+            page.update_row_grapheme_flag(rac.row);
+        }
     }
 
     fn apply_wrap_semantic(&mut self, pin: Pin) {
@@ -1601,6 +1969,9 @@ impl Screen {
     /// Scroll the active area and keep the cursor at the bottom.
     pub fn cursor_down_scroll(&mut self) -> Result<(), pagelist::IncreaseCapacityError> {
         assert_eq!(self.cursor.y, self.pages.rows - 1);
+
+        // Scrolling moves image placements.
+        self.kitty_images.mark_dirty();
 
         if self.no_scrollback {
             if self.pages.rows == 1 {
@@ -1798,6 +2169,9 @@ impl Screen {
         assert!(limit >= 1);
         assert!(usize::from(self.cursor.y) >= limit);
 
+        // Scrolling moves image placements.
+        self.kitty_images.mark_dirty();
+
         let old_pin = self.cursor_pin();
         self.pages
             .erase_row_bounded(
@@ -1826,6 +2200,9 @@ impl Screen {
 
     /// Scroll the viewport.
     pub fn scroll(&mut self, behavior: ScreenScroll) {
+        // Scrolling can move image placements.
+        self.kitty_images.mark_dirty();
+
         let behavior = match behavior {
             ScreenScroll::Active => PageScroll::Active,
             ScreenScroll::Top => PageScroll::Top,
@@ -1839,6 +2216,9 @@ impl Screen {
 
     /// Clear the screen by scrolling its contents into scrollback.
     pub fn scroll_clear(&mut self) -> Result<(), pagelist::IncreaseCapacityError> {
+        // Scrolling moves image placements.
+        self.kitty_images.mark_dirty();
+
         let old_node = self.cursor_pin().node;
         self.pages
             .scroll_clear()
@@ -1862,14 +2242,24 @@ impl Screen {
 
     /// Erase rows from the top through the given bottom point.
     pub fn erase_history(&mut self, bl: Option<Point>) {
+        // Placements anchored in the erased rows are removed first, while
+        // their pins still identify those rows.
+        self.kitty_images.erase_history(&mut self.pages, bl);
+
         self.pages.erase_history(bl);
         self.cursor_reload();
+
+        // Erasing rows shifts the placements below them.
+        self.kitty_images.mark_dirty();
     }
 
     /// Erase active rows from the top through `y` inclusive.
     pub fn erase_active(&mut self, y: CellCountInt) {
         self.pages.erase_active(y);
         self.cursor_reload();
+
+        // Erasing rows shifts or removes placements.
+        self.kitty_images.mark_dirty();
     }
 
     // ---------------------------------------------------------------------
@@ -2148,6 +2538,9 @@ impl Screen {
             return Err(err);
         }
 
+        // Resizing moves image placements.
+        self.kitty_images.mark_dirty();
+
         if self.no_scrollback {
             self.pages.erase_history(None);
         }
@@ -2225,92 +2618,30 @@ impl Screen {
 
     /// Serialize a region to plain text.
     ///
-    /// This is a minimal replacement for `dumpStringAlloc`, which upstream is
-    /// implemented with `ScreenFormatter`. Trailing spaces and trailing blank
-    /// rows are omitted. When `unwrap` is false every physical row is emitted
-    /// on its own line; when true, soft-wrapped rows are joined.
+    /// This mirrors upstream `dumpStringAlloc` by formatting a non-rectangle
+    /// selection over the region with trimming disabled, so trailing spaces on
+    /// rows with text are preserved while trailing blank rows are omitted.
+    /// When `unwrap` is false every physical row is emitted on its own line;
+    /// when true, soft-wrapped rows are joined.
     pub fn dump_string_all(&mut self, location: Tag, unwrap: bool) -> String {
         let tl = self.pages.get_top_left(location);
         let Some(br) = self.pages.get_bottom_right(location) else {
             return String::new();
         };
 
-        let mut rows: Vec<String> = Vec::new();
-        let mut current = String::new();
-        let mut pending: usize = 0;
-
-        let mut it = self
-            .pages
-            .pin_row_iterator(tl, Direction::RightDown, Some(br));
-        while let Some(pin) = it.next(&self.pages) {
-            let rac = self.pages.pin_row_and_cell(pin);
-            // SAFETY: the row belongs to the pin's page.
-            let (wrap, wrap_cont) = unsafe { ((*rac.row).wrap(), (*rac.row).wrap_continuation()) };
-            let cols = self.pages.node_cols(pin.node);
-            let cells: Vec<Cell> = self.pages.pin_cells(pin, CellSubset::All).to_vec();
-
-            for (i, cell) in cells.iter().take(cols).enumerate() {
-                let cell = *cell;
-                match cell.wide() {
-                    Wide::SpacerHead | Wide::SpacerTail => continue,
-                    Wide::Narrow | Wide::Wide => {}
-                }
-
-                if !cell.has_text() {
-                    pending += 1;
-                    continue;
-                }
-
-                if pending > 0 {
-                    current.push_str(&" ".repeat(pending));
-                    pending = 0;
-                }
-
-                if let Some(ch) = char::from_u32(cell.codepoint()) {
-                    current.push(ch);
-                }
-                if cell.has_grapheme()
-                    && let Some(cps) = unsafe {
-                        // SAFETY: `i < cols` and `rac.cell` is the first cell
-                        // of this row.
-                        let cell_ptr = rac.cell.add(i);
-                        self.pages.page(pin.node).lookup_grapheme(cell_ptr)
-                    }
-                {
-                    for cp in cps {
-                        if let Some(ch) = char::from_u32(*cp) {
-                            current.push(ch);
-                        }
-                    }
-                }
-            }
-
-            let next_line = !unwrap || !wrap;
-            if next_line {
-                rows.push(std::mem::take(&mut current));
-                pending = 0;
-            } else {
-                // A wrapped row keeps its pending blank count for the next
-                // physical row.
-            }
-            if unwrap && !wrap_cont {
-                // Blank cell carry is only relevant for wrapped runs; the
-                // pending count above is already correct.
-            }
-        }
-
-        if !current.is_empty() || pending > 0 {
-            rows.push(current);
-        }
-
-        while rows.last().is_some_and(|row| row.trim_end().is_empty()) {
-            rows.pop();
-        }
-
-        rows.iter()
-            .map(|row| row.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let mut formatter = formatter::ScreenFormatter::new(
+            &mut self.pages,
+            formatter::Options {
+                emit: formatter::Format::Plain,
+                unwrap,
+                trim: false,
+                codepoint_map: Vec::new(),
+            },
+        );
+        formatter.content = formatter::Content::Selection(Some(Selection::init(tl, br, false)));
+        formatter.format(&mut out);
+        out
     }
 
     /// Convenience wrapper matching `dumpStringAlloc` for a point tag.
@@ -2464,23 +2795,20 @@ fn map_charset(c: u32, set: charsets::Charset) -> u32 {
 // The following upstream items are intentionally not present. They must be
 // added when their dependencies are ported; none of them is stubbed.
 //
-// - `selection`, `select`, `clearSelection`, `selectionString`,
-//   `selectionStringMap`, `selectionStringImpl`, `selectLine`, `selectAll`,
-//   `selectWordBetween`, `selectWord`, `selectOutput`, `lineIterator`
-//   (`Selection` and `ScreenFormatter` are not ported).
-// - `dumpString` and the formatter-backed `dumpStringAlloc` /
-//   `dumpStringAllocUnwrapped` (`ScreenFormatter`, `PinMap`, and `StringMap`
-//   are not ported). [`Screen::dump_string_alloc`] and
-//   [`Screen::dump_string_alloc_unwrapped`] provide equivalent plain text for
-//   core-screen tests, but not styled or VT output.
-// - `StringMap` and the selection-string/pin-map helpers.
-// - `kitty_images` and every Kitty graphics branch, including image
-//   placements during scroll, resize, erase, and reset.
+// - `dumpString` (the writer-based entry point) and the styled formatter
+//   output (`vt`/`html`), plus the `StringMap` regex search iterator, which
+//   needs a regex engine. [`Screen::dump_string_alloc`] and
+//   [`Screen::dump_string_alloc_unwrapped`] use the plain formatter path.
+// - `kitty_images` command execution through `Terminal` (the adapted
+//   `graphics_exec` API exists; the remaining wiring belongs to `Terminal`).
 // - The C ABI types and helpers (`Screen.C`, option conversions, etc.).
 // - Generated Unicode width and grapheme tables. [`codepoint_width`] covers
 //   ASCII, common combining/zero-width ranges, and common wide/CJK/emoji
 //   ranges. Grapheme-cluster mode (2027) segmentation is likewise deferred;
 //   zero-width codepoints are attached to the previous cell as grapheme data.
+//
+// `SelectionGesture` is deferred because it depends on `Terminal` and
+// `ScreenSet`, which are not ported yet.
 //
 // `promptClickMove` and `promptClickLine` are ported below because they do
 // not need `Selection`.
@@ -5693,6 +6021,52 @@ impl Screen {
         self.selection = None;
     }
 
+    /// Returns the raw text associated with a selection.
+    ///
+    /// Soft-wrapped edges are unwrapped. Styles are not emitted; use a
+    /// [`formatter::ScreenFormatter`] directly for styled output.
+    pub fn selection_string(&mut self, opts: SelectionString) -> String {
+        let mut out = String::new();
+        let mut formatter = formatter::ScreenFormatter::new(
+            &mut self.pages,
+            formatter::Options {
+                emit: formatter::Format::Plain,
+                unwrap: true,
+                trim: opts.trim,
+                codepoint_map: Vec::new(),
+            },
+        );
+        formatter.content = formatter::Content::Selection(Some(opts.sel));
+        formatter.format(&mut out);
+        out
+    }
+
+    /// Returns a [`StringMap`] for a selection.
+    ///
+    /// The map contains the selection's raw text and a mapping from each byte
+    /// to its screen location.
+    pub fn selection_string_map(&mut self, opts: SelectionString) -> StringMap {
+        let mut map = formatter::PinMap::default();
+        let string = {
+            let mut formatter = formatter::ScreenFormatter::new(
+                &mut self.pages,
+                formatter::Options {
+                    emit: formatter::Format::Plain,
+                    unwrap: true,
+                    trim: opts.trim,
+                    codepoint_map: Vec::new(),
+                },
+            );
+            formatter.content = formatter::Content::Selection(Some(opts.sel));
+            formatter.pin_map = Some(&mut map);
+            let mut out = String::new();
+            formatter.format(&mut out);
+            out
+        };
+
+        StringMap { string, map }
+    }
+
     /// Select all written text on the screen, trimming surrounding whitespace.
     pub fn select_all(&mut self) -> Option<Selection> {
         let whitespace = [0u32, u32::from(b' '), u32::from(b'\t')];
@@ -5981,6 +6355,22 @@ mod tests_selection {
                 .point_from_pin(Tag::Active, sel.end(&s.pages))
                 .is_none()
         );
+    }
+}
+
+/// Options for converting a selection into a string.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionString {
+    /// The selection to convert.
+    pub sel: Selection,
+    /// If true, trim whitespace around the selection.
+    pub trim: bool,
+}
+
+impl SelectionString {
+    /// Convert `sel` with trimming enabled.
+    pub const fn new(sel: Selection) -> Self {
+        Self { sel, trim: true }
     }
 }
 
@@ -6282,7 +6672,7 @@ mod tests_selection_api {
         let selection = s.selection.unwrap();
         s.select(Some(selection));
         assert_eq!(
-            super::super::selection::Order::Forward,
+            crate::terminal::selection::Order::Forward,
             s.selection.unwrap().order(&s.pages)
         );
     }
@@ -6489,5 +6879,1141 @@ mod tests_selection_output {
 
         assert!(s.select_output(active(&s, 1, 8)).is_none());
         assert!(s.select_output(active(&s, 5, 8)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_string {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn screen_pin(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Screen(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn active_pin(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn selection(
+        s: &Screen,
+        start: (CellCountInt, u32),
+        end: (CellCountInt, u32),
+        rectangle: bool,
+    ) -> Selection {
+        Selection::init(
+            screen_pin(s, start.0, start.1),
+            screen_pin(s, end.0, end.1),
+            rectangle,
+        )
+    }
+
+    fn string(s: &mut Screen, sel: Selection, trim: bool) -> String {
+        s.selection_string(SelectionString { sel, trim })
+    }
+
+    #[test]
+    fn basic() {
+        let mut s = screen(5, 3, 0);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 1), (2, 2), false);
+        assert_eq!("2EFGH\n3IJ", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn start_outside_of_written_area() {
+        let mut s = screen(5, 10, 0);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 5), (2, 6), false);
+        assert_eq!("", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn end_outside_of_written_area() {
+        let mut s = screen(5, 10, 0);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 2), (2, 6), false);
+        assert_eq!("3IJKL", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn trim_space() {
+        let mut s = screen(5, 3, 0);
+        s.test_write_string("1AB  \n2EFGH\n3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 0), (2, 1), false);
+        assert_eq!("1AB\n2EF", string(&mut s, sel, true));
+        assert_eq!("1AB  \n2EF", string(&mut s, sel, false));
+    }
+
+    #[test]
+    fn trim_empty_line() {
+        let mut s = screen(5, 5, 0);
+        s.test_write_string("1AB  \n\n2EFGH\n3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 0), (2, 2), false);
+        assert_eq!("1AB\n\n2EF", string(&mut s, sel, true));
+        assert_eq!("1AB  \n\n2EF", string(&mut s, sel, false));
+    }
+
+    #[test]
+    fn soft_wrap() {
+        let mut s = screen(5, 3, 0);
+        s.test_write_string("1ABCD2EFGH3IJKL").unwrap();
+
+        let sel = selection(&s, (0, 1), (2, 2), false);
+        assert_eq!("2EFGH3IJ", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn wide_char() {
+        let mut s = screen(5, 3, 0);
+        let text = "1A\u{26A1}";
+        s.test_write_string(text).unwrap();
+
+        let sel = selection(&s, (0, 0), (3, 0), false);
+        assert_eq!(text, string(&mut s, sel, true));
+
+        let sel = selection(&s, (0, 0), (2, 0), false);
+        assert_eq!(text, string(&mut s, sel, true));
+
+        let sel = selection(&s, (3, 0), (3, 0), false);
+        assert_eq!("\u{26A1}", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn wide_char_with_header() {
+        let mut s = screen(5, 3, 0);
+        let text = "1ABC\u{26A1}";
+        s.test_write_string(text).unwrap();
+
+        let sel = selection(&s, (0, 0), (4, 0), false);
+        assert_eq!(text, string(&mut s, sel, true));
+    }
+
+    // https://github.com/mitchellh/ghostty/issues/289
+    #[test]
+    fn empty_with_soft_wrap() {
+        let mut s = screen(5, 2, 0);
+
+        s.test_write_string("\u{1F468}").unwrap();
+        s.test_write_string("      ").unwrap();
+
+        let sel = selection(&s, (1, 0), (2, 0), false);
+        assert_eq!("\u{1F468}", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn with_zero_width_joiner() {
+        let mut s = screen(10, 1, 0);
+        let text = "\u{1F468}\u{200D}";
+        s.test_write_string(text).unwrap();
+
+        // Integrity check.
+        {
+            let pin = screen_pin(&s, 0, 0);
+            let rac = s.pages.pin_row_and_cell(pin);
+            let cell = unsafe { &*rac.cell };
+            assert_eq!(0x1F468, cell.codepoint());
+            assert_eq!(page::Wide::Wide, cell.wide());
+            let cps = unsafe { s.pages.page(pin.node).lookup_grapheme(cell) }.unwrap();
+            assert_eq!(1, cps.len());
+        }
+
+        let sel = selection(&s, (0, 0), (1, 0), false);
+        assert_eq!(text, string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn rectangle_basic() {
+        let mut s = screen(30, 5, 0);
+        let text = "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore";
+        s.test_write_string(text).unwrap();
+
+        let sel = selection(&s, (2, 1), (6, 3), true);
+        let expected = "t ame\nipisc\nusmod";
+        assert_eq!(expected, string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn rectangle_with_eol() {
+        let mut s = screen(30, 5, 0);
+        let text = "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore";
+        s.test_write_string(text).unwrap();
+
+        let sel = selection(&s, (12, 0), (26, 4), true);
+        let expected = "dolor\nnsectetur\nlit, sed do\nor incididunt\n dolore";
+        assert_eq!(expected, string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn rectangle_more_complex_with_breaks() {
+        let mut s = screen(30, 8, 0);
+        let text = "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore\n\nmagna aliqua. Ut enim\nad minim veniam, quis";
+        s.test_write_string(text).unwrap();
+
+        let sel = selection(&s, (11, 2), (26, 7), true);
+        let expected = "elit, sed do\npor incididunt\nt dolore\n\na. Ut enim\nniam, quis";
+        assert_eq!(expected, string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn multi_page() {
+        let mut s = screen(10, 3, 2048);
+
+        let first_page_size = s.pages.node_rows(s.pages.first().unwrap());
+        for _ in 0..first_page_size - 1 {
+            s.test_write_string("\n").unwrap();
+        }
+        s.test_write_string("123456789\n!@#$%^&*(\n123456789")
+            .unwrap();
+
+        let sel = Selection::init(active_pin(&s, 0, 0), active_pin(&s, 2, 2), false);
+        assert_eq!("123456789\n!@#$%^&*(\n123", string(&mut s, sel, true));
+    }
+
+    #[test]
+    fn line_iterator() {
+        let mut s = screen(5, 5, 0);
+        s.test_write_string("1ABCD\n2EFGH").unwrap();
+
+        let start = s.pages.pin(Point::Viewport(Coordinate::default())).unwrap();
+        let (first, second) = {
+            let mut iter = s.line_iterator(start);
+            (iter.next().unwrap(), iter.next().unwrap())
+        };
+        assert_eq!("1ABCD", string(&mut s, first, false));
+        assert_eq!("2EFGH", string(&mut s, second, false));
+    }
+
+    #[test]
+    fn line_iterator_soft_wrap() {
+        let mut s = screen(5, 5, 0);
+        s.test_write_string("1ABCD2EFGH\n3ABCD").unwrap();
+
+        let start = s.pages.pin(Point::Viewport(Coordinate::default())).unwrap();
+        let (first, second) = {
+            let mut iter = s.line_iterator(start);
+            (iter.next().unwrap(), iter.next().unwrap())
+        };
+        assert_eq!("1ABCD2EFGH", string(&mut s, first, false));
+        assert_eq!("3ABCD", string(&mut s, second, false));
+    }
+}
+
+#[cfg(test)]
+mod tests_clone_selection {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((CellCountInt, u32), (CellCountInt, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Active, pin).unwrap() {
+            Point::Active(c) => (c.x, c.y),
+            _ => panic!("active point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    #[test]
+    fn clone_contains_full_selection() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 1),
+            active(&s, s.pages.cols - 1, 1),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(Point::Active(Coordinate::default()), None)
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((0, 1), (s2.pages.cols - 1, 1)), bounds(&s2, sel));
+    }
+
+    #[test]
+    fn clone_contains_none_of_selection() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 0),
+            active(&s, s.pages.cols - 1, 0),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(Point::Active(Coordinate::new(0, 1)), None)
+            .unwrap();
+        assert!(s2.selection.is_none());
+    }
+
+    #[test]
+    fn clone_contains_selection_start_cutoff() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 0),
+            active(&s, s.pages.cols - 1, 1),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(Point::Active(Coordinate::new(0, 1)), None)
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((0, 0), (s2.pages.cols - 1, 0)), bounds(&s2, sel));
+    }
+
+    #[test]
+    fn clone_contains_selection_end_cutoff() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 1),
+            active(&s, 2, 2),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(
+                Point::Active(Coordinate::default()),
+                Some(Point::Active(Coordinate::new(0, 1))),
+            )
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((0, 1), (s2.pages.cols - 1, 2)), bounds(&s2, sel));
+    }
+
+    #[test]
+    fn clone_contains_selection_end_cutoff_reversed() {
+        let mut s = screen(5, 3, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 2, 2),
+            active(&s, 0, 1),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(
+                Point::Active(Coordinate::default()),
+                Some(Point::Active(Coordinate::new(0, 1))),
+            )
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((0, 1), (s2.pages.cols - 1, 2)), bounds(&s2, sel));
+    }
+
+    #[test]
+    fn clone_contains_subset_of_selection() {
+        let mut s = screen(5, 4, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL\n4ABCD").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 0),
+            active(&s, 0, 3),
+            false,
+        )));
+
+        let s2 = s
+            .clone_region(
+                Point::Active(Coordinate::new(0, 1)),
+                Some(Point::Active(Coordinate::new(0, 2))),
+            )
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((0, 0), (s2.pages.cols - 1, 3)), bounds(&s2, sel));
+    }
+
+    #[test]
+    fn clone_clamps_clipped_selections_to_mixed_width_pages() {
+        let mut s = screen(4, 3, 0);
+
+        let first = s.pages.first().unwrap();
+        s.pages.split(Pin::at(first, 0, 2)).unwrap();
+        s.pages.split(Pin::at(first, 0, 1)).unwrap();
+        let middle = s.pages.node(first).next().unwrap();
+        let last = s.pages.node(middle).next().unwrap();
+        s.pages.page(middle).size.cols = 2;
+
+        s.select(Some(Selection::init(
+            Pin::at(first, 0, 0),
+            Pin::at(last, 3, 0),
+            false,
+        )));
+        let linear = s
+            .clone_region(
+                Point::Screen(Coordinate::default()),
+                Some(Point::Screen(Coordinate::new(0, 1))),
+            )
+            .unwrap();
+        assert_eq!(
+            1,
+            linear
+                .selection
+                .expect("linear selection")
+                .end(&linear.pages)
+                .x
+        );
+
+        s.select(Some(Selection::init(
+            Pin::at(first, 3, 0),
+            Pin::at(last, 3, 0),
+            true,
+        )));
+        let rectangle = s
+            .clone_region(Point::Screen(Coordinate::new(0, 1)), None)
+            .unwrap();
+        assert_eq!(
+            1,
+            rectangle
+                .selection
+                .expect("rectangle selection")
+                .start(&rectangle.pages)
+                .x
+        );
+    }
+
+    #[test]
+    fn clone_contains_subset_of_rectangle_selection() {
+        let mut s = screen(5, 4, 1);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL\n4ABCD").unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 1, 0),
+            active(&s, 3, 3),
+            true,
+        )));
+
+        let s2 = s
+            .clone_region(
+                Point::Active(Coordinate::new(0, 1)),
+                Some(Point::Active(Coordinate::new(0, 2))),
+            )
+            .unwrap();
+
+        let sel = s2.selection.expect("selection preserved");
+        assert_eq!(((1, 0), (3, 3)), bounds(&s2, sel));
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_lines_semantic {
+    use super::*;
+    use crate::terminal::osc::semantic_prompt::PromptKind;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt, scrollback: usize) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(scrollback),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((CellCountInt, u32), (CellCountInt, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Screen, pin).unwrap() {
+            Point::Screen(c) => (c.x, c.y),
+            _ => panic!("screen point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    fn active_bounds(s: &Screen, sel: Selection) -> ((CellCountInt, u32), (CellCountInt, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Active, pin).unwrap() {
+            Point::Active(c) => (c.x, c.y),
+            _ => panic!("active point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    fn prompt(s: &mut Screen) {
+        s.cursor_set_semantic_content(SemanticContentUpdate::Prompt(PromptKind::Initial));
+    }
+
+    fn output(s: &mut Screen) {
+        s.cursor_set_semantic_content(SemanticContentUpdate::Output);
+    }
+
+    fn input(s: &mut Screen) {
+        s.cursor_set_semantic_content(SemanticContentUpdate::Input(SemanticClear::Explicit));
+    }
+
+    #[test]
+    fn select_line_across_soft_wrap_ignores_blank_lines() {
+        let mut s = screen(5, 10, 0);
+        s.test_write_string(" 12 34012             \n 123").unwrap();
+
+        for (x, y) in [(1, 0), (1, 1), (3, 0)] {
+            let sel = s.select_line(SelectLine::new(active(&s, x, y))).unwrap();
+            assert_eq!(((1, 0), (3, 1)), bounds(&s, sel), "x={x} y={y}");
+        }
+    }
+
+    #[test]
+    fn select_line_disabled_whitespace_trimming() {
+        let mut s = screen(5, 10, 0);
+        s.test_write_string(" 12 34012   \n 123").unwrap();
+
+        let sel = s
+            .select_line(SelectLine {
+                pin: active(&s, 1, 0),
+                whitespace: None,
+                semantic_prompt_boundary: true,
+            })
+            .unwrap();
+        assert_eq!(((0, 0), (4, 2)), bounds(&s, sel));
+
+        let sel = s
+            .select_line(SelectLine {
+                pin: active(&s, 1, 3),
+                whitespace: None,
+                semantic_prompt_boundary: true,
+            })
+            .unwrap();
+        assert_eq!(((0, 3), (4, 3)), bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_with_scrollback() {
+        let mut s = screen(2, 3, 5);
+        s.test_write_string("1A\n2B\n3C\n4D\n5E").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 0, 0))).unwrap();
+        assert_eq!(((0, 0), (1, 0)), active_bounds(&s, sel));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 0, 2))).unwrap();
+        assert_eq!(((0, 2), (1, 2)), active_bounds(&s, sel));
+    }
+
+    // https://github.com/mitchellh/ghostty/issues/1329
+    #[test]
+    fn select_line_semantic_prompt_boundary() {
+        let mut s = screen(5, 10, 0);
+        s.test_write_string("ABCDE\n").unwrap();
+        prompt(&mut s);
+        s.test_write_string("A    ").unwrap();
+        output(&mut s);
+        s.test_write_string("> ").unwrap();
+
+        assert_eq!("ABCDE\nA    \n> ", s.dump_string_alloc(Tag::Screen));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 1, 1))).unwrap();
+        assert_eq!(
+            "A",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+
+        let sel = s.select_line(SelectLine::new(active(&s, 1, 2))).unwrap();
+        assert_eq!(((0, 2), (0, 2)), active_bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_semantic_boundary_around_unwritten_cells() {
+        let mut s = screen(5, 1, 0);
+
+        prompt(&mut s);
+        s.test_write_string("x").unwrap();
+        s.cursor_right(2);
+        s.test_write_string("m").unwrap();
+
+        for x in 1..3 {
+            let pin = active(&s, x, 0);
+            assert!(s.select_line(SelectLine::new(pin)).is_none(), "x={x}");
+        }
+    }
+
+    #[test]
+    fn select_line_semantic_prompt_to_input_boundary() {
+        let mut s = screen(10, 5, 0);
+
+        prompt(&mut s);
+        s.test_write_string("$>").unwrap();
+        input(&mut s);
+        s.test_write_string("command").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 0, 0))).unwrap();
+        assert_eq!(((0, 0), (1, 0)), active_bounds(&s, sel));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 5, 0))).unwrap();
+        assert_eq!(((2, 0), (8, 0)), active_bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_semantic_input_to_output_boundary() {
+        let mut s = screen(10, 5, 0);
+
+        input(&mut s);
+        s.test_write_string("ls -la\n").unwrap();
+        output(&mut s);
+        s.test_write_string("file.txt").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 0))).unwrap();
+        assert_eq!(
+            "ls -la",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 1))).unwrap();
+        assert_eq!(
+            "file.txt",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+    }
+
+    #[test]
+    fn select_line_semantic_mid_row_boundary() {
+        let mut s = screen(10, 5, 0);
+
+        output(&mut s);
+        s.test_write_string("out").unwrap();
+        prompt(&mut s);
+        s.test_write_string("$>").unwrap();
+        input(&mut s);
+        s.test_write_string("cmd").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 1, 0))).unwrap();
+        assert_eq!(((0, 0), (2, 0)), active_bounds(&s, sel));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 3, 0))).unwrap();
+        assert_eq!(((3, 0), (4, 0)), active_bounds(&s, sel));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 6, 0))).unwrap();
+        assert_eq!(((5, 0), (7, 0)), active_bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_semantic_boundary_soft_wrap_with_mid_row_transition() {
+        let mut s = screen(5, 5, 0);
+
+        prompt(&mut s);
+        s.test_write_string("$ ").unwrap();
+        input(&mut s);
+        s.test_write_string("cmd12").unwrap();
+        output(&mut s);
+        s.test_write_string("out").unwrap();
+
+        assert_eq!("$ cmd\n12out", s.dump_string_alloc(Tag::Screen));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 3, 0))).unwrap();
+        assert_eq!(
+            "cmd12",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+
+        let sel = s.select_line(SelectLine::new(active(&s, 0, 1))).unwrap();
+        assert_eq!(
+            "cmd12",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+
+        let sel = s.select_line(SelectLine::new(active(&s, 3, 1))).unwrap();
+        assert_eq!(
+            "out",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+    }
+
+    #[test]
+    fn select_line_semantic_boundary_disabled() {
+        let mut s = screen(10, 5, 0);
+
+        prompt(&mut s);
+        s.test_write_string("$ ").unwrap();
+        input(&mut s);
+        s.test_write_string("command").unwrap();
+
+        let sel = s
+            .select_line(SelectLine {
+                pin: active(&s, 0, 0),
+                whitespace: Some(&crate::terminal::selection_codepoints::DEFAULT_LINE_WHITESPACE),
+                semantic_prompt_boundary: false,
+            })
+            .unwrap();
+        assert_eq!(
+            "$ command",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+    }
+
+    #[test]
+    fn select_line_semantic_boundary_first_cell_of_row() {
+        let mut s = screen(5, 5, 0);
+
+        input(&mut s);
+        s.test_write_string("12345").unwrap();
+        output(&mut s);
+        s.test_write_string("ABCDE").unwrap();
+
+        {
+            let pin = active(&s, 0, 0);
+            let rac = s.pages.pin_row_and_cell(pin);
+            assert!(unsafe { (*rac.row).wrap() });
+        }
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 0))).unwrap();
+        assert_eq!(((0, 0), (4, 0)), active_bounds(&s, sel));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 1))).unwrap();
+        assert_eq!(((0, 1), (4, 1)), active_bounds(&s, sel));
+    }
+
+    #[test]
+    fn select_line_semantic_boundary_across_mixed_width_pages() {
+        let mut s = screen(4, 2, 0);
+
+        input(&mut s);
+        s.test_write_string("ABCD").unwrap();
+        output(&mut s);
+        s.test_write_string("E").unwrap();
+
+        let first = s.pages.first().unwrap();
+        s.pages.split(Pin::at(first, 0, 1)).unwrap();
+        let second = s.pages.node(first).next().unwrap();
+        s.pages.page(first).size.cols = 2;
+        s.pages.pause_integrity_checks(true);
+
+        assert_eq!(2, s.pages.node_cols(first));
+        assert_eq!(4, s.pages.node_cols(second));
+
+        let sel = s
+            .select_line(SelectLine::new(Pin::at(first, 1, 0)))
+            .unwrap();
+        assert!(Pin::at(first, 0, 0).eql(sel.start(&s.pages)));
+        assert!(Pin::at(first, 1, 0).eql(sel.end(&s.pages)));
+
+        s.pages.pause_integrity_checks(false);
+    }
+
+    #[test]
+    fn select_line_semantic_all_same_content() {
+        let mut s = screen(5, 5, 0);
+
+        prompt(&mut s);
+        s.test_write_string("prompt text").unwrap();
+
+        assert_eq!("promp\nt tex\nt", s.dump_string_alloc(Tag::Screen));
+
+        let sel = s.select_line(SelectLine::new(active(&s, 2, 1))).unwrap();
+        assert_eq!(
+            "prompt text",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_scroll_region {
+    use super::*;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(0),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    #[test]
+    fn cursor_scroll_region_up_moves_selection() {
+        let mut s = screen(5, 5);
+        s.test_write_string("1ABCD\n2EFGH\n3IJKL\n4MNOP\n5QRST")
+            .unwrap();
+
+        s.select(Some(Selection::init(
+            active(&s, 0, 1),
+            active(&s, s.pages.cols - 1, 1),
+            false,
+        )));
+
+        s.cursor_absolute(0, 2);
+        s.cursor_scroll_region_up(2).unwrap();
+
+        {
+            let sel = s.selection.expect("selection preserved");
+            assert_eq!(
+                Point::Active(Coordinate::new(0, 0)),
+                s.pages
+                    .point_from_pin(Tag::Active, sel.start(&s.pages))
+                    .unwrap()
+            );
+            assert_eq!(
+                Point::Active(Coordinate::new(s.pages.cols - 1, 0)),
+                s.pages
+                    .point_from_pin(Tag::Active, sel.end(&s.pages))
+                    .unwrap()
+            );
+        }
+
+        assert_eq!(
+            "2EFGH\n3IJKL\n\n4MNOP\n5QRST",
+            s.dump_string_alloc(Tag::Viewport)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_selection_words_more {
+    use super::*;
+    use crate::terminal::selection_codepoints::DEFAULT_WORD_BOUNDARIES;
+
+    fn screen(cols: CellCountInt, rows: CellCountInt) -> Screen {
+        Screen::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: Some(0),
+            max_scrollback_lines: None,
+        })
+        .unwrap()
+    }
+
+    fn active(s: &Screen, x: CellCountInt, y: u32) -> Pin {
+        s.pages.pin(Point::Active(Coordinate::new(x, y))).unwrap()
+    }
+
+    fn bounds(s: &Screen, sel: Selection) -> ((CellCountInt, u32), (CellCountInt, u32)) {
+        let p = |pin| match s.pages.point_from_pin(Tag::Screen, pin).unwrap() {
+            Point::Screen(c) => (c.x, c.y),
+            _ => panic!("screen point"),
+        };
+        (p(sel.start(&s.pages)), p(sel.end(&s.pages)))
+    }
+
+    #[test]
+    fn select_word_at_hard_line_breaks() {
+        let cases: [(CellCountInt, &str); 4] = [
+            (5, "abcde\nfghij"),
+            (5, "     \n     "),
+            (1, "a\nb"),
+            (1, " \n "),
+        ];
+        let boundaries = [0u32, u32::from(b' ')];
+
+        for (cols, text) in cases {
+            let mut s = screen(cols, 2);
+            s.test_write_string(text).unwrap();
+
+            for y in 0..2u32 {
+                for x in 0..cols {
+                    let sel = s.select_word(active(&s, x, y), &boundaries).unwrap();
+                    assert_eq!(
+                        ((0, y), (cols - 1, y)),
+                        bounds(&s, sel),
+                        "cols={cols} x={x} y={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_word_across_soft_wrap_at_right_edge() {
+        let mut s = screen(5, 3);
+        s.test_write_string("abcdefghij\nklmno").unwrap();
+
+        for y in 0..2u32 {
+            for x in 0..5 {
+                let sel = s
+                    .select_word(active(&s, x, y), &[0, u32::from(b' ')])
+                    .unwrap();
+                assert_eq!(((0, 0), (4, 1)), bounds(&s, sel), "x={x} y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_word_wide_characters() {
+        struct Case {
+            text: &'static str,
+            cols: CellCountInt,
+            boundary: &'static [u32],
+            start: usize,
+            end: usize,
+            expected: &'static str,
+        }
+
+        const DEFAULT_BOUNDARY: &[u32] = &[0u32, b' ' as u32];
+        const SPACE_BOUNDARY: &[u32] = &[b' ' as u32];
+        const CHAR_BOUNDARY: &[u32] = &[0u32, '語' as u32];
+        let default_boundary = DEFAULT_BOUNDARY;
+        let char_boundary = CHAR_BOUNDARY;
+        let cases = [
+            Case {
+                text: "日本語",
+                cols: 10,
+                boundary: default_boundary,
+                start: 0,
+                end: 5,
+                expected: "日本語",
+            },
+            Case {
+                text: "日本語",
+                cols: 10,
+                boundary: SPACE_BOUNDARY,
+                start: 0,
+                end: 5,
+                expected: "日本語",
+            },
+            Case {
+                text: "a日b語c",
+                cols: 10,
+                boundary: default_boundary,
+                start: 0,
+                end: 6,
+                expected: "a日b語c",
+            },
+            Case {
+                text: " 日本語 ",
+                cols: 10,
+                boundary: default_boundary,
+                start: 1,
+                end: 6,
+                expected: "日本語",
+            },
+            Case {
+                text: "日本語",
+                cols: 4,
+                boundary: default_boundary,
+                start: 0,
+                end: 5,
+                expected: "日本語",
+            },
+            Case {
+                text: "日本語",
+                cols: 5,
+                boundary: default_boundary,
+                start: 0,
+                end: 6,
+                expected: "日本語",
+            },
+            Case {
+                text: "日本\n語文",
+                cols: 4,
+                boundary: default_boundary,
+                start: 0,
+                end: 3,
+                expected: "日本",
+            },
+            Case {
+                text: "日本\n語文",
+                cols: 4,
+                boundary: default_boundary,
+                start: 4,
+                end: 7,
+                expected: "語文",
+            },
+            Case {
+                text: "a語b",
+                cols: 10,
+                boundary: char_boundary,
+                start: 0,
+                end: 0,
+                expected: "a",
+            },
+            Case {
+                text: "a語b",
+                cols: 10,
+                boundary: char_boundary,
+                start: 1,
+                end: 2,
+                expected: "語",
+            },
+            Case {
+                text: "a語b",
+                cols: 10,
+                boundary: char_boundary,
+                start: 3,
+                end: 3,
+                expected: "b",
+            },
+            Case {
+                text: "abcd語ef",
+                cols: 5,
+                boundary: char_boundary,
+                start: 0,
+                end: 3,
+                expected: "abcd",
+            },
+            Case {
+                text: "abcd語ef",
+                cols: 5,
+                boundary: char_boundary,
+                start: 4,
+                end: 6,
+                expected: "語",
+            },
+            Case {
+                text: "abcd語ef",
+                cols: 5,
+                boundary: char_boundary,
+                start: 7,
+                end: 8,
+                expected: "ef",
+            },
+        ];
+
+        for case in cases {
+            let mut s = screen(case.cols, 4);
+            s.test_write_string(case.text).unwrap();
+
+            for offset in case.start..=case.end {
+                let x = (offset % usize::from(case.cols)) as CellCountInt;
+                let y = (offset / usize::from(case.cols)) as u32;
+                let sel = s
+                    .select_word(active(&s, x, y), case.boundary)
+                    .unwrap_or_else(|| panic!("no selection for {} offset {offset}", case.text));
+                let start_x = (case.start % usize::from(case.cols)) as CellCountInt;
+                let start_y = (case.start / usize::from(case.cols)) as u32;
+                let end_x = (case.end % usize::from(case.cols)) as CellCountInt;
+                let end_y = (case.end / usize::from(case.cols)) as u32;
+                assert_eq!(
+                    ((start_x, start_y), (end_x, end_y)),
+                    bounds(&s, sel),
+                    "text={} offset={offset}",
+                    case.text
+                );
+                assert_eq!(
+                    case.expected,
+                    s.selection_string(SelectionString::new(sel)),
+                    "text={} offset={offset}",
+                    case.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_word_across_soft_wrap() {
+        let mut s = screen(5, 10);
+        s.test_write_string(" 1234012\n 123").unwrap();
+
+        assert_eq!(" 1234\n012\n 123", s.dump_string_alloc(Tag::Screen));
+
+        for (x, y) in [(1, 0), (1, 1), (3, 0)] {
+            let sel = s
+                .select_word(active(&s, x, y), &DEFAULT_WORD_BOUNDARIES)
+                .unwrap();
+            assert_eq!(((1, 0), (2, 1)), bounds(&s, sel), "x={x} y={y}");
+        }
+    }
+
+    #[test]
+    fn select_word_whitespace_across_soft_wrap() {
+        let mut s = screen(5, 10);
+        s.test_write_string("1       1\n 123").unwrap();
+
+        for (x, y) in [(1, 0), (1, 1), (3, 0)] {
+            let sel = s
+                .select_word(active(&s, x, y), &DEFAULT_WORD_BOUNDARIES)
+                .unwrap();
+            assert_eq!(((1, 0), (2, 1)), bounds(&s, sel), "x={x} y={y}");
+        }
+    }
+
+    #[test]
+    fn select_word_with_character_boundary() {
+        let boundaries: &[(char, char)] = &[
+            ('\'', '\''),
+            ('"', '"'),
+            ('│', '│'),
+            ('`', '`'),
+            ('|', '|'),
+            (':', ':'),
+            (';', ';'),
+            (',', ','),
+            ('(', '('),
+            (')', ')'),
+            ('[', '['),
+            (']', ']'),
+            ('{', '{'),
+            ('}', '}'),
+            ('<', '<'),
+            ('>', '>'),
+            ('$', '$'),
+        ];
+
+        for (left, right) in boundaries {
+            let mut s = screen(20, 10);
+            let text = format!(" {left}abc{right} \n123");
+            s.test_write_string(&text).unwrap();
+
+            for (x, expected) in [
+                (2, ((2, 0), (4, 0))),
+                (4, ((2, 0), (4, 0))),
+                (3, ((2, 0), (4, 0))),
+                (1, ((0, 0), (1, 0))),
+            ] {
+                let sel = s
+                    .select_word(active(&s, x, 0), &DEFAULT_WORD_BOUNDARIES)
+                    .unwrap();
+                assert_eq!(expected, bounds(&s, sel), "text={text:?} x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_line_does_not_join_lines_across_a_recycled_row() {
+        let mut s = screen(6, 5);
+        s.test_write_string("AAAAAAA").unwrap();
+
+        s.cursor_absolute(0, 2);
+        s.cursor_scroll_region_up(2).unwrap();
+
+        s.cursor_absolute(0, 2);
+        s.test_write_string("world").unwrap();
+        s.cursor_absolute(0, 3);
+        s.test_write_string("hello").unwrap();
+
+        let sel = s.select_line(SelectLine::new(active(&s, 0, 2))).unwrap();
+        assert_eq!(
+            "world",
+            s.selection_string(SelectionString { sel, trim: false })
+        );
     }
 }

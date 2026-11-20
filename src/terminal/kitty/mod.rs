@@ -15,8 +15,14 @@ mod dnd_drop;
 mod dnd_response;
 #[cfg(test)]
 mod dnd_test;
+pub mod graphics;
 pub mod graphics_animation;
 pub mod graphics_command;
+pub mod graphics_exec;
+pub mod graphics_image;
 pub mod graphics_pixel;
+pub mod graphics_render;
+pub mod graphics_storage;
+pub mod graphics_unicode;
 pub mod key;
 pub mod windows;

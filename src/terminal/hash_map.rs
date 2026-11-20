@@ -19,26 +19,18 @@
 //! previously returned by the map are invalidated by any removal.
 //!
 //! This is a port of `src/terminal/hash_map.zig`.
-//!
-//! # Divergence from Ghostty
-//!
-//! Ghostty's automatic context hashes key bytes with Wyhash. This port uses
-//! the deterministic [`std::collections::hash_map::DefaultHasher`] instead.
-//! All map semantics (lookup, insertion, removal, capacity, iteration
-//! membership) are identical; only the probe order, and therefore the visit
-//! order of [`HashMapUnmanaged::iterator`], may differ.
 
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
 
 use super::size::{Offset, OffsetBuf};
+use super::wyhash::hash as wyhash;
 
 /// The default allows every raw slot to be occupied. Callers whose maps see
 /// removal-heavy churn should choose a lower value to bound probe lengths.
 pub const DEFAULT_MAX_LOAD_PERCENTAGE: u8 = 100;
 
-/// An automatic context for maps whose keys implement [`Hash`] and [`Eq`].
+/// An automatic context for maps whose keys implement [`WyHashKey`] and [`Eq`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoContext;
 
@@ -51,12 +43,44 @@ pub trait HashMapContext<K> {
     fn eql(&self, a: &K, b: &K) -> bool;
 }
 
-impl<K: Hash + Eq> HashMapContext<K> for AutoContext {
+/// Keys that have a unique representation and can be hashed exactly like
+/// Ghostty's `AutoContext`.
+///
+/// Ghostty hashes such keys with
+/// `std.hash.Wyhash.hash(0, std.mem.asBytes(&key))`, so the key's
+/// native-endian bytes are the whole hash input.
+pub trait WyHashKey {
+    /// Return the Wyhash of the key's raw representation.
+    fn wyhash(&self) -> u64;
+}
+
+macro_rules! impl_wyhash_key_int {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl WyHashKey for $ty {
+                fn wyhash(&self) -> u64 {
+                    wyhash(0, &self.to_ne_bytes())
+                }
+            }
+        )*
+    };
+}
+
+impl_wyhash_key_int!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize,
+);
+
+impl<T> WyHashKey for Offset<T> {
+    fn wyhash(&self) -> u64 {
+        // `Offset` is a packed struct over `OffsetInt` (`u32`), so its unique
+        // representation is exactly the four offset bytes.
+        wyhash(0, &self.offset.to_ne_bytes())
+    }
+}
+
+impl<K: WyHashKey + Eq> HashMapContext<K> for AutoContext {
     fn hash(&self, key: &K) -> u64 {
-        use std::hash::Hasher;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish()
+        key.wyhash()
     }
 
     fn eql(&self, a: &K, b: &K) -> bool {
