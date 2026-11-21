@@ -17,9 +17,46 @@ Window-level tabs, tiled splits, and floating panes.
 [`layout.rs`](layout.rs) turns the active tab + follow floats into pixel
 rectangles inside the window. The tab bar height is reserved when
 `window-show-tab-bar` says so. Callers resize each pane's PTY from those
-rectangles after every layout change.
+rectangles after each committed layout change. Animated swaps defer the fit to
+the final layout rather than resizing a PTY on every tween frame.
 
 ## Actions
 
 Ghostty bindings (`new_split`, `goto_split`, `new_tab`, …) plus Mina/Partty
 extensions (`toggle_float`, `new_floating_pane`, `toggle_float_follow`).
+
+`goto_split:next` and `goto_split:previous` cycle the visible tiled panes,
+tab-local floats, and follow floats, wrapping at either end. The defaults are
+Ctrl+Alt+Page Down / Page Up (Cmd+Option on macOS). Directional actions still
+navigate tiled splits; zoom-hidden panes aren't focus targets.
+
+`resize_split` resizes the focused pane in place when it floats, reusing the
+same direction/amount bindings as tiled splits. Each action moves one edge and
+keeps the opposite edge anchored: `right`/`down` grow, `left`/`up` shrink.
+Floats stay inside the content area, with a minimum size that approximates
+Partty's 220x160 pixel floor.
+
+- **Resize:** `Ctrl+Alt+Shift+Arrow` (`Cmd+Option+Shift+Arrow` on macOS).
+  `Alt`/`Option` + left-drag a floating pane's edge or corner to resize it
+  directly, with the opposite edges anchored. Tiled key resizing moves the
+  nearest visible divider on that axis; floating leaves don't intercept it.
+- **Swap tiled panes:** `Alt+Shift+Arrow` (`Cmd+Ctrl+Option+Arrow` on macOS).
+  `swap_split:<direction>` swaps with a neighbor without wrapping; the session
+  and focus stay with the pane. Floats and maximized splits aren't swap targets.
+- **Font zoom:** `Ctrl`/`Cmd` + `+`, `-`, or `0` (reset) changes only the
+  focused pane's font and grid. `Ctrl` + vertical wheel or touchpad scroll
+  also zooms the focused pane, even in application mouse mode. This is
+  separate from `toggle_split_zoom`.
+
+Interactive sizes are limited to 6–32 in Mina's font-size units, with a
+pane-fit check to avoid growing a cell beyond its padded area. Reset restores
+the configured size if it fits. Debug builds can set `MINA_WIDE_ZOOM=1` to
+test sizes from 2–128 without bypassing the pane-fit check or DX12's physical
+font size limits.
+
+`motion.rs` shares a cubic ease-out and monotonic clock for swap (150 ms) and
+font zoom (120 ms). Override with `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS`
+(0–500 ms; `0` disables that transition). Windows reduced motion takes
+precedence. The PTY grid reflows once at the new font size; the remaining zoom
+frames apply only a visual scale. Keyboard input stays live; terminal pointer
+input pauses during the brief transition so it can't target a stale grid.

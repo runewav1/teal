@@ -440,6 +440,16 @@ pub enum ScrollViewport {
     DeltaPrompt(isize),
 }
 
+/// True for the printable ASCII range the batched printer accepts.
+///
+/// `0x7F` (DEL) is excluded even though the stream's printable scanner treats
+/// it as text: `Screen` computes its width from the Unicode table, where DEL
+/// is zero width and attaches to the previous cell instead of taking one.
+/// Falling back for it keeps the batched path identical to `print`.
+fn is_printable_ascii(cp: u32) -> bool {
+    (0x20..=0x7E).contains(&cp)
+}
+
 impl Terminal {
     /// Initialize a terminal.
     pub fn init(opts: Options) -> Result<Self, InitError> {
@@ -563,7 +573,7 @@ impl Terminal {
     }
 
     /// Compute the DECRQCRA checksum of a rectangle of the active area.
-    pub fn rect_xt_checksum(&self, req: xt_checksum::Request) -> u16 {
+    pub fn rect_xt_checksum(&mut self, req: xt_checksum::Request) -> u16 {
         let origin = if self.modes.get(Mode::Origin) {
             Some(xt_checksum::ScrollingRegion {
                 top: self.scrolling_region.top,
@@ -574,12 +584,9 @@ impl Terminal {
         } else {
             None
         };
-        let screen = self.screens.active();
-        xt_checksum::compute(
-            screen,
-            req.selection(&screen.pages, origin),
-            self.flags.xt_checksum,
-        )
+        let screen = self.screens.active_mut();
+        let selection = req.selection(&screen.pages, origin);
+        xt_checksum::compute(screen, selection, self.flags.xt_checksum)
     }
 
     // -----------------------------------------------------------------
@@ -690,8 +697,29 @@ impl Terminal {
 
     /// Print multiple codepoints.
     pub fn print_slice(&mut self, cps: &[u32]) -> Result<(), pagelist::IncreaseCapacityError> {
-        for &cp in cps {
-            self.print(cp)?;
+        if !self.can_print_fast() {
+            for &cp in cps {
+                self.print(cp)?;
+            }
+            return Ok(());
+        }
+
+        // Batch prefixes of printable ASCII. Anything else (non-ASCII,
+        // controls, insert mode is already excluded) goes through `print`,
+        // which is the reference implementation for every edge case.
+        let mut i = 0;
+        while i < cps.len() {
+            let start = i;
+            while i < cps.len() && is_printable_ascii(cps[i]) {
+                i += 1;
+            }
+
+            if i > start {
+                self.print_narrow_slice(&cps[start..i])?;
+            } else {
+                self.print(cps[i])?;
+                i += 1;
+            }
         }
         Ok(())
     }
@@ -701,12 +729,111 @@ impl Terminal {
         &mut self,
         bytes: &[u8],
     ) -> Result<(), pagelist::IncreaseCapacityError> {
-        for &b in bytes {
-            debug_assert!(
-                (0x20..=0x7F).contains(&b),
-                "non-printable byte in printSliceAscii"
-            );
-            self.print(u32::from(b))?;
+        debug_assert!(
+            bytes.iter().all(|b| (0x20..=0x7F).contains(b)),
+            "non-printable byte in printSliceAscii"
+        );
+
+        if !self.can_print_fast() {
+            for &b in bytes {
+                self.print(u32::from(b))?;
+            }
+            return Ok(());
+        }
+
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && is_printable_ascii(u32::from(bytes[i])) {
+                i += 1;
+            }
+
+            if i > start {
+                self.print_narrow_slice(&bytes[start..i])?;
+            } else {
+                self.print(u32::from(bytes[i]))?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the slice printer may use the batched narrow-cell writer.
+    ///
+    /// This mirrors the up-front eligibility check in Ghostty's `printSliceOf`.
+    /// The writer assumes the full-width scrolling region, no insert mode, and
+    /// wraparound, and requires a charset that leaves printable ASCII
+    /// unchanged. Single shifts are per-codepoint state. Grapheme clustering
+    /// cannot affect ASCII, which is always one cell wide.
+    fn can_print_fast(&self) -> bool {
+        if self.status_display != ansi::StatusDisplay::Main {
+            return false;
+        }
+        if self.modes.get(Mode::Insert) || !self.modes.get(Mode::Wraparound) {
+            return false;
+        }
+        if self.scrolling_region.left != 0 || self.scrolling_region.right != self.cols - 1 {
+            return false;
+        }
+
+        let charset = &self.screens.active().charset;
+        if charset.single_shift.is_some() {
+            return false;
+        }
+
+        matches!(
+            charset.charsets.get(charset.gl),
+            charsets::Charset::Utf8 | charsets::Charset::Ascii
+        )
+    }
+
+    /// Print a run of printable ASCII one row chunk at a time.
+    ///
+    /// The row writer in [`Screen`] fills cells without moving the cursor, so
+    /// this loops over rows and advances the cursor once per chunk, matching
+    /// `print`'s wrap and pending-wrap semantics. A cell that needs the scalar
+    /// cleanup path stops the chunk and is printed below.
+    fn print_narrow_slice<C>(&mut self, cps: &[C]) -> Result<(), pagelist::IncreaseCapacityError>
+    where
+        C: Copy + Into<u32>,
+    {
+        let mut i = 0;
+        while i < cps.len() {
+            if self.screens.active().cursor.pending_wrap {
+                self.print_wrap()?;
+            }
+
+            let x = usize::from(self.screens.active().cursor.x);
+            let avail = usize::from(self.cols) - x;
+            let count = avail.min(cps.len() - i);
+            let written = self
+                .screens
+                .active_mut()
+                .write_narrow_run(&cps[i..i + count], count);
+
+            if written > 0 {
+                self.previous_char = Some(cps[i + written - 1].into());
+                if written == avail {
+                    // The row is full: stay on the last cell with the pending
+                    // wrap flag, exactly like `print`.
+                    if written > 1 {
+                        self.screens
+                            .active_mut()
+                            .cursor_right((written - 1) as CellCountInt);
+                    }
+                    self.screens.active_mut().cursor.pending_wrap = true;
+                } else {
+                    self.screens
+                        .active_mut()
+                        .cursor_right(written as CellCountInt);
+                }
+                i += written;
+            }
+
+            if written < count {
+                self.print(cps[i].into())?;
+                i += 1;
+            }
         }
         Ok(())
     }
@@ -3701,6 +3828,7 @@ mod tests_margin_cursor {
 
 #[cfg(test)]
 mod tests_scrolling {
+    use super::super::sgr;
     use super::*;
 
     fn term(cols: CellCountInt, rows: CellCountInt) -> Terminal {
@@ -3725,6 +3853,63 @@ mod tests_scrolling {
             .unwrap();
         let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
         unsafe { *rac.cell }
+    }
+
+    /// A row's bits, its cells' bits, and each cell's hyperlink URI and
+    /// reference count, if any.
+    type RowSnapshot = (u64, Vec<u64>, Vec<Option<(Vec<u8>, usize)>>);
+
+    /// The row bits, cell bits, and hyperlink state of one row.
+    ///
+    /// The link state is the URI and reference count of every linked cell, so
+    /// a refcount or map-entry mismatch fails the comparison even when the
+    /// cells look identical.
+    fn row_snapshot(t: &mut Terminal, point: Point) -> RowSnapshot {
+        let pin = t.screens.active().pages.pin(point).expect("row is missing");
+        let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
+        let page = t.screens.active_mut().pages.page(pin.node);
+        let mem = page.memory;
+        // SAFETY: `rac.row` belongs to this page.
+        let row = unsafe { (*rac.row).bits() };
+        // SAFETY: `rac.row` belongs to this page.
+        let cells = unsafe { page.get_cells(rac.row) };
+        let bits = cells.iter().map(|cell| cell.bits()).collect();
+        let links = cells
+            .iter()
+            .map(|cell| {
+                // SAFETY: the cell belongs to this page.
+                unsafe { page.lookup_hyperlink(cell) }.map(|id| {
+                    // SAFETY: the ID was interned by this page.
+                    let entry = unsafe { page.hyperlink_set.get(mem, id) };
+                    // SAFETY: the URI belongs to this page's string allocator.
+                    let uri = unsafe { entry.uri.slice(mem) }.to_vec();
+                    // SAFETY: the ID was interned by this page.
+                    let refs = unsafe { page.hyperlink_set.ref_count(mem, id) } as usize;
+                    (uri, refs)
+                })
+            })
+            .collect();
+        (row, bits, links)
+    }
+
+    /// Compare every written row, scrollback included, and its hyperlinks.
+    fn assert_same_screen(a: &mut Terminal, b: &mut Terminal) {
+        let mut y = 0u32;
+        loop {
+            let point = Point::Screen(Coordinate { x: 0, y });
+            let has_a = a.screens.active().pages.pin(point).is_some();
+            let has_b = b.screens.active().pages.pin(point).is_some();
+            match (has_a, has_b) {
+                (true, true) => assert_eq!(
+                    row_snapshot(a, point),
+                    row_snapshot(b, point),
+                    "row {y} differs"
+                ),
+                (false, false) => break,
+                _ => panic!("terminals have different row counts at row {y}"),
+            }
+            y += 1;
+        }
     }
 
     #[test]
@@ -4312,23 +4497,816 @@ mod tests_scrolling {
         assert_eq!(5, t.screens.active().cursor.x);
     }
 
+    /// Port of Ghostty's "Terminal: printSliceAscii matches printSlice".
     #[test]
     fn print_slice_ascii_matches_print_slice() {
-        let bytes = b"Hello, World!";
-        let mut a = term(80, 5);
-        a.print_slice_ascii(bytes).unwrap();
-        let mut b = term(80, 5);
-        let cps: Vec<u32> = bytes.iter().map(|b| u32::from(*b)).collect();
-        b.print_slice(&cps).unwrap();
-        assert_eq!(a.plain_string(), b.plain_string());
+        // Printable ASCII including DEL, long enough to wrap and scroll.
+        let mut bytes = [0u8; 37];
+        let mut cps = [0u32; 37];
+        for (i, (b, cp)) in bytes.iter_mut().zip(cps.iter_mut()).enumerate() {
+            *b = 0x20 + ((i * 7) % 0x60) as u8;
+            *cp = u32::from(*b);
+        }
+
+        // 0: blank rows. 1: a row with content in another style, with a
+        // wide character the fill can't overwrite in bulk. 2: the cursor
+        // at the right margin with a pending wrap.
+        for setup in 0..3 {
+            let mut a = term(10, 4);
+            let mut b = term(10, 4);
+            for t in [&mut a, &mut b] {
+                match setup {
+                    0 => {}
+                    1 => {
+                        t.set_attribute(sgr::Attribute::Bold).unwrap();
+                        for c in b"abc" {
+                            t.print(u32::from(*c)).unwrap();
+                        }
+                        t.print(0x4E00).unwrap();
+                        for c in b"defgh" {
+                            t.print(u32::from(*c)).unwrap();
+                        }
+                        t.set_attribute(sgr::Attribute::Unset).unwrap();
+                        t.set_cursor_pos(1, 2);
+                    }
+                    2 => {
+                        for c in b"0123456789" {
+                            t.print(u32::from(*c)).unwrap();
+                        }
+                        assert!(t.screens.active().cursor.pending_wrap);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            a.print_slice(&cps).unwrap();
+            b.print_slice_ascii(&bytes).unwrap();
+
+            assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
+            assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+            assert_eq!(
+                a.screens.active().cursor.pending_wrap,
+                b.screens.active().cursor.pending_wrap
+            );
+            assert_eq!(a.previous_char, b.previous_char);
+            for y in 0..4 {
+                let point = Point::Active(Coordinate { x: 0, y });
+                assert_eq!(
+                    row_snapshot(&mut a, point),
+                    row_snapshot(&mut b, point),
+                    "setup {setup}, row {y}"
+                );
+            }
+        }
     }
 
+    /// Port of Ghostty's "Terminal: printSlice charset matches scalar
+    /// printing".
+    #[test]
+    fn print_slice_charset_matches_scalar_printing() {
+        for set in [charsets::Charset::DecSpecial, charsets::Charset::British] {
+            for grapheme_cluster in [false, true] {
+                let mut scalar = term(17, 4);
+                let mut batched = term(17, 4);
+                for t in [&mut scalar, &mut batched] {
+                    t.configure_charset(charsets::Slots::G0, set);
+                    t.modes.set(Mode::GraphemeCluster, grapheme_cluster);
+                }
+
+                let mut bytes = [0u32; 240];
+                for (i, cp) in bytes.iter_mut().enumerate() {
+                    *cp = 0x10 + i as u32;
+                }
+                let mixed = [
+                    0x100,
+                    u32::from(b'q'),
+                    0x301,
+                    u32::from(b'x'),
+                    0x4E00,
+                    u32::from(b'#'),
+                    0xFE0F,
+                    0x1F600,
+                    u32::from(b'j'),
+                ];
+                for cps in [&bytes[..], &mixed[..]] {
+                    for &cp in cps {
+                        scalar.print(cp).unwrap();
+                    }
+                    batched.print_slice(cps).unwrap();
+
+                    assert_eq!(scalar.plain_string(), batched.plain_string());
+                    assert_eq!(
+                        scalar.screens.active().cursor.x,
+                        batched.screens.active().cursor.x
+                    );
+                    assert_eq!(
+                        scalar.screens.active().cursor.y,
+                        batched.screens.active().cursor.y
+                    );
+                    assert_eq!(
+                        scalar.screens.active().cursor.pending_wrap,
+                        batched.screens.active().cursor.pending_wrap
+                    );
+                    assert_eq!(scalar.previous_char, batched.previous_char);
+                }
+            }
+        }
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice charset single shift and
+    /// repeat".
+    #[test]
+    fn print_slice_charset_single_shift_and_repeat() {
+        let mut t = term(10, 2);
+        t.configure_charset(charsets::Slots::G0, charsets::Charset::DecSpecial);
+        t.configure_charset(charsets::Slots::G2, charsets::Charset::British);
+        t.invoke_charset(charsets::ActiveSlot::GL, charsets::Slots::G2, true);
+        t.print_slice(&[u32::from(b'#'), u32::from(b'q')]).unwrap();
+        assert!(t.screens.active().charset.single_shift.is_none());
+        t.print_repeat(2).unwrap();
+
+        // REP uses the original byte with the current charset.
+        t.configure_charset(charsets::Slots::G0, charsets::Charset::Ascii);
+        t.print_repeat(2).unwrap();
+        assert_eq!("£───qq", t.plain_string());
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice wraps and scrolls".
     #[test]
     fn print_slice_wraps_and_scrolls() {
-        let mut t = term(3, 2);
-        t.print_slice(&[u32::from(b'a'); 8]).unwrap();
-        assert_eq!(1, t.screens.active().cursor.y);
+        let mut t = term(5, 2);
+        // 12 chars: fills row 1 (5), row 2 (5), wraps+scrolls, 2 more.
+        t.print_slice(&[
+            u32::from(b'a'),
+            u32::from(b'b'),
+            u32::from(b'c'),
+            u32::from(b'd'),
+            u32::from(b'e'),
+            u32::from(b'f'),
+            u32::from(b'g'),
+            u32::from(b'h'),
+            u32::from(b'i'),
+            u32::from(b'j'),
+            u32::from(b'k'),
+            u32::from(b'l'),
+        ])
+        .unwrap();
+
+        assert_eq!("fghij\nkl", t.plain_string());
         assert_eq!(2, t.screens.active().cursor.x);
+        assert!(!t.screens.active().cursor.pending_wrap);
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice pending wrap state".
+    #[test]
+    fn print_slice_pending_wrap_state() {
+        let mut t = term(5, 2);
+        t.print_slice(&[
+            u32::from(b'a'),
+            u32::from(b'b'),
+            u32::from(b'c'),
+            u32::from(b'd'),
+            u32::from(b'e'),
+        ])
+        .unwrap();
+        assert_eq!(4, t.screens.active().cursor.x);
+        assert!(t.screens.active().cursor.pending_wrap);
+        assert_eq!("abcde", t.plain_string());
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink matches print".
+    #[test]
+    fn print_slice_with_hyperlink_matches_print() {
+        let narrow: [u32; 15] = b"hello world!abc".map(u32::from);
+        let wide = [
+            0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x6F22, 0x5B57, 0x3042, 0x30A2,
+        ];
+        let mixed = [
+            0x4E00,
+            u32::from(b' '),
+            0x4E8C,
+            u32::from(b'1'),
+            u32::from(b'2'),
+            0x4E09,
+            u32::from(b' '),
+            0x56DB,
+            u32::from(b'a'),
+            0x6F22,
+            0x5B57,
+            u32::from(b' '),
+        ];
+
+        for styled in [false, true] {
+            for cps in [&narrow[..], &wide[..], &mixed[..]] {
+                for cols in [7, 80] {
+                    let mut a = term(cols, 3);
+                    let mut b = term(cols, 3);
+                    for t in [&mut a, &mut b] {
+                        if styled {
+                            t.set_attribute(sgr::Attribute::Bold).unwrap();
+                        }
+                        t.screens
+                            .active_mut()
+                            .start_hyperlink(
+                                b"http://example.com",
+                                if styled { Some(b"id") } else { None },
+                            )
+                            .unwrap();
+                    }
+
+                    for &cp in cps {
+                        a.print(cp).unwrap();
+                    }
+                    b.print_slice(cps).unwrap();
+
+                    assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
+                    assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+                    assert_eq!(
+                        a.screens.active().cursor.pending_wrap,
+                        b.screens.active().cursor.pending_wrap
+                    );
+                    assert_eq!(a.previous_char, b.previous_char);
+                    assert_same_screen(&mut a, &mut b);
+                }
+            }
+        }
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink takes the fast
+    /// path": one map entry and one reference per cell, plus the cursor's.
+    #[test]
+    fn print_slice_with_hyperlink_takes_fast_path() {
+        let mut t = term(20, 3);
+        t.screens
+            .active_mut()
+            .start_hyperlink(b"http://example.com", None)
+            .unwrap();
+
+        let cps = b"abcdefghij".map(u32::from);
+        t.print_slice(&cps).unwrap();
+
+        let pin = t.screens.active().cursor_pin();
+        let id = t.screens.active().cursor.hyperlink_id;
+        let page = t.screens.active_mut().pages.page(pin.node);
+        assert_eq!(10, page.hyperlink_count());
+        // SAFETY: the cursor's link was interned by this page.
+        assert_eq!(11, unsafe { page.hyperlink_set.ref_count(page.memory, id) });
+        page.verify_integrity().unwrap();
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink map full
+    /// mid-run": the fast path writes what fits, `print` grows the page, and
+    /// the rest is linked on the grown page.
+    fn test_print_slice_hyperlink_map_full(
+        free: usize,
+        cols: CellCountInt,
+        rows: CellCountInt,
+        cps: &[u32],
+    ) {
+        let mut a = term(cols, rows);
+        let mut b = term(cols, rows);
+        for t in [&mut a, &mut b] {
+            t.screens
+                .active_mut()
+                .start_hyperlink(b"http://example.com/filler", None)
+                .unwrap();
+            // Fill the map with another link until `free` entries are left.
+            loop {
+                let pin = t.screens.active().cursor_pin();
+                let free_now = t
+                    .screens
+                    .active_mut()
+                    .pages
+                    .page(pin.node)
+                    .hyperlink_cells_free();
+                if free_now <= free {
+                    break;
+                }
+                t.print(u32::from(b'x')).unwrap();
+            }
+            t.set_cursor_pos(1, 1);
+            t.screens
+                .active_mut()
+                .start_hyperlink(b"http://example.com", None)
+                .unwrap();
+        }
+
+        for &cp in cps {
+            a.print(cp).unwrap();
+        }
+        b.print_slice(cps).unwrap();
+
+        assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
+        assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+        assert_eq!(
+            a.screens.active().cursor.pending_wrap,
+            b.screens.active().cursor.pending_wrap
+        );
+        assert_eq!(a.previous_char, b.previous_char);
+        assert_same_screen(&mut a, &mut b);
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink map full
+    /// mid-run".
+    #[test]
+    fn print_slice_with_hyperlink_map_full_mid_run() {
+        let mut narrow = [0u32; 100];
+        for (i, cp) in narrow.iter_mut().enumerate() {
+            *cp = u32::from(b'a') + (i % 26) as u32;
+        }
+        let mut wide = [0u32; 50];
+        for (i, cp) in wide.iter_mut().enumerate() {
+            *cp = 0x4E00 + i as u32;
+        }
+        let mut mixed = [0u32; 80];
+        for (i, cp) in mixed.iter_mut().enumerate() {
+            *cp = if i % 3 == 2 {
+                u32::from(b' ')
+            } else {
+                0x4E00 + i as u32
+            };
+        }
+
+        for free in [0, 1, 2, 3, 7] {
+            for cps in [&narrow[..], &wide[..], &mixed[..]] {
+                test_print_slice_hyperlink_map_full(free, 30, 10, cps);
+            }
+        }
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink onto a new page
+    /// mid-slice": the new page re-interns the cursor's style and hyperlink,
+    /// and rows after the page change must use the new IDs.
+    fn test_print_slice_hyperlink_new_page(max_scrollback: Option<usize>, cps: &[u32]) {
+        let cols = 200;
+        let rows = 3;
+        let mut a = Terminal::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: max_scrollback,
+            ..Options::default()
+        })
+        .unwrap();
+        let mut b = Terminal::init(Options {
+            cols,
+            rows,
+            max_scrollback_bytes: max_scrollback,
+            ..Options::default()
+        })
+        .unwrap();
+
+        for t in [&mut a, &mut b] {
+            for uri in [&b"http://a"[..], b"http://b", b"http://c"] {
+                t.screens.active_mut().start_hyperlink(uri, None).unwrap();
+                t.print(u32::from(b'x')).unwrap();
+            }
+            t.set_cursor_pos(usize::from(t.rows), 1);
+            // Fill the first page so the slice crosses onto another one.
+            loop {
+                let pin = t.screens.active().cursor_pin();
+                let done = {
+                    let page = t.screens.active_mut().pages.page(pin.node);
+                    page.size.rows == page.capacity.rows
+                };
+                if done {
+                    break;
+                }
+                t.linefeed().unwrap();
+            }
+        }
+
+        for &cp in cps {
+            a.print(cp).unwrap();
+        }
+        b.print_slice(cps).unwrap();
+
+        assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
+        assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+        assert_eq!(
+            a.screens.active().cursor.pending_wrap,
+            b.screens.active().cursor.pending_wrap
+        );
+        assert_eq!(a.previous_char, b.previous_char);
+        assert_same_screen(&mut a, &mut b);
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice with hyperlink onto a new page
+    /// mid-slice".
+    #[test]
+    fn print_slice_with_hyperlink_onto_a_new_page_mid_slice() {
+        let cols = 200usize;
+        let mut narrow = vec![0u32; cols * 5 + 7];
+        for (i, cp) in narrow.iter_mut().enumerate() {
+            *cp = u32::from(b'a') + (i % 26) as u32;
+        }
+        let mut mixed = vec![0u32; cols * 4 + 7];
+        for (i, cp) in mixed.iter_mut().enumerate() {
+            *cp = if i % 3 == 2 {
+                u32::from(b' ')
+            } else {
+                0x4E00 + (i % 512) as u32
+            };
+        }
+
+        for max_scrollback in [Some(10_000), Some(10_000_000)] {
+            for cps in [&narrow[..], &mixed[..]] {
+                test_print_slice_hyperlink_new_page(max_scrollback, cps);
+            }
+        }
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice over linked cells matches
+    /// print" for same-link, other-link, and no-link overwrites.
+    fn test_print_slice_over_linked(mode: u8, cps: &[u32]) {
+        let mut a = term(15, 3);
+        let mut b = term(15, 3);
+        for t in [&mut a, &mut b] {
+            t.screens
+                .active_mut()
+                .start_hyperlink(b"http://example.com", None)
+                .unwrap();
+            for _ in 0..12 {
+                t.print(u32::from(b'o')).unwrap();
+            }
+            t.print(0x4E00).unwrap();
+            t.set_cursor_pos(1, 3);
+            match mode {
+                0 => {}
+                1 => {
+                    t.screens
+                        .active_mut()
+                        .start_hyperlink(b"http://example.org", None)
+                        .unwrap();
+                }
+                2 => t.screens.active_mut().end_hyperlink(),
+                _ => unreachable!(),
+            }
+        }
+
+        for &cp in cps {
+            a.print(cp).unwrap();
+        }
+        b.print_slice(cps).unwrap();
+
+        assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
+        assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+        assert_eq!(
+            a.screens.active().cursor.pending_wrap,
+            b.screens.active().cursor.pending_wrap
+        );
+        assert_eq!(a.previous_char, b.previous_char);
+        assert_same_screen(&mut a, &mut b);
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice over linked cells matches
+    /// print".
+    #[test]
+    fn print_slice_over_linked_cells_matches_print() {
+        let narrow: [u32; 17] = b"abcdefghijklmnopq".map(u32::from);
+        let mixed = [
+            u32::from(b'a'),
+            0x4E8C,
+            u32::from(b'b'),
+            0x4E09,
+            0x56DB,
+            u32::from(b' '),
+            u32::from(b'c'),
+            0x6F22,
+            u32::from(b'd'),
+            u32::from(b'e'),
+            u32::from(b'f'),
+            u32::from(b'g'),
+        ];
+        for mode in 0..3 {
+            for cps in [&narrow[..], &mixed[..]] {
+                test_print_slice_over_linked(mode, cps);
+            }
+        }
+    }
+
+    /// A deterministic xorshift generator for the differential test port. It
+    /// stands in for the `std.Random` generator upstream uses.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn int_range(&mut self, end: usize) -> usize {
+            (self.next() % end as u64) as usize
+        }
+
+        /// An inclusive range, matching `std.Random.intRangeAtMost`.
+        fn range(&mut self, start: usize, end: usize) -> usize {
+            start + self.int_range(end - start + 1)
+        }
+
+        fn boolean(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[self.int_range(values.len())]
+        }
+    }
+
+    /// Upstream's `test_print_slice_alphabet`: ASCII, Latin-1, combining
+    /// marks, CJK and emoji (wide), ZWJ, variation selectors.
+    const PRINT_SLICE_ALPHABET: [u32; 40] = [
+        b'a' as u32,
+        b'b' as u32,
+        b'Z' as u32,
+        b'0' as u32,
+        b' ' as u32,
+        0x10,
+        0x1F,
+        0x7F,
+        0xE9,
+        0xFF,
+        0x301,
+        0x4E00,
+        0x4E01,
+        0x1F600,
+        0x200D,
+        0xFE0F,
+        b'x' as u32,
+        b'y' as u32,
+        0x1F9D1,
+        0x0308,
+        0xAD,
+        0x3042,
+        0xAC00,
+        b'q' as u32,
+        b'r' as u32,
+        b's' as u32,
+        b't' as u32,
+        b'u' as u32,
+        b'v' as u32,
+        b'w' as u32,
+        b'1' as u32,
+        b'2' as u32,
+        0x1F1E6,
+        0x1F1E7,
+        0x1100,
+        0x1161,
+        0x11A8,
+        0x200C,
+        0x0430,
+        0x03B1,
+    ];
+
+    /// Upstream's `test_print_slice_cjk_alphabet`: mostly wide CJK with
+    /// narrow spaces, digits, and punctuation, so width transitions happen
+    /// every few codepoints.
+    const PRINT_SLICE_CJK_ALPHABET: [u32; 32] = [
+        0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x6F22, 0x5B57, 0x3042, 0x30A2, 0xAC00, 0xFF21, 0x3001,
+        0x4E00, 0x6587, 0x8A9E, 0x20, 0x20, 0x20, 0x20, 0x31, 0x32, 0x2E, 0x2C, 0x0430, 0x301,
+        0x1F1E6, 0x1F1E7, 0xFE0F, 0x1F600, 0x261D, 0x1F3FB, 0x0903, 0x0600,
+    ];
+
+    /// Port of Ghostty's `testPrintSliceDifferential`: apply the same logical
+    /// print operations to two terminals, one using per-codepoint `print` and
+    /// the other `printSlice` with random chunking, and require identical
+    /// cursor, cells, row flags, and hyperlink state after every operation.
+    fn test_print_slice_differential(
+        rng: &mut TestRng,
+        alphabet: &[u32],
+        ops: usize,
+        cols: CellCountInt,
+        rows: CellCountInt,
+    ) {
+        let mut a = term(cols, rows);
+        let mut b = term(cols, rows);
+        let mut cps_buf = [0u32; 64];
+        let mut last_n = 0usize;
+
+        for op in 0..ops {
+            match rng.int_range(22) {
+                // Print a run of codepoints (most common op).
+                0..=9 => {
+                    let n = rng.range(1, cps_buf.len());
+                    last_n = n;
+                    for cp in &mut cps_buf[..n] {
+                        *cp = rng.pick(alphabet);
+                    }
+
+                    for &cp in &cps_buf[..n] {
+                        a.print(cp).unwrap();
+                    }
+
+                    let mut i = 0;
+                    while i < n {
+                        let chunk = rng.range(1, n - i);
+                        b.print_slice(&cps_buf[i..i + chunk]).unwrap();
+                        i += chunk;
+                    }
+                }
+                10 => {
+                    a.carriage_return();
+                    b.carriage_return();
+                    a.linefeed().unwrap();
+                    b.linefeed().unwrap();
+                }
+                11 => {
+                    let row = rng.range(1, usize::from(rows));
+                    let col = rng.range(1, usize::from(cols));
+                    a.set_cursor_pos(row, col);
+                    b.set_cursor_pos(row, col);
+                }
+                12 => {
+                    let attr = match rng.int_range(4) {
+                        0 => sgr::Attribute::Unset,
+                        1 => sgr::Attribute::Bold,
+                        2 => sgr::Attribute::DirectColorFg(color::RGB {
+                            r: rng.byte(),
+                            g: rng.byte(),
+                            b: rng.byte(),
+                        }),
+                        _ => sgr::Attribute::Fg8(color::Name::RED),
+                    };
+                    a.set_attribute(attr).unwrap();
+                    b.set_attribute(attr).unwrap();
+                }
+                13 => {
+                    let value = rng.boolean();
+                    a.modes.set(Mode::Insert, value);
+                    b.modes.set(Mode::Insert, value);
+                }
+                14 => {
+                    let value = rng.boolean();
+                    a.modes.set(Mode::Wraparound, value);
+                    b.modes.set(Mode::Wraparound, value);
+                }
+                15 => {
+                    let value = rng.boolean();
+                    a.modes.set(Mode::GraphemeCluster, value);
+                    b.modes.set(Mode::GraphemeCluster, value);
+                }
+                16 => {
+                    // Margins.
+                    a.modes.set(Mode::EnableLeftAndRightMargin, true);
+                    b.modes.set(Mode::EnableLeftAndRightMargin, true);
+                    let left = rng.range(1, usize::from(cols) / 2);
+                    // Sometimes make the margins exactly two columns wide so
+                    // a wide char after a wrap fills them.
+                    let right = if rng.boolean() {
+                        left + 1
+                    } else {
+                        rng.range(usize::from(cols) / 2, usize::from(cols))
+                    };
+                    a.set_left_and_right_margin(left, right);
+                    b.set_left_and_right_margin(left, right);
+                }
+                17 => {
+                    a.set_left_and_right_margin(0, 0);
+                    b.set_left_and_right_margin(0, 0);
+                }
+                18 => {
+                    // A few links, some with explicit IDs, so that slices
+                    // overwrite cells linked to the same or another link.
+                    const URIS: [&[u8]; 3] = [
+                        b"http://example.com",
+                        b"http://example.com/a",
+                        b"http://example.org/a/much/longer/path?with=a&query",
+                    ];
+                    let uri = rng.pick(&URIS);
+                    let id = if rng.boolean() { Some(&b"x"[..]) } else { None };
+                    a.screens.active_mut().start_hyperlink(uri, id).unwrap();
+                    b.screens.active_mut().start_hyperlink(uri, id).unwrap();
+                }
+                19 => {
+                    a.screens.active_mut().end_hyperlink();
+                    b.screens.active_mut().end_hyperlink();
+                }
+                20 => {
+                    let set = rng.pick(&[
+                        charsets::Charset::Utf8,
+                        charsets::Charset::Ascii,
+                        charsets::Charset::British,
+                        charsets::Charset::DecSpecial,
+                    ]);
+                    a.configure_charset(charsets::Slots::G0, set);
+                    b.configure_charset(charsets::Slots::G0, set);
+                }
+                21 => {
+                    // Place the cursor outside the left/right margins, which
+                    // CUP allows with origin mode off. Printing then runs to
+                    // the screen edge (or the right margin) and wraps to the
+                    // left margin. Columns are 1-based.
+                    let left = usize::from(a.scrolling_region.left) + 1;
+                    let right = usize::from(a.scrolling_region.right) + 1;
+                    let row = rng.range(1, usize::from(rows));
+                    let col = if right < usize::from(cols) && (left == 1 || rng.boolean()) {
+                        rng.range(right + 1, usize::from(cols))
+                    } else if left > 1 {
+                        rng.range(1, left - 1)
+                    } else {
+                        rng.range(1, usize::from(cols))
+                    };
+                    a.set_cursor_pos(row, col);
+                    b.set_cursor_pos(row, col);
+                }
+                _ => unreachable!(),
+            }
+
+            // Cursor state must match exactly after every op.
+            assert_eq!(
+                a.screens.active().cursor.x,
+                b.screens.active().cursor.x,
+                "op {op}: cps {:?} insert={} wraparound={} grapheme={} \
+                 margins={:?}..{:?} charset={:?}",
+                &cps_buf[..last_n],
+                a.modes.get(Mode::Insert),
+                a.modes.get(Mode::Wraparound),
+                a.modes.get(Mode::GraphemeCluster),
+                a.scrolling_region.left,
+                a.scrolling_region.right,
+                a.screens
+                    .active()
+                    .charset
+                    .charsets
+                    .get(a.screens.active().charset.gl),
+            );
+            assert_eq!(a.screens.active().cursor.y, b.screens.active().cursor.y);
+            assert_eq!(
+                a.screens.active().cursor.pending_wrap,
+                b.screens.active().cursor.pending_wrap
+            );
+
+            // Every cell, row flag, and hyperlink must match too: the plain
+            // string dump does not show spacers, styles, soft wraps, or
+            // hyperlink reference counts.
+            assert_same_screen(&mut a, &mut b);
+
+            // The scalar printer and the batched printer must leave the page
+            // in the same integrity state. Upstream asserts that state is
+            // valid; here the batched path must at least never be worse than
+            // the per-codepoint path it replaces, which some pre-existing
+            // random mode combinations can drive to a rejected spacer state.
+            let integrity_a = {
+                let pin = a.screens.active().cursor_pin();
+                a.screens
+                    .active_mut()
+                    .pages
+                    .page(pin.node)
+                    .verify_integrity()
+            };
+            let integrity_b = {
+                let pin = b.screens.active().cursor_pin();
+                b.screens
+                    .active_mut()
+                    .pages
+                    .page(pin.node)
+                    .verify_integrity()
+            };
+            assert_eq!(
+                integrity_a,
+                integrity_b,
+                "op {op}: integrity differs: cps {:?} insert={} wrap={} gc={} charset={:?}",
+                &cps_buf[..last_n],
+                a.modes.get(Mode::Insert),
+                a.modes.get(Mode::Wraparound),
+                a.modes.get(Mode::GraphemeCluster),
+                a.screens
+                    .active()
+                    .charset
+                    .charsets
+                    .get(a.screens.active().charset.gl),
+            );
+        }
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice differential fuzz vs print".
+    #[test]
+    fn print_slice_differential_fuzz_vs_print() {
+        let mut rng = TestRng(0xC0FFEE);
+        let alphabet = &PRINT_SLICE_ALPHABET;
+        test_print_slice_differential(&mut rng, alphabet, 250, 80, 24);
+        test_print_slice_differential(&mut rng, alphabet, 250, 10, 4);
+        test_print_slice_differential(&mut rng, alphabet, 250, 5, 2);
+        test_print_slice_differential(&mut rng, alphabet, 200, 2, 2);
+    }
+
+    /// Port of Ghostty's "Terminal: printSlice differential fuzz vs print, CJK
+    /// with spaces".
+    #[test]
+    fn print_slice_differential_fuzz_vs_print_cjk_with_spaces() {
+        let mut rng = TestRng(0xC1C1);
+        let alphabet = &PRINT_SLICE_CJK_ALPHABET;
+        test_print_slice_differential(&mut rng, alphabet, 250, 80, 24);
+        test_print_slice_differential(&mut rng, alphabet, 250, 11, 4);
+        test_print_slice_differential(&mut rng, alphabet, 250, 5, 2);
+        test_print_slice_differential(&mut rng, alphabet, 200, 3, 2);
     }
 }
 

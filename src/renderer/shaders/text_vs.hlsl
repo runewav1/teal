@@ -7,7 +7,9 @@ cbuffer Constants : register(b0)
 {
     float2 positionScale;
     uint atlasMode;
-    uint padding;
+    uint overlayRgba;
+    float2 drawOrigin;
+    float drawScale;
 };
 
 struct VSInput
@@ -34,7 +36,12 @@ PSInput main(VSInput input)
     float2 corner = float2(cornerX, cornerY);
 
     PSInput output;
-    output.position = float4((input.position + corner * input.size) * positionScale + float2(-1.0, 1.0), 0.0, 1.0);
+    // Mode 3 fills the pane scissor (dim overlay). Mode 4 is a normal
+    // instance quad sized to cols×rows cells so it stays grid-aligned.
+    float2 position = atlasMode == 3
+        ? corner * float2(2.0, -2.0)
+        : ((input.position + corner * input.size) * drawScale + drawOrigin) * positionScale;
+    output.position = float4(position + float2(-1.0, 1.0), 0.0, 1.0);
     output.uv = input.uv.xy + corner * (input.uv.zw - input.uv.xy);
     output.color = input.color;
     return output;

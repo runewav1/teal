@@ -1516,6 +1516,156 @@ impl Screen {
         self.write_cell(map_charset(unmapped_c, set), wide);
     }
 
+    /// Write a run of narrow codepoints starting at the cursor.
+    ///
+    /// This is the row-level core of the batched printer fast path, the
+    /// counterpart of `printSliceFill` in Ghostty. It computes the row and
+    /// cell pointer once, writes the cells in a tight loop, and updates the
+    /// row flags and refcounts once per run. The cursor does not move: the
+    /// caller advances it after the whole row chunk, exactly like `print`.
+    ///
+    /// The run stops before the first cell that needs `write_cell`'s cleanup:
+    /// a wide base, spacer, or a cell with grapheme data or an existing
+    /// hyperlink. The caller then prints the next codepoint through the
+    /// scalar path. It also stops when the page's hyperlink map is full, so
+    /// the scalar path can grow the page.
+    ///
+    /// Returns the number of cells written.
+    pub fn write_narrow_run<C>(&mut self, cps: &[C], count: usize) -> usize
+    where
+        C: Copy + Into<u32>,
+    {
+        let count = count.min(cps.len());
+        if count == 0 {
+            return 0;
+        }
+
+        let pin = self.cursor_pin();
+        // Clamp to the row in release builds too: this is a safe `pub fn`, so a
+        // caller whose count differs from the page width must not be able to
+        // walk past the row. The debug assertion this replaces only caught the
+        // error in debug builds.
+        let cols_left = self
+            .pages
+            .node_cols(pin.node)
+            .saturating_sub(usize::from(pin.x));
+        let count = count.min(cols_left);
+        if count == 0 {
+            return 0;
+        }
+
+        // The style and hyperlink IDs are page-local. A wrap can move the
+        // cursor to another page that re-interns both, so the caller reads
+        // them per row by calling this per row.
+        let style_id = self.cursor.style_id;
+        let linked = self.cursor.hyperlink_id != 0;
+        let link_id = self.cursor.hyperlink_id;
+
+        let mut template = Cell::init(0);
+        template.set_style_id(style_id);
+        template.set_wide(Wide::Narrow);
+        template.set_protected(self.cursor.protected);
+        template.set_semantic_content(self.cursor.semantic_content);
+        template.set_hyperlink(linked);
+        // The codepoint payload is installed per cell, so strip it once.
+        let template_bits = template.bits() & !Cell::MASK_CODEPOINT;
+
+        let rac = self.pages.pin_row_and_cell(pin);
+        let page = self.pages.page(pin.node);
+
+        // Every linked cell needs a map entry. When the map is full the
+        // scalar path grows the page for us, so write what fits and stop.
+        let count = if linked {
+            count.min(page.hyperlink_cells_free())
+        } else {
+            count
+        };
+        if count == 0 {
+            return 0;
+        }
+
+        let row = rac.row;
+        let cells = rac.cell;
+        let mut written = 0;
+
+        // Common case: simple cells that already hold our style, so no
+        // reference counts move. Blank rows and repeated writes of the same
+        // style stay entirely in this loop.
+        while written < count {
+            // SAFETY: `cells` points at the cursor cell in this page's row and
+            // `written < count` is within the columns left in the row.
+            let old = unsafe { *cells.add(written) };
+            if old.wide() != Wide::Narrow
+                || old.has_grapheme()
+                || old.is_hyperlink()
+                || old.style_id() != style_id
+            {
+                break;
+            }
+
+            let bits = template_bits | Cell::init(cps[written].into()).bits();
+            // SAFETY: as above.
+            unsafe { *cells.add(written) = Cell::from_bits(bits) };
+            written += 1;
+        }
+
+        // Slower continuation for cells whose style changes. A contiguous run
+        // of cells with the same old style moves its references in one update
+        // when the run ends or the style changes.
+        if written < count {
+            let mut style_run: Option<(style::Id, CellCountInt)> = None;
+            while written < count {
+                // SAFETY: as above.
+                let old = unsafe { *cells.add(written) };
+                if old.wide() != Wide::Narrow || old.has_grapheme() || old.is_hyperlink() {
+                    break;
+                }
+
+                let old_style = old.style_id();
+                if old_style == style_id {
+                    if let Some((run_style, run_len)) = style_run.take() {
+                        move_style_refs(page, run_style, style_id, run_len);
+                    }
+                } else {
+                    match style_run {
+                        Some((run_style, run_len)) if run_style == old_style => {
+                            style_run = Some((run_style, run_len + 1));
+                        }
+                        Some((run_style, run_len)) => {
+                            move_style_refs(page, run_style, style_id, run_len);
+                            style_run = Some((old_style, 1));
+                        }
+                        None => style_run = Some((old_style, 1)),
+                    }
+                }
+
+                let bits = template_bits | Cell::init(cps[written].into()).bits();
+                // SAFETY: as above.
+                unsafe { *cells.add(written) = Cell::from_bits(bits) };
+                written += 1;
+            }
+            if let Some((run_style, run_len)) = style_run.take() {
+                move_style_refs(page, run_style, style_id, run_len);
+            }
+        }
+
+        if written > 0 {
+            // SAFETY: `row` and `cells` belong to this page. The run starts at
+            // the cursor and `written` cells were replaced above.
+            unsafe {
+                (*row).mark_written();
+                if style_id != style::DEFAULT_ID {
+                    (*row).set_styled(true);
+                }
+                if linked {
+                    page.set_hyperlink_run(row, cells, written, link_id);
+                }
+            }
+        }
+
+        written
+    }
+
     /// Print one codepoint at the cursor using the full screen width.
     ///
     /// This is the Screen-level subset of `Terminal.print` with the default
@@ -2844,6 +2994,26 @@ fn map_charset(c: u32, set: charsets::Charset) -> u32 {
         return c;
     }
     u32::from(charsets::table(set)[c as usize])
+}
+
+/// Move a run's style references from `old` to `new` in one update.
+///
+/// `n` is the number of cells that each held one reference to `old` and now
+/// hold one to `new`. The default style holds no reference, matching
+/// [`Screen::write_cell`].
+fn move_style_refs(page: &mut Page, old: style::Id, new: style::Id, n: CellCountInt) {
+    debug_assert!(n > 0);
+    let mem = page.memory;
+    // SAFETY: both IDs are interned by this page and every cell in the run
+    // held one reference to `old`.
+    unsafe {
+        if old != style::DEFAULT_ID {
+            page.styles.release_multiple(mem, old, n);
+        }
+        if new != style::DEFAULT_ID {
+            page.styles.use_multiple(mem, new, n);
+        }
+    }
 }
 
 // -------------------------------------------------------------------------

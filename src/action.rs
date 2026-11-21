@@ -33,6 +33,49 @@ use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
 use crate::workspace::{self, CloseResult, RectPx, Workspace};
 
+fn zoom_limits() -> (f32, f32) {
+    #[cfg(debug_assertions)]
+    if std::env::var("MINA_WIDE_ZOOM").is_ok_and(|value| value == "1") {
+        return (2.0, 128.0);
+    }
+    (6.0, 32.0)
+}
+
+fn relative_font_size(current: f32, delta: f32, (min, max): (f32, f32)) -> Option<f32> {
+    if !current.is_finite() || !delta.is_finite() {
+        return None;
+    }
+    let next = (current + delta).clamp(min, max);
+    // A custom base size outside the zoom range must not move in the
+    // opposite direction when the user pushes farther past the limit.
+    ((delta > 0.0 && next > current) || (delta < 0.0 && next < current)).then_some(next)
+}
+
+fn zoom_cell_fits(old: (u32, u32), new: (u32, u32), usable: (u32, u32)) -> bool {
+    // If a window resize already left a clipped cell, allow shrinking
+    // toward a valid size without requiring one gesture to get there.
+    new.0 <= usable.0.max(old.0) && new.1 <= usable.1.max(old.1)
+}
+
+#[test]
+fn relative_zoom_stops_at_limits_and_never_reverses() {
+    let limits = (6.0, 32.0);
+    assert_eq!(relative_font_size(31.0, 4.0, limits), Some(32.0));
+    assert_eq!(relative_font_size(32.0, 1.0, limits), None);
+    assert_eq!(relative_font_size(7.0, -4.0, limits), Some(6.0));
+    assert_eq!(relative_font_size(6.0, -1.0, limits), None);
+    assert_eq!(relative_font_size(50.0, 1.0, limits), None);
+    assert_eq!(relative_font_size(12.0, f32::NAN, limits), None);
+}
+
+#[test]
+fn zoom_does_not_grow_a_cell_past_the_padded_pane() {
+    assert!(zoom_cell_fits((10, 20), (12, 24), (12, 24)));
+    assert!(!zoom_cell_fits((10, 20), (12, 25), (12, 24)));
+    assert!(zoom_cell_fits((12, 25), (11, 24), (10, 20)));
+    assert!(!zoom_cell_fits((12, 25), (11, 26), (10, 20)));
+}
+
 /// The live state an action may touch.
 pub struct Context<'a> {
     /// The configuration currently in effect.
@@ -58,6 +101,10 @@ pub struct Context<'a> {
 
     /// Set when the action requested a clipboard paste.
     pub pasted: bool,
+    /// The host applies the final PTY layout after a pane swap transition.
+    pub swapped: bool,
+    /// Focused font zoom: pane id, old and new physical cell heights.
+    pub zoomed: Option<(crate::workspace::PaneId, u32, u32)>,
 }
 
 impl Context<'_> {
@@ -98,6 +145,11 @@ impl Context<'_> {
             | Action::ScrollPageDown
             | Action::ScrollPageFractional(_)
             | Action::ScrollPageLines(_) => self.workspace.is_some(),
+
+            Action::SwapSplit(direction) => self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.can_swap_split(*direction)),
 
             Action::NewSplit(_)
             | Action::GotoSplit(_)
@@ -187,20 +239,13 @@ impl Context<'_> {
             }
 
             Action::IncreaseFontSize(delta) => {
-                if let Some(size) = self.renderer.as_ref().map(|renderer| renderer.font_size()) {
-                    self.set_font_size(size + delta.get());
-                }
+                self.adjust_font_size(delta.get());
             }
             Action::DecreaseFontSize(delta) => {
-                if let Some(size) = self.renderer.as_ref().map(|renderer| renderer.font_size()) {
-                    self.set_font_size(size - delta.get());
-                }
+                self.adjust_font_size(-delta.get());
             }
-            Action::ResetFontSize => {
-                let size = self.config.font.size;
-                self.set_font_size(size);
-            }
-            Action::SetFontSize(size) => self.set_font_size(size.get()),
+            Action::ResetFontSize => self.set_font_size(None),
+            Action::SetFontSize(size) => self.set_font_size(Some(size.get())),
 
             Action::ScrollToTop => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -281,6 +326,15 @@ impl Context<'_> {
                 }
                 self.request_redraw();
             }
+            Action::SwapSplit(direction) => {
+                if self
+                    .workspace
+                    .as_deref_mut()
+                    .is_some_and(|workspace| workspace.swap_split(*direction))
+                {
+                    self.swapped = true;
+                }
+            }
             Action::ToggleSplitZoom => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.toggle_split_zoom();
@@ -289,11 +343,14 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::ResizeSplit(param) => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.resize_split(*param);
+                if self
+                    .workspace
+                    .as_deref_mut()
+                    .is_some_and(|workspace| workspace.resize_split(*param))
+                {
+                    self.apply_layout();
+                    self.request_redraw();
                 }
-                self.apply_layout();
-                self.request_redraw();
             }
             Action::EqualizeSplits => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -471,25 +528,113 @@ impl Context<'_> {
         self.request_redraw();
     }
 
-    fn set_font_size(&mut self, size: f32) {
+    fn focused_font_size(&self) -> Option<f32> {
+        Some(
+            self.workspace
+                .as_ref()?
+                .focused()
+                .font_size_override()
+                .unwrap_or_else(|| {
+                    self.renderer
+                        .as_ref()
+                        .map_or(self.config.font.size, |r| r.font_size())
+                }),
+        )
+    }
+
+    pub(crate) fn adjust_font_size(&mut self, delta: f32) {
+        let Some(current) = self.focused_font_size() else {
+            return;
+        };
+        if let Some(target) = relative_font_size(current, delta, zoom_limits()) {
+            self.set_font_size(Some(target));
+        }
+    }
+
+    fn set_font_size(&mut self, size: Option<f32>) {
+        let size = match size {
+            Some(size) if size.is_finite() => {
+                let (min, max) = zoom_limits();
+                Some(size.clamp(min, max))
+            }
+            Some(_) => return,
+            None => None,
+        };
         {
-            let (Some(renderer), Some(workspace)) =
-                (self.renderer.as_deref_mut(), self.workspace.as_deref_mut())
-            else {
+            let (Some(renderer), Some(workspace), Some(window)) = (
+                self.renderer.as_deref_mut(),
+                self.workspace.as_deref_mut(),
+                self.window,
+            ) else {
                 return;
             };
-            if let Err(err) = renderer.set_font_size(size) {
-                eprintln!("mina: font size change failed: {err:#}");
+            let window_size = window.inner_size();
+            if window_size.width == 0 || window_size.height == 0 {
                 return;
             }
-            let (cell_width, cell_height) = renderer.cell_size();
-            for (_, session) in workspace.sessions_mut() {
-                if let Err(err) = session.set_cell_size(cell_width, cell_height) {
-                    eprintln!("mina: cell size update failed: {err:#}");
-                }
+            let id = workspace.focused_id();
+            let layout = workspace.layout(
+                RectPx {
+                    x: 0,
+                    y: 0,
+                    width: window_size.width,
+                    height: window_size.height,
+                },
+                workspace::show_tab_bar(self.config.window.show_tab_bar, workspace.tab_count()),
+            );
+            let Some(pane) = layout.panes.iter().find(|pane| pane.id == id) else {
+                return;
+            };
+            let surface = SurfaceRect {
+                x: pane.rect.x,
+                y: pane.rect.y,
+                width: pane.rect.width,
+                height: pane.rect.height,
+            };
+            let session = workspace.focused_mut();
+            if session.font_size_override() == size {
+                return;
             }
+            let old_cell = session.cell_size();
+            let cell = if let Some(size) = size {
+                match renderer.cell_size_for_font(size) {
+                    Ok(cell) => cell,
+                    Err(err) => {
+                        eprintln!("mina: font size change failed: {err:#}");
+                        return;
+                    }
+                }
+            } else {
+                renderer.cell_size()
+            };
+            let pad = renderer.padding_insets();
+            let usable = (
+                surface
+                    .width
+                    .saturating_sub(pad.left.saturating_add(pad.right)),
+                surface
+                    .height
+                    .saturating_sub(pad.top.saturating_add(pad.bottom)),
+            );
+            if !zoom_cell_fits(old_cell, cell, usable) {
+                return;
+            }
+            let (cols, rows) = renderer.grid_size_with_cell(surface, cell);
+            if let Err(err) = renderer.prepare_pane_font_change() {
+                eprintln!("mina: font zoom atlas reset failed: {err:#}");
+                return;
+            }
+            if let Err(err) = session.resize_with_cell_size(cols, rows, cell.0, cell.1) {
+                eprintln!("mina: font zoom resize failed: {err:#}");
+                return;
+            }
+            session.set_font_size_override(size);
+            let from = self
+                .zoomed
+                .filter(|(pane, _, _)| *pane == id)
+                .map_or(old_cell.1, |(_, initial, _)| initial);
+            self.zoomed = Some((id, from, cell.1));
         }
-        self.apply_layout();
         self.request_redraw();
     }
 
@@ -630,7 +775,6 @@ pub(crate) fn apply_workspace_layout(
         },
         show_bar,
     );
-    let (cell_width, cell_height) = renderer.cell_size();
     for pane in &layout.panes {
         let surface = SurfaceRect {
             x: pane.rect.x,
@@ -638,12 +782,20 @@ pub(crate) fn apply_workspace_layout(
             width: pane.rect.width,
             height: pane.rect.height,
         };
-        let (cols, rows) = renderer.grid_size_in(surface);
         if let Some(session) = workspace.session_mut(pane.id) {
-            if let Err(err) = session.set_cell_size(cell_width, cell_height) {
-                eprintln!("mina: cell size update failed: {err:#}");
-            }
-            if let Err(err) = session.resize(cols, rows) {
+            let (cell_width, cell_height) = if let Some(size) = session.font_size_override() {
+                match renderer.cell_size_for_font(size) {
+                    Ok(cell) => cell,
+                    Err(err) => {
+                        eprintln!("mina: pane font metrics unavailable: {err:#}");
+                        continue;
+                    }
+                }
+            } else {
+                renderer.cell_size()
+            };
+            let (cols, rows) = renderer.grid_size_with_cell(surface, (cell_width, cell_height));
+            if let Err(err) = session.resize_with_cell_size(cols, rows, cell_width, cell_height) {
                 eprintln!("mina: terminal resize failed: {err:#}");
             }
         }

@@ -37,6 +37,9 @@ pub enum HostEvent {
     /// The program asked to resize the text area (XTWINOPS). Zero means
     /// "keep the current value".
     ResizeWindow { columns: u16, rows: u16 },
+    /// Synchronized output (mode 2026) started or ended. The session consumes
+    /// this to hold rendering and to arm the IO thread's watchdog.
+    RenderHold(bool),
 }
 
 /// Per-session state reachable from the effect callbacks.
@@ -60,6 +63,7 @@ pub fn install(handler: &mut Handler, config: &Config) {
     }));
     handler.effects.bell = Some(on_bell);
     handler.effects.title_changed = Some(on_title_changed);
+    install_render_hold(handler);
     handler.effects.enquiry = Some(on_enquiry);
     handler.effects.clipboard_read = Some(on_clipboard_read);
     handler.effects.clipboard_write = Some(on_clipboard_write);
@@ -108,6 +112,29 @@ fn on_bell(handler: &mut Handler) {
 
 fn on_title_changed(handler: &mut Handler) {
     push(handler, HostEvent::TitleChanged);
+}
+
+/// Install only the synchronized-output hold reporting.
+///
+/// Sessions spawned without a configuration still need this, so it is
+/// separate from [`install`].
+pub fn install_render_hold(handler: &mut Handler) {
+    if handler.host.is_none() {
+        handler.host = Some(Box::new(SessionHost {
+            enquiry: Vec::new(),
+            clipboard_read: ClipboardAccess::Deny,
+            clipboard_write: ClipboardAccess::Deny,
+            events: Vec::new(),
+            reported_ask: false,
+        }));
+    }
+    handler.effects.render_hold = Some(on_render_hold);
+}
+
+fn on_render_hold(handler: &mut Handler, held: bool) {
+    // Without a host, the event has nowhere to go; the session installs a host
+    // through `install`, and this fallback simply drops the hold.
+    push(handler, HostEvent::RenderHold(held));
 }
 
 fn on_enquiry(handler: &mut Handler) -> &[u8] {

@@ -33,13 +33,12 @@ impl Keybinds {
     pub fn with_defaults() -> Self {
         let mut set = binding::Set::default();
         for entry in DEFAULTS {
-            // The constants are part of the build; a failure here is a porting
-            // bug, not user input. Keep loading so a bad entry cannot prevent
-            // startup.
-            debug_assert!(
-                set.parse_and_put(entry).is_ok(),
-                "invalid default keybind: {entry}"
-            );
+            // The parse must run in release too. `debug_assert!` evaluates its
+            // expression only in debug builds, so never put the call inside it.
+            if let Err(err) = set.parse_and_put(entry) {
+                debug_assert!(false, "invalid default keybind {entry}: {err:?}");
+                eprintln!("mina: ignoring invalid default keybind {entry}: {err:?}");
+            }
         }
         Self { set }
     }
@@ -81,6 +80,16 @@ const DEFAULTS: &[&str] = &[
     "super+alt+right=goto_split:right",
     "super+alt+up=goto_split:up",
     "super+alt+down=goto_split:down",
+    "super+alt+PageDown=goto_split:next",
+    "super+alt+PageUp=goto_split:previous",
+    "super+shift+alt+left=resize_split:left,25",
+    "super+shift+alt+right=resize_split:right,25",
+    "super+shift+alt+up=resize_split:up,25",
+    "super+shift+alt+down=resize_split:down,25",
+    "performable:super+ctrl+alt+left=swap_split:left",
+    "performable:super+ctrl+alt+right=swap_split:right",
+    "performable:super+ctrl+alt+up=swap_split:up",
+    "performable:super+ctrl+alt+down=swap_split:down",
     "alt+o=new_floating_pane",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
@@ -119,6 +128,16 @@ const DEFAULTS: &[&str] = &[
     "ctrl+alt+right=goto_split:right",
     "ctrl+alt+up=goto_split:up",
     "ctrl+alt+down=goto_split:down",
+    "ctrl+alt+PageDown=goto_split:next",
+    "ctrl+alt+PageUp=goto_split:previous",
+    "ctrl+shift+alt+left=resize_split:left,25",
+    "ctrl+shift+alt+right=resize_split:right,25",
+    "ctrl+shift+alt+up=resize_split:up,25",
+    "ctrl+shift+alt+down=resize_split:down,25",
+    "performable:alt+shift+left=swap_split:left",
+    "performable:alt+shift+right=swap_split:right",
+    "performable:alt+shift+up=swap_split:up",
+    "performable:alt+shift+down=swap_split:down",
     "alt+o=new_floating_pane",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
@@ -139,6 +158,29 @@ mod tests {
         let trigger = binding::Trigger::parse("super+v").unwrap();
 
         assert!(keybinds.set.bindings.contains_key(&trigger));
+    }
+
+    #[test]
+    fn installs_pane_cycle_shortcuts() {
+        use binding::{Action, SplitFocusDirection, Trigger, Value};
+
+        let keybinds = Keybinds::with_defaults();
+        let modifier = if cfg!(target_os = "macos") {
+            "super"
+        } else {
+            "ctrl"
+        };
+        for (suffix, direction) in [
+            ("alt+PageDown", SplitFocusDirection::Next),
+            ("alt+PageUp", SplitFocusDirection::Previous),
+        ] {
+            let trigger = Trigger::parse(&format!("{modifier}+{suffix}")).unwrap();
+            let leaf = keybinds.set.bindings.get(&trigger).and_then(Value::as_leaf);
+            assert_eq!(
+                leaf.map(|leaf| &leaf.action),
+                Some(&Action::GotoSplit(direction))
+            );
+        }
     }
 
     #[test]

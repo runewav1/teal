@@ -264,11 +264,6 @@ pub fn encode(event: Event, mut opts: Options<'_>, out: &mut Vec<u8>) {
         return;
     }
 
-    // Update the last reported cell if we are tracking it.
-    if let Some(last) = opts.last_cell.as_deref_mut() {
-        *last = Some(cell);
-    }
-
     let Some(button_code) = button_code(event, &opts) else {
         return;
     };
@@ -334,6 +329,11 @@ pub fn encode(event: Event, mut opts: Options<'_>, out: &mut Vec<u8>) {
             )
             .expect("writing to a Vec<u8> cannot fail");
         }
+    }
+
+    // Only an emitted report can suppress a subsequent motion event.
+    if let Some(last) = opts.last_cell.as_deref_mut() {
+        *last = Some(cell);
     }
 }
 

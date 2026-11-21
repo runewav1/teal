@@ -151,19 +151,34 @@ impl PageEntry {
 
     /// Free the memory for this entry from its page.
     pub fn free(&self, page: &mut Page) {
+        // SAFETY: `page` owns this entry's strings.
+        unsafe { self.free_with(&mut page.string_alloc, page.memory) };
+    }
+
+    /// Free this entry's strings through an allocator pointer.
+    ///
+    /// Used by [`SetContext`], which receives the page's string allocator as a
+    /// disjoint field pointer so it never has to materialize a second
+    /// `&mut Page`.
+    ///
+    /// # Safety
+    ///
+    /// `alloc` must be the string allocator of the page at `base`, and the
+    /// entry's slices must live in that page.
+    unsafe fn free_with(&self, alloc: *mut super::page::StringAlloc, base: *mut u8) {
         match self.id {
             PageEntryId::Implicit(_) => {}
             PageEntryId::Explicit(slice) => {
                 if slice.len > 0 {
-                    let bytes = unsafe { slice.slice(page.memory) };
-                    unsafe { page.string_alloc.free(page.memory, bytes) };
+                    let bytes = unsafe { slice.slice(base) };
+                    unsafe { (*alloc).free(base, bytes) };
                 }
             }
         }
 
         if self.uri.len > 0 {
-            let bytes = unsafe { self.uri.slice(page.memory) };
-            unsafe { page.string_alloc.free(page.memory, bytes) };
+            let bytes = unsafe { self.uri.slice(base) };
+            unsafe { (*alloc).free(base, bytes) };
         }
     }
 
@@ -247,29 +262,31 @@ unsafe fn free_string(page: &mut Page, slice: OffsetSlice<u8>) {
 /// page via `src_page` (for example when cloning between pages).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SetContext {
-    /// The page that holds the strings for items in this set.
-    pub page: Option<*mut Page>,
+    /// Base memory of the page that owns the strings for items in this set.
+    pub memory: *mut u8,
 
-    /// The page that holds the strings for values looked up with, e.g. `add`
-    /// or `lookup`, if different from the destination page.
-    pub src_page: Option<*const Page>,
+    /// That page's string allocator, used to reclaim deleted entries.
+    ///
+    /// This is the page field itself rather than a `&mut Page` so the set can
+    /// free a dead entry without creating a second mutable borrow of a page
+    /// that its caller already holds.
+    pub string_alloc: Option<*mut super::page::StringAlloc>,
+
+    /// Base memory of the page that owns lookup values, e.g. for `add` or
+    /// `lookup`, when it differs from the destination page.
+    pub src_memory: Option<*mut u8>,
 }
 
 impl SetContext {
-    fn page_memory(&self) -> *mut u8 {
-        let page = self.page.expect("hyperlink set has no page");
-        unsafe { (*page).memory }
-    }
-
     fn src_base(&self) -> *mut u8 {
-        match self.src_page {
-            Some(page) => unsafe { (*page).memory },
-            None => self.page_memory(),
-        }
+        let base = self.src_memory.unwrap_or(self.memory);
+        assert!(!base.is_null(), "hyperlink set has no page context");
+        base
     }
 
     fn dst_base(&self) -> *mut u8 {
-        self.page_memory()
+        assert!(!self.memory.is_null(), "hyperlink set has no page context");
+        self.memory
     }
 }
 
@@ -283,8 +300,10 @@ impl Context<PageEntry> for SetContext {
     }
 
     fn deleted(&self, value: &PageEntry) {
-        if let Some(page) = self.page {
-            unsafe { value.free(&mut *page) };
+        if let Some(alloc) = self.string_alloc {
+            // SAFETY: callers build the context from the page's own allocator
+            // field, and the set operation does not otherwise touch it.
+            unsafe { value.free_with(alloc, self.memory) };
         }
     }
 }

@@ -16,9 +16,10 @@
 //! - **Release detection.** Browsers report `touchend`; winit has no gesture
 //!   end on Windows (wheel events are always `TouchPhase::Moved`). A gesture is
 //!   considered released once no precise event has arrived for
-//!   [`RELEASE_GAP`]. The glide starts from the last sample's timestamp, as
-//!   xterm.js starts from the `touchend` timestamp, so position stays
-//!   continuous across the gap.
+//!   [`RELEASE_GAP`]. The glide starts at the inferred release, so the first
+//!   tick does not jump ahead by the quiet period.
+//! - **Frame independence.** Integrate constant friction over each tick
+//!   instead of applying the end-of-frame speed to the whole interval.
 //! - **Precise versus discrete input.** Only precise deltas (pixel deltas, or
 //!   fractional line deltas from a precision touchpad) feed momentum. Discrete
 //!   wheel notches scroll [`DISCRETE_LINES`] lines each with no momentum,
@@ -49,6 +50,8 @@ pub const DISCRETE_LINES: f64 = 3.0;
 /// Rolling samples kept for the release velocity. xterm.js keeps four
 /// positions per touch.
 const SAMPLES: usize = 4;
+/// Bound the inferred speed when several wheel messages arrive in a burst.
+const MAX_GLIDE_MS: f64 = 750.0;
 
 /// The unit of a raw scroll delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,21 +112,23 @@ struct Axis {
 impl Axis {
     fn from_travel(travel: f64, ms: f64) -> Self {
         Self {
-            speed: travel.abs() / ms,
+            speed: finite(travel.abs() / ms).min(MAX_GLIDE_MS * -FRICTION),
             dir: if travel > 0.0 { 1.0 } else { -1.0 },
         }
     }
 
-    /// Advance by `dt` ms and return the distance travelled, mirroring the
-    /// xterm.js update order: friction first, then motion at the new speed.
+    /// Integrate the distance until this tick or until the axis stops.
     fn advance(&mut self, dt: f64) -> f64 {
-        self.speed += FRICTION * dt;
-        if self.speed > 0.0 {
-            self.dir * self.speed * dt
-        } else {
-            self.speed = 0.0;
+        let stop = self.speed / -FRICTION;
+        let next = if dt >= stop {
             0.0
-        }
+        } else {
+            self.speed + FRICTION * dt
+        };
+        let dt = dt.min(stop);
+        let distance = self.dir * (self.speed * 0.5 + next * 0.5) * dt;
+        self.speed = next;
+        finite(distance)
     }
 }
 
@@ -182,6 +187,14 @@ impl Scroller {
         self.glide.is_some()
     }
 
+    /// Enable/disable synthetic inertia for the current scroll destination.
+    pub fn set_inertia(&mut self, enabled: bool) {
+        if enabled != self.inertia {
+            self.cancel();
+            self.inertia = enabled;
+        }
+    }
+
     /// Stop any glide and forget the gesture, for example when the viewport is
     /// moved by something other than scrolling.
     pub fn cancel(&mut self) {
@@ -190,22 +203,32 @@ impl Scroller {
         self.remainder = [0.0; 2];
     }
 
-    /// Feed one raw delta. `line_px` is the height of one scroll line (the cell
-    /// height) in physical pixels.
-    pub fn scroll(&mut self, delta: Delta, line_px: f64, now: Instant) -> Steps {
+    /// Feed one raw delta. `cell_px` is the cell width and height in physical pixels.
+    pub fn scroll(&mut self, delta: Delta, cell_px: [f64; 2], now: Instant) -> Steps {
+        let cell_px = cell_px.map(|axis| finite(axis).max(1.0));
+        let precise = delta.is_precise();
+        let [x, y] = std::array::from_fn(|axis| {
+            let scale = match (delta.unit, precise) {
+                (Unit::Pixels, _) => self.precise_multiplier,
+                (Unit::Lines, true) => cell_px[axis] * self.precise_multiplier,
+                (Unit::Lines, false) => cell_px[axis] * self.discrete_multiplier,
+            };
+            finite([delta.x, delta.y][axis] * scale)
+        });
+        if x == 0.0 && y == 0.0 {
+            return Steps::default();
+        }
         // Any new input takes over from the glide, like a new touchstart.
         self.glide = None;
 
-        let line_px = line_px.max(1.0);
-        let precise = delta.is_precise();
-        let scale = match (delta.unit, precise) {
-            (Unit::Pixels, _) => self.precise_multiplier,
-            (Unit::Lines, true) => line_px * self.precise_multiplier,
-            (Unit::Lines, false) => line_px * self.discrete_multiplier,
-        };
-        let (x, y) = (finite(delta.x) * scale, finite(delta.y) * scale);
-
         if precise && self.inertia {
+            if self
+                .samples
+                .back()
+                .is_some_and(|last| now.saturating_duration_since(last.at) >= RELEASE_GAP)
+            {
+                self.samples.clear();
+            }
             if self.samples.len() == SAMPLES {
                 self.samples.pop_front();
             }
@@ -214,14 +237,12 @@ impl Scroller {
             self.samples.clear();
         }
 
-        self.accumulate(x, y, line_px)
+        self.accumulate(x, y, cell_px)
     }
 
     /// Advance momentum to `now`. Call this whenever [`Self::next_wakeup`]
     /// elapses.
-    pub fn tick(&mut self, line_px: f64, now: Instant) -> Steps {
-        let line_px = line_px.max(1.0);
-
+    pub fn tick(&mut self, cell_px: [f64; 2], now: Instant) -> Steps {
         if self.glide.is_none() && !self.start_glide(now) {
             return Steps::default();
         }
@@ -237,7 +258,7 @@ impl Scroller {
             self.glide = None;
         }
 
-        self.accumulate(x, y, line_px)
+        self.accumulate(x, y, cell_px.map(|axis| finite(axis).max(1.0)))
     }
 
     /// When the host should call [`Self::tick`] next, if ever.
@@ -267,24 +288,27 @@ impl Scroller {
             .iter()
             .skip(1)
             .fold((0.0, 0.0), |(x, y), s| (x + s.x, y + s.y));
-        let start = last.at;
+        let start = last.at + RELEASE_GAP;
         self.samples.clear();
         if ms <= 0.0 {
             return false;
         }
 
-        self.glide = Some(Glide {
+        let glide = Glide {
             at: start,
             x: Axis::from_travel(travel_x, ms),
             y: Axis::from_travel(travel_y, ms),
-        });
-        true
+        };
+        if glide.x.speed > 0.0 || glide.y.speed > 0.0 {
+            self.glide = Some(glide);
+        }
+        self.glide.is_some()
     }
 
-    fn accumulate(&mut self, x: f64, y: f64, line_px: f64) -> Steps {
+    fn accumulate(&mut self, x: f64, y: f64, [width, height]: [f64; 2]) -> Steps {
         Steps {
-            x: take_lines(&mut self.remainder[0], x, line_px),
-            y: take_lines(&mut self.remainder[1], y, line_px),
+            x: take_lines(&mut self.remainder[0], x, width),
+            y: take_lines(&mut self.remainder[1], y, height),
         }
     }
 }
@@ -299,9 +323,9 @@ fn take_lines(remainder: &mut f64, px: f64, line_px: f64) -> i32 {
     if remainder.signum() != px.signum() {
         *remainder = 0.0;
     }
-    *remainder += px;
+    *remainder = finite(*remainder + px);
     let lines = (*remainder / line_px).trunc();
-    *remainder -= lines * line_px;
+    *remainder %= line_px;
     lines.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 

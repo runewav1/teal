@@ -91,6 +91,106 @@ pub fn show_tab_bar(mode: WindowShowTabBar, tab_count: usize) -> bool {
 /// Height of the tab bar in physical pixels.
 pub const TAB_BAR_HEIGHT: u32 = 28;
 
+/// An edge or corner drag, anchored to the pane rectangle at mouse-down.
+pub(crate) struct FloatResize {
+    pub(crate) id: PaneId,
+    pub(crate) content: RectPx,
+    initial: RectPx,
+    origin: [f64; 2],
+    edges: [i32; 2],
+}
+
+impl FloatResize {
+    pub(crate) fn begin(pane: PaneRect, content: RectPx, position: [f64; 2]) -> Option<Self> {
+        if !pane.floating {
+            return None;
+        }
+        let rect = pane.rect;
+        let edge = |local: f64, extent: u32| {
+            let extent = f64::from(extent);
+            let hit = 8.0_f64.min(extent * 0.5);
+            if local < hit {
+                -1
+            } else if extent - local <= hit {
+                1
+            } else {
+                0
+            }
+        };
+        let edges = [
+            edge(position[0] - f64::from(rect.x), rect.width),
+            edge(position[1] - f64::from(rect.y), rect.height),
+        ];
+        (edges != [0, 0]).then_some(Self {
+            id: pane.id,
+            content,
+            initial: rect,
+            origin: position,
+            edges,
+        })
+    }
+
+    pub(crate) fn sample(&self, position: [f64; 2]) -> RectPx {
+        let [dx, dy] =
+            std::array::from_fn(|axis| (position[axis] - self.origin[axis]).round() as i64);
+        let (x, width) = resize_axis(
+            self.initial.x,
+            self.initial.width,
+            self.content.x,
+            self.content.width,
+            self.edges[0],
+            dx,
+            220,
+        );
+        let (y, height) = resize_axis(
+            self.initial.y,
+            self.initial.height,
+            self.content.y,
+            self.content.height,
+            self.edges[1],
+            dy,
+            160,
+        );
+        RectPx {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+fn resize_axis(
+    start: u32,
+    size: u32,
+    min: u32,
+    extent: u32,
+    edge: i32,
+    delta: i64,
+    preferred: u32,
+) -> (u32, u32) {
+    let start = i64::from(start);
+    let end = start + i64::from(size);
+    let lower = i64::from(min);
+    let upper = lower + i64::from(extent);
+    let minimum_size = i64::from(size.min(preferred));
+    let (a, b) = match edge {
+        -1 => (
+            start
+                .saturating_add(delta)
+                .clamp(lower, (end - minimum_size).max(lower)),
+            end,
+        ),
+        1 => (
+            start,
+            end.saturating_add(delta)
+                .clamp((start + minimum_size).min(upper), upper),
+        ),
+        _ => (start, end),
+    };
+    (a as u32, (b - a).max(1) as u32)
+}
+
 /// Compute the layout for `workspace` inside `window`.
 pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> ContentLayout {
     let (tab_bar, content) = if show_bar {
@@ -173,7 +273,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
             .iter()
             .map(|(id, state)| (*id, *state))
             .collect();
-        floats.sort_by_key(|(_, state)| state.z);
+        floats.sort_unstable_by_key(|(id, state)| (state.z, id.get()));
         for (id, state) in floats {
             panes.push(PaneRect {
                 id,
@@ -190,7 +290,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
         .iter()
         .map(|(id, state)| (*id, *state))
         .collect();
-    follow.sort_by_key(|(_, state)| state.z);
+    follow.sort_unstable_by_key(|(id, state)| (state.z, id.get()));
     for (id, state) in follow {
         panes.push(PaneRect {
             id,
@@ -237,5 +337,46 @@ mod tests {
         assert!(show_tab_bar(WindowShowTabBar::Auto, 2));
         assert!(show_tab_bar(WindowShowTabBar::Always, 1));
         assert!(!show_tab_bar(WindowShowTabBar::Never, 3));
+    }
+
+    #[test]
+    fn corner_drag_resizes_both_axes_and_anchors_far_edges() {
+        let content = RectPx {
+            x: 0,
+            y: 28,
+            width: 800,
+            height: 600,
+        };
+        let pane = PaneRect {
+            id: PaneId(1),
+            rect: RectPx {
+                x: 100,
+                y: 128,
+                width: 400,
+                height: 300,
+            },
+            z: 0,
+            floating: true,
+        };
+        let drag = FloatResize::begin(pane, content, [101.0, 129.0]).unwrap();
+        assert_eq!(
+            drag.sample([-500.0, -500.0]),
+            RectPx {
+                x: 0,
+                y: 28,
+                width: 500,
+                height: 400
+            }
+        );
+        assert_eq!(
+            drag.sample([500.0, 500.0]),
+            RectPx {
+                x: 280,
+                y: 268,
+                width: 220,
+                height: 160
+            }
+        );
+        assert!(FloatResize::begin(pane, content, [150.0, 200.0]).is_none());
     }
 }

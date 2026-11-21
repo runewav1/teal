@@ -985,6 +985,22 @@ impl Handler {
         }
     }
 
+    /// Clear synchronized output if it is set and release the render hold.
+    ///
+    /// The IO thread calls this when mode 2026 has been on for too long, so a
+    /// program that enables it and never disables it cannot freeze the
+    /// terminal. Returns whether the mode was actually on.
+    pub fn reset_synchronized_output(&mut self) -> bool {
+        if !self.terminal().modes.get(modes::Mode::SynchronizedOutput) {
+            return false;
+        }
+        self.terminal_mut()
+            .modes
+            .set(modes::Mode::SynchronizedOutput, false);
+        self.render_hold(false);
+        true
+    }
+
     fn full_reset(&mut self) {
         let sync = self.terminal().modes.get(modes::Mode::SynchronizedOutput);
         self.terminal_mut().full_reset();
@@ -1220,7 +1236,7 @@ impl Handler {
         if !self.xt_checksum_report {
             return;
         }
-        let sum = self.terminal().rect_xt_checksum(request);
+        let sum = self.terminal_mut().rect_xt_checksum(request);
         let mut out = String::new();
         xt_checksum::encode(&mut out, request.id, sum);
         self.write_pty(out.as_bytes());

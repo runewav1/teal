@@ -285,6 +285,19 @@ impl<V> SplitTree<V> {
         }
     }
 
+    /// The closest leaf in `direction` without wrapping.
+    ///
+    /// Unlike [`Goto::Spatial`], which wraps to the opposite edge, this returns
+    /// `None` when no leaf lies in that direction. Workspace pane swaps use it
+    /// so a swap at the edge is a no-op instead of jumping across the layout.
+    ///
+    /// `from` must be a valid handle.
+    #[must_use]
+    pub fn spatial_neighbor(&self, from: Handle, direction: Direction) -> Option<Handle> {
+        assert!(from.idx() < self.nodes.len(), "invalid split tree handle");
+        self.nearest(self.spatial(), from, direction)
+    }
+
     fn previous(&self, from: Handle) -> Option<Handle> {
         match self.previous_backtrack(from, Handle::ROOT) {
             Backtrack::Found(handle) => Some(handle),
@@ -688,6 +701,35 @@ impl<V: Clone> SplitTree<V> {
         }
     }
 
+    /// Exchange the pane values of two leaves.
+    ///
+    /// Topology, split ratios, and the zoomed handle are preserved: only the
+    /// values move, so the spatial layout is unchanged. The original tree is
+    /// left untouched.
+    ///
+    /// Panics if either handle is invalid, refers to a split node, or both
+    /// handles are equal.
+    #[must_use]
+    pub fn swap(&self, a: Handle, b: Handle) -> Self {
+        assert!(a != b, "cannot swap a split tree leaf with itself");
+        self.assert_leaf(a);
+        self.assert_leaf(b);
+
+        let mut result = self.clone();
+        // Both nodes are leaves, so swapping the nodes exchanges the values
+        // without touching the surrounding topology.
+        result.nodes.swap(a.idx(), b.idx());
+        result
+    }
+
+    fn assert_leaf(&self, handle: Handle) {
+        assert!(handle.idx() < self.nodes.len(), "invalid split tree handle");
+        assert!(
+            matches!(self.nodes[handle.idx()], Node::Leaf(_)),
+            "swap requires leaf handles"
+        );
+    }
+
     /// Return a tree where every split ratio is weighted by leaf count.
     #[must_use]
     pub fn equalize(&self) -> Self {
@@ -1077,6 +1119,87 @@ mod tests {
             assert_close(slot.width, 0.5);
             assert_close(slot.height, 0.5);
         }
+    }
+
+    #[test]
+    fn swap_preserves_topology_ratios_and_zoom() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let a = handle_of(&split, "A");
+        let split = split.split(a, Direction::Down, 0.8, &tree("C"));
+
+        let a = handle_of(&split, "A");
+        let b = handle_of(&split, "B");
+        let mut zoomed = split.clone();
+        zoomed.zoom(Some(b));
+
+        let swapped = zoomed.swap(a, b);
+
+        // Values moved; the original tree is untouched.
+        assert_eq!(swapped.len(), split.len());
+        assert_eq!(swapped.view(a).unwrap().label, "B");
+        assert_eq!(swapped.view(b).unwrap().label, "A");
+        assert_eq!(swapped.view(handle_of(&swapped, "C")).unwrap().label, "C");
+        assert_eq!(split.view(a).unwrap().label, "A");
+        assert_eq!(split.view(b).unwrap().label, "B");
+
+        // Topology and ratios are unchanged, and zoom still targets the same
+        // node.
+        assert_eq!(swapped.spatial(), split.spatial());
+        assert_eq!(swapped.zoomed(), Some(b));
+        for index in 0..split.len() {
+            let handle = Handle::from_idx(index);
+            if let (Some(Node::Split(old)), Some(Node::Split(new))) =
+                (split.node(handle), swapped.node(handle))
+            {
+                assert_eq!(old, new);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "itself")]
+    fn swap_rejects_same_handle() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let a = handle_of(&split, "A");
+        let _ = split.swap(a, a);
+    }
+
+    #[test]
+    #[should_panic(expected = "leaf handles")]
+    fn swap_rejects_non_leaf_handle() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let _ = split.swap(Handle::ROOT, handle_of(&split, "A"));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid split tree handle")]
+    fn swap_rejects_invalid_handle() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let _ = split.swap(Handle::from_idx(split.len()), handle_of(&split, "A"));
+    }
+
+    #[test]
+    fn spatial_neighbor_does_not_wrap() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let a = handle_of(&split, "A");
+        let b = handle_of(&split, "B");
+
+        assert_eq!(split.spatial_neighbor(a, Direction::Right), Some(b));
+        assert_eq!(split.spatial_neighbor(b, Direction::Left), Some(a));
+        assert_eq!(split.spatial_neighbor(a, Direction::Left), None);
+        assert_eq!(split.spatial_neighbor(b, Direction::Right), None);
+
+        // goto wraps the same edge request; spatial_neighbor deliberately does
+        // not.
+        assert_eq!(split.goto(a, Goto::Spatial(Direction::Left)), Some(b));
+        assert_eq!(split.goto(b, Goto::Spatial(Direction::Right)), Some(a));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid split tree handle")]
+    fn spatial_neighbor_rejects_invalid_handle() {
+        let split = tree("A").split(Handle::ROOT, Direction::Right, 0.5, &tree("B"));
+        let _ = split.spatial_neighbor(Handle::from_idx(split.len()), Direction::Left);
     }
 
     // Mirrors "SplitTree: resize".

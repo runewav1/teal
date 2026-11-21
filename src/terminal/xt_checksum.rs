@@ -179,16 +179,14 @@ fn limit(v: u16, default: u16, margin: u16, max: u16) -> u16 {
 }
 
 /// Compute the checksum of a rectangle selection.
-#[allow(invalid_reference_casting)]
-pub fn compute(screen: &Screen, sel: Option<Selection>, flags: Flags) -> u16 {
+///
+/// Takes `&mut Screen` because walking pinned cells may restore a compressed
+/// page in place before handing out its cell pointers.
+pub fn compute(screen: &mut Screen, sel: Option<Selection>, flags: Flags) -> u16 {
     // An empty rectangle still gets a reply, with a sum of zero.
     let Some(sel) = sel else { return 0 };
 
-    // SAFETY: this borrow is confined to `compute`, no reference into the
-    // page list is retained after it returns, and it is only used to read
-    // cells. The `&mut` is required because `pin_row_and_cell` restores a
-    // compressed page in place before handing out its cell pointers.
-    let pages: &mut PageList = unsafe { &mut *(std::ptr::addr_of!(screen.pages) as *mut PageList) };
+    let pages: &mut PageList = &mut screen.pages;
 
     let tl = sel.top_left(pages);
     let br = sel.bottom_right(pages);
@@ -375,8 +373,8 @@ mod tests {
         t.print_string(text.as_bytes()).unwrap();
     }
 
-    fn compute_with(t: &Terminal, sel: Option<Selection>, flags: Flags) -> u16 {
-        compute(t.screens.active(), sel, flags)
+    fn compute_with(t: &mut Terminal, sel: Option<Selection>, flags: Flags) -> u16 {
+        compute(t.screens.active_mut(), sel, flags)
     }
 
     fn positive(flags: Flags) -> Flags {
@@ -512,18 +510,18 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             0u16.wrapping_sub(u16::from(b'a') + u16::from(b'b')),
-            compute_with(&t, sel, Flags::default())
+            compute_with(&mut t, sel, Flags::default())
         );
         assert_eq!(
             u16::from(b'a') + u16::from(b'b'),
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
 
         // Untrimmed counts the space and the undrawn cells as spaces.
         assert_eq!(
             u16::from(b'a') + u16::from(b'b') + u16::from(b' ') * 8,
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     no_trim: true,
@@ -536,7 +534,7 @@ mod tests {
         assert_eq!(
             u16::from(b'a') + u16::from(b'b'),
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     undrawn: true,
@@ -557,7 +555,7 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             u16::from(b' ') + u16::from(b'a') + u16::from(b'b'),
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
     }
 
@@ -570,14 +568,8 @@ mod tests {
             right: 2,
             ..Request::default()
         };
-        assert_eq!(
-            0,
-            compute_with(
-                &t,
-                req.selection(&t.screens.active().pages, None),
-                Flags::default()
-            )
-        );
+        let sel = req.selection(&t.screens.active().pages, None);
+        assert_eq!(0, compute_with(&mut t, sel, Flags::default()));
     }
 
     #[test]
@@ -594,7 +586,7 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             u16::from(b'e') + u16::from(b'f') + u16::from(b'h') + u16::from(b'i'),
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
     }
 
@@ -630,12 +622,12 @@ mod tests {
                 + u16::from(b'b')
                 + 0x08
                 + 0x04,
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
         assert_eq!(
             u16::from(b'a') + u16::from(b'b'),
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     no_attributes: true,
@@ -660,7 +652,7 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             u16::from(b'a') + u16::from(b' '),
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
     }
 
@@ -678,12 +670,12 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             0x69 + 0x1B,
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
         assert_eq!(
             0xE9 + 0x20AC,
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     full: true,
@@ -706,12 +698,12 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             0x1B + 0x1B,
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
         assert_eq!(
             0x6A4B,
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     full: true,
@@ -736,12 +728,12 @@ mod tests {
         let sel = req.selection(&t.screens.active().pages, None);
         assert_eq!(
             u16::from(b'e'),
-            compute_with(&t, sel, positive(Flags::default()))
+            compute_with(&mut t, sel, positive(Flags::default()))
         );
         assert_eq!(
             u16::from(b'e') + 0x301,
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     no_trim: true,
@@ -752,7 +744,7 @@ mod tests {
         assert_eq!(
             u16::from(b'e'),
             compute_with(
-                &t,
+                &mut t,
                 sel,
                 positive(Flags {
                     no_trim: true,

@@ -88,6 +88,7 @@ impl TrailPipeline {
         &mut self,
         command_list: &ID3D12GraphicsCommandList,
         quad: &TrailQuad,
+        scissor: Option<RECT>,
     ) -> Result<()> {
         if self.pipeline.is_none() {
             self.pipeline = Some(create_pipeline(&self.device)?);
@@ -126,7 +127,7 @@ impl TrailPipeline {
             command_list.SetPipelineState(&pipeline.pipeline_state);
             command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             command_list.RSSetViewports(&[self.viewport]);
-            command_list.RSSetScissorRects(&[self.scissor]);
+            command_list.RSSetScissorRects(&[scissor.unwrap_or(self.scissor)]);
             command_list.SetGraphicsRoot32BitConstants(
                 0,
                 CONSTANT_COUNT,

@@ -1102,115 +1102,69 @@ impl<H: Handler> Stream<H> {
 
     /// Process ground-state input, batching printable runs.
     fn consume_ground(&mut self, input: &[u8]) -> usize {
-        let mut cps: Vec<u32> = Vec::new();
-        let mut ascii_start: Option<usize> = None;
-        let mut ascii_end = 0usize;
+        let mut offset = 0;
+        while offset < input.len() {
+            // SIMD fast path: print a leading run of printable ASCII without
+            // touching the UTF-8 decoder. Skip it while a codepoint is split
+            // across feeds.
+            if !self.utf8_pending {
+                let run = crate::simd::printable_ascii_run(&input[offset..]);
+                if run > 0 {
+                    self.handler.print_ascii(&input[offset..offset + run]);
+                    offset += run;
+                    if offset >= input.len() {
+                        break;
+                    }
+                }
 
-        let mut i = 0;
-        while i < input.len() {
-            let byte_start = i;
-            let was_pending = self.utf8_pending;
-            let (cp, consumed) = self.decode(input[i]);
-            i += 1;
-
-            if let Some(cp) = cp {
-                self.ground_codepoint(
-                    cp,
-                    was_pending,
-                    byte_start,
-                    i,
-                    input,
-                    &mut cps,
-                    &mut ascii_start,
-                    &mut ascii_end,
-                );
-            }
-
-            if !consumed {
-                let (cp, consumed) = self.decode(input[i - 1]);
-                debug_assert!(consumed);
-                let retry_was_pending = self.utf8_pending;
-                if let Some(cp) = cp {
-                    self.ground_codepoint(
-                        cp,
-                        retry_was_pending,
-                        byte_start,
-                        i,
-                        input,
-                        &mut cps,
-                        &mut ascii_start,
-                        &mut ascii_end,
-                    );
+                match input[offset] {
+                    0x1B => {
+                        self.parser.state = State::Escape;
+                        self.parser.clear();
+                        offset += 1;
+                        break;
+                    }
+                    byte if byte < 0x20 => {
+                        self.execute(byte);
+                        offset += 1;
+                        continue;
+                    }
+                    // A non-ASCII lead byte falls through to the decoder.
+                    _ => {}
                 }
             }
 
-            // Ground was left behind by ESC or a control execution.
-            if self.parser.state != State::Ground {
-                self.flush_print_runs(input, &mut cps, &mut ascii_start, ascii_end);
-                return i;
+            // Decode exactly one codepoint. The decoder can ask us to retry
+            // the same byte after replacing an ill-formed sequence, so only
+            // advance when it reports the byte as consumed.
+            let mut completed = false;
+            while offset < input.len() {
+                let (cp, consumed) = self.decode(input[offset]);
+                if consumed {
+                    offset += 1;
+                }
+                if let Some(cp) = cp {
+                    self.handle_codepoint(cp);
+                    completed = true;
+                    if self.parser.state != State::Ground {
+                        return offset;
+                    }
+                    break;
+                }
+                if !consumed {
+                    // The replacement character consumed the decoder state but
+                    // not this byte; retry it as the start of a new sequence.
+                    continue;
+                }
+            }
+
+            if !completed {
+                // Input ended in the middle of a codepoint; the pending state
+                // is retained for the next feed.
+                break;
             }
         }
-
-        self.flush_print_runs(input, &mut cps, &mut ascii_start, ascii_end);
-        i
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ground_codepoint(
-        &mut self,
-        cp: u32,
-        was_pending: bool,
-        byte_start: usize,
-        byte_end: usize,
-        input: &[u8],
-        cps: &mut Vec<u32>,
-        ascii_start: &mut Option<usize>,
-        ascii_end: &mut usize,
-    ) {
-        // A C0 or UTF-8-decoded C1 control. ESC starts an escape sequence.
-        if (cp & !0x9Fu32) == 0 {
-            self.flush_print_runs(input, cps, ascii_start, *ascii_end);
-            if cp == 0x1B {
-                self.parser.state = State::Escape;
-                self.parser.clear();
-            } else if cp <= 0x1F {
-                self.execute(cp as u8);
-            }
-            // Other C1 controls decoded from UTF-8 are ignored.
-            return;
-        }
-
-        let ascii_byte = !was_pending && cp <= 0x7F && byte_end == byte_start + 1 && cps.is_empty();
-        if ascii_byte {
-            if ascii_start.is_none() {
-                *ascii_start = Some(byte_start);
-            }
-            *ascii_end = byte_end;
-            return;
-        }
-
-        // A non-ASCII printable (or a codepoint that crossed a feed
-        // boundary): flush any pending ASCII run first.
-        self.flush_print_runs(input, cps, ascii_start, *ascii_end);
-        cps.push(cp);
-    }
-
-    fn flush_print_runs(
-        &mut self,
-        input: &[u8],
-        cps: &mut Vec<u32>,
-        ascii_start: &mut Option<usize>,
-        ascii_end: usize,
-    ) {
-        if let Some(start) = ascii_start.take()
-            && start < ascii_end
-        {
-            self.handler.print_ascii(&input[start..ascii_end]);
-        }
-        if !cps.is_empty() {
-            self.handler.print_slice(cps);
-            cps.clear();
-        }
+        offset
     }
 
     /// Process escape-sequence input. Returns the number of bytes consumed.

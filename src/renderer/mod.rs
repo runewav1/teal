@@ -31,13 +31,27 @@ pub struct SurfaceRect {
 /// One pane to draw in a multi-pane frame.
 #[derive(Clone, Copy)]
 pub struct PaneFrame<'a> {
+    /// Stable pane identity, [`crate::workspace::PaneId::get`].
+    ///
+    /// Sessions are independent, so their generations are not unique across
+    /// panes. The renderer keys its per-pane geometry cache by this id to
+    /// avoid reusing one pane's cached instances for another.
+    pub id: u64,
     /// Terminal render state.
     pub state: &'a crate::terminal::render::RenderState,
     /// [`crate::session::Session::render_generation`] for this pane.
     pub generation: u64,
     /// Destination rectangle in surface pixels.
     pub rect: SurfaceRect,
-    /// Whether this pane has keyboard focus (drives the cursor trail).
+    /// Whether the pane overlays other terminal content.
+    pub floating: bool,
+    /// Whether the workspace is presenting an animated layout.
+    pub moving: bool,
+    /// Optional pane-specific font size in points.
+    pub font_size: Option<f32>,
+    /// Visual scale around the pane's grid origin, used during font zoom.
+    pub font_scale: f32,
+    /// Whether this pane has keyboard focus and may draw a cursor and trail.
     pub focused: bool,
 }
 
@@ -338,6 +352,55 @@ impl ColorConfig {
 
 /// Renderer text and layout configuration.
 ///
+/// Bound the physical em size used by both layout and the glyph atlas, even
+/// when the configured size or monitor scale is unusually large.
+#[cfg(any(windows, test))]
+pub(crate) fn raster_font_px(size: f32, scale: f32) -> f32 {
+    if size.is_nan() {
+        12.0 * scale
+    } else {
+        size * scale
+    }
+    .clamp(4.0, 128.0)
+}
+
+#[test]
+fn physical_font_size_is_bounded_after_scaling() {
+    assert_eq!(raster_font_px(12.0, 1.5), 18.0);
+    assert_eq!(raster_font_px(32.0, 5.0), 128.0);
+    assert_eq!(raster_font_px(0.5, 2.0), 4.0);
+}
+
+/// The dimming overlay for inactive panes. Opacity here describes how much
+/// of the pane remains visible, not the opacity of the window backdrop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitAppearance {
+    pub unfocused_opacity: f64,
+    pub unfocused_fill: Option<[u8; 3]>,
+}
+
+impl Default for SplitAppearance {
+    fn default() -> Self {
+        Self {
+            unfocused_opacity: crate::config::background::BackgroundConfig::default()
+                .unfocused_split_opacity,
+            unfocused_fill: None,
+        }
+    }
+}
+
+impl SplitAppearance {
+    #[cfg(any(windows, test))]
+    fn overlay(self, focused: bool, pane_count: usize, background: [u8; 3]) -> Option<[u8; 4]> {
+        if focused || pane_count <= 1 || !self.unfocused_opacity.is_finite() {
+            return None;
+        }
+        let alpha = ((1.0 - self.unfocused_opacity.clamp(0.15, 1.0)) * 255.0).round() as u8;
+        let [r, g, b] = self.unfocused_fill.unwrap_or(background);
+        (alpha != 0).then_some([r, g, b, alpha])
+    }
+}
+
 /// This is the platform-neutral subset of [`Config`] the renderer consumes at
 /// startup. The backdrop stays separate in [`BackdropOptions`] because the
 /// host must resolve it before creating the window.
@@ -351,6 +414,8 @@ pub struct RendererConfig {
     pub padding: Insets,
     /// Cell, selection, and cursor colors.
     pub colors: ColorConfig,
+    /// Dimming of unfocused panes in a multi-pane workspace.
+    pub splits: SplitAppearance,
 }
 
 impl Default for RendererConfig {
@@ -367,6 +432,7 @@ impl Default for RendererConfig {
                 left: 8,
             },
             colors: ColorConfig::default(),
+            splits: SplitAppearance::default(),
         }
     }
 }
@@ -387,6 +453,13 @@ impl RendererConfig {
                 left: config.window.padding_x.top_left,
             },
             colors: ColorConfig::from_config(config),
+            splits: SplitAppearance {
+                unfocused_opacity: config.background.unfocused_split_opacity,
+                unfocused_fill: config
+                    .background
+                    .unfocused_split_fill
+                    .map(|color| [color.r, color.g, color.b]),
+            },
         }
     }
 }
@@ -407,6 +480,12 @@ mod dx12;
 
 #[cfg(windows)]
 pub use dx12::Renderer;
+#[cfg(windows)]
+pub(crate) use dx12::os_reduced_motion;
+#[cfg(not(windows))]
+pub(crate) fn os_reduced_motion() -> bool {
+    false
+}
 
 #[cfg(not(windows))]
 mod unsupported;
@@ -417,6 +496,37 @@ pub use unsupported::Renderer;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_overlay_is_only_drawn_on_inactive_panes() {
+        let background = [10, 20, 30];
+        let appearance = SplitAppearance {
+            unfocused_opacity: 0.5,
+            unfocused_fill: None,
+        };
+        assert_eq!(
+            appearance.overlay(false, 2, background),
+            Some([10, 20, 30, 128])
+        );
+        assert_eq!(appearance.overlay(true, 2, background), None);
+        assert_eq!(appearance.overlay(false, 1, background), None);
+        let explicit = SplitAppearance {
+            unfocused_fill: Some([40, 50, 60]),
+            ..appearance
+        };
+        assert_eq!(
+            explicit.overlay(false, 2, background),
+            Some([40, 50, 60, 128])
+        );
+        assert_eq!(
+            SplitAppearance {
+                unfocused_opacity: 1.0,
+                ..explicit
+            }
+            .overlay(false, 2, background),
+            None
+        );
+    }
 
     #[test]
     fn parses_hex_colors() {

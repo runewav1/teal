@@ -116,6 +116,9 @@ pub struct FontStack {
     source_ids: Vec<fontdb::ID>,
     faces: Vec<FaceData>,
     primary: FaceId,
+    /// Bold face for the primary family, when a real bold weight exists.
+    /// Prefer this over synthetic embolden so SGR bold matches other terminals.
+    bold: Option<FaceId>,
     emoji_faces: Vec<FaceId>,
     size_px: f32,
     metrics: Metrics,
@@ -137,6 +140,18 @@ impl FontStack {
         let mut source_ids = Vec::new();
         let primary = push_face(&db, primary_id, &mut faces)?;
         source_ids.push(primary_id);
+
+        // Prefer a real bold weight for the primary family (Cascadia Mono Bold,
+        // Consolas Bold, …). Ghostty and Windows Terminal do the same; only
+        // fall back to synthetic embolden when no bold face exists.
+        let bold = resolve_bold(&db, primary_id, family).and_then(|id| {
+            if source_ids.contains(&id) {
+                return None;
+            }
+            let face = push_face(&db, id, &mut faces).ok()?;
+            source_ids.push(id);
+            Some(face)
+        });
 
         let mut emoji_faces = Vec::new();
         for family in FALLBACK_FAMILIES {
@@ -171,6 +186,7 @@ impl FontStack {
             source_ids,
             faces,
             primary,
+            bold,
             emoji_faces,
             size_px,
             metrics,
@@ -193,6 +209,16 @@ impl FontStack {
         &self.faces[self.primary.0]
     }
 
+    /// The primary family's bold face, if one was loaded.
+    pub fn bold_face(&self) -> Option<FaceId> {
+        self.bold
+    }
+
+    /// Whether `id` is the loaded primary bold face (not a synthetic bold).
+    pub fn is_bold_face(&self, id: FaceId) -> bool {
+        self.bold == Some(id)
+    }
+
     /// A face by identity.
     pub fn face(&self, id: FaceId) -> &FaceData {
         &self.faces[id.0]
@@ -208,17 +234,25 @@ impl FontStack {
         &self.metrics
     }
 
+    /// Metrics for another size without changing shaping state.
+    pub fn metrics_at(&self, size_px: f32) -> Result<Metrics> {
+        if self.size_px == size_px {
+            return Ok(self.metrics);
+        }
+        Metrics::from_face(self.primary_face(), size_px.max(1.0))
+            .context("failed to recompute metrics for the primary font face")
+    }
+
     /// Change the requested pixel size and recompute the primary metrics.
     pub fn set_size(&mut self, size_px: f32) -> Result<()> {
         let size_px = size_px.max(1.0);
         if size_px == self.size_px {
             return Ok(());
         }
-        let metrics = Metrics::from_face(self.primary_face(), size_px)
-            .context("failed to recompute metrics for the primary font face")?;
+        let metrics = self.metrics_at(size_px)?;
         self.size_px = size_px;
         self.metrics = metrics;
-        self.coverage_cache.clear();
+        // Glyph coverage and fallback choice depend on faces, not their size.
         Ok(())
     }
 
@@ -227,14 +261,35 @@ impl FontStack {
         face_has_glyph(&self.faces[face.0], ch)
     }
 
+    /// Look up the cmap glyph id for `ch` in `face`, if any.
+    pub fn glyph_id(&self, face: FaceId, ch: char) -> Option<u16> {
+        face_glyph_id(&self.faces[face.0], ch)
+    }
+
     /// Resolve the face used for one grapheme cluster.
     ///
     /// Emoji clusters try the color emoji faces first so that a monochrome
     /// symbol in the primary face does not win over the color presentation.
     pub fn face_for_cluster(&mut self, cluster: &str) -> FaceId {
+        self.face_for_cluster_style(cluster, false)
+    }
+
+    /// Resolve the face for a cluster, preferring the bold face when `bold`.
+    pub fn face_for_cluster_style(&mut self, cluster: &str, bold: bool) -> FaceId {
         let Some(ch) = cluster.chars().next() else {
-            return self.primary;
+            return if bold {
+                self.bold.unwrap_or(self.primary)
+            } else {
+                self.primary
+            };
         };
+
+        if bold
+            && let Some(bold_face) = self.bold
+            && self.has_glyph(bold_face, ch)
+        {
+            return bold_face;
+        }
 
         let emoji_pref = cluster.chars().any(|c| {
             let cp = c as u32;
@@ -310,7 +365,9 @@ impl FontStack {
         for id in candidates {
             let covers = self
                 .db
-                .with_face_data(id, |data, index| face_has_glyph_bytes(data, index, ch))
+                .with_face_data(id, |data, index| {
+                    face_glyph_id_bytes(data, index, ch).is_some()
+                })
                 .unwrap_or(false);
             if covers && let Ok(face) = self.push_source_face(id) {
                 return Some(face);
@@ -350,6 +407,28 @@ fn resolve_primary(db: &Database, family: Option<&str>) -> Result<fontdb::ID> {
 
     db.query(&query(&[Family::Monospace]))
         .context("no monospace font is available")
+}
+
+/// Find a bold weight for the same family as the primary face.
+fn resolve_bold(db: &Database, primary: fontdb::ID, family: Option<&str>) -> Option<fontdb::ID> {
+    let family_name = family
+        .map(str::to_owned)
+        .or_else(|| {
+            db.face(primary)?
+                .families
+                .first()
+                .map(|(name, _)| name.clone())
+        })?;
+    let bold = db.query(&Query {
+        families: &[Family::Name(family_name.as_str())],
+        weight: Weight::BOLD,
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    })?;
+    if bold == primary {
+        return None;
+    }
+    Some(bold)
 }
 
 fn query_family(db: &Database, family: &str) -> Option<fontdb::ID> {
@@ -392,12 +471,16 @@ fn push_face(db: &Database, id: fontdb::ID, faces: &mut Vec<FaceData>) -> Result
 }
 
 fn face_has_glyph(face: &FaceData, ch: char) -> bool {
-    face_has_glyph_bytes(&face.data, face.index, ch)
+    face_glyph_id(face, ch).is_some()
 }
 
-fn face_has_glyph_bytes(data: &[u8], index: u32, ch: char) -> bool {
+fn face_glyph_id(face: &FaceData, ch: char) -> Option<u16> {
+    face_glyph_id_bytes(&face.data, face.index, ch)
+}
+
+fn face_glyph_id_bytes(data: &[u8], index: u32, ch: char) -> Option<u16> {
     rustybuzz::ttf_parser::Face::parse(data, index)
         .ok()
         .and_then(|font| font.glyph_index(ch))
-        .is_some()
+        .map(|gid| gid.0)
 }

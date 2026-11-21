@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window, WindowId};
@@ -32,6 +32,8 @@ use crate::terminal::modes::Mode;
 use crate::terminal::mouse::Event as MouseEvent;
 use crate::terminal::point::Coordinate;
 use crate::terminal::screen_set::Key as ScreenKey;
+use crate::workspace::layout::FloatResize;
+use crate::workspace::motion::{FontMotion, LayoutMotion};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
 
 const INITIAL_WIDTH: f64 = 960.0;
@@ -43,6 +45,53 @@ const INVERT_SCROLL: bool = false;
 
 /// macOS delivers its own momentum events, so inertia would double them.
 const SCROLL_INERTIA: bool = !cfg!(target_os = "macos");
+/// Bound the PTY work done by one wheel event or inertia tick.
+const MAX_WHEEL_REPORTS_PER_AXIS: usize = 256;
+
+fn wheel_zoom_steps(remainder: &mut f64, delta: MouseScrollDelta, dpi: f64) -> f32 {
+    let notches = match delta {
+        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+        MouseScrollDelta::PixelDelta(position) => position.y / (40.0 * dpi),
+    };
+    if !notches.is_finite() {
+        return 0.0;
+    }
+    let accumulated = *remainder + notches.clamp(-8.0, 8.0);
+    let whole = accumulated.trunc();
+    *remainder = accumulated - whole;
+    whole as f32
+}
+
+#[test]
+fn wheel_zoom_accumulates_partial_deltas_and_ignores_horizontal_input() {
+    let mut rest = 0.0;
+    let line = |y| MouseScrollDelta::LineDelta(0.0, y);
+    let pixel = |x, y| MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y));
+    assert_eq!(wheel_zoom_steps(&mut rest, line(0.5), 1.0), 0.0);
+    assert_eq!(wheel_zoom_steps(&mut rest, pixel(0.0, 40.0), 2.0), 1.0);
+    assert_eq!(wheel_zoom_steps(&mut rest, pixel(80.0, 0.0), 2.0), 0.0);
+    assert_eq!(wheel_zoom_steps(&mut rest, line(-2.0), 1.0), -2.0);
+    assert_eq!(wheel_zoom_steps(&mut rest, line(f32::NAN), 1.0), 0.0);
+    assert_eq!(wheel_zoom_steps(&mut rest, line(100.0), 1.0), 8.0);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollRoute {
+    Mouse,
+    Alternate,
+    Viewport,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MouseReportContext {
+    mode: MouseEvent,
+    format: crate::terminal::mouse::Format,
+    mods: crate::input::key_mods::Mods,
+    action: mouse::Action,
+    button: Option<mouse::Button>,
+    rect: RectPx,
+    size: mouse_encode::Size,
+}
 
 /// Run the application event loop.
 pub fn run() -> Result<()> {
@@ -85,6 +134,22 @@ struct App {
     workspace: Option<Workspace>,
     /// Last computed pane layout for hit-testing and mouse encoding.
     layout: Option<ContentLayout>,
+    layout_motion: Option<LayoutMotion>,
+    motion_frame_at: Option<Instant>,
+    motion_interval: Duration,
+    presented_motion: Option<ContentLayout>,
+    swap_duration: Duration,
+    zoom_duration: Duration,
+    font_motion: Option<FontMotion>,
+    wheel_zoom_remainder: f64,
+    float_resize: Option<FloatResize>,
+    /// Modifier state tracked from modifier key events.
+    ///
+    /// Winit normally reports this through `ModifiersChanged`; this fallback
+    /// covers input stacks that deliver the chord before the modifier update.
+    /// It is only used for binding lookup, never for text encoding, so AltGr
+    /// translation is unaffected.
+    physical_modifiers: ModifiersState,
     /// The loaded configuration, shared by the renderer and host.
     config: Config,
     /// Initial command from `-e`, if any.
@@ -96,6 +161,8 @@ struct App {
     pressed_buttons: Vec<mouse::Button>,
     /// Last cell reported to the PTY, for motion de-duplication.
     last_mouse_cell: Option<Coordinate>,
+    last_mouse_context: Option<MouseReportContext>,
+    mouse_report_bytes: Vec<u8>,
     /// True while the pointer is inside the window.
     cursor_inside: bool,
     /// The cursor icon currently installed on the window.
@@ -106,13 +173,14 @@ struct App {
     paste_release: Option<KeyCode>,
     /// Wheel/touchpad accumulation and momentum.
     scroller: scroll::Scroller,
+    scroll_route: ScrollRoute,
     /// Unsupported action kinds that have already been logged.
     reported_unsupported: HashSet<&'static str>,
     /// Whether `mouse-hide-while-typing` currently hides the pointer.
     cursor_hidden: bool,
     /// [`Session::viewport_generation`] at the last frame; a change resets
     /// the cursor trail so it does not animate across a scroll.
-    rendered_viewport: u64,
+    rendered_viewport: Option<(PaneId, u64)>,
     /// Whether the window has keyboard focus.
     focused: bool,
     /// Whether `bell-features = title` currently marks the title.
@@ -120,6 +188,8 @@ struct App {
     /// The child exited and the window stays open until a key is pressed
     /// (`wait-after-command`, or an abnormal exit).
     awaiting_close: bool,
+    /// Content changed since the last Present; coalesced to the refresh rate.
+    content_redraw: bool,
 }
 
 impl App {
@@ -128,6 +198,34 @@ impl App {
         config: Config,
         initial_command: Option<Vec<String>>,
     ) -> Self {
+        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+            use crate::input::binding::{Trigger, Value};
+            eprintln!(
+                "mina: keybinds loaded: {} bindings",
+                config.keybinds.set.bindings.len()
+            );
+            for probe in [
+                "ctrl+shift+o",
+                "ctrl+shift+e",
+                "alt+o",
+                "ctrl+shift+t",
+                "ctrl+tab",
+            ] {
+                let Ok(trigger) = Trigger::parse(probe) else {
+                    eprintln!("mina: keybind probe {probe}: parse failed");
+                    continue;
+                };
+                let action = config
+                    .keybinds
+                    .set
+                    .bindings
+                    .get(&trigger)
+                    .and_then(Value::as_leaf)
+                    .map(|leaf| format!("{:?}", leaf.action));
+                eprintln!("mina: keybind probe {probe}: {action:?}");
+            }
+        }
+
         let mut scroller = scroll::Scroller::new(SCROLL_INERTIA);
         scroller.set_multipliers(
             config.mouse.scroll_multiplier_precise,
@@ -138,13 +236,25 @@ impl App {
             renderer: None,
             workspace: None,
             layout: None,
+            layout_motion: None,
+            motion_frame_at: None,
+            motion_interval: Duration::from_millis(16),
+            presented_motion: None,
+            swap_duration: workspace::motion::swap_duration(),
+            zoom_duration: workspace::motion::zoom_duration(),
+            font_motion: None,
+            wheel_zoom_remainder: 0.0,
+            float_resize: None,
             config,
             initial_command,
             proxy,
             modifiers: ModifiersState::empty(),
+            physical_modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
             pressed_buttons: Vec::new(),
             last_mouse_cell: None,
+            last_mouse_context: None,
+            mouse_report_bytes: Vec::new(),
             // Assume the pointer starts inside so the first motion report is
             // not lost on platforms that do not synthesize CursorEntered for
             // a window created under the pointer.
@@ -153,12 +263,29 @@ impl App {
             ime: ime::State::new(),
             paste_release: None,
             scroller,
+            scroll_route: ScrollRoute::Viewport,
             reported_unsupported: HashSet::new(),
             cursor_hidden: false,
-            rendered_viewport: 0,
+            rendered_viewport: None,
             focused: true,
             bell_in_title: false,
             awaiting_close: false,
+            content_redraw: false,
+        }
+    }
+
+    /// Request a redraw immediately, or schedule one at the next refresh slot.
+    fn request_content_redraw(&mut self) {
+        self.content_redraw = true;
+        let Some(window) = &self.window else {
+            return;
+        };
+        let due = self
+            .renderer
+            .as_ref()
+            .is_none_or(|renderer| renderer.next_content_frame_at() <= Instant::now());
+        if due {
+            window.request_redraw();
         }
     }
 
@@ -216,6 +343,44 @@ impl App {
         }
     }
 
+    fn send_focus_event(&mut self, id: PaneId, event: focus::Event) {
+        let Some(session) = self.workspace.as_mut().and_then(|ws| ws.session_mut(id)) else {
+            return;
+        };
+        if session.terminal().modes.get(Mode::FocusEvent) {
+            let mut bytes = Vec::with_capacity(3);
+            focus::encode(event, &mut bytes);
+            if let Err(err) = session.write_input(&bytes) {
+                eprintln!("mina: focus write failed: {err}");
+            }
+        }
+    }
+
+    fn pane_focus_changed(&mut self, before: Option<PaneId>) {
+        let after = self.workspace.as_ref().map(Workspace::focused_id);
+        if before == after {
+            return;
+        }
+        self.update_layout();
+        if self.focused {
+            if let Some(id) = before {
+                self.send_focus_event(id, focus::Event::Lost);
+            }
+            if let Some(id) = after {
+                self.send_focus_event(id, focus::Event::Gained);
+            }
+        }
+        self.last_mouse_cell = None;
+        self.scroller.cancel();
+        self.wheel_zoom_remainder = 0.0;
+        self.ime.reset();
+        self.refresh_title();
+        self.sync_cursor();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     /// Act on effect events from the last drain.
     fn handle_session_events(&mut self) {
         let Some(workspace) = self.workspace.as_mut() else {
@@ -232,6 +397,9 @@ impl App {
                     HostEvent::ResizeWindow { columns, rows } => {
                         window_resize = Some((columns, rows));
                     }
+                    // The session consumes render holds to gate its own
+                    // redraws; the application has nothing to do.
+                    HostEvent::RenderHold(_) => {}
                 }
             }
         }
@@ -244,6 +412,13 @@ impl App {
         if let Some((columns, rows)) = window_resize {
             self.resize_to_grid(columns, rows);
         }
+    }
+
+    /// Whether the focused pane is holding its frame for synchronized output.
+    fn focused_render_held(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.focused().render_held())
     }
 
     /// `bell-features`: `attention` and `title` act only while unfocused,
@@ -290,7 +465,12 @@ impl App {
         let (current_cols, current_rows) = workspace.focused().grid_size();
         let columns = if columns == 0 { current_cols } else { columns };
         let rows = if rows == 0 { current_rows } else { rows };
-        let _ = window.request_inner_size(grid_inner_size(renderer, columns, rows));
+        let _ = window.request_inner_size(grid_inner_size(
+            workspace.focused().cell_size(),
+            renderer.padding_insets(),
+            columns,
+            rows,
+        ));
     }
 
     /// The child process exited: close the window, or keep it open with a
@@ -337,66 +517,96 @@ impl App {
         }
     }
 
-    /// The height of one scroll line in physical pixels.
-    fn scroll_line_px(&self) -> f64 {
+    fn scroll_cell_px(&self) -> [f64; 2] {
         self.workspace
             .as_ref()
-            .map(|workspace| f64::from(workspace.focused().cell_size().1))
-            .unwrap_or(16.0)
+            .map(|workspace| {
+                let (width, height) = workspace.focused().cell_size();
+                [f64::from(width), f64::from(height)]
+            })
+            .unwrap_or([8.0, 16.0])
+    }
+
+    fn scroll_route(&self) -> ScrollRoute {
+        if self.mouse_reporting() {
+            ScrollRoute::Mouse
+        } else if !self.modifiers.shift_key()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                let terminal = workspace.focused().terminal();
+                terminal.screens.active_key() == ScreenKey::Alternate
+                    && terminal.modes.get(Mode::MouseAlternateScroll)
+            })
+        {
+            ScrollRoute::Alternate
+        } else {
+            ScrollRoute::Viewport
+        }
+    }
+
+    fn sync_scroll_route(&mut self) -> ScrollRoute {
+        let route = self.scroll_route();
+        if route != self.scroll_route {
+            self.scroller.cancel();
+            self.scroller
+                .set_inertia(SCROLL_INERTIA && route == ScrollRoute::Viewport);
+            self.scroll_route = route;
+        }
+        route
     }
 
     /// Deliver whole-line scroll steps, following Ghostty's routing: wheel
     /// reports when the program tracks the mouse, arrow keys on the alternate
     /// screen with alternate scroll mode (1007), and viewport scrolling
     /// otherwise.
-    fn apply_scroll(&mut self, steps: scroll::Steps) {
+    fn apply_scroll(&mut self, steps: scroll::Steps, route: ScrollRoute) {
         if steps.is_zero() {
             return;
         }
         if self.workspace.is_none() {
             return;
         }
-        if self.mouse_reporting() {
+        if route == ScrollRoute::Mouse {
             let axes = [
                 (steps.y, mouse::Button::Five, mouse::Button::Four),
                 (steps.x, mouse::Button::Seven, mouse::Button::Six),
             ];
-            for (count, positive, negative) in axes {
+            let reports = axes.map(|(count, positive, negative)| {
                 let button = if count > 0 { positive } else { negative };
-                for _ in 0..count.unsigned_abs() {
-                    self.write_mouse(mouse::Action::Press, Some(button));
-                }
-            }
+                (Some(button), wheel_report_count(count))
+            });
+            self.write_mouse_batch(mouse::Action::Press, &reports);
             return;
         }
 
-        if steps.y == 0 {
+        if steps.y == 0 && (route == ScrollRoute::Viewport || steps.x == 0) {
             return;
         }
 
         let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
             return;
         };
-        let terminal = session.terminal();
-        if terminal.screens.active_key() == ScreenKey::Alternate
-            && terminal.modes.get(Mode::MouseAlternateScroll)
-        {
-            let application = terminal.modes.get(Mode::CursorKeys);
-            let seq: &[u8] = match (steps.y > 0, application) {
-                (true, true) => b"\x1bOB",
-                (true, false) => b"\x1b[B",
-                (false, true) => b"\x1bOA",
-                (false, false) => b"\x1b[A",
+        if route == ScrollRoute::Alternate {
+            let prefix = if session.terminal().modes.get(Mode::CursorKeys) {
+                b'O'
+            } else {
+                b'['
             };
-            let bytes = seq.repeat(steps.y.unsigned_abs() as usize);
+            let mut bytes = Vec::new();
+            for (steps, negative, positive) in [(steps.y, b'A', b'B'), (steps.x, b'D', b'C')] {
+                let arrow = if steps > 0 { positive } else { negative };
+                for _ in 0..wheel_report_count(steps) {
+                    bytes.extend_from_slice(&[0x1b, prefix, arrow]);
+                }
+            }
             if let Err(err) = session.write_input(&bytes) {
                 eprintln!("mina: scroll write failed: {err}");
             }
             return;
         }
 
-        session.scroll_viewport(steps.y as isize);
-        if let Some(window) = &self.window {
+        if session.scroll_viewport(steps.y as isize)
+            && let Some(window) = &self.window
+        {
             window.request_redraw();
         }
     }
@@ -447,76 +657,143 @@ impl App {
 
     /// Encode one mouse event and write it to the PTY.
     fn write_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>) {
-        if !self.mouse_reporting() {
-            return;
+        if self.mouse_reporting() {
+            self.write_mouse_batch(action, &[(button, 1)]);
+        } else {
+            self.last_mouse_cell = None;
         }
+    }
+
+    /// Encode each distinct report once and submit the reports in one PTY write.
+    fn write_mouse_batch(
+        &mut self,
+        action: mouse::Action,
+        reports: &[(Option<mouse::Button>, usize)],
+    ) {
         let (Some(workspace), Some(renderer)) = (self.workspace.as_mut(), self.renderer.as_ref())
         else {
             return;
         };
         let focused_id = workspace.focused_id();
-        let pane_rect = self
-            .layout
-            .as_ref()
-            .and_then(|layout| {
-                layout
-                    .panes
-                    .iter()
-                    .find(|pane| pane.id == focused_id)
-                    .map(|pane| pane.rect)
-            })
-            .unwrap_or_else(|| {
-                self.window.as_ref().map_or(RectPx::default(), |window| {
-                    let size = window.inner_size();
-                    RectPx {
-                        x: 0,
-                        y: 0,
-                        width: size.width,
-                        height: size.height,
-                    }
-                })
-            });
+        let Some(pane_rect) = self.layout.as_ref().and_then(|layout| {
+            layout
+                .panes
+                .iter()
+                .find(|pane| pane.id == focused_id)
+                .map(|pane| pane.rect)
+        }) else {
+            return;
+        };
         let session = workspace.focused_mut();
         let (cell_width, cell_height) = session.cell_size();
         let padding = renderer.padding_insets();
-        let options = mouse_encode::Options {
-            event: session.terminal().flags.mouse_event,
-            format: session.terminal().flags.mouse_format,
-            size: mouse_encode::Size {
-                screen: mouse_encode::ScreenSize {
-                    width: pane_rect.width,
-                    height: pane_rect.height,
-                },
-                cell: mouse_encode::CellSize {
-                    width: cell_width,
-                    height: cell_height,
-                },
-                padding: mouse_encode::Padding {
-                    top: padding.top,
-                    right: padding.right,
-                    bottom: padding.bottom,
-                    left: padding.left,
-                },
+        let size = mouse_encode::Size {
+            screen: mouse_encode::ScreenSize {
+                width: pane_rect.width,
+                height: pane_rect.height,
             },
-            any_button_pressed: !self.pressed_buttons.is_empty(),
-            last_cell: Some(&mut self.last_mouse_cell),
-        };
-        let event = mouse_encode::Event {
-            action,
-            button,
-            mods: winit_bridge::mods_from_winit(self.modifiers),
-            pos: mouse_encode::Pos {
-                x: (self.mouse_position.x - f64::from(pane_rect.x)) as f32,
-                y: (self.mouse_position.y - f64::from(pane_rect.y)) as f32,
+            cell: mouse_encode::CellSize {
+                width: cell_width,
+                height: cell_height,
+            },
+            padding: mouse_encode::Padding {
+                top: padding.top,
+                right: padding.right,
+                bottom: padding.bottom,
+                left: padding.left,
             },
         };
-        let mut bytes = Vec::new();
-        mouse_encode::encode(event, options, &mut bytes);
+        let pos = mouse_encode::Pos {
+            x: (self.mouse_position.x - f64::from(pane_rect.x)) as f32,
+            y: (self.mouse_position.y - f64::from(pane_rect.y)) as f32,
+        };
+        let mods = winit_bridge::mods_from_winit(self.modifiers);
+        let flags = &session.terminal().flags;
+        let bytes = &mut self.mouse_report_bytes;
+        bytes.clear();
+        for &(button, count) in reports.iter().filter(|(_, count)| *count != 0) {
+            let context = MouseReportContext {
+                mode: flags.mouse_event,
+                format: flags.mouse_format,
+                mods,
+                action,
+                button,
+                rect: pane_rect,
+                size,
+            };
+            if self.last_mouse_context != Some(context) {
+                self.last_mouse_cell = None;
+            }
+            let start = bytes.len();
+            mouse_encode::encode(
+                mouse_encode::Event {
+                    action,
+                    button,
+                    mods,
+                    pos,
+                },
+                mouse_encode::Options {
+                    event: flags.mouse_event,
+                    format: flags.mouse_format,
+                    size,
+                    any_button_pressed: !self.pressed_buttons.is_empty(),
+                    last_cell: Some(&mut self.last_mouse_cell),
+                },
+                bytes,
+            );
+            if bytes.len() != start {
+                self.last_mouse_context = Some(context);
+            }
+            repeat_encoded_report(bytes, start, count);
+        }
         if !bytes.is_empty()
-            && let Err(err) = session.write_input(&bytes)
+            && let Err(err) = session.write_input(bytes)
         {
+            self.last_mouse_cell = None;
             eprintln!("mina: mouse write failed: {err}");
         }
+    }
+
+    /// Update the host modifier state from a modifier key event.
+    ///
+    /// This is a fallback for platforms that do not deliver
+    /// `ModifiersChanged` before the modified key.
+    fn track_modifier_key(&mut self, event: &winit::event::KeyEvent) {
+        use winit::keyboard::PhysicalKey;
+
+        let bit = match event.physical_key {
+            PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight) => {
+                ModifiersState::CONTROL
+            }
+            PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => ModifiersState::SHIFT,
+            PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight) => ModifiersState::ALT,
+            PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight) => ModifiersState::SUPER,
+            _ => return,
+        };
+
+        match event.state {
+            ElementState::Pressed => self.physical_modifiers.insert(bit),
+            ElementState::Released => self.physical_modifiers.remove(bit),
+        }
+    }
+
+    /// Modifiers used for binding lookup.
+    ///
+    /// This is the union of winit's state and the modifier keys physically held
+    /// according to their own key events.
+    fn binding_modifiers(&self) -> ModifiersState {
+        let mut result = self.modifiers;
+        for bit in [
+            ModifiersState::CONTROL,
+            ModifiersState::SHIFT,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            if self.physical_modifiers.contains(bit) {
+                result.insert(bit);
+            }
+        }
+        result
     }
 
     /// Look up and execute a keybinding for a press or repeat.
@@ -529,13 +806,13 @@ impl App {
         event_loop: &ActiveEventLoop,
         event: &winit::event::KeyEvent,
         composing: bool,
+        mods: ModifiersState,
     ) -> bool {
-        if composing || event.state == ElementState::Released {
+        if event.state == ElementState::Released {
             return false;
         }
 
-        let key_event =
-            winit_bridge::key_event_from_winit_composing(event, self.modifiers, composing);
+        let key_event = winit_bridge::key_event_from_winit_composing(event, mods, composing);
         if std::env::var_os("MINA_KEY_DEBUG").is_some() {
             eprintln!("mina: key event {key_event:?}");
         }
@@ -567,7 +844,10 @@ impl App {
             eprintln!("mina: keybinding -> {actions:?}");
         }
 
+        let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
+        let swapped;
+        let zoomed;
         {
             let mut context = action::Context {
                 config: &mut self.config,
@@ -578,6 +858,8 @@ impl App {
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
+                swapped: false,
+                zoomed: None,
             };
 
             // `performable` bindings only fire when the action can actually do
@@ -590,7 +872,16 @@ impl App {
                 context.execute(action);
             }
             pasted = context.pasted;
+            swapped = context.swapped;
+            zoomed = context.zoomed;
         }
+        if swapped {
+            self.start_layout_motion();
+        }
+        if let Some((id, previous, target)) = zoomed {
+            self.start_font_motion(id, previous, target);
+        }
+        self.pane_focus_changed(focused_before);
 
         // Paste traffic must swallow its release and auto-repeats, even when
         // the binding came from the user's configuration rather than the
@@ -627,6 +918,10 @@ impl App {
 
     /// Resize every pane to match the window and refresh the stored layout.
     fn apply_layout(&mut self) {
+        self.layout_motion = None;
+        self.presented_motion = None;
+        self.motion_frame_at = None;
+        self.font_motion = None;
         let (Some(workspace), Some(renderer), Some(window)) = (
             self.workspace.as_mut(),
             self.renderer.as_ref(),
@@ -638,6 +933,183 @@ impl App {
         self.update_layout();
     }
 
+    fn start_layout_motion(&mut self) {
+        let now = Instant::now();
+        let previous = self
+            .presented_motion
+            .take()
+            .or_else(|| self.layout_motion.as_ref().map(|motion| motion.sample(now)))
+            .or_else(|| self.layout.clone());
+        self.update_layout();
+        self.scroller.cancel();
+        self.last_mouse_cell = None;
+        if self.pressed_buttons.is_empty()
+            && self.float_resize.is_none()
+            && !crate::renderer::os_reduced_motion()
+        {
+            self.layout_motion = previous
+                .zip(self.layout.clone())
+                .and_then(|(from, to)| LayoutMotion::new(from, to, now, self.swap_duration));
+        } else {
+            self.layout_motion = None;
+        }
+        if self.layout_motion.is_none() {
+            self.apply_layout();
+        } else {
+            self.schedule_pane_motion(now);
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn start_font_motion(&mut self, id: PaneId, previous: u32, target: u32) {
+        let now = Instant::now();
+        self.scroller.cancel();
+        self.last_mouse_cell = None;
+        let from = self
+            .font_motion
+            .as_ref()
+            .filter(|motion| motion.pane == id)
+            .map_or(previous.max(1) as f32, |motion| motion.height(now));
+        self.font_motion = if self.pressed_buttons.is_empty()
+            && self.float_resize.is_none()
+            && !crate::renderer::os_reduced_motion()
+        {
+            FontMotion::new(id, from, target, now, self.zoom_duration)
+        } else {
+            None
+        };
+        if self.font_motion.is_some() {
+            self.schedule_pane_motion(now);
+        }
+    }
+
+    fn schedule_pane_motion(&mut self, now: Instant) {
+        self.motion_interval = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .filter(|&hz| hz > 0)
+            .map_or(Duration::from_millis(16), |hz| {
+                Duration::from_secs_f64(1000.0 / f64::from(hz))
+            });
+        self.motion_frame_at = Some(now);
+    }
+
+    fn pane_motion_active(&self) -> bool {
+        self.layout_motion.is_some() || self.font_motion.is_some()
+    }
+
+    fn handle_wheel_zoom(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+    ) -> bool {
+        if self.binding_modifiers() != ModifiersState::CONTROL {
+            self.wheel_zoom_remainder = 0.0;
+            return false;
+        }
+        // This chord belongs to the host, including at the limits. Never
+        // leak it to scrollback, alternate scroll, or application mouse mode.
+        self.scroller.cancel();
+        if phase == TouchPhase::Started {
+            self.wheel_zoom_remainder = 0.0;
+        }
+        if phase == TouchPhase::Cancelled
+            || self.layout_motion.is_some()
+            || self.float_resize.is_some()
+            || !self.pressed_buttons.is_empty()
+        {
+            self.wheel_zoom_remainder = 0.0;
+            return true;
+        }
+        let dpi = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor());
+        let steps = wheel_zoom_steps(&mut self.wheel_zoom_remainder, delta, dpi);
+        if phase == TouchPhase::Ended {
+            self.wheel_zoom_remainder = 0.0;
+        }
+        if steps != 0.0 {
+            let mut context = action::Context {
+                config: &mut self.config,
+                window: self.window.as_deref(),
+                renderer: self.renderer.as_mut(),
+                workspace: self.workspace.as_mut(),
+                proxy: &self.proxy,
+                event_loop,
+                reported_unsupported: &mut self.reported_unsupported,
+                pasted: false,
+                swapped: false,
+                zoomed: None,
+            };
+            context.adjust_font_size(steps);
+            if let Some((id, from, to)) = context.zoomed {
+                self.start_font_motion(id, from, to);
+            }
+        }
+        true
+    }
+
+    fn begin_float_resize(&mut self, button: mouse::Button) -> bool {
+        if button != mouse::Button::Left
+            || !self.modifiers.alt_key()
+            || !self.pressed_buttons.is_empty()
+        {
+            return false;
+        }
+        let (Some(workspace), Some(layout)) = (self.workspace.as_ref(), self.layout.as_ref())
+        else {
+            return false;
+        };
+        let position = self.mouse_position;
+        if position.x < 0.0 || position.y < 0.0 {
+            return false;
+        }
+        let Some(id) = workspace.pane_at(layout, position.x as u32, position.y as u32) else {
+            return false;
+        };
+        let Some(&pane) = layout.panes.iter().find(|pane| pane.id == id) else {
+            return false;
+        };
+        self.float_resize = FloatResize::begin(pane, layout.content, [position.x, position.y]);
+        if self.float_resize.is_some() {
+            self.scroller.cancel();
+            self.last_mouse_cell = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drag_float_resize(&mut self, position: PhysicalPosition<f64>) -> bool {
+        let Some(drag) = &self.float_resize else {
+            return false;
+        };
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.content == drag.content)
+            && self.workspace.as_mut().is_some_and(|workspace| {
+                workspace.set_float_rect(
+                    drag.id,
+                    drag.sample([position.x, position.y]),
+                    drag.content,
+                )
+            })
+        {
+            self.apply_layout();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        true
+    }
+
     /// Handle exited child processes: close panes in a multi-pane workspace, or
     /// keep the lone pane open with a prompt when configured.
     fn handle_exited_panes(&mut self, event_loop: &ActiveEventLoop) {
@@ -646,6 +1118,7 @@ impl App {
             return;
         };
 
+        let focused_before = workspace.focused_id();
         let exited: Vec<PaneId> = workspace
             .sessions_mut()
             .filter_map(|(id, session)| session.try_wait().ok().flatten().map(|_| id))
@@ -673,6 +1146,7 @@ impl App {
         }
         if closed {
             self.apply_layout();
+            self.pane_focus_changed(Some(focused_before));
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -725,7 +1199,17 @@ impl App {
         // Asking for it unconditionally makes composition events available on
         // every platform; the IME state machine suppresses preedit text from
         // the key path while a composition is active.
-        window.set_ime_allowed(true);
+        //
+        // Some Windows IMEs route ordinary key input through composition and
+        // can swallow chords before winit reports KeyboardInput. `MINA_IME=0`
+        // disables IME for debugging or for users who do not need it.
+        let ime_allowed = std::env::var("MINA_IME").map_or(true, |value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
+        window.set_ime_allowed(ime_allowed);
         let renderer_config = RendererConfig::from_config(&self.config);
         let mut renderer = Renderer::new_configured(&window, backdrop, renderer_config)?;
         // Animations (the cursor trail) run at the display refresh rate.
@@ -739,8 +1223,12 @@ impl App {
         if sized_in_cells {
             let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
             let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
-            if let Some(size) = window.request_inner_size(grid_inner_size(&renderer, columns, rows))
-            {
+            if let Some(size) = window.request_inner_size(grid_inner_size(
+                renderer.cell_size(),
+                renderer.padding_insets(),
+                columns,
+                rows,
+            )) {
                 let _ = renderer.resize(size.width, size.height);
             }
             window.set_visible(true);
@@ -791,9 +1279,9 @@ impl ApplicationHandler<SessionEvent> for App {
         // once per inertia frame until the glide stops.
         let now = Instant::now();
         if self.scroller.next_wakeup().is_some_and(|at| at <= now) {
-            let line_px = self.scroll_line_px();
-            let steps = self.scroller.tick(line_px, now);
-            self.apply_scroll(steps);
+            let route = self.sync_scroll_route();
+            let steps = self.scroller.tick(self.scroll_cell_px(), now);
+            self.apply_scroll(steps, route);
         }
 
         // Renderer animations (the cursor trail) ask for a redraw when their
@@ -802,14 +1290,30 @@ impl ApplicationHandler<SessionEvent> for App {
             .renderer
             .as_ref()
             .and_then(Renderer::next_frame_deadline);
-        if animation.is_some_and(|at| at <= now)
+        let now = Instant::now();
+        let animation = match (animation, self.motion_frame_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // PTY floods mark content_redraw and wait for the next refresh slot
+        // instead of stacking one RedrawRequested per Wakeup.
+        let content = self.content_redraw.then(|| {
+            self.renderer
+                .as_ref()
+                .map_or(now, Renderer::next_content_frame_at)
+        });
+        let due = match (animation, content) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if due.is_some_and(|at| at <= now)
             && let Some(window) = &self.window
         {
             window.request_redraw();
         }
-        let animation = animation.filter(|&at| at > now);
+        let pending = due.filter(|&at| at > now);
 
-        let wakeup = match (self.scroller.next_wakeup(), animation) {
+        let wakeup = match (self.scroller.next_wakeup(), pending) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -822,16 +1326,21 @@ impl ApplicationHandler<SessionEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
             SessionEvent::Wakeup => {
+                let mut changed = false;
                 if let Some(workspace) = self.workspace.as_mut() {
-                    let changed = workspace.drain_all();
+                    changed = workspace.drain_all();
                     if changed && self.config.terminal.scroll_to_bottom.output {
                         workspace.focused_mut().scroll_to_bottom();
                     }
                 }
                 self.handle_session_events();
                 self.sync_cursor();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                // Empty drains are common when multiple Wakeups race one
+                // coalesced drain; skip the redraw entirely. A synchronized
+                // output hold on the focused pane also defers the frame until
+                // the program (or the IO-thread watchdog) releases it.
+                if changed && !self.focused_render_held() {
+                    self.request_content_redraw();
                 }
             }
             SessionEvent::Closed => {
@@ -858,6 +1367,9 @@ impl ApplicationHandler<SessionEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                if self.modifiers != ModifiersState::CONTROL {
+                    self.wheel_zoom_remainder = 0.0;
+                }
             }
             WindowEvent::Resized(size) => {
                 // Minimizing reports 0x0; resizing the grid then would
@@ -878,6 +1390,10 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                    eprintln!("mina: focus={focused}");
+                }
+                let changed = self.focused != focused;
                 self.focused = focused;
                 if focused {
                     self.clear_bell_title();
@@ -887,25 +1403,31 @@ impl ApplicationHandler<SessionEvent> for App {
                 if !focused {
                     self.ime.reset();
                     self.paste_release = None;
+                    self.scroller.cancel();
+                    self.wheel_zoom_remainder = 0.0;
+                    self.pressed_buttons.clear();
+                    self.float_resize = None;
+                    self.last_mouse_cell = None;
+                    self.modifiers = ModifiersState::empty();
+                    self.physical_modifiers = ModifiersState::empty();
                 }
-                let Some(workspace) = self.workspace.as_mut() else {
-                    return;
-                };
-                let session = workspace.focused_mut();
-                if !session.terminal().modes.get(Mode::FocusEvent) {
-                    return;
+                if let Some(id) = self.workspace.as_ref().map(Workspace::focused_id) {
+                    self.send_focus_event(
+                        id,
+                        if focused {
+                            focus::Event::Gained
+                        } else {
+                            focus::Event::Lost
+                        },
+                    );
                 }
-                let mut bytes = Vec::with_capacity(3);
-                focus::encode(
-                    if focused {
-                        focus::Event::Gained
-                    } else {
-                        focus::Event::Lost
-                    },
-                    &mut bytes,
-                );
-                if let Err(err) = session.write_input(&bytes) {
-                    eprintln!("mina: focus write failed: {err}");
+                if changed {
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.reset_cursor_trail();
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::CursorEntered { .. } => {
@@ -917,6 +1439,7 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_inside = false;
+                self.wheel_zoom_remainder = 0.0;
                 self.last_mouse_cell = None;
                 // Deliberately send no motion here. Motion while the pointer
                 // is outside the window is not terminal input, and some
@@ -926,18 +1449,34 @@ impl ApplicationHandler<SessionEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.show_cursor_after_typing();
                 self.mouse_position = position;
-                if !self.cursor_inside {
+                if self.drag_float_resize(position) {
+                    return;
+                }
+                if !self.cursor_inside || self.pane_motion_active() {
                     return;
                 }
                 let button = self.pressed_buttons.first().copied();
                 self.write_mouse(mouse::Action::Motion, button);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.pane_motion_active() {
+                    return;
+                }
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
+                if self.float_resize.is_some() {
+                    if button == mouse::Button::Left && state == ElementState::Released {
+                        self.float_resize = None;
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed && self.begin_float_resize(button) {
+                    return;
+                }
                 match state {
                     ElementState::Pressed => {
+                        let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
                         if let (Some(workspace), Some(layout)) =
                             (self.workspace.as_mut(), self.layout.as_ref())
                         {
@@ -947,19 +1486,39 @@ impl ApplicationHandler<SessionEvent> for App {
                                 workspace.focus(id);
                             }
                         }
+                        self.pane_focus_changed(focused_before);
                         if !self.pressed_buttons.contains(&button) {
                             self.pressed_buttons.push(button);
                         }
                     }
-                    ElementState::Released => self.pressed_buttons.retain(|&b| b != button),
+                    ElementState::Released => {
+                        if !self.pressed_buttons.contains(&button) {
+                            return;
+                        }
+                        self.pressed_buttons.retain(|&b| b != button);
+                    }
                 }
                 self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                if self.handle_wheel_zoom(event_loop, delta, phase) {
+                    return;
+                }
+                if self.pane_motion_active() || self.float_resize.is_some() {
+                    return;
+                }
+                if matches!(phase, TouchPhase::Started | TouchPhase::Cancelled) {
+                    self.scroller.cancel();
+                }
+                if phase == TouchPhase::Cancelled {
+                    return;
+                }
+                let route = self.sync_scroll_route();
                 let delta = winit_bridge::scroll_delta(delta, INVERT_SCROLL);
-                let line_px = self.scroll_line_px();
-                let steps = self.scroller.scroll(delta, line_px, Instant::now());
-                self.apply_scroll(steps);
+                let steps = self
+                    .scroller
+                    .scroll(delta, self.scroll_cell_px(), Instant::now());
+                self.apply_scroll(steps, route);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -979,6 +1538,13 @@ impl ApplicationHandler<SessionEvent> for App {
                 if is_synthetic {
                     return;
                 }
+
+                // Winit normally reports modifier state through
+                // `ModifiersChanged`. Some Windows input stacks (IME, remote
+                // sessions, injected chords) occasionally deliver the chord's
+                // key before the modifier update. Track modifier key events
+                // directly as a fallback so bindings still see Ctrl/Shift/Alt.
+                self.track_modifier_key(&event);
 
                 // The child has exited and the window waits for any key.
                 if self.awaiting_close {
@@ -1005,15 +1571,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
 
                 let composing = self.ime.composing();
+                let binding_mods = self.binding_modifiers();
 
                 // Configured keybindings take precedence over key encoding.
-                if self.handle_binding(event_loop, &event, composing) {
+                if self.handle_binding(event_loop, &event, composing, binding_mods) {
                     return;
                 }
 
                 // Host-level clipboard binding fallback. Its bytes are paste
                 // traffic, so they never go through key encoding.
-                if let Some(code) = winit_bridge::paste_shortcut_key(&event, self.modifiers) {
+                if let Some(code) = winit_bridge::paste_shortcut_key(&event, binding_mods) {
                     if self.paste_clipboard() {
                         self.paste_release = Some(code);
                     }
@@ -1041,10 +1608,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 if let Err(err) = session.write_input(&bytes) {
                     eprintln!("mina: key write failed: {err}");
                 } else {
+                    if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                        eprintln!("mina: encoded {bytes:02x?}");
+                    }
                     self.hide_cursor_for_typing();
                 }
             }
             WindowEvent::Ime(event) => {
+                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                    eprintln!("mina: ime {event:?}");
+                }
                 let Some(text) = self.ime.update(&event) else {
                     return;
                 };
@@ -1064,30 +1637,67 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.update_layout();
+                let now = Instant::now();
+                let reduced_motion =
+                    self.pane_motion_active() && crate::renderer::os_reduced_motion();
+                if self.layout_motion.as_ref().is_some_and(|motion| {
+                    motion.finished(now)
+                        || self.layout.as_ref() != Some(&motion.target)
+                        || reduced_motion
+                }) {
+                    let font = self.font_motion.take();
+                    self.apply_layout();
+                    self.font_motion = font;
+                }
+                if self.font_motion.as_ref().is_some_and(|motion| {
+                    motion.finished(now)
+                        || reduced_motion
+                        || !self.layout.as_ref().is_some_and(|layout| {
+                            layout.panes.iter().any(|pane| pane.id == motion.pane)
+                        })
+                }) {
+                    self.font_motion = None;
+                }
+                self.presented_motion =
+                    self.layout_motion.as_ref().map(|motion| motion.sample(now));
+                self.motion_frame_at = self
+                    .pane_motion_active()
+                    .then_some(now + self.motion_interval);
                 let (Some(renderer), Some(workspace)) =
                     (self.renderer.as_mut(), self.workspace.as_ref())
                 else {
                     return;
                 };
-                let focused = workspace.focused();
-                if focused.viewport_generation() != self.rendered_viewport {
-                    self.rendered_viewport = focused.viewport_generation();
+                let focused_id = workspace.focused_id();
+                let viewport = self
+                    .focused
+                    .then(|| (focused_id, workspace.focused().viewport_generation()));
+                if viewport != self.rendered_viewport {
+                    self.rendered_viewport = viewport;
                     renderer.reset_cursor_trail();
                 }
-                let Some(layout) = self.layout.as_ref() else {
+                let Some(layout) = self.presented_motion.as_ref().or(self.layout.as_ref()) else {
                     return;
                 };
-                let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len());
                 for pane in &layout.panes {
                     let Some(session) = workspace.session(pane.id) else {
                         continue;
                     };
                     panes.push(PaneFrame {
+                        id: pane.id.get(),
                         state: session.render_state(),
                         generation: session.render_generation(),
                         rect: surface_rect(pane.rect),
-                        focused: pane.id == focused_id,
+                        floating: pane.floating,
+                        moving: self.layout_motion.is_some(),
+                        font_size: session.font_size_override(),
+                        font_scale: self
+                            .font_motion
+                            .as_ref()
+                            .filter(|motion| motion.pane == pane.id)
+                            .map_or(1.0, |motion| motion.scale(now)),
+                        focused: self.focused && pane.id == focused_id,
                     });
                 }
                 let bg = self.config.colors.background;
@@ -1099,13 +1709,151 @@ impl ApplicationHandler<SessionEvent> for App {
                     inactive: dim_rgb(clear_rgb, 0.72),
                     active_color: clear_rgb,
                 });
+                let pane_ids: Vec<_> = layout.panes.iter().map(|pane| pane.id).collect();
                 if let Err(err) = renderer.render_panes(&panes, tab_bar.as_ref(), clear_rgb) {
                     eprintln!("mina: render failed: {err:#}");
+                    return;
+                }
+                self.content_redraw = false;
+                // Dirty flags were consumed by this Present; clear them so the
+                // next update only marks rows that change afterwards.
+                if let Some(workspace) = self.workspace.as_mut() {
+                    for id in pane_ids {
+                        if let Some(session) = workspace.session_mut(id) {
+                            session.render_state_mut().clean();
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
+}
+
+fn wheel_report_count(steps: i32) -> usize {
+    (steps.unsigned_abs() as usize).min(MAX_WHEEL_REPORTS_PER_AXIS)
+}
+
+fn repeat_encoded_report(bytes: &mut Vec<u8>, start: usize, count: usize) {
+    let end = bytes.len();
+    let repeats = count.saturating_sub(1);
+    if end != start && repeats != 0 {
+        bytes.reserve((end - start) * repeats);
+        for _ in 0..repeats {
+            bytes.extend_from_within(start..end);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wheel_reports_repeat_only_the_new_bytes_and_bound_extreme_deltas() {
+    let mut bytes = b"verticalhorizontal".to_vec();
+    repeat_encoded_report(&mut bytes, b"vertical".len(), 2);
+    assert_eq!(bytes, b"verticalhorizontalhorizontal");
+    repeat_encoded_report(&mut bytes, b"verticalhorizontalhorizontal".len(), 3);
+    assert_eq!(bytes, b"verticalhorizontalhorizontal");
+    assert_eq!(wheel_report_count(i32::MIN), MAX_WHEEL_REPORTS_PER_AXIS);
+    assert_eq!(wheel_report_count(-3), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn pixel_scroll_uses_each_cell_axis() {
+    let mut scroller = scroll::Scroller::new(false);
+    let steps = scroller.scroll(
+        scroll::Delta {
+            x: 12.0,
+            y: 12.0,
+            unit: scroll::Unit::Pixels,
+        },
+        [8.0, 16.0],
+        Instant::now(),
+    );
+    assert_eq!(steps, scroll::Steps { x: 1, y: 0 });
+}
+
+#[cfg(test)]
+#[test]
+fn scroll_inertia_starts_at_release_and_integrates_across_delayed_frames() {
+    let now = Instant::now();
+    let cell = [10.0; 2];
+    let gesture = scroll::Delta {
+        x: 0.0,
+        y: 20.0,
+        unit: scroll::Unit::Pixels,
+    };
+    let mut scroller = scroll::Scroller::new(true);
+    scroller.scroll(gesture, cell, now);
+    scroller.scroll(gesture, cell, now + Duration::from_millis(10));
+    let release = scroller.next_wakeup().unwrap();
+    assert!(scroller.tick(cell, release).is_zero());
+    assert!(scroller.is_gliding());
+    assert_eq!(
+        scroller.tick(cell, release + Duration::from_millis(500)).y,
+        40
+    );
+    assert_eq!(scroller.next_wakeup(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn separate_scroll_gestures_do_not_share_velocity_samples() {
+    let now = Instant::now();
+    let cell = [10.0; 2];
+    let gesture = scroll::Delta {
+        x: 0.0,
+        y: 20.0,
+        unit: scroll::Unit::Pixels,
+    };
+    let mut scroller = scroll::Scroller::new(true);
+    scroller.scroll(gesture, cell, now);
+    scroller.scroll(gesture, cell, now + Duration::from_millis(50));
+    assert!(
+        scroller
+            .tick(cell, scroller.next_wakeup().unwrap())
+            .is_zero()
+    );
+    assert_eq!(scroller.next_wakeup(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_mouse_report_does_not_suppress_motion_after_format_change() {
+    use crate::terminal::mouse::Format;
+
+    let size = mouse_encode::Size {
+        screen: mouse_encode::ScreenSize {
+            width: 1_000,
+            height: 1_000,
+        },
+        cell: mouse_encode::CellSize {
+            width: 1,
+            height: 1,
+        },
+        padding: mouse_encode::Padding::default(),
+    };
+    let event = mouse_encode::Event {
+        action: mouse::Action::Motion,
+        pos: mouse_encode::Pos { x: 300.0, y: 20.0 },
+        ..Default::default()
+    };
+    let mut last_cell = None;
+    let mut bytes = Vec::new();
+    for format in [Format::X10, Format::Sgr] {
+        mouse_encode::encode(
+            event,
+            mouse_encode::Options {
+                event: MouseEvent::Any,
+                format,
+                size,
+                last_cell: Some(&mut last_cell),
+                ..Default::default()
+            },
+            &mut bytes,
+        );
+    }
+    assert_eq!(bytes, b"\x1b[<35;301;21M");
 }
 
 fn surface_rect(rect: RectPx) -> SurfaceRect {
@@ -1123,9 +1871,12 @@ fn dim_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
 }
 
 /// The window inner size that fits a `columns` x `rows` grid plus padding.
-fn grid_inner_size(renderer: &Renderer, columns: u16, rows: u16) -> PhysicalSize<u32> {
-    let (cell_width, cell_height) = renderer.cell_size();
-    let padding = renderer.padding_insets();
+fn grid_inner_size(
+    (cell_width, cell_height): (u32, u32),
+    padding: crate::renderer::Insets,
+    columns: u16,
+    rows: u16,
+) -> PhysicalSize<u32> {
     PhysicalSize::new(
         u32::from(columns.max(1)) * cell_width + padding.left + padding.right,
         u32::from(rows.max(1)) * cell_height + padding.top + padding.bottom,

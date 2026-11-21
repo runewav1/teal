@@ -7,7 +7,7 @@
 
 use super::{
     AtlasKind, AtlasRegion, AtlasSet, DirtyRegion, FaceId, FontStack, GlyphKey, Metrics, PixelSize,
-    Rasterizer, ShapedRun,
+    Rasterizer, ShapedGlyph, ShapedRun,
 };
 
 /// Owns the font stack, rasterizer, and atlases for one surface.
@@ -52,13 +52,47 @@ impl GlyphCache {
         self.stack.shape(text)
     }
 
+    /// Fast path for a single cell codepoint with no combining marks.
+    ///
+    /// Skips HarfBuzz and returns one cmap glyph on the resolved face. The
+    /// advance is the grid cell width so the glyph stays column-aligned.
+    pub fn shape_simple(&mut self, ch: char) -> Option<ShapedRun> {
+        self.shape_simple_style(ch, false)
+    }
+
+    /// Like [`Self::shape_simple`], preferring the bold face when `bold`.
+    pub fn shape_simple_style(&mut self, ch: char, bold: bool) -> Option<ShapedRun> {
+        if ch == '\0' || ch == ' ' {
+            return None;
+        }
+        let mut tmp = [0u8; 4];
+        let cluster = ch.encode_utf8(&mut tmp);
+        let face = self.stack.face_for_cluster_style(cluster, bold);
+        let glyph_id = self.stack.glyph_id(face, ch)?;
+        Some(ShapedRun {
+            face,
+            byte_range: 0..cluster.len(),
+            glyphs: vec![ShapedGlyph {
+                glyph_id,
+                cluster: 0,
+                x_advance: self.stack.metrics().cell_width as f32,
+                x_offset: 0.0,
+                y_offset: 0.0,
+            }],
+        })
+    }
+
     /// Get or rasterize a glyph and place it in the atlas.
+    ///
+    /// `bold` requests synthetic embolden only when `face` is not already the
+    /// primary bold face (Ghostty / WT use a real bold weight when available).
     pub fn glyph(&mut self, face: FaceId, glyph_id: u16, bold: bool) -> Option<AtlasRegion> {
+        let synthetic = bold && !self.stack.is_bold_face(face);
         let key = GlyphKey {
             face,
             glyph_id,
             size: PixelSize::from_px(self.stack.size_px()),
-            bold,
+            bold: synthetic,
         };
 
         if let Some(region) = self.atlas.get(&key) {
@@ -72,11 +106,12 @@ impl GlyphCache {
 
     /// Whether a glyph is already in the atlas.
     pub fn contains(&self, face: FaceId, glyph_id: u16, bold: bool) -> bool {
+        let synthetic = bold && !self.stack.is_bold_face(face);
         let key = GlyphKey {
             face,
             glyph_id,
             size: PixelSize::from_px(self.stack.size_px()),
-            bold,
+            bold: synthetic,
         };
         self.atlas.get(&key).is_some()
     }
@@ -86,11 +121,21 @@ impl GlyphCache {
         self.atlas.take_dirty()
     }
 
+    /// Switch shaping size without discarding size-keyed atlas entries.
+    pub fn select_size(&mut self, size_px: f32) -> anyhow::Result<()> {
+        self.stack.set_size(size_px)
+    }
+
+    /// Drop size-keyed glyphs and reset the CPU atlas.
+    pub fn clear_glyphs(&mut self) {
+        self.rasterizer.clear();
+        self.atlas = AtlasSet::new();
+    }
+
     /// Change the font size, dropping every dependent cache entry.
     pub fn set_size(&mut self, size_px: f32) -> anyhow::Result<()> {
         self.stack.set_size(size_px)?;
-        self.rasterizer.clear();
-        self.atlas = AtlasSet::new();
+        self.clear_glyphs();
         Ok(())
     }
 }

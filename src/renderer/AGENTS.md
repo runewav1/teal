@@ -28,29 +28,83 @@ D2D code.
 ## Current pipeline
 
 1. `Session` feeds ConPTY bytes into `Terminal` and updates `RenderState`.
-2. `Renderer` walks `RenderState` rows and cells.
-3. Cell backgrounds, glyphs, decorations, and the cursor become instances.
-4. Instances are grouped by layer (background/text/overlay) and atlas page.
-5. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
-6. One `DrawInstanced(6, count, 0, start)` per batch.
-7. Alpha pages use mode 0, RGBA emoji pages mode 1, solid quads mode 2.
+2. The host coalesces PTY `Wakeup`s to the monitor refresh interval and skips
+   empty drains; Present signals a fence without blocking so the event loop can
+   drain more output while the GPU finishes.
+3. `Renderer` walks dirty `RenderState` rows (partial) or the full viewport
+   (full / cold cache).
+4. Cell backgrounds fill a cols×rows color bitmap (shader mode 4); glyphs,
+   decorations, and the cursor become instances.
+5. Instances are grouped by layer (background/text/overlay) and atlas page.
+6. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
+7. One `DrawInstanced(6, count, 0, start)` per batch.
+8. Alpha pages use mode 0, RGBA emoji pages mode 1, solid quads mode 2, pane
+   overlays mode 3, cell-color bitmap mode 4.
+9. After Present the host calls `RenderState::clean()` so the next update only
+   marks rows that change.
 
 The VS generates six quad corners from `SV_VertexID`, so there is no vertex or
 index buffer. The instance buffer is a persistently allocated upload heap
 resource.
 
+## Multi-pane geometry cache
+
+`Renderer::render_panes` keeps one instance buffer per frame and one batch list,
+but builds cell geometry through `TextPipeline::build_frame`, which caches each
+pane's instances and batches. This is the practical form of Windows Terminal's
+"only rebuild changed surfaces" behavior.
+
+- Key: `PaneKey { id, focused, font_px }`. Content is tracked separately via
+  `CachedPane::generation` (`Session::render_generation`) and
+  `RenderState::dirty` / per-row `dirty`.
+- Cache: `TextPipeline::panes` holds per-row geometry, a cell-color bitmap,
+  and assembled instances/batches. Batch starts are pane-local so a cached pane
+  can be appended at any instance offset.
+- Frame reuse: when ordered keys and generations match the previous frame, the
+  assembly is skipped entirely (trail-only frames).
+- Partial rebuild: `Dirty::Partial` rebuilds only rows with `row.dirty`;
+  `Dirty::Full` or a cold cache rebuilds the pane. Unchanged panes are copied
+  from their cache. The whole instance buffer is uploaded once when any pane
+  changes.
+- Invalidation: `TextPipeline::invalidate_geometry` clears the cache on font
+  size, configuration (font, padding, colors) and surface resize changes. These
+  affect every pane and the atlas, so per-pane keys are not enough.
+- Eviction: after assembling a frame, cached panes that are not visible in it
+  are dropped, so tab switches and closed panes do not grow the cache.
+- Atlas pages are never rewritten after creation (no eviction yet), so cached
+  instance UVs stay valid while a pane's key is unchanged.
+
+`MINA_RENDER_DEBUG=1` prints a summary every two seconds while frames are being
+drawn: frames, frames that rebuilt a pane, panes rebuilt, and instances/KiB
+uploaded. It prints nothing while idle because no frames are drawn.
+`MINA_RENDER_CACHE=0` disables the cache so an uncached frame can be measured
+against a cached one on the same binary.
+
 ## Ghostty bridge decisions
 
 - Cell backgrounds come from `RenderState` cell styles, selection, and inverse
-  flags, matching Ghostty's `bg_cells` semantics. They are currently drawn as
-  solid quads; Windows Terminal's cell-color bitmap is the planned optimization.
-- Text is currently shaped per grapheme cell. Cross-cell run shaping and
-  ligatures are a follow-up; the cell positions and styles are already correct.
+  flags, uploaded as a cols×rows bitmap with one grid-sized quad
+  (`cols×cell_width` by `rows×cell_height`) so texels stay aligned with glyphs.
+  Cells that match the terminal default background stay transparent (alpha 0)
+  so the swap-chain clear — which carries `background-opacity` / acrylic —
+  shows through; only non-default colors are opaque.
+- Single-codepoint cells use a cmap fast path (`GlyphCache::shape_simple`) and
+  skip HarfBuzz. Multi-codepoint graphemes still shape per cell; cross-cell
+  runs and ligatures are a follow-up.
 - Underline/overline are drawn under glyphs and strikethrough over them,
   matching Ghostty's layer order.
 - Block cursors are drawn before text and invert the cursor cell's glyph color;
   hollow/bar/underline cursors are overlays. This follows Ghostty's cursor
   ordering and Windows Terminal's cursor-part split.
+- In multi-pane layouts, `unfocused-split-opacity` and `unfocused-split-fill`
+  dim the completed inactive pane with a scissored overlay, matching Ghostty.
+  `1` skips the overlay; the fill defaults to the pane's terminal background.
+  This is separate from the swap chain's `background-opacity`. Floating
+  panes replace underlying terminal content even with an acrylic backdrop.
+- Multi-pane instances are pane-local. Their origin and transient zoom scale
+  are draw constants; position and clip-only animation frames do not rebuild
+  or upload cell instances. A pane font-size change rebuilds only that pane
+  and uses the shared, size-keyed glyph atlas.
 
 ## Differences from Windows Terminal
 
@@ -60,6 +114,9 @@ resource.
 - Float instance positions/sizes for the first version instead of packed 16-bit
   fields. Packing is a later optimization.
 - Whole-page atlas uploads instead of subresource dirty rectangles.
+- Frame fence wait runs before the next frame (not after Present) so PTY drain
+  can overlap GPU work; dual back buffers are not yet fully CPU-pipelined with
+  double-buffered instance heaps.
 - Runtime shader compilation via `D3DCompile` (`d3dcompiler_47.dll`). Prebuilt
   DXIL should replace this once the shader set stabilizes.
 
@@ -151,10 +208,13 @@ and corner order match it; divergences are listed in `cursor_trail.rs`.
   rate) or the debounce deadline. `app.rs` merges it with scroll momentum
   wake-ups.
 - Animation frames skip the cell rebuild: `Renderer::render_frame` reuses the
-  instances when `Session::render_generation` is unchanged. Resize, font, and
-  config changes invalidate the cache.
+  instances when `Session::render_generation` is unchanged, and
+  `render_panes` reuses per-pane cached geometry. Resize, font, and config
+  changes invalidate the caches.
 - Resets: surface or cell size changes (in the model) and user viewport scrolls
   (`Session::viewport_generation`, checked by the host before each frame).
+  Changing the focused pane or its rectangle also drops the previous trail.
+  Only the focused pane emits cursor geometry, and its trail uses its clip.
 - Windows' "Show animations in Windows" off disables the trail, like Partty's
   `prefers-reduced-motion`.
 
@@ -196,8 +256,9 @@ same value syntax. A config mapping should call
 
 - Selection gestures and search highlights
 - Underline variants (double, curly, dotted, dashed)
-- Cell-color bitmap upload, atlas eviction, dirty-rect uploads
+- Atlas eviction and dirty-rect atlas uploads
 - Cross-cell run shaping and ligatures
+- Double-buffered instance heaps / frame-latency waitable Present
 - Kitty graphics image rendering
 - IME preedit rendering and candidate-window placement
 - DPI/font-size changes after startup
@@ -208,6 +269,8 @@ same value syntax. A config mapping should call
 ```powershell
 cargo run --bin mina
 $env:MINA_DX12_DEBUG = "1"; cargo run --bin mina
+$env:MINA_RENDER_DEBUG = "1"; cargo run --bin mina
+$env:MINA_RENDER_CACHE = "0"; cargo run --bin mina
 ```
 
 The window should show the live ConPTY shell prompt. Type a command and resize

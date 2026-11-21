@@ -11,6 +11,7 @@
 //! eventual config layer owns it.
 
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use portable_pty::{Child, ChildKiller, MasterPty, native_pty_system};
 
@@ -21,7 +22,7 @@ pub use portable_pty::{CommandBuilder, ExitStatus, PtySize};
 /// The child is killed on drop if it has not already exited, matching the
 /// lifetime semantics a terminal surface needs.
 pub struct Pty {
-    master: Box<dyn MasterPty + Send>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Option<Box<dyn Write + Send>>,
     child: Box<dyn Child + Send + Sync>,
 }
@@ -38,7 +39,7 @@ impl Pty {
 
         let writer = pair.master.take_writer()?;
         Ok(Self {
-            master: pair.master,
+            master: Arc::new(Mutex::new(pair.master)),
             writer: Some(writer),
             child,
         })
@@ -58,7 +59,25 @@ impl Pty {
     /// dedicated reader thread; the PTY can still be resized and its child
     /// waited on from another thread.
     pub fn reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
-        self.master.try_clone_reader()
+        self.master_handle()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_clone_reader()
+    }
+
+    /// A handle the IO thread can use to resize the PTY.
+    ///
+    /// `MasterPty` is not cloneable, so the master is shared behind a mutex.
+    /// Only resize/query paths take it; reading and writing use handles that
+    /// were cloned before spawning the IO thread.
+    pub fn resize_handle(&self) -> PtyResize {
+        PtyResize {
+            master: Arc::clone(&self.master),
+        }
+    }
+
+    fn master_handle(&self) -> &Mutex<Box<dyn MasterPty + Send>> {
+        &self.master
     }
 
     /// Write to the PTY input.
@@ -92,12 +111,12 @@ impl Pty {
     /// Resize the PTY. This delivers `SIGWINCH` on Unix and resizes ConPTY on
     /// Windows.
     pub fn resize(&self, size: PtySize) -> anyhow::Result<()> {
-        self.master.resize(size)
+        self.resize_handle().apply(size)
     }
 
     /// The size currently known to the PTY backend.
     pub fn size(&self) -> anyhow::Result<PtySize> {
-        self.master.get_size()
+        self.resize_handle().query()
     }
 
     /// Poll the child without blocking.
@@ -123,6 +142,34 @@ impl Pty {
     /// Clone a handle that can kill the child from another thread.
     pub fn killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
         self.child.clone_killer()
+    }
+}
+
+/// A `Send` handle for resizing a PTY from another thread.
+///
+/// Cloning shares the same master. This is what the terminal IO thread uses so
+/// the application thread never blocks on the platform's resize call.
+#[derive(Clone)]
+pub struct PtyResize {
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+}
+
+impl PtyResize {
+    /// Apply a new size to the child's terminal.
+    pub fn apply(&self, size: PtySize) -> anyhow::Result<()> {
+        self.master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resize(size)?;
+        Ok(())
+    }
+
+    /// The size currently known to the PTY backend.
+    pub fn query(&self) -> anyhow::Result<PtySize> {
+        self.master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_size()
     }
 }
 

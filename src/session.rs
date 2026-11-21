@@ -4,10 +4,11 @@
 //! event loop. The terminal, stream, and render state stay on the event-loop
 //! thread, which keeps the raw-pointer handler invariant contained here.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -17,10 +18,13 @@ use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
 use crate::config::terminal::XtChecksumExtension;
 use crate::config::{Config, CursorStyle};
 use crate::effects::{self, HostEvent};
+use crate::io_thread::{IoEvent, IoThread};
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
 use crate::terminal::cursor;
+use crate::terminal::modes::Mode;
+use crate::terminal::point::Tag;
 use crate::terminal::render::RenderState;
 use crate::terminal::screen::SelectionString;
 use crate::terminal::stream;
@@ -42,8 +46,6 @@ pub enum SessionEvent {
     Error(String),
 }
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-
 /// A terminal session and its child process.
 pub struct Session {
     // The stream's handler holds a raw pointer to the terminal, so the stream
@@ -51,11 +53,18 @@ pub struct Session {
     stream: stream_terminal::Stream,
     render_state: RenderState,
     terminal: Box<Terminal>,
+    // `pty` is declared before `io` so dropping the session kills the child
+    // and closes the pipe before the IO thread is joined. A write blocked in
+    // the platform pipe then returns instead of stalling shutdown.
     pty: Pty,
-    writer: SharedWriter,
+    io: IoThread,
     output: Receiver<Vec<u8>>,
+    /// Set while a [`SessionEvent::Wakeup`] is queued but not yet drained.
+    /// The reader uses it to coalesce a burst of output into one wakeup.
+    wakeup_pending: Arc<AtomicBool>,
     cell_width: u32,
     cell_height: u32,
+    font_size_override: Option<f32>,
     cols: u16,
     rows: u16,
     /// Bumped on every render state update; see [`Self::render_generation`].
@@ -69,6 +78,10 @@ pub struct Session {
     spawned_at: Instant,
     /// Effect events collected from the handler by [`Self::drain`].
     events: Vec<HostEvent>,
+    /// True while synchronized output (mode 2026) holds rendering.
+    render_held: bool,
+    /// Latest selection auto-scroll tick from the IO thread, if unread.
+    selection_scroll_tick: Option<bool>,
 }
 
 impl Session {
@@ -188,21 +201,29 @@ impl Session {
         .context("failed to spawn the shell in a PTY")?;
 
         let reader = pty.reader().context("failed to clone the PTY reader")?;
-        let writer: SharedWriter = Arc::new(Mutex::new(
-            pty.take_writer().context("failed to take the PTY writer")?,
-        ));
+        let pty_writer = pty.take_writer().context("failed to take the PTY writer")?;
+
+        // The IO thread owns every PTY write and the platform resize calls.
+        // Timer events wake the winit loop so `Session::drain` can poll them.
+        let wake_proxy = proxy.clone();
+        let io = IoThread::spawn(pty_writer, pty.resize_handle(), move || {
+            let _ = wake_proxy.send_event(SessionEvent::Wakeup);
+        })
+        .context("failed to start the terminal IO thread")?;
 
         let mut handler = terminal.vt_handler();
-        let effect_writer = Arc::clone(&writer);
+        let effect_writer = io.writer();
         handler.set_write_pty_hook(move |data| {
-            if let Ok(mut writer) = effect_writer.lock() {
-                let _ = writer.write_all(data);
-                let _ = writer.flush();
-            }
+            // Effect replies (DSR, DA, clipboard) are never linefeed
+            // translated, matching Ghostty's queueWrite(..., false).
+            let _ = effect_writer.write_raw(data);
         });
         handler.terminfo_name = terminfo_name;
-        if let Some(config) = config {
-            effects::install(&mut handler, config);
+        match config {
+            Some(config) => effects::install(&mut handler, config),
+            // Even a bare session must report synchronized-output holds so
+            // rendering can pause and the watchdog can run.
+            None => effects::install_render_hold(&mut handler),
         }
         let mut options = stream::Options::new(handler);
         options.allocator = true;
@@ -224,9 +245,11 @@ impl Session {
         }
 
         let (tx, output) = mpsc::channel();
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let reader_pending = Arc::clone(&wakeup_pending);
         std::thread::Builder::new()
             .name("mina-pty-reader".into())
-            .spawn(move || read_pty(reader, tx, proxy))
+            .spawn(move || read_pty(reader, tx, proxy, reader_pending))
             .context("failed to start the PTY reader thread")?;
 
         Ok(Self {
@@ -234,10 +257,12 @@ impl Session {
             render_state,
             terminal,
             pty,
-            writer,
+            io,
             output,
+            wakeup_pending,
             cell_width,
             cell_height,
+            font_size_override: None,
             cols,
             rows,
             render_generation: 0,
@@ -245,6 +270,8 @@ impl Session {
             viewport_scrolled: false,
             spawned_at: Instant::now(),
             events: Vec::new(),
+            render_held: false,
+            selection_scroll_tick: None,
         })
     }
 
@@ -296,17 +323,41 @@ impl Session {
         self.render_generation
     }
 
-    /// Drain all available PTY bytes and update the terminal/render state.
+    /// Drain all available PTY bytes and IO-thread events, then update the
+    /// terminal/render state.
     pub fn drain(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(bytes) = self.output.try_recv() {
-            self.stream.next_slice(&bytes);
-            changed = true;
+        let mut changed = self.poll_io();
+        let mut carry = None;
+        loop {
+            let mut parsed = false;
+            while let Some(bytes) = carry.take().or_else(|| self.output.try_recv().ok()) {
+                self.stream.next_slice(&bytes);
+                parsed = true;
+            }
+            if parsed {
+                changed = true;
+            }
+
+            // Clear the coalescing flag only after the channel is empty. A
+            // producer that publishes while it is still set skips its own
+            // wakeup, so re-check the channel once the store is visible.
+            self.wakeup_pending.store(false, Ordering::SeqCst);
+            if !parsed {
+                break;
+            }
+            match self.output.try_recv() {
+                Ok(bytes) => carry = Some(bytes),
+                Err(_) => break,
+            }
         }
         if changed {
-            self.events
-                .extend(effects::take_events(&mut self.stream.handler));
-            self.update_render_state();
+            self.collect_events();
+            // Freeze the render snapshot while synchronized output holds the
+            // frame. Dirty flags accumulate in the terminal and are consumed
+            // in one update when the hold is released.
+            if !self.render_held {
+                self.update_render_state();
+            }
         }
         changed
     }
@@ -315,16 +366,85 @@ impl Session {
     /// such as "Process exited".
     pub fn feed_output(&mut self, bytes: &[u8]) {
         self.stream.next_slice(bytes);
-        self.events
-            .extend(effects::take_events(&mut self.stream.handler));
-        self.update_render_state();
+        self.collect_events();
+        if !self.render_held {
+            self.update_render_state();
+        }
+    }
+
+    /// Move handler effects into the host queue, consuming render holds here
+    /// because they gate the session's own redraws.
+    fn collect_events(&mut self) {
+        for event in effects::take_events(&mut self.stream.handler) {
+            match event {
+                HostEvent::RenderHold(held) => {
+                    self.render_held = held;
+                    if held {
+                        // Upstream arms the watchdog from the surface when the
+                        // mode is set; here the parser reports the transition.
+                        let _ = self.io.writer().start_synchronized_output();
+                    }
+                }
+                other => self.events.push(other),
+            }
+        }
+    }
+
+    /// Consume IO-thread events. Returns whether terminal state changed.
+    fn poll_io(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self.io.try_recv() {
+            match event {
+                IoEvent::ResetSynchronizedOutput => {
+                    if self.stream.handler.reset_synchronized_output() {
+                        changed = true;
+                    }
+                }
+                IoEvent::SelectionScrollTick(active) => {
+                    self.selection_scroll_tick = Some(active);
+                }
+                IoEvent::ResizeFailed(err) => eprintln!("mina: PTY resize failed: {err}"),
+                IoEvent::WriteFailed(err) => eprintln!("mina: PTY write failed: {err}"),
+            }
+        }
+        changed
+    }
+
+    /// True while synchronized output (mode 2026) is holding the frame.
+    pub fn render_held(&self) -> bool {
+        self.render_held
+    }
+
+    /// Start or stop the selection auto-scroll timer on the IO thread.
+    pub fn selection_scroll(&mut self, active: bool) {
+        let _ = self.io.writer().selection_scroll(active);
+    }
+
+    /// Take the latest selection auto-scroll tick, if the IO thread sent one.
+    pub fn take_selection_scroll_tick(&mut self) -> Option<bool> {
+        self.selection_scroll_tick.take()
     }
 
     /// Resize the terminal, render state, and PTY together.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        self.resize_with_cell_size(cols, rows, self.cell_width, self.cell_height)
+    }
+
+    /// Commit the grid and its physical cell size in one terminal and PTY resize.
+    pub(crate) fn resize_with_cell_size(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+    ) -> Result<()> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        if (cols, rows) == (self.cols, self.rows) {
+        let cell_width = cell_width.max(1);
+        let cell_height = cell_height.max(1);
+        if (cols, rows, cell_width, cell_height)
+            == (self.cols, self.rows, self.cell_width, self.cell_height)
+        {
             return Ok(());
         }
         self.terminal
@@ -332,23 +452,32 @@ impl Session {
                 cols,
                 rows,
                 cell_size_px: Some(CellSizePx {
-                    width: self.cell_width,
-                    height: self.cell_height,
+                    width: cell_width,
+                    height: cell_height,
                 }),
             })
             .map_err(|err| anyhow!("failed to resize the terminal: {err:?}"))?;
-        self.pty
+        // A resize invalidates the held frame; Ghostty releases the render
+        // hold on resize. The terminal's resize may have cleared the mode, but
+        // the stream handler was not involved, so clear our copy as well.
+        self.render_held = false;
+        // Resize the child through the IO thread, which coalesces bursts. The
+        // terminal grid above is already resized so rendering stays in step.
+        self.io
+            .writer()
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: u16::try_from(u32::from(cols).saturating_mul(self.cell_width))
+                pixel_width: u16::try_from(u32::from(cols).saturating_mul(cell_width))
                     .unwrap_or(u16::MAX),
-                pixel_height: u16::try_from(u32::from(rows).saturating_mul(self.cell_height))
+                pixel_height: u16::try_from(u32::from(rows).saturating_mul(cell_height))
                     .unwrap_or(u16::MAX),
             })
-            .context("failed to resize the PTY")?;
+            .context("failed to queue the PTY resize")?;
         self.cols = cols;
         self.rows = rows;
+        self.cell_width = cell_width;
+        self.cell_height = cell_height;
         self.update_render_state();
         Ok(())
     }
@@ -372,40 +501,23 @@ impl Session {
     /// Unlike [`Self::resize`], this always forwards the new pixel geometry to
     /// the terminal and PTY even when the grid dimensions are unchanged.
     pub fn set_cell_size(&mut self, cell_width: u32, cell_height: u32) -> Result<()> {
-        let cell_width = cell_width.max(1);
-        let cell_height = cell_height.max(1);
-        if (cell_width, cell_height) == (self.cell_width, self.cell_height) {
-            return Ok(());
-        }
-        self.cell_width = cell_width;
-        self.cell_height = cell_height;
-        self.terminal
-            .resize(TerminalResize {
-                cols: self.cols,
-                rows: self.rows,
-                cell_size_px: Some(CellSizePx {
-                    width: cell_width,
-                    height: cell_height,
-                }),
-            })
-            .map_err(|err| anyhow!("failed to resize the terminal cells: {err:?}"))?;
-        self.pty
-            .resize(PtySize {
-                rows: self.rows,
-                cols: self.cols,
-                pixel_width: u16::try_from(u32::from(self.cols).saturating_mul(cell_width))
-                    .unwrap_or(u16::MAX),
-                pixel_height: u16::try_from(u32::from(self.rows).saturating_mul(cell_height))
-                    .unwrap_or(u16::MAX),
-            })
-            .context("failed to resize the PTY cells")?;
-        self.update_render_state();
-        Ok(())
+        self.resize_with_cell_size(self.cols, self.rows, cell_width, cell_height)
+    }
+
+    pub(crate) fn font_size_override(&self) -> Option<f32> {
+        self.font_size_override
+    }
+
+    pub(crate) fn set_font_size_override(&mut self, size: Option<f32>) {
+        self.font_size_override = size;
     }
 
     /// Full terminal reset (RIS).
     pub fn reset(&mut self) {
         self.terminal.full_reset();
+        // RIS clears every mode, including synchronized output; drop the hold
+        // so the reset is actually shown.
+        self.render_held = false;
         self.update_render_state();
     }
 
@@ -468,24 +580,40 @@ impl Session {
         self.update_render_state();
     }
 
-    /// Write user input or paste bytes to the child process.
+    /// Queue user input or paste bytes for the child process.
+    ///
+    /// The write happens on the IO thread, so the application thread never
+    /// blocks on the PTY. DEC linefeed mode is read here, where the parser
+    /// state is owned, and travels with the message.
     pub fn write_input(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
-        writer.write_all(data)?;
-        writer.flush()
+        let linefeed = self.terminal.modes.get(Mode::Linefeed);
+        self.io.writer().write(data, linefeed)
     }
 
     /// Scroll the viewport by `rows` (positive is toward newer output) and
-    /// refresh the render state.
-    pub fn scroll_viewport(&mut self, rows: isize) {
+    /// refresh the render state if the viewport moved.
+    pub fn scroll_viewport(&mut self, rows: isize) -> bool {
         if rows == 0 {
-            return;
+            return false;
         }
+        let before = self
+            .terminal
+            .screens
+            .active()
+            .pages
+            .get_top_left(Tag::Viewport);
         self.terminal.scroll_viewport(ScrollViewport::Delta(rows));
+        let after = self
+            .terminal
+            .screens
+            .active()
+            .pages
+            .get_top_left(Tag::Viewport);
+        if before.eql(after) {
+            return false;
+        }
         self.update_render_state();
+        true
     }
 
     /// Return the viewport to the active area. Returns whether it moved.
@@ -501,6 +629,11 @@ impl Session {
     /// The latest render handoff.
     pub fn render_state(&self) -> &RenderState {
         &self.render_state
+    }
+
+    /// Mutable render handoff, for clearing dirty flags after Present.
+    pub fn render_state_mut(&mut self) -> &mut RenderState {
+        &mut self.render_state
     }
 
     /// The terminal state, for input option queries and titles.
@@ -755,16 +888,21 @@ fn read_pty(
     mut reader: Box<dyn Read + Send>,
     output: mpsc::Sender<Vec<u8>>,
     proxy: EventLoopProxy<SessionEvent>,
+    pending: Arc<AtomicBool>,
 ) {
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
+                // Publish the bytes first: a drain that observes an empty
+                // channel after clearing the flag must be able to see them.
                 if output.send(buffer[..count].to_vec()).is_err() {
                     break;
                 }
-                if proxy.send_event(SessionEvent::Wakeup).is_err() {
+                if !pending.swap(true, Ordering::SeqCst)
+                    && proxy.send_event(SessionEvent::Wakeup).is_err()
+                {
                     break;
                 }
             }

@@ -102,13 +102,11 @@ pub fn decode(
             row.set_semantic_prompt(semantic_prompt);
         }
 
-        // SAFETY: `page` owns this row's cells.
-        let cells_shared = unsafe { page.get_cells(row_ptr) };
-        // SAFETY: the page is exclusively borrowed by this call.
-        let cells: &mut [Cell] = unsafe {
-            std::slice::from_raw_parts_mut(cells_shared.as_ptr() as *mut Cell, cells_shared.len())
-        };
-        if count > cells.len() {
+        // The raw pointer leaves `page` available for the style and hyperlink
+        // side tables while the cells are written. `cells_ptr_mut` bounds
+        // checks the row; `count` is checked against the returned length.
+        let (cells, cells_len) = page.cells_ptr_mut(y);
+        if count > cells_len {
             return Err(Error::InvalidRowCellCount);
         }
         if count == 0 {
@@ -116,12 +114,18 @@ pub fn decode(
         }
 
         match width {
-            0 | 1 => decode_narrow_cells(width, reader, &mut cells[..count])?,
+            0 | 1 => {
+                // SAFETY: `count <= cells_len`, the pointer belongs to this
+                // page's row, and the page is not otherwise used here.
+                let cells = unsafe { std::slice::from_raw_parts_mut(cells, count) };
+                decode_narrow_cells(width, reader, cells)?;
+            }
             2 => decode_word_cells(
                 2,
                 page,
                 row_ptr,
                 cells,
+                cells_len,
                 count,
                 reader,
                 style_remap,
@@ -133,6 +137,7 @@ pub fn decode(
                     page,
                     row_ptr,
                     cells,
+                    cells_len,
                     count,
                     reader,
                     style_remap,
@@ -140,7 +145,9 @@ pub fn decode(
                 )?;
                 // The implicit cell after a short row is narrow, which resolves
                 // a trailing wide marker exactly like an explicit neighbor.
-                if count < cells.len() && cells[count - 1].wide() == Wide::Wide {
+                // SAFETY: as above; the pointer is still valid for the row.
+                let cells = unsafe { std::slice::from_raw_parts_mut(cells, cells_len) };
+                if count < cells_len && cells[count - 1].wide() == Wide::Wide {
                     cells[count - 1].set_wide(Wide::Narrow);
                 }
             }
@@ -175,12 +182,14 @@ fn decode_word_cells(
     width: u8,
     page: &mut Page,
     row: *mut Row,
-    cells: &mut [Cell],
+    cells: *mut Cell,
+    cells_len: usize,
     count: usize,
     reader: &mut io::Reader<'_>,
     style_remap: &StyleRemap,
     hyperlink_remap: &HyperlinkRemap,
 ) -> Result<()> {
+    assert!(count <= cells_len);
     let mut row_or = 0u64;
     for x in 0..count {
         let bits = match width {
@@ -191,6 +200,9 @@ fn decode_word_cells(
         apply_cell(page, row, cells, x, bits, style_remap, hyperlink_remap);
     }
     if width == 8 && row_or & CELL_WIDTH_MASK != 0 {
+        // SAFETY: `count <= cells_len` and the pointer belongs to this page's
+        // row for the duration of the call.
+        let cells = unsafe { std::slice::from_raw_parts_mut(cells, cells_len) };
         for x in 0..count {
             normalize_wide(row, cells, x);
         }
@@ -202,15 +214,17 @@ fn decode_word_cells(
 fn apply_cell(
     page: &mut Page,
     row: *mut Row,
-    cells: &mut [Cell],
+    cells: *mut Cell,
     x: usize,
     bits: u64,
     style_remap: &StyleRemap,
     hyperlink_remap: &HyperlinkRemap,
 ) {
+    // SAFETY: the caller guarantees `x` is within the row's cell array.
+    let cell_ptr = unsafe { cells.add(x) };
     let mut cell = Cell::default();
     if bits == 0 {
-        cells[x] = cell;
+        unsafe { *cell_ptr = cell };
         return;
     }
 
@@ -269,15 +283,16 @@ fn apply_cell(
         }
     }
 
-    cells[x] = cell;
+    // SAFETY: `cell_ptr` is a valid, initialized cell in this page's row.
+    unsafe { *cell_ptr = cell };
 
     if link_encoded != 0 {
         let link = hyperlink_remap.get(link_encoded);
         if link != 0 {
             // SAFETY: `page` owns its hyperlink set and this ID.
             unsafe { page.hyperlink_set.use_ref(page.memory, link) };
-            // SAFETY: `row` and cell belong to `page`.
-            if unsafe { page.set_hyperlink(row, &mut cells[x] as *mut Cell, link) }.is_err() {
+            // SAFETY: `row` and `cell_ptr` belong to `page`.
+            if unsafe { page.set_hyperlink(row, cell_ptr, link) }.is_err() {
                 unsafe { page.hyperlink_set.release(page.memory, link) };
             }
         }

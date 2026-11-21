@@ -174,8 +174,10 @@ fn render(context: &mut ScaleContext, face: &FaceData, key: GlyphKey) -> Option<
     let mut render = Render::new(SOURCES);
     render.format(Format::Alpha);
     if key.bold {
-        // A conservative synthetic embolden, roughly matching a 1/24 em stem.
-        render.embolden(size_px / 24.0);
+        // Match Ghostty's FreeType synthetic bold: ceil(height_26_6 * 64/2048)
+        // in 26.6 units ≈ size_px/32 device pixels when height ≈ size.
+        // The previous size/24 amount was ~33% heavier than Ghostty/WT peers.
+        render.embolden((size_px / 32.0).max(0.25));
     }
 
     let image = render.render(&mut scaler, key.glyph_id)?;

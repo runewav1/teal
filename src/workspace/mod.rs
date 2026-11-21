@@ -6,6 +6,7 @@
 //! window-level map so tab switches do not hide them.
 
 pub mod layout;
+pub(crate) mod motion;
 
 pub use layout::{ContentLayout, PaneRect, RectPx, TabBarLayout, show_tab_bar};
 
@@ -385,23 +386,48 @@ impl Workspace {
         true
     }
 
-    /// Move focus to a neighboring split.
+    /// Cycle visible panes, or move focus to a spatially neighboring tiled split.
     pub fn goto_split(&mut self, direction: SplitFocusDirection) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        if matches!(
+            direction,
+            SplitFocusDirection::Previous | SplitFocusDirection::Next
+        ) {
+            let mut visible: Vec<_> = tab
+                .tree
+                .iter()
+                .filter(|&(handle, id)| {
+                    tab.tree.zoomed().is_none_or(|zoomed| zoomed == handle)
+                        && !self.is_floating(*id)
+                })
+                .map(|(_, &id)| id)
+                .collect();
+            for floats in [&tab.floating, &self.follow] {
+                let mut ordered: Vec<_> = floats.iter().collect();
+                ordered.sort_unstable_by_key(|&(&id, state)| (state.z, id.get()));
+                visible.extend(ordered.into_iter().map(|(&id, _)| id));
+            }
+            return cycle_target(
+                &visible,
+                self.focused,
+                direction == SplitFocusDirection::Previous,
+            )
+            .is_some_and(|id| self.focus(id));
+        }
+
         if self.is_floating(self.focused) {
             return false;
         }
-        let tab = match self.tabs.get(self.active_tab) {
-            Some(tab) => tab,
-            None => return false,
-        };
+        if tab.tree.zoomed().is_some() {
+            return false;
+        }
         let tiled = prune_floating(&tab.tree, &self.floating_ids_for_tab(tab));
         let from = match tiled.locate(&self.focused) {
             Some(handle) => handle,
             None => return false,
         };
         let goto = match direction {
-            SplitFocusDirection::Previous => Goto::PreviousWrapped,
-            SplitFocusDirection::Next => Goto::NextWrapped,
+            SplitFocusDirection::Previous | SplitFocusDirection::Next => unreachable!(),
             SplitFocusDirection::Up => Goto::Spatial(Direction::Up),
             SplitFocusDirection::Down => Goto::Spatial(Direction::Down),
             SplitFocusDirection::Left => Goto::Spatial(Direction::Left),
@@ -414,6 +440,37 @@ impl Workspace {
             return false;
         };
         self.focus(id)
+    }
+
+    /// Whether a visible tiled neighbor exists in the requested direction.
+    pub(crate) fn can_swap_split(&self, direction: SplitResizeDirection) -> bool {
+        self.swap_split_handles(direction).is_some()
+    }
+
+    pub(crate) fn swap_split(&mut self, direction: SplitResizeDirection) -> bool {
+        let Some((from, to)) = self.swap_split_handles(direction) else {
+            return false;
+        };
+        let tab = &mut self.tabs[self.active_tab];
+        tab.tree = tab.tree.swap(from, to);
+        true
+    }
+
+    fn swap_split_handles(&self, direction: SplitResizeDirection) -> Option<(Handle, Handle)> {
+        let tab = &self.tabs[self.active_tab];
+        if self.is_floating(self.focused) || tab.tree.zoomed().is_some() {
+            return None;
+        }
+        let tiled = prune_floating(&tab.tree, &self.floating_ids_for_tab(tab));
+        let from = tiled.locate(&self.focused)?;
+        let direction = match direction {
+            SplitResizeDirection::Up => Direction::Up,
+            SplitResizeDirection::Down => Direction::Down,
+            SplitResizeDirection::Left => Direction::Left,
+            SplitResizeDirection::Right => Direction::Right,
+        };
+        let to = tiled.view(tiled.spatial_neighbor(from, direction)?)?;
+        Some((tab.tree.locate(&self.focused)?, tab.tree.locate(to)?))
     }
 
     /// Toggle zoom on the focused tiled pane.
@@ -449,34 +506,37 @@ impl Workspace {
         true
     }
 
-    /// Resize the split that contains the focused pane.
+    /// Resize the focused pane, split or floating.
+    ///
+    /// Tiled panes move the nearest matching split boundary. Floating panes
+    /// move a single edge by the same amount and keep the opposite edge
+    /// anchored: `right`/`down` grow, `left`/`up` shrink.
     pub fn resize_split(&mut self, param: SplitResizeParameter) -> bool {
-        if self.is_floating(self.focused) {
+        let delta = resize_delta(param);
+        let id = self.focused;
+        if let Some(state) = self.follow.get_mut(&id) {
+            return resize_floating(state, param.0, delta);
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(state) = tab.floating.get_mut(&id)
+        {
+            return resize_floating(state, param.0, delta);
+        }
+        let tab = &self.tabs[self.active_tab];
+        if tab.tree.zoomed().is_some() {
             return false;
         }
-        let tab = match self.tabs.get_mut(self.active_tab) {
-            Some(tab) => tab,
-            None => return false,
+        let (layout, signed_delta) = match param.0 {
+            SplitResizeDirection::Left => (Layout::Horizontal, -delta),
+            SplitResizeDirection::Right => (Layout::Horizontal, delta),
+            SplitResizeDirection::Up => (Layout::Vertical, -delta),
+            SplitResizeDirection::Down => (Layout::Vertical, delta),
         };
-        let Some(from) = tab.tree.locate(&self.focused) else {
+        let floating = self.floating_ids_for_tab(tab);
+        let Some(tree) = resize_tiled(&tab.tree, &floating, id, layout, signed_delta) else {
             return false;
         };
-        let (layout, grow) = match param.0 {
-            SplitResizeDirection::Left => (Layout::Horizontal, false),
-            SplitResizeDirection::Right => (Layout::Horizontal, true),
-            SplitResizeDirection::Up => (Layout::Vertical, false),
-            SplitResizeDirection::Down => (Layout::Vertical, true),
-        };
-        // Ghostty uses pixel amounts against the window; approximate with a
-        // small ratio step so bindings work before divider-drag lands.
-        let delta = (f32::from(param.1) / 1000.0).clamp(0.01, 0.25);
-        let current = nearest_split_ratio(&tab.tree, from, layout).unwrap_or(0.5);
-        let ratio = if grow {
-            (current + delta).min(0.9)
-        } else {
-            (current - delta).max(0.1)
-        };
-        tab.tree = tab.tree.resize(from, layout, ratio);
+        self.tabs[self.active_tab].tree = tree;
         true
     }
 
@@ -614,6 +674,27 @@ impl Workspace {
             return true;
         }
         self.tabs.iter().any(|tab| tab.floating.contains_key(&id))
+    }
+
+    pub(crate) fn set_float_rect(&mut self, id: PaneId, rect: RectPx, content: RectPx) -> bool {
+        if content.width == 0 || content.height == 0 {
+            return false;
+        }
+        let Some(state) = self
+            .follow
+            .get_mut(&id)
+            .or_else(|| self.tabs[self.active_tab].floating.get_mut(&id))
+        else {
+            return false;
+        };
+        let old = *state;
+        let x = rect.x.saturating_sub(content.x).min(content.width - 1);
+        let y = rect.y.saturating_sub(content.y).min(content.height - 1);
+        state.x = x as f32 / content.width as f32;
+        state.y = y as f32 / content.height as f32;
+        state.width = rect.width.clamp(1, content.width - x) as f32 / content.width as f32;
+        state.height = rect.height.clamp(1, content.height - y) as f32 / content.height as f32;
+        *state != old
     }
 
     /// Compute the on-screen layout for the current window content area.
@@ -781,6 +862,89 @@ impl Workspace {
     }
 }
 
+/// Minimum floating pane width as a fraction of the content area.
+///
+/// Partty enforces 220x160 pixels; normalized Mina geometry approximates that
+/// with a floor so keyboard resizing cannot collapse a float.
+const FLOAT_MIN_WIDTH: f32 = 0.1;
+
+/// Minimum floating pane height as a fraction of the content area.
+const FLOAT_MIN_HEIGHT: f32 = 0.1;
+
+/// Fraction of the content area to move per resize action.
+///
+/// Ghostty expresses `resize_split` amounts in pixels. Mina has no window size
+/// in the workspace, so the amount is treated as pixels against a 1000-unit
+/// content dimension, matching the tiled approximation.
+fn resize_delta(param: SplitResizeParameter) -> f32 {
+    (f32::from(param.1) / 1000.0).clamp(0.01, 0.25)
+}
+
+/// Resize one floating pane, anchored at the edge opposite `direction`.
+///
+/// `right` grows toward the right edge and `down` grows toward the bottom;
+/// `left` and `up` shrink from their edges. The opposite edge and the
+/// remaining axis stay fixed. The result is clamped to the content area and
+/// to the minimum floating size. Returns whether the geometry changed.
+fn resize_floating(state: &mut FloatingState, direction: SplitResizeDirection, delta: f32) -> bool {
+    let before = *state;
+    let delta = if delta.is_finite() {
+        delta.max(0.0)
+    } else {
+        0.0
+    };
+    match direction {
+        SplitResizeDirection::Right => {
+            let max_width = (1.0 - state.x).max(FLOAT_MIN_WIDTH);
+            state.width = (state.width + delta).min(max_width);
+        }
+        SplitResizeDirection::Left => {
+            let right = state.x + state.width;
+            state.width = (state.width - delta).max(FLOAT_MIN_WIDTH);
+            state.x = right - state.width;
+        }
+        SplitResizeDirection::Down => {
+            let max_height = (1.0 - state.y).max(FLOAT_MIN_HEIGHT);
+            state.height = (state.height + delta).min(max_height);
+        }
+        SplitResizeDirection::Up => {
+            let bottom = state.y + state.height;
+            state.height = (state.height - delta).max(FLOAT_MIN_HEIGHT);
+            state.y = bottom - state.height;
+        }
+    }
+    state.width = state.width.clamp(FLOAT_MIN_WIDTH, 1.0);
+    state.height = state.height.clamp(FLOAT_MIN_HEIGHT, 1.0);
+    state.x = state.x.clamp(0.0, 1.0 - state.width);
+    state.y = state.y.clamp(0.0, 1.0 - state.height);
+    *state != before
+}
+
+fn cycle_target(visible: &[PaneId], focused: PaneId, previous: bool) -> Option<PaneId> {
+    let target = match visible.iter().position(|&id| id == focused) {
+        Some(index) if previous => index
+            .checked_sub(1)
+            .or_else(|| visible.len().checked_sub(1)),
+        Some(index) => Some((index + 1) % visible.len()),
+        None if previous => visible.len().checked_sub(1),
+        None => Some(0),
+    };
+    target
+        .and_then(|index| visible.get(index).copied())
+        .filter(|&id| id != focused)
+}
+
+#[cfg(test)]
+#[test]
+fn pane_focus_cycles_and_recovers_from_hidden_focus() {
+    let visible = [PaneId(1), PaneId(3), PaneId(4)];
+    assert_eq!(cycle_target(&visible, PaneId(4), false), Some(PaneId(1)));
+    assert_eq!(cycle_target(&visible, PaneId(1), true), Some(PaneId(4)));
+    assert_eq!(cycle_target(&visible, PaneId(2), false), Some(PaneId(1)));
+    assert_eq!(cycle_target(&visible[..1], PaneId(1), false), None);
+    assert_eq!(cycle_target(&[], PaneId(1), true), None);
+}
+
 /// Result of closing a pane or tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseResult {
@@ -829,13 +993,68 @@ fn split_direction(direction: SplitDirection, aspect: f32) -> Direction {
     }
 }
 
-fn nearest_split_ratio(tree: &SplitTree<PaneId>, from: Handle, layout: Layout) -> Option<f32> {
-    // Walk toward root via spatial parent search: check every split of the
-    // requested layout that contains `from` as a descendant.
-    for (handle, _) in tree.iter() {
-        let _ = handle;
+fn resize_tiled(
+    tree: &SplitTree<PaneId>,
+    floating: &HashSet<PaneId>,
+    id: PaneId,
+    layout: Layout,
+    delta: f32,
+) -> Option<SplitTree<PaneId>> {
+    let tiled = prune_floating(tree, floating);
+    let from = tiled.locate(&id)?;
+    let divider = find_ancestor_split(&tiled, Handle::ROOT, from, layout, None)?;
+    let crate::datastruct::split_tree::Node::Split(split) = tiled.node(divider)? else {
+        return None;
+    };
+    let left = first_leaf_at(&tiled, split.left)?;
+    let right = first_leaf_at(&tiled, split.right)?;
+    let original = common_ancestor(
+        tree,
+        tree.locate(&left)?,
+        tree.locate(&right)?,
+        Handle::ROOT,
+    )?;
+    let slot = tiled.spatial().slots[divider.idx()];
+    let scale = if layout == Layout::Horizontal {
+        slot.width
+    } else {
+        slot.height
+    };
+    if scale <= 0.0 {
+        return None;
     }
-    find_ancestor_split(tree, Handle::ROOT, from, layout, None)
+    let ratio = (split.ratio + delta / scale).clamp(0.1, 0.9);
+    if ratio == split.ratio {
+        return None;
+    }
+    let mut result = tree.clone();
+    result.resize_in_place(original, ratio);
+    Some(result)
+}
+
+fn first_leaf_at(tree: &SplitTree<PaneId>, at: Handle) -> Option<PaneId> {
+    use crate::datastruct::split_tree::Node;
+    match tree.node(at)? {
+        Node::Leaf(id) => Some(*id),
+        Node::Split(split) => first_leaf_at(tree, split.left),
+    }
+}
+
+fn common_ancestor(tree: &SplitTree<PaneId>, a: Handle, b: Handle, at: Handle) -> Option<Handle> {
+    use crate::datastruct::split_tree::Node;
+    fn search(tree: &SplitTree<PaneId>, a: Handle, b: Handle, at: Handle) -> (u8, Option<Handle>) {
+        if at == a || at == b {
+            return (1, None);
+        }
+        let Some(Node::Split(split)) = tree.node(at) else {
+            return (0, None);
+        };
+        let (left_count, left) = search(tree, a, b, split.left);
+        let (right_count, right) = search(tree, a, b, split.right);
+        let count = left_count + right_count;
+        (count, left.or(right).or((count == 2).then_some(at)))
+    }
+    search(tree, a, b, at).1
 }
 
 fn find_ancestor_split(
@@ -843,8 +1062,8 @@ fn find_ancestor_split(
     current: Handle,
     target: Handle,
     layout: Layout,
-    best: Option<f32>,
-) -> Option<f32> {
+    best: Option<Handle>,
+) -> Option<Handle> {
     if current == target {
         return best;
     }
@@ -852,7 +1071,7 @@ fn find_ancestor_split(
         crate::datastruct::split_tree::Node::Leaf(_) => None,
         crate::datastruct::split_tree::Node::Split(split) => {
             let next_best = if split.layout == layout {
-                Some(split.ratio)
+                Some(current)
             } else {
                 best
             };
@@ -879,9 +1098,164 @@ mod tests {
     }
 
     #[test]
+    fn tiled_resize_moves_visible_divider_by_the_delta_not_its_ratio() {
+        let a = PaneId(1);
+        let b = PaneId(2);
+        let floating = PaneId(3);
+        let tree = SplitTree::new(a).split(Handle::ROOT, Direction::Right, 0.5, &SplitTree::new(b));
+        let tree = tree.split(
+            tree.locate(&a).unwrap(),
+            Direction::Down,
+            0.5,
+            &SplitTree::new(floating),
+        );
+        let floats = HashSet::from([floating]);
+        let result = resize_tiled(&tree, &floats, a, Layout::Horizontal, -0.025).unwrap();
+        let tiled = prune_floating(&result, &floats);
+        assert!(
+            (tiled.spatial().slots[tiled.locate(&a).unwrap().idx()].width - 0.475).abs() < 1e-6
+        );
+        assert!(result.locate(&floating).is_some());
+        assert!(resize_tiled(&tree, &floats, a, Layout::Vertical, 0.025).is_none());
+    }
+
+    #[test]
     fn auto_split_picks_direction_from_aspect() {
         assert_eq!(split_direction(SplitDirection::Auto, 2.0), Direction::Right);
         assert_eq!(split_direction(SplitDirection::Auto, 0.5), Direction::Down);
         assert_eq!(split_direction(SplitDirection::Left, 2.0), Direction::Left);
+    }
+
+    fn floating(x: f32, y: f32, width: f32, height: f32) -> FloatingState {
+        FloatingState {
+            x,
+            y,
+            width,
+            height,
+            z: 1,
+            follow: false,
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn floating_resize_right_grows_with_left_edge_anchored() {
+        let mut state = floating(0.2, 0.3, 0.4, 0.3);
+        assert!(resize_floating(
+            &mut state,
+            SplitResizeDirection::Right,
+            0.05
+        ));
+        assert_close(state.x, 0.2);
+        assert_close(state.y, 0.3);
+        assert_close(state.width, 0.45);
+        assert_close(state.height, 0.3);
+    }
+
+    #[test]
+    fn floating_resize_left_shrinks_with_right_edge_anchored() {
+        let mut state = floating(0.2, 0.3, 0.4, 0.3);
+        let right = state.x + state.width;
+        assert!(resize_floating(
+            &mut state,
+            SplitResizeDirection::Left,
+            0.05
+        ));
+        assert_close(state.x, 0.25);
+        assert_close(state.y, 0.3);
+        assert_close(state.width, 0.35);
+        assert_close(state.x + state.width, right);
+        assert_close(state.height, 0.3);
+    }
+
+    #[test]
+    fn floating_resize_down_grows_with_top_edge_anchored() {
+        let mut state = floating(0.2, 0.3, 0.4, 0.2);
+        assert!(resize_floating(
+            &mut state,
+            SplitResizeDirection::Down,
+            0.05
+        ));
+        assert_close(state.x, 0.2);
+        assert_close(state.y, 0.3);
+        assert_close(state.width, 0.4);
+        assert_close(state.height, 0.25);
+    }
+
+    #[test]
+    fn floating_resize_up_shrinks_with_bottom_edge_anchored() {
+        let mut state = floating(0.2, 0.3, 0.4, 0.2);
+        let bottom = state.y + state.height;
+        assert!(resize_floating(&mut state, SplitResizeDirection::Up, 0.05));
+        assert_close(state.x, 0.2);
+        assert_close(state.y, 0.35);
+        assert_close(state.width, 0.4);
+        assert_close(state.height, 0.15);
+        assert_close(state.y + state.height, bottom);
+    }
+
+    #[test]
+    fn floating_resize_clamps_to_content_bounds() {
+        let mut state = floating(0.7, 0.8, 0.25, 0.15);
+        for _ in 0..8 {
+            resize_floating(&mut state, SplitResizeDirection::Right, 0.25);
+            resize_floating(&mut state, SplitResizeDirection::Down, 0.25);
+        }
+        assert_close(state.x, 0.7);
+        assert_close(state.y, 0.8);
+        assert_close(state.x + state.width, 1.0);
+        assert_close(state.y + state.height, 1.0);
+    }
+
+    #[test]
+    fn floating_resize_clamps_to_minimum_size() {
+        let mut state = floating(0.2, 0.2, 0.3, 0.2);
+        let right = state.x + state.width;
+        let bottom = state.y + state.height;
+        for _ in 0..8 {
+            resize_floating(&mut state, SplitResizeDirection::Left, 0.25);
+            resize_floating(&mut state, SplitResizeDirection::Up, 0.25);
+        }
+        assert_close(state.width, FLOAT_MIN_WIDTH);
+        assert_close(state.height, FLOAT_MIN_HEIGHT);
+        assert_close(state.x + state.width, right);
+        assert_close(state.y + state.height, bottom);
+        assert!(state.x >= 0.0);
+        assert!(state.y >= 0.0);
+    }
+
+    #[test]
+    fn floating_resize_reports_no_change_at_bounds() {
+        let mut state = floating(0.9, 0.9, FLOAT_MIN_WIDTH, FLOAT_MIN_HEIGHT);
+        assert!(!resize_floating(
+            &mut state,
+            SplitResizeDirection::Left,
+            0.05
+        ));
+        assert!(!resize_floating(&mut state, SplitResizeDirection::Up, 0.05));
+        assert_close(state.width, FLOAT_MIN_WIDTH);
+        assert_close(state.height, FLOAT_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn resize_delta_reuses_action_amount() {
+        assert_close(
+            resize_delta(SplitResizeParameter(SplitResizeDirection::Right, 20)),
+            0.02,
+        );
+        assert_close(
+            resize_delta(SplitResizeParameter(SplitResizeDirection::Right, 0)),
+            0.01,
+        );
+        assert_close(
+            resize_delta(SplitResizeParameter(SplitResizeDirection::Right, 500)),
+            0.25,
+        );
     }
 }

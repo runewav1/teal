@@ -70,8 +70,24 @@ impl Renderer {
     }
 
     pub fn grid_size_in(&self, rect: SurfaceRect) -> (u16, u16) {
-        let cols = (rect.width / 8).max(1);
-        let rows = (rect.height / 16).max(1);
+        self.grid_size_with_cell(rect, (8, 16))
+    }
+
+    pub(crate) fn cell_size_for_font(&self, _size: f32) -> Result<(u32, u32)> {
+        Ok(self.cell_size())
+    }
+
+    pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn grid_size_with_cell(
+        &self,
+        rect: SurfaceRect,
+        (width, height): (u32, u32),
+    ) -> (u16, u16) {
+        let cols = (rect.width / width.max(1)).max(1);
+        let rows = (rect.height / height.max(1)).max(1);
         (
             cols.clamp(1, u32::from(u16::MAX)) as u16,
             rows.clamp(1, u32::from(u16::MAX)) as u16,
@@ -120,6 +136,14 @@ impl Renderer {
     pub fn reset_cursor_trail(&mut self) {}
 
     pub fn set_frame_interval(&mut self, _interval: Duration) {}
+
+    pub fn frame_interval(&self) -> Duration {
+        Duration::from_micros(16_667)
+    }
+
+    pub fn next_content_frame_at(&self) -> Instant {
+        Instant::now()
+    }
 
     pub fn next_frame_deadline(&self) -> Option<Instant> {
         None

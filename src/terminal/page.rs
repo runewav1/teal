@@ -776,7 +776,7 @@ pub const GRAPHEME_BYTES_DEFAULT: usize = GRAPHEME_COUNT_DEFAULT * GRAPHEME_CHUN
 type GraphemeMap = AutoOffsetHashMap<Offset<Cell>, OffsetSlice<u32>, 100>;
 
 const STRING_CHUNK: usize = 32;
-type StringAlloc = BitmapAllocator<STRING_CHUNK>;
+pub(crate) type StringAlloc = BitmapAllocator<STRING_CHUNK>;
 const STRING_COUNT_DEFAULT: usize = StringAlloc::BITMAP_BIT_SIZE;
 
 /// The default number of bytes available for strings.
@@ -1479,7 +1479,6 @@ impl Page {
 
         let len = x_end - x_start;
         let same_page = std::ptr::eq(self as *const Page, other);
-        let self_ptr = self as *mut Page;
 
         // SAFETY: the rows belong to their pages and the range is in bounds.
         let src_cells = unsafe { (*src_row).cells().ptr((*other).memory).add(x_start) };
@@ -1574,8 +1573,9 @@ impl Page {
                                 self.memory,
                                 &other_link,
                                 hyperlink::SetContext {
-                                    page: Some(self_ptr),
-                                    src_page: Some(other),
+                                    memory: self.memory,
+                                    string_alloc: Some(&mut self.string_alloc as *mut _),
+                                    src_memory: Some((*other).memory),
                                 },
                             )
                         } {
@@ -1593,8 +1593,9 @@ impl Page {
                                     dst_link,
                                     id,
                                     hyperlink::SetContext {
-                                        page: Some(self_ptr),
-                                        src_page: None,
+                                        memory: self.memory,
+                                        string_alloc: Some(&mut self.string_alloc as *mut _),
+                                        src_memory: None,
                                     },
                                 )
                             };
@@ -1641,9 +1642,13 @@ impl Page {
         }
 
         // Growing columns can leave a spacer head at the end of the source
-        // row without its wide character.
-        if self.size.cols > unsafe { (*other).size.cols } {
-            let last = unsafe { dst_cells.add(usize::from((*other).size.cols) - 1) };
+        // row without its wide character. Only inspect the last copied cell,
+        // and only when the copy actually reaches the end of the source row:
+        // indexing from `other.cols` ignores `x_start` and can run past this
+        // page's row when the copy starts mid-row.
+        let src_cols = usize::from(unsafe { (*other).size.cols });
+        if len > 0 && x_end == src_cols && usize::from(self.size.cols) > src_cols {
+            let last = unsafe { dst_cells.add(len - 1) };
             if unsafe { (*last).wide() } == Wide::SpacerHead {
                 unsafe { (*last).set_wide(Wide::Narrow) };
             }
@@ -1669,6 +1674,45 @@ impl Page {
         // this page's cell array.
         let cells = unsafe { (*row).cells().ptr(self.memory) };
         unsafe { std::slice::from_raw_parts(cells, usize::from(self.size.cols)) }
+    }
+
+    /// Get the cells for row `y`.
+    ///
+    /// Safe counterpart to [`Self::get_cells`] when only the row index is
+    /// known. `y` is bounds-checked by [`Self::get_row`].
+    pub fn get_cells_at(&self, y: usize) -> &[Cell] {
+        let row = self.get_row(y);
+        // SAFETY: `row` belongs to this page.
+        unsafe { self.get_cells(row) }
+    }
+
+    /// Get mutable cells for row `y`.
+    ///
+    /// The row table and the cell array are disjoint regions of the page
+    /// allocation, so this cannot alias the row metadata. `&mut self` provides
+    /// exclusive access to every cell in the row.
+    pub fn cells_mut(&mut self, y: usize) -> &mut [Cell] {
+        let (cells, len) = self.cells_ptr_mut(y);
+        // SAFETY: the pointer is valid for `len` initialized cells in this
+        // page's allocation and `&mut self` is exclusive.
+        unsafe { std::slice::from_raw_parts_mut(cells, len) }
+    }
+
+    /// Get row `y`'s cells as a raw pointer and length.
+    ///
+    /// The pointer is derived from the page allocation and stays valid while
+    /// the page is alive. Unlike [`Self::cells_mut`] it holds no borrow, so a
+    /// caller can mutate cells while also using the page's side tables (style
+    /// and hyperlink sets live in disjoint parts of the same allocation).
+    pub fn cells_ptr_mut(&mut self, y: usize) -> (*mut Cell, usize) {
+        assert!(y < usize::from(self.size.rows));
+        let memory = self.memory;
+        let cols = usize::from(self.size.cols);
+        // SAFETY: `y` is in bounds and the row's cell offset points at `cols`
+        // initialized cells inside this page's allocation.
+        let row = unsafe { self.rows.ptr(memory).add(y) };
+        let cells = unsafe { (*row).cells().ptr(memory) };
+        (cells, cols)
     }
 
     /// Get the row and cell at `x`/`y` within this page.
@@ -1740,8 +1784,9 @@ impl Page {
 
         let entry = hyperlink::PageEntry { id: page_id, uri };
         let context = hyperlink::SetContext {
-            page: Some(self as *mut Page),
-            src_page: None,
+            memory: self.memory,
+            string_alloc: Some(&mut self.string_alloc as *mut _),
+            src_memory: None,
         };
 
         // SAFETY: both the set and the strings live in this page's memory.
@@ -4113,18 +4158,15 @@ mod tests {
             id: hyperlink::PageEntryId::Implicit(0),
             uri: OffsetSlice::default(),
         };
-        let page_ptr = page as *mut Page;
+        let context = hyperlink::SetContext {
+            memory: page.memory,
+            string_alloc: Some(&mut page.string_alloc as *mut _),
+            src_memory: None,
+        };
         // SAFETY: the set was initialized over this page's memory.
         unsafe {
             page.hyperlink_set
-                .add_context(
-                    page.memory,
-                    entry,
-                    hyperlink::SetContext {
-                        page: Some(page_ptr),
-                        src_page: None,
-                    },
-                )
+                .add_context(page.memory, entry, context)
                 .unwrap()
         }
     }

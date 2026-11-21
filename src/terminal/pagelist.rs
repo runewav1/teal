@@ -1909,15 +1909,10 @@ impl PageList {
 
     /// The cells of the row containing a pin.
     pub fn pin_cells(&mut self, pin: Pin, subset: CellSubset) -> &mut [PageCell] {
-        let page = self.page(pin.node);
-        let rac = page.get_row_and_cell(usize::from(pin.x), usize::from(pin.y));
-        // SAFETY: `rac.row` belongs to this page.
-        let all = unsafe { page.get_cells(rac.row) };
         let x = usize::from(pin.x);
-        // Extend the lifetime to the page borrow; the slice is owned by the
-        // page memory and is valid for the returned borrow.
-        let all: &mut [PageCell] =
-            unsafe { std::slice::from_raw_parts_mut(all.as_ptr() as *mut PageCell, all.len()) };
+        // The page is borrowed mutably for the life of the returned slice, so
+        // the cells cannot be aliased by another safe reference.
+        let all = self.page(pin.node).cells_mut(usize::from(pin.y));
         match subset {
             CellSubset::All => all,
             CellSubset::Left => &mut all[..=x],
@@ -5041,8 +5036,9 @@ impl ReflowCursor {
                 };
 
                 let ctx = hyperlink::SetContext {
-                    page: Some(self.page),
-                    src_page: None,
+                    memory: unsafe { (*self.page).memory },
+                    string_alloc: Some(unsafe { &mut (*self.page).string_alloc as *mut _ }),
+                    src_memory: None,
                 };
                 match unsafe {
                     (*self.page).hyperlink_set.add_with_id_context(

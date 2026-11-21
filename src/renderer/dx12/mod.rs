@@ -60,12 +60,14 @@ use crate::renderer::{
 use crate::terminal::render::RenderState;
 
 use self::acrylic::Backdrop;
-use self::text::TextPipeline;
+use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
 const FRAME_COUNT: usize = 2;
 /// Animation frame interval until the host reports the display refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// How often `MINA_RENDER_DEBUG` prints a render summary.
+const RENDER_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Per-frame values shared by every pane in a frame.
 #[derive(Clone, Copy)]
@@ -73,6 +75,21 @@ struct FrameParams {
     clear_rgb: [u8; 3],
     opacity: f32,
     now: Instant,
+}
+
+/// Counters printed periodically by `MINA_RENDER_DEBUG`.
+///
+/// Per-frame printing would dominate the cost being measured, so values are
+/// accumulated and summarized at [`RENDER_STATS_INTERVAL`] while frames are
+/// being drawn. An idle window draws no frames and prints nothing.
+#[derive(Default)]
+struct RenderStats {
+    frames: u64,
+    rebuilt_frames: u64,
+    panes_rebuilt: u64,
+    rows_rebuilt: u64,
+    instances_uploaded: u64,
+    bytes_uploaded: u64,
 }
 
 pub struct Renderer {
@@ -96,13 +113,20 @@ pub struct Renderer {
     fence: ID3D12Fence,
     fence_value: u64,
     fence_event: HANDLE,
+    /// Upload resources that must stay alive until [`Self::fence_value`] completes.
+    frame_uploads: Vec<ID3D12Resource>,
     text: TextPipeline,
     glyph_cache: GlyphCache,
     cursor_trail: CursorTrail,
+    trail_pane: Option<(u64, SurfaceRect)>,
     trail: TrailPipeline,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
+    /// Print periodic render statistics (`MINA_RENDER_DEBUG=1`).
+    render_debug: bool,
+    render_stats: RenderStats,
+    render_stats_at: Option<Instant>,
     last_frame_at: Option<Instant>,
     frame_interval: Duration,
     config: RendererConfig,
@@ -221,13 +245,21 @@ impl Renderer {
             .context("failed to create the frame fence event")?;
 
         let scale_factor = window.scale_factor() as f32;
-        let font_px = config.font_size.max(1.0) * scale_factor;
+        let font_px = super::raster_font_px(config.font_size, scale_factor);
         let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
             .context("failed to load a terminal font")?;
         let glyph_cache = GlyphCache::new(font_stack);
         let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
+        // Development override: compare against an uncached frame.
+        let cache_enabled = std::env::var_os("MINA_RENDER_CACHE").is_none_or(|value| {
+            !matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
+        text.set_cache_enabled(cache_enabled);
         let mut trail = TrailPipeline::new(&device);
         trail.set_viewport(width, height);
         let mut cursor_trail = CursorTrail::new(CursorTrailOptions::from_env());
@@ -252,11 +284,16 @@ impl Renderer {
             fence,
             fence_value: 0,
             fence_event,
+            frame_uploads: Vec::new(),
             text,
             glyph_cache,
             cursor_trail,
+            trail_pane: None,
             trail,
             built_generation: None,
+            render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
+            render_stats: RenderStats::default(),
+            render_stats_at: None,
             last_frame_at: None,
             frame_interval: DEFAULT_FRAME_INTERVAL,
             config,
@@ -296,13 +333,27 @@ impl Renderer {
         }
     }
 
-    /// When the host should redraw for an animation, if anything animates.
+    /// Display refresh interval used to pace content and animation frames.
+    pub fn frame_interval(&self) -> Duration {
+        self.frame_interval
+    }
+
+    /// Earliest time a content frame should present after the last Present.
+    ///
+    /// Used by the host to coalesce PTY-driven redraws to the monitor refresh
+    /// rate under output floods.
+    pub fn next_content_frame_at(&self) -> Instant {
+        self.last_frame_at
+            .map_or_else(Instant::now, |last| last + self.frame_interval)
+    }
+
+    /// When the host should redraw for an animation. A past deadline is due.
     pub fn next_frame_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         match self.cursor_trail.next_wakeup(now)? {
             Wakeup::Frame => Some(
                 self.last_frame_at
-                    .map_or(now, |last| (last + self.frame_interval).max(now)),
+                    .map_or(now, |last| last + self.frame_interval),
             ),
             Wakeup::At(at) => Some(at),
         }
@@ -340,7 +391,34 @@ impl Renderer {
 
     /// Grid dimensions that fit inside a pane rectangle, honoring padding.
     pub fn grid_size_in(&self, rect: SurfaceRect) -> (u16, u16) {
-        let (cell_width, cell_height) = self.cell_size();
+        self.grid_size_with_cell(rect, self.cell_size())
+    }
+
+    pub(crate) fn cell_size_for_font(&self, size: f32) -> Result<(u32, u32)> {
+        let metrics = self
+            .glyph_cache
+            .stack()
+            .metrics_at(super::raster_font_px(size, self.scale_factor))?;
+        Ok((metrics.cell_width.max(1), metrics.cell_height.max(1)))
+    }
+
+    /// Reclaim old raster sizes before another pane zoom adds atlas pressure.
+    pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
+        if self.text.atlas_near_capacity() {
+            // The last submitted frame may still sample these descriptors.
+            self.wait_for_previous_frame()?;
+            self.glyph_cache.clear_glyphs();
+            self.text.invalidate_atlas_geometry();
+            self.built_generation = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn grid_size_with_cell(
+        &self,
+        rect: SurfaceRect,
+        (cell_width, cell_height): (u32, u32),
+    ) -> (u16, u16) {
         let usable_width =
             (rect.width as f32 - (self.padding.left + self.padding.right) as f32).max(1.0);
         let usable_height =
@@ -368,12 +446,14 @@ impl Renderer {
         } else {
             self.config.font_size
         };
-        let px = size * self.scale_factor;
+        let px = super::raster_font_px(size, self.scale_factor);
+        self.wait_for_previous_frame()?;
         self.glyph_cache
             .set_size(px)
             .context("failed to change the font size")?;
         self.config.font_size = size;
         self.built_generation = None;
+        self.text.invalidate_atlas_geometry();
         Ok(())
     }
 
@@ -383,18 +463,24 @@ impl Renderer {
     /// atlas. Padding changes only affect the grid and draw origin, so they
     /// apply on the next frame.
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
-        let font_px = config.font_size.max(1.0) * self.scale_factor;
+        let font_px = super::raster_font_px(config.font_size, self.scale_factor);
         let family_changed = config.font_family != self.config.font_family;
         let size_changed =
-            (font_px - self.config.font_size.max(1.0) * self.scale_factor).abs() > f32::EPSILON;
+            (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
+                > f32::EPSILON;
         if family_changed || size_changed {
             let stack = FontStack::load(config.font_family.as_deref(), font_px)
                 .context("failed to reload the terminal font")?;
+            self.wait_for_previous_frame()?;
             self.glyph_cache = GlyphCache::new(stack);
+            self.text.invalidate_atlas_geometry();
         }
         self.padding = config.padding.scaled(self.scale_factor);
         self.config = config;
         self.built_generation = None;
+        // Padding and colors change every pane's instances, and a font change
+        // replaces the atlas, so no cached geometry survives.
+        self.text.invalidate_geometry();
         Ok(())
     }
 
@@ -497,6 +583,7 @@ impl Renderer {
         self.text.set_viewport(width, height);
         self.trail.set_viewport(width, height);
         self.built_generation = None;
+        self.text.invalidate_geometry();
         Ok(())
     }
 
@@ -522,9 +609,10 @@ impl Renderer {
     /// Render multiple panes (and an optional tab bar) into one frame.
     ///
     /// Each pane is built and drawn sequentially with a scissor matching its
-    /// rectangle. The cursor trail runs only for the focused pane. Geometry
-    /// caching is skipped; call this on every redraw while more than one pane
-    /// is visible.
+    /// rectangle. The cursor trail runs only for the focused pane. Per-pane
+    /// geometry is cached, so a frame where no pane's generation, rectangle,
+    /// or focus changed reuses the previous instances and batches and only
+    /// redraws them; when one pane changes, only that pane is rebuilt.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
@@ -545,6 +633,14 @@ impl Renderer {
     }
 
     fn present_frame(&mut self, state: &RenderState, opacity: f32, rebuild: bool) -> Result<()> {
+        // Wait for the previous submitted frame before rewriting shared
+        // CPU-writable resources (instance buffer, command allocator). Returning
+        // from Present without this wait lets the event loop drain PTY bytes
+        // while the GPU finishes.
+        self.wait_for_previous_frame()?;
+        if self.trail_pane.take().is_some() {
+            self.reset_cursor_trail();
+        }
         let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
         if std::env::var_os("MINA_DX12_DEBUG").is_some() {
@@ -595,7 +691,7 @@ impl Renderer {
         let recorded = self.record(index, state_before, state, opacity, trail_quad.as_ref());
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        let _atlas_keepalive = recorded?;
+        self.frame_uploads = recorded?;
         closed?;
 
         unsafe {
@@ -609,7 +705,7 @@ impl Renderer {
             if let Some(backdrop) = &self.backdrop {
                 backdrop.commit()?;
             }
-            self.wait_for_gpu()?;
+            self.signal_frame()?;
             present?;
         }
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
@@ -624,6 +720,7 @@ impl Renderer {
         clear_rgb: [u8; 3],
         opacity: f32,
     ) -> Result<()> {
+        self.wait_for_previous_frame()?;
         let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
         let now = Instant::now();
@@ -651,7 +748,7 @@ impl Renderer {
         );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        let _atlas_keepalive = recorded?;
+        self.frame_uploads = recorded?;
         closed?;
 
         unsafe {
@@ -665,7 +762,7 @@ impl Renderer {
             if let Some(backdrop) = &self.backdrop {
                 backdrop.commit()?;
             }
-            self.wait_for_gpu()?;
+            self.signal_frame()?;
             present?;
         }
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
@@ -723,9 +820,14 @@ impl Renderer {
 
         // Kitty's order: the trail goes over cell backgrounds and under glyphs
         // and the live cursor (its shader masks the cursor rectangle).
+        let mut atlas_keepalive = atlas_keepalive;
+        if self.text.pane_draw_count() > 0 {
+            let draw = self.text.pane_draw(0).clone();
+            atlas_keepalive.extend(self.text.draw_cell_backgrounds(&self.command_list, &draw)?);
+        }
         self.text.draw_background(&self.command_list);
         if let Some(quad) = trail_quad {
-            self.trail.draw(&self.command_list, quad)?;
+            self.trail.draw(&self.command_list, quad, None)?;
         }
         self.text.draw_foreground(&self.command_list);
 
@@ -782,49 +884,87 @@ impl Renderer {
             }
         }
 
-        let mut atlas_keepalive = Vec::new();
-        let (cell_width, cell_height) = self.cell_size();
-
-        // Build every pane into one instance buffer. D3D12 executes draws after
-        // recording, so rebuilding/uploading per pane would make every draw
-        // read the last pane's instances.
-        self.text.begin_frame();
-        let mut draws = Vec::with_capacity(panes.len());
-        for pane in panes {
-            if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+            for pane in panes {
                 eprintln!(
                     "mina: pane {}x{} at {},{} focused={}",
                     pane.rect.width, pane.rect.height, pane.rect.x, pane.rect.y, pane.focused
                 );
             }
-            let origin_x = pane.rect.x as f32 + self.padding.left as f32;
-            let origin_y = pane.rect.y as f32 + self.padding.top as f32;
-            let draw = self.text.build_pane(
-                &mut self.glyph_cache,
-                pane.state,
-                &self.config.colors,
-                origin_x,
-                origin_y,
-            )?;
-            draws.push((pane, draw));
         }
-        atlas_keepalive.extend(
-            self.text
-                .upload_atlases(&self.command_list, &self.glyph_cache)?,
-        );
-        self.text.finish_frame()?;
 
-        let mut focused_trail = None;
-        for (pane, draw) in draws {
+        // Build every pane into one instance buffer. D3D12 executes draws after
+        // recording, so rebuilding/uploading per pane would make every draw
+        // read the last pane's instances. Unchanged panes are copied from the
+        // per-pane cache instead of walking every cell again.
+        let build = self.text.build_frame(
+            &mut self.glyph_cache,
+            panes,
+            &self.config.colors,
+            self.config.font_size,
+            self.scale_factor,
+        );
+        self.glyph_cache.select_size(super::raster_font_px(
+            self.config.font_size,
+            self.scale_factor,
+        ))?;
+        let build = build?;
+
+        let mut atlas_keepalive = self
+            .text
+            .upload_atlases(&self.command_list, &self.glyph_cache)?;
+
+        self.record_render_stats(now, &build);
+
+        let trail_pane = panes
+            .iter()
+            .find(|pane| pane.focused && !pane.moving && pane.font_scale == 1.0)
+            .map(|pane| (pane.id, pane.rect));
+        if trail_pane != self.trail_pane {
+            self.reset_cursor_trail();
+            self.trail_pane = trail_pane;
+        }
+        for (index, pane) in panes.iter().enumerate() {
+            let bg = pane.state.colors.background;
+            let pane_bg = [bg.r, bg.g, bg.b];
+            // Replace the backing pixels before compositing this pane. A
+            // floating pane's blank cells must not show another pane's text.
+            let pane_tint = self.options.tint.unwrap_or(pane_bg);
+            if pane.floating || pane.moving || pane_tint != tint {
+                self.clear_rect(rtv, pane.rect, pane_tint, opacity);
+            }
+            let origin = [
+                pane.rect.x.saturating_add(self.padding.left) as f32,
+                pane.rect.y.saturating_add(self.padding.top) as f32,
+            ];
             self.text
                 .set_scissor(pane.rect.x, pane.rect.y, pane.rect.width, pane.rect.height);
+            self.text.set_draw_transform(origin, pane.font_scale);
 
-            if pane.focused {
+            let draw = self.text.pane_draw(index).clone();
+            let focused_trail = if pane.focused
+                && !pane.moving
+                && pane.font_scale == 1.0
+                && self.cursor_trail.is_enabled()
+            {
+                let (cell_width, cell_height) = if let Some(size) = pane.font_size {
+                    self.cell_size_for_font(size)?
+                } else {
+                    self.cell_size()
+                };
                 let foreground = pane.state.colors.foreground;
                 let trail_frame = TrailFrame {
                     surface: [self.width as f32, self.height as f32],
                     cell: [cell_width as f32, cell_height as f32],
-                    cursor: draw.cursor.map(|cursor| cursor.rect),
+                    cursor: draw.cursor.map(|cursor| {
+                        let [x, y, right, bottom] = cursor.rect;
+                        [
+                            x + origin[0],
+                            y + origin[1],
+                            right + origin[0],
+                            bottom + origin[1],
+                        ]
+                    }),
                     cursor_color: draw
                         .cursor
                         .map_or([foreground.r, foreground.g, foreground.b], |cursor| {
@@ -832,22 +972,34 @@ impl Renderer {
                         }),
                     positioned_by_client: pane.state.cursor.positioned_by_client,
                 };
-                focused_trail = self.cursor_trail.update(&trail_frame, now);
-            }
+                self.cursor_trail.update(&trail_frame, now)
+            } else {
+                None
+            };
 
+            atlas_keepalive.extend(self.text.draw_cell_backgrounds(&self.command_list, &draw)?);
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
-            if pane.focused
-                && let Some(quad) = focused_trail.as_ref()
-            {
-                self.trail.draw(&self.command_list, quad)?;
+            if let Some(quad) = focused_trail.as_ref() {
+                // The trail pipeline owns its pipeline state, so it needs the
+                // pane clip explicitly rather than the text scissor set above.
+                let scissor = self.text.scissor();
+                self.trail.draw(&self.command_list, quad, Some(scissor))?;
             }
             self.text
                 .draw_foreground_range(&self.command_list, &draw.batch_range);
+            if let Some(color) = self
+                .config
+                .splits
+                .overlay(pane.focused, panes.len(), pane_bg)
+            {
+                self.text.draw_pane_overlay(&self.command_list, color);
+            }
         }
 
         // Restore full-surface scissor for any later draws.
         self.text.set_scissor(0, 0, self.width, self.height);
+        self.text.set_draw_transform([0.0; 2], 1.0);
 
         self.transition(
             &self.back_buffers[index],
@@ -856,6 +1008,40 @@ impl Renderer {
         );
 
         Ok(atlas_keepalive)
+    }
+
+    /// Accumulate `MINA_RENDER_DEBUG` counters and print a periodic summary.
+    fn record_render_stats(&mut self, now: Instant, build: &FrameBuild) {
+        self.render_stats.frames += 1;
+        if build.panes_rebuilt > 0 {
+            self.render_stats.rebuilt_frames += 1;
+        }
+        self.render_stats.panes_rebuilt += build.panes_rebuilt as u64;
+        self.render_stats.rows_rebuilt += build.rows_rebuilt as u64;
+        if !build.reused {
+            self.render_stats.instances_uploaded += self.text.instance_count() as u64;
+            self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
+        }
+
+        if !self.render_debug {
+            return;
+        }
+        let since = *self.render_stats_at.get_or_insert(now);
+        if now.saturating_duration_since(since) < RENDER_STATS_INTERVAL {
+            return;
+        }
+        eprintln!(
+            "mina: render stats: {} frames, {} rebuilt, {} panes rebuilt, \
+             {} rows rebuilt, {} instances uploaded ({:.1} KiB)",
+            self.render_stats.frames,
+            self.render_stats.rebuilt_frames,
+            self.render_stats.panes_rebuilt,
+            self.render_stats.rows_rebuilt,
+            self.render_stats.instances_uploaded,
+            self.render_stats.bytes_uploaded as f64 / 1024.0,
+        );
+        self.render_stats = RenderStats::default();
+        self.render_stats_at = Some(now);
     }
 
     fn clear_rect(
@@ -918,15 +1104,41 @@ impl Renderer {
         }
     }
 
+    /// Block until every previously signaled frame has completed.
+    ///
+    /// Used before swap-chain resize/recreation and on drop. The per-frame path
+    /// calls [`Self::wait_for_previous_frame`] instead so Present can return
+    /// while the GPU is still working.
     fn wait_for_gpu(&mut self) -> Result<()> {
+        self.wait_fence(self.fence_value)?;
+        self.frame_uploads.clear();
+        Ok(())
+    }
+
+    /// Wait for the last submitted frame before rewriting shared resources.
+    fn wait_for_previous_frame(&mut self) -> Result<()> {
+        self.wait_for_gpu()
+    }
+
+    /// Signal the fence for the frame that was just submitted; do not wait.
+    fn signal_frame(&mut self) -> Result<()> {
         self.fence_value += 1;
         unsafe {
             self.queue
                 .Signal(&self.fence, self.fence_value)
                 .context("failed to signal the frame fence")?;
-            if self.fence.GetCompletedValue() < self.fence_value {
+        }
+        Ok(())
+    }
+
+    fn wait_fence(&mut self, value: u64) -> Result<()> {
+        if value == 0 {
+            return Ok(());
+        }
+        unsafe {
+            if self.fence.GetCompletedValue() < value {
                 self.fence
-                    .SetEventOnCompletion(self.fence_value, self.fence_event)
+                    .SetEventOnCompletion(value, self.fence_event)
                     .context("failed to register the frame fence event")?;
                 if WaitForSingleObject(self.fence_event, INFINITE) != WAIT_OBJECT_0 {
                     bail!("timed out waiting for the Direct3D 12 queue");
@@ -1095,7 +1307,7 @@ fn create_back_buffers(
 
 /// Whether Windows asks apps to reduce motion ("Show animations in Windows"
 /// is off), the platform equivalent of `prefers-reduced-motion`.
-fn os_reduced_motion() -> bool {
+pub(crate) fn os_reduced_motion() -> bool {
     let mut animations = BOOL(1);
     let queried = unsafe {
         SystemParametersInfoW(

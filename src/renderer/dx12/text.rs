@@ -57,12 +57,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::{PCSTR, s};
 
-use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE};
-use crate::renderer::ColorConfig;
+use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE, ShapedRun};
+use crate::renderer::{ColorConfig, PaneFrame};
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, Wide};
-use crate::terminal::render::{RenderCell, RenderState};
+use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
 
 const MAX_SRV_DESCRIPTORS: u32 = 64;
@@ -118,6 +118,71 @@ pub(super) struct PaneDraw {
     pub batch_range: Range<usize>,
     /// The pane's cursor, if visible.
     pub cursor: Option<DrawnCursor>,
+    /// Index into [`TextPipeline::frame_bgs`] for the cell-color bitmap.
+    pub bg_index: usize,
+    pub bg_cols: u16,
+    pub bg_rows: u16,
+    /// Cell size used when the bitmap was built; the bg quad must match it.
+    pub cell_size: [f32; 2],
+}
+
+/// Everything a pane's cached geometry depends on besides content generation.
+///
+/// Content changes are tracked with [`CachedPane::generation`] and
+/// [`RenderState::dirty`] so partial updates can rebuild only dirty rows.
+/// Font, padding, DPI, and color changes clear the whole cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaneKey {
+    id: u64,
+    focused: bool,
+    font_px_bits: u32,
+}
+
+impl PaneKey {
+    fn new(pane: &PaneFrame<'_>, font_px: f32) -> Self {
+        Self {
+            id: pane.id,
+            focused: pane.focused,
+            font_px_bits: font_px.to_bits(),
+        }
+    }
+}
+
+/// One viewport row's instances before they are merged into pane batches.
+struct RowGeometry {
+    items: Vec<(Layer, BatchKind, Instance)>,
+}
+
+/// One pane's instances and batches, with batch starts relative to the pane.
+///
+/// Storing batch starts pane-local keeps cached panes independent of the
+/// order they are appended in, so a frame can copy an unchanged pane into a
+/// new position in the shared instance buffer without rewriting its batches.
+struct PaneGeometry {
+    rows: Vec<RowGeometry>,
+    bg_cells: Vec<[u8; 4]>,
+    cols: u16,
+    row_count: u16,
+    cell_size: [f32; 2],
+    instances: Vec<Instance>,
+    batches: Vec<Batch>,
+    cursor: Option<DrawnCursor>,
+}
+
+struct CachedPane {
+    key: PaneKey,
+    generation: u64,
+    geometry: PaneGeometry,
+}
+
+/// Result of assembling one multi-pane frame.
+pub(super) struct FrameBuild {
+    /// Panes whose instances were regenerated from the render state.
+    pub panes_rebuilt: usize,
+    /// Viewport rows that ran the cell walk this frame.
+    pub rows_rebuilt: usize,
+    /// True when the previous frame was reused without reassembly or upload.
+    pub reused: bool,
 }
 
 struct BatchBuilder {
@@ -151,7 +216,28 @@ pub(super) struct TextPipeline {
     instances: Vec<Instance>,
     batches: Vec<Batch>,
     cursor: Option<DrawnCursor>,
+    /// Per-pane geometry, retained across frames while the pane is visible.
+    panes: Vec<CachedPane>,
+    /// Keys of the last assembled frame, in draw order.
+    frame_keys: Vec<PaneKey>,
+    /// Generations matching [`Self::frame_keys`].
+    frame_generations: Vec<u64>,
+    /// Draws of the last assembled frame; valid while [`Self::frame_valid`].
+    frame_draws: Vec<PaneDraw>,
+    /// Cell-color bitmaps for the current frame, indexed by [`PaneDraw::bg_index`].
+    frame_bgs: Vec<Vec<[u8; 4]>>,
+    /// Whether `instances`, `batches`, and `frame_draws` match `frame_keys`.
+    frame_valid: bool,
+    /// Per-pane geometry reuse; `MINA_RENDER_CACHE=0` rebuilds every frame.
+    cache_enabled: bool,
+    /// GPU cell-color bitmap and its SRV (slot reserved after the null SRV).
+    bg_texture: Option<ID3D12Resource>,
+    bg_srv_index: u32,
+    bg_capacity: (u32, u32),
+    bg_state: D3D12_RESOURCE_STATES,
     position_scale: [f32; 2],
+    draw_origin: [f32; 2],
+    draw_scale: f32,
     viewport: [f32; 4],
     scissor: RECT,
 }
@@ -199,6 +285,8 @@ impl TextPipeline {
 
         let (instance_buffer, instance_capacity) =
             create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY)?;
+        // Slot 0 is the null SRV; slot 1 is reserved for the cell-color bitmap.
+        let bg_srv_index = 1u32;
 
         Ok(Self {
             device: device.clone(),
@@ -208,7 +296,7 @@ impl TextPipeline {
             srv_cpu_start,
             srv_gpu_start,
             srv_descriptor_size,
-            next_srv: 1,
+            next_srv: 2,
             pages: Vec::new(),
             pending_uploads: Vec::new(),
             instance_buffer,
@@ -216,7 +304,20 @@ impl TextPipeline {
             instances: Vec::new(),
             batches: Vec::new(),
             cursor: None,
+            panes: Vec::new(),
+            frame_keys: Vec::new(),
+            frame_generations: Vec::new(),
+            frame_draws: Vec::new(),
+            frame_bgs: Vec::new(),
+            frame_valid: false,
+            cache_enabled: true,
+            bg_texture: None,
+            bg_srv_index,
+            bg_capacity: (0, 0),
+            bg_state: D3D12_RESOURCE_STATE_COPY_DEST,
             position_scale: [1.0, 1.0],
+            draw_origin: [0.0; 2],
+            draw_scale: 1.0,
             viewport: [0.0, 0.0, 1.0, 1.0],
             scissor: RECT {
                 left: 0,
@@ -250,6 +351,11 @@ impl TextPipeline {
         };
     }
 
+    pub(super) fn set_draw_transform(&mut self, origin: [f32; 2], scale: f32) {
+        self.draw_origin = origin;
+        self.draw_scale = scale;
+    }
+
     /// Convert the terminal render state into background, glyph, decoration,
     /// and cursor instances.
     pub(super) fn build(
@@ -261,22 +367,213 @@ impl TextPipeline {
         origin_y: f32,
     ) -> Result<()> {
         self.begin_frame();
-        self.build_pane(cache, state, colors, origin_x, origin_y)?;
+        self.frame_draws.clear();
+        self.frame_bgs.clear();
+        let draw = self.build_pane(cache, state, colors, origin_x, origin_y)?;
+        self.frame_draws.push(draw);
         self.finish_frame()
     }
 
     /// Start a multi-pane frame by clearing the previous frame's geometry.
+    ///
+    /// Per-pane cache entries are kept; only the assembled frame is dropped.
     pub(super) fn begin_frame(&mut self) {
         self.instances.clear();
         self.batches.clear();
+        self.frame_valid = false;
     }
 
-    /// Append one pane to the current frame.
+    /// Drop every cached pane.
     ///
-    /// The caller must call [`Self::begin_frame`] first, then
-    /// [`Self::finish_frame`] after all panes are built. Each pane returns the
-    /// batch range that [`Self::draw_background_range`] and
-    /// [`Self::draw_foreground_range`] should draw.
+    /// Call after font, DPI, padding, or color changes, which alter every
+    /// pane's instances and invalidate their atlas references.
+    pub(super) fn invalidate_geometry(&mut self) {
+        self.panes.clear();
+        self.frame_keys.clear();
+        self.frame_generations.clear();
+        self.frame_draws.clear();
+        self.frame_bgs.clear();
+        self.frame_valid = false;
+    }
+
+    pub(super) fn invalidate_atlas_geometry(&mut self) {
+        self.pending_uploads.clear();
+        self.pages.clear();
+        self.next_srv = 2;
+        self.bg_texture = None;
+        self.bg_capacity = (0, 0);
+        self.invalidate_geometry();
+    }
+
+    pub(super) fn atlas_near_capacity(&self) -> bool {
+        self.next_srv >= MAX_SRV_DESCRIPTORS * 3 / 4
+    }
+
+    /// Enable or disable per-pane geometry caching.
+    ///
+    /// Disabling is a development aid (`MINA_RENDER_CACHE=0`) for comparing
+    /// renderer cost against an uncached frame.
+    pub(super) fn set_cache_enabled(&mut self, enabled: bool) {
+        self.cache_enabled = enabled;
+        if !enabled {
+            self.invalidate_geometry();
+        }
+    }
+
+    /// Assemble the instances and batches for one multi-pane frame.
+    ///
+    /// Geometry is cached per pane and keyed by identity and focus. Content
+    /// updates use [`RenderState::dirty`]: unchanged generations reuse the
+    /// cache, partial dirt rebuilds only dirty rows, and full dirt rebuilds
+    /// the pane. Draw origins and clips do not affect the cache.
+    pub(super) fn build_frame(
+        &mut self,
+        cache: &mut GlyphCache,
+        panes: &[PaneFrame<'_>],
+        colors: &ColorConfig,
+        base_font_size: f32,
+        dpi: f32,
+    ) -> Result<FrameBuild> {
+        let key = |pane: &PaneFrame<'_>| {
+            PaneKey::new(
+                pane,
+                crate::renderer::raster_font_px(pane.font_size.unwrap_or(base_font_size), dpi),
+            )
+        };
+        if self.cache_enabled
+            && self.frame_valid
+            && panes.iter().map(key).eq(self.frame_keys.iter().copied())
+            && panes
+                .iter()
+                .map(|pane| pane.generation)
+                .eq(self.frame_generations.iter().copied())
+        {
+            return Ok(FrameBuild {
+                panes_rebuilt: 0,
+                rows_rebuilt: 0,
+                reused: true,
+            });
+        }
+
+        self.begin_frame();
+        self.frame_keys.clear();
+        self.frame_generations.clear();
+        self.frame_draws.clear();
+        self.frame_bgs.clear();
+        let mut panes_rebuilt = 0;
+        let mut rows_rebuilt = 0;
+
+        for pane in panes {
+            let key = key(pane);
+            self.frame_keys.push(key);
+            self.frame_generations.push(pane.generation);
+            let cached = if self.cache_enabled {
+                self.panes.iter().position(|entry| entry.key.id == key.id)
+            } else {
+                None
+            };
+
+            if self.cache_enabled
+                && let Some(index) = cached
+                && self.panes[index].key == key
+            {
+                let same_generation = self.panes[index].generation == pane.generation;
+                let dirty = pane.state.dirty;
+                if same_generation || dirty == Dirty::False {
+                    self.panes[index].generation = pane.generation;
+                    let draw = self.append_cached(index);
+                    self.frame_draws.push(draw);
+                    continue;
+                }
+                if dirty == Dirty::Partial {
+                    cache.select_size(f32::from_bits(key.font_px_bits))?;
+                    let mut geometry =
+                        std::mem::replace(&mut self.panes[index].geometry, PaneGeometry::empty());
+                    let rebuilt = Self::patch_pane_geometry(
+                        cache,
+                        pane.state,
+                        colors,
+                        pane.focused,
+                        &mut geometry,
+                        &mut self.pending_uploads,
+                    )?;
+                    self.panes[index].geometry = geometry;
+                    rows_rebuilt += rebuilt;
+                    panes_rebuilt += 1;
+                    self.panes[index].generation = pane.generation;
+                    let draw = self.append_cached(index);
+                    self.frame_draws.push(draw);
+                    continue;
+                }
+            }
+
+            cache.select_size(f32::from_bits(key.font_px_bits))?;
+            let (geometry, rebuilt) = Self::build_pane_geometry(
+                cache,
+                pane.state,
+                colors,
+                pane.focused,
+                &mut self.pending_uploads,
+            )?;
+            rows_rebuilt += rebuilt;
+            panes_rebuilt += 1;
+
+            let draw = if self.cache_enabled {
+                let index = match cached {
+                    Some(index) => {
+                        self.panes[index] = CachedPane {
+                            key,
+                            generation: pane.generation,
+                            geometry,
+                        };
+                        index
+                    }
+                    None => {
+                        self.panes.push(CachedPane {
+                            key,
+                            generation: pane.generation,
+                            geometry,
+                        });
+                        self.panes.len() - 1
+                    }
+                };
+                self.append_cached(index)
+            } else {
+                self.append_geometry(geometry)
+            };
+            self.frame_draws.push(draw);
+        }
+
+        // Drop panes that are no longer visible so the cache stays bounded.
+        self.panes
+            .retain(|entry| self.frame_keys.iter().any(|key| key.id == entry.key.id));
+
+        self.finish_frame()?;
+        self.frame_valid = true;
+
+        Ok(FrameBuild {
+            panes_rebuilt,
+            rows_rebuilt,
+            reused: false,
+        })
+    }
+
+    pub(super) fn pane_draw(&self, index: usize) -> &PaneDraw {
+        &self.frame_draws[index]
+    }
+
+    pub(super) fn pane_draw_count(&self) -> usize {
+        self.frame_draws.len()
+    }
+
+    pub(super) fn scissor(&self) -> RECT {
+        self.scissor
+    }
+
+    /// Append one pane to the current frame, bypassing the pane cache.
+    ///
+    /// Used by the single-pane [`Self::build`] path. The multi-pane path uses
+    /// [`Self::build_frame`].
     pub(super) fn build_pane(
         &mut self,
         cache: &mut GlyphCache,
@@ -285,16 +582,109 @@ impl TextPipeline {
         origin_x: f32,
         origin_y: f32,
     ) -> Result<PaneDraw> {
+        let _ = (origin_x, origin_y);
+        let (geometry, _) =
+            Self::build_pane_geometry(cache, state, colors, true, &mut self.pending_uploads)?;
+        self.cursor = geometry.cursor;
+        Ok(self.append_geometry(geometry))
+    }
+
+    /// Build one pane's instances and batches, independent of frame position.
+    fn build_pane_geometry(
+        cache: &mut GlyphCache,
+        state: &RenderState,
+        colors: &ColorConfig,
+        focused: bool,
+        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+    ) -> Result<(PaneGeometry, usize)> {
+        let cols = state.cols;
+        let row_count = state.rows;
+        let metrics = *cache.metrics();
+        let mut geometry = PaneGeometry {
+            rows: (0..row_count)
+                .map(|_| RowGeometry { items: Vec::new() })
+                .collect(),
+            // Transparent default: the swap-chain clear carries
+            // `background-opacity` / acrylic; only non-default cell colors are
+            // written opaque, matching the old per-cell solid skip.
+            bg_cells: vec![[0, 0, 0, 0]; usize::from(cols) * usize::from(row_count)],
+            cols,
+            row_count,
+            cell_size: [
+                metrics.cell_width.max(1) as f32,
+                metrics.cell_height.max(1) as f32,
+            ],
+            instances: Vec::new(),
+            batches: Vec::new(),
+            cursor: None,
+        };
+        let rebuilt = Self::fill_pane_geometry(
+            cache,
+            state,
+            colors,
+            focused,
+            &mut geometry,
+            pending_uploads,
+            true,
+        )?;
+        Ok((geometry, rebuilt))
+    }
+
+    /// Rebuild only dirty rows inside an existing pane geometry.
+    fn patch_pane_geometry(
+        cache: &mut GlyphCache,
+        state: &RenderState,
+        colors: &ColorConfig,
+        focused: bool,
+        geometry: &mut PaneGeometry,
+        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+    ) -> Result<usize> {
+        let cols = state.cols;
+        let row_count = state.rows;
+        if geometry.cols != cols || geometry.row_count != row_count {
+            *geometry =
+                Self::build_pane_geometry(cache, state, colors, focused, pending_uploads)?.0;
+            return Ok(usize::from(row_count));
+        }
+        Self::fill_pane_geometry(
+            cache,
+            state,
+            colors,
+            focused,
+            geometry,
+            pending_uploads,
+            false,
+        )
+    }
+
+    /// Walk viewport rows into `geometry`. When `all_rows` is false, only dirty
+    /// rows are rebuilt.
+    fn fill_pane_geometry(
+        cache: &mut GlyphCache,
+        state: &RenderState,
+        colors: &ColorConfig,
+        focused: bool,
+        geometry: &mut PaneGeometry,
+        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        all_rows: bool,
+    ) -> Result<usize> {
         let metrics = *cache.metrics();
         let cell_width = metrics.cell_width.max(1) as f32;
         let cell_height = metrics.cell_height.max(1) as f32;
+        geometry.cell_size = [cell_width, cell_height];
         let baseline_in_cell = (metrics.cell_height - metrics.cell_baseline) as f32;
-        let default_bg = rgba(state.colors.background, 255);
         let faint_alpha = unit_alpha(colors.faint_opacity);
+        let cols = usize::from(state.cols);
 
-        let cursor = CursorState::new(state, colors, cell_width, cell_height, origin_x, origin_y);
-        let mut builders: Vec<BatchBuilder> = Vec::new();
+        let cursor = CursorState::new(
+            state,
+            colors,
+            [cell_width, cell_height],
+            [0.0, 0.0],
+            focused,
+        );
 
+        let mut rows_rebuilt = 0;
         let range = state.row_data_range();
         for (row_index, row) in state.row_data[range.start..range.end].iter().enumerate() {
             let y = state.viewport_y(range.start + row_index);
@@ -302,19 +692,28 @@ impl TextPipeline {
                 continue;
             }
             let y = y as u32;
-            let row_top = origin_y + y as f32 * cell_height;
+            if !all_rows && !row.dirty {
+                continue;
+            }
+            rows_rebuilt += 1;
+            let row_top = y as f32 * cell_height;
             let baseline = row_top + baseline_in_cell;
+            let mut items = Vec::new();
+            let bg_row = &mut geometry.bg_cells[y as usize * cols..][..cols];
 
-            for (x, cell) in row.cells.iter().enumerate().take(usize::from(state.cols)) {
-                let x = x as u32;
+            for (x, cell) in row.cells.iter().enumerate().take(cols) {
+                let x_u = x as u32;
                 let wide = cell.raw.wide();
+                // Wide bases paint both cells; do not overwrite with the default.
                 if matches!(wide, Wide::SpacerTail | Wide::SpacerHead) {
                     continue;
                 }
                 let width_cells = if matches!(wide, Wide::Wide) { 2 } else { 1 };
                 let selected = row
                     .selection
-                    .map(|selection| x >= u32::from(selection[0]) && x <= u32::from(selection[1]))
+                    .map(|selection| {
+                        x_u >= u32::from(selection[0]) && x_u <= u32::from(selection[1])
+                    })
                     .unwrap_or(false);
 
                 let (style_fg, style_bg) = cell_colors(state, colors, cell);
@@ -339,7 +738,7 @@ impl TextPipeline {
 
                 let cursor_block = cursor
                     .as_ref()
-                    .is_some_and(|cursor| cursor.is_block() && cursor.covers(x, y));
+                    .is_some_and(|cursor| cursor.is_block() && cursor.covers(x_u, y));
                 if cursor_block {
                     fg = colors.cursor_text.map_or(state.colors.background, |color| {
                         color.resolve(style_fg, style_bg, inverse)
@@ -347,24 +746,25 @@ impl TextPipeline {
                 }
 
                 let alpha = if cell.style.faint() { faint_alpha } else { 255 };
-                let bg = rgba(bg, 255);
                 let fg = rgba(fg, alpha);
-
-                if bg != default_bg {
-                    push_solid(
-                        &mut builders,
-                        Layer::Background,
-                        [origin_x + x as f32 * cell_width, row_top],
-                        [cell_width * width_cells as f32, cell_height],
-                        bg,
-                    );
+                // Leave default-background cells transparent so the acrylic /
+                // opacity clear remains visible (Ghostty/WT still tint via the
+                // surface clear; only differing cell colors cover it).
+                let cell_bg = if bg == state.colors.background {
+                    [0, 0, 0, 0]
+                } else {
+                    rgba(bg, 255)
+                };
+                bg_row[x] = cell_bg;
+                if width_cells == 2 && x + 1 < cols {
+                    bg_row[x + 1] = cell_bg;
                 }
 
                 if cell.style.invisible() {
                     continue;
                 }
 
-                let cell_origin_x = origin_x + x as f32 * cell_width;
+                let cell_origin_x = x_u as f32 * cell_width;
                 let cell_width_px = cell_width * width_cells as f32;
 
                 if cell.style.underline() != crate::terminal::sgr::Underline::None {
@@ -373,123 +773,129 @@ impl TextPipeline {
                         .resolved_underline_color(&state.colors.palette)
                         .map(|color| rgba(color, alpha))
                         .unwrap_or(fg);
-                    push_solid(
-                        &mut builders,
+                    items.push((
                         Layer::Background,
-                        [cell_origin_x, row_top + metrics.underline_position as f32],
-                        [cell_width_px, metrics.underline_thickness.max(1) as f32],
-                        color,
-                    );
+                        BatchKind::Solid,
+                        solid_instance(
+                            [cell_origin_x, row_top + metrics.underline_position as f32],
+                            [cell_width_px, metrics.underline_thickness.max(1) as f32],
+                            color,
+                        ),
+                    ));
                 }
                 if cell.style.overline() {
-                    push_solid(
-                        &mut builders,
+                    items.push((
                         Layer::Background,
-                        [cell_origin_x, row_top + metrics.overline_position as f32],
-                        [cell_width_px, metrics.overline_thickness.max(1) as f32],
-                        fg,
-                    );
+                        BatchKind::Solid,
+                        solid_instance(
+                            [cell_origin_x, row_top + metrics.overline_position as f32],
+                            [cell_width_px, metrics.overline_thickness.max(1) as f32],
+                            fg,
+                        ),
+                    ));
                 }
 
-                let text = cell_text(cell);
-                if !text.is_empty() && text != "\u{20}" {
-                    let mut pen_x = cell_origin_x;
-                    for run in cache.shape(&text) {
-                        for glyph in &run.glyphs {
-                            if let Some(region) =
-                                cache.glyph(run.face, glyph.glyph_id, cell.style.bold())
-                            {
-                                push_atlas(
-                                    &mut builders,
-                                    Layer::Text,
-                                    region.kind,
-                                    region.page,
-                                    Instance {
-                                        // The atlas is point-sampled, so
-                                        // quads must sit on whole pixels.
-                                        position: [
-                                            (pen_x + glyph.x_offset).round() + region.left as f32,
-                                            (baseline - glyph.y_offset).round() - region.top as f32,
-                                        ],
-                                        size: [region.width as f32, region.height as f32],
-                                        uv: region.uv(),
-                                        color: fg,
-                                    },
-                                );
-                            }
-                            pen_x += glyph.x_advance;
-                        }
-                    }
-                }
+                push_cell_glyphs(cache, cell, cell_origin_x, baseline, fg, &mut items);
 
                 if cell.style.strikethrough() {
-                    push_solid(
-                        &mut builders,
+                    items.push((
                         Layer::Overlay,
-                        [
-                            cell_origin_x,
-                            row_top + metrics.strikethrough_position as f32,
-                        ],
-                        [cell_width_px, metrics.strikethrough_thickness.max(1) as f32],
-                        fg,
-                    );
+                        BatchKind::Solid,
+                        solid_instance(
+                            [
+                                cell_origin_x,
+                                row_top + metrics.strikethrough_position as f32,
+                            ],
+                            [cell_width_px, metrics.strikethrough_thickness.max(1) as f32],
+                            fg,
+                        ),
+                    ));
                 }
             }
+
+            geometry.rows[y as usize] = RowGeometry { items };
         }
 
-        self.cursor = cursor.as_ref().map(|cursor| DrawnCursor {
+        let drawn_cursor = cursor.as_ref().map(|cursor| DrawnCursor {
             rect: cursor.rect(),
             color: [cursor.color[0], cursor.color[1], cursor.color[2]],
         });
+        let mut cursor_items = Vec::new();
         if let Some(cursor) = cursor {
-            cursor.push(&mut builders);
+            cursor.push_items(&mut cursor_items);
         }
+        geometry.cursor = drawn_cursor;
+        assemble_pane_geometry(geometry, &cursor_items);
 
-        // New glyphs mark their atlas pages dirty. Upload whole pages for now;
-        // the page size is modest and this only happens when the atlas grows.
         for (kind, page, _region) in cache.take_dirty() {
-            if !self.pending_uploads.contains(&(kind, page)) {
-                self.pending_uploads.push((kind, page));
+            if !pending_uploads.contains(&(kind, page)) {
+                pending_uploads.push((kind, page));
             }
         }
 
-        builders.sort_by_key(|builder| {
-            (
-                builder.layer as u8,
-                match builder.kind {
-                    BatchKind::Atlas { kind, .. } => match kind {
-                        AtlasKind::Alpha => 0u8,
-                        AtlasKind::Color => 1u8,
-                    },
-                    BatchKind::Solid => 2u8,
-                },
-                match builder.kind {
-                    BatchKind::Atlas { page, .. } => page,
-                    BatchKind::Solid => 0,
-                },
-            )
-        });
+        Ok(rows_rebuilt)
+    }
 
+    /// Append a cached pane's geometry to the current frame.
+    fn append_cached(&mut self, index: usize) -> PaneDraw {
+        let entry = &self.panes[index];
+        let bg_index = self.frame_bgs.len();
+        self.frame_bgs.push(entry.geometry.bg_cells.clone());
+        let bg_cols = entry.geometry.cols;
+        let bg_rows = entry.geometry.row_count;
+        let cell_size = entry.geometry.cell_size;
+        let cursor = entry.geometry.cursor;
+        let base = self.instances.len() as u32;
         let batch_start = self.batches.len();
-        for builder in builders {
-            let start = self.instances.len() as u32;
-            let count = builder.instances.len() as u32;
-            if count == 0 {
-                continue;
-            }
-            self.instances.extend_from_slice(&builder.instances);
+        self.instances
+            .extend_from_slice(&self.panes[index].geometry.instances);
+        for batch in &self.panes[index].geometry.batches {
             self.batches.push(Batch {
-                layer: builder.layer,
-                kind: builder.kind,
-                start,
-                count,
+                start: batch.start + base,
+                ..*batch
             });
         }
-
-        Ok(PaneDraw {
+        PaneDraw {
             batch_range: batch_start..self.batches.len(),
-            cursor: self.cursor,
-        })
+            cursor,
+            bg_index,
+            bg_cols,
+            bg_rows,
+            cell_size,
+        }
+    }
+
+    /// Append a freshly built pane to the current frame.
+    fn append_geometry(&mut self, geometry: PaneGeometry) -> PaneDraw {
+        let bg_index = self.frame_bgs.len();
+        self.frame_bgs.push(geometry.bg_cells);
+        let base = self.instances.len() as u32;
+        let batch_start = self.batches.len();
+        self.instances.extend_from_slice(&geometry.instances);
+        for batch in &geometry.batches {
+            self.batches.push(Batch {
+                start: batch.start + base,
+                ..*batch
+            });
+        }
+        PaneDraw {
+            batch_range: batch_start..self.batches.len(),
+            cursor: geometry.cursor,
+            bg_index,
+            bg_cols: geometry.cols,
+            bg_rows: geometry.row_count,
+            cell_size: geometry.cell_size,
+        }
+    }
+
+    /// Number of instances in the assembled frame, for debug metrics.
+    pub(super) fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// Size of the assembled instance data, for debug metrics.
+    pub(super) fn instance_bytes(&self) -> usize {
+        self.instances.len() * size_of::<Instance>()
     }
 
     /// Upload the completed frame's instance data.
@@ -641,6 +1047,254 @@ impl TextPipeline {
         self.draw_layers(command_list, |layer| layer != Layer::Background, range);
     }
 
+    /// Blend a solid color over the current scissor without adding an instance.
+    pub(super) fn draw_pane_overlay(
+        &self,
+        command_list: &ID3D12GraphicsCommandList,
+        color: [u8; 4],
+    ) {
+        self.bind_draw_state(command_list);
+        self.set_draw_constants(command_list, 3, u32::from_le_bytes(color));
+        // The shader ignores the instance in overlay mode.
+        unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
+    }
+
+    /// Upload one pane's cell-color bitmap and draw it as a grid-sized quad.
+    ///
+    /// The quad is `cols×cell_width` by `rows×cell_height` in pane-local
+    /// pixels so each texel lines up with the glyph grid. Stretching to the
+    /// content scissor left leftover pixels and shifted highlights.
+    ///
+    /// Returned upload buffers must stay alive until the frame fence completes.
+    pub(super) fn draw_cell_backgrounds(
+        &mut self,
+        command_list: &ID3D12GraphicsCommandList,
+        draw: &PaneDraw,
+    ) -> Result<Vec<ID3D12Resource>> {
+        let mut keepalive = Vec::new();
+        if draw.bg_cols == 0 || draw.bg_rows == 0 {
+            return Ok(keepalive);
+        }
+        let cols = u32::from(draw.bg_cols);
+        let rows = u32::from(draw.bg_rows);
+        let cells = self
+            .frame_bgs
+            .get(draw.bg_index)
+            .cloned()
+            .unwrap_or_default();
+        if cells.is_empty() {
+            return Ok(keepalive);
+        }
+        self.ensure_bg_texture(cols, rows)?;
+        keepalive.push(self.upload_bg_cells(command_list, &cells, cols, rows)?);
+
+        let uv_max = [
+            cols as f32 / self.bg_capacity.0.max(1) as f32,
+            rows as f32 / self.bg_capacity.1.max(1) as f32,
+        ];
+        let instance = Instance {
+            position: [0.0, 0.0],
+            size: [
+                cols as f32 * draw.cell_size[0],
+                rows as f32 * draw.cell_size[1],
+            ],
+            uv: [0.0, 0.0, uv_max[0], uv_max[1]],
+            color: [255, 255, 255, 255],
+        };
+        let instance_upload = create_upload_buffer(&self.device, size_of::<Instance>() as u64)?;
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            instance_upload.Map(
+                0,
+                Some(&D3D12_RANGE { Begin: 0, End: 0 }),
+                Some(&mut mapped),
+            )
+        }
+        .context("failed to map the cell-color instance buffer")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &instance as *const Instance as *const u8,
+                mapped as *mut u8,
+                size_of::<Instance>(),
+            );
+            instance_upload.Unmap(0, None);
+        }
+
+        let view = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: unsafe { instance_upload.GetGPUVirtualAddress() },
+            SizeInBytes: size_of::<Instance>() as u32,
+            StrideInBytes: size_of::<Instance>() as u32,
+        };
+        let viewport = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: self.viewport[0],
+            TopLeftY: self.viewport[1],
+            Width: self.viewport[2],
+            Height: self.viewport[3],
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let gpu_handle = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.srv_gpu_start.ptr
+                + u64::from(self.bg_srv_index) * u64::from(self.srv_descriptor_size),
+        };
+        unsafe {
+            command_list.SetGraphicsRootSignature(&self.root_signature);
+            command_list.SetPipelineState(&self.pipeline_state);
+            command_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            command_list.IASetVertexBuffers(0, Some(&[view]));
+            command_list.RSSetViewports(&[viewport]);
+            command_list.RSSetScissorRects(&[self.scissor]);
+            command_list.SetGraphicsRootDescriptorTable(0, gpu_handle);
+        }
+        self.set_draw_constants(command_list, 4, 0);
+        unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
+        keepalive.push(instance_upload);
+        Ok(keepalive)
+    }
+
+    fn ensure_bg_texture(&mut self, cols: u32, rows: u32) -> Result<()> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if self.bg_capacity.0 >= cols && self.bg_capacity.1 >= rows && self.bg_texture.is_some() {
+            return Ok(());
+        }
+        let width = cols.max(self.bg_capacity.0).next_power_of_two().max(1);
+        let height = rows.max(self.bg_capacity.1).next_power_of_two().max(1);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperty: windows::Win32::Graphics::Direct3D12::D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: windows::Win32::Graphics::Direct3D12::D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let mut resource = None;
+        unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut resource,
+            )
+        }
+        .context("failed to create the cell-color bitmap")?;
+        let texture: ID3D12Resource =
+            resource.context("cell-color bitmap creation returned no resource")?;
+        let cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.srv_cpu_start.ptr
+                + self.bg_srv_index as usize * self.srv_descriptor_size as usize,
+        };
+        unsafe {
+            self.device
+                .CreateShaderResourceView(&texture, None, cpu_handle);
+        }
+        self.bg_texture = Some(texture);
+        self.bg_capacity = (width, height);
+        self.bg_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        Ok(())
+    }
+
+    fn upload_bg_cells(
+        &mut self,
+        command_list: &ID3D12GraphicsCommandList,
+        cells: &[[u8; 4]],
+        cols: u32,
+        rows: u32,
+    ) -> Result<ID3D12Resource> {
+        let texture = self
+            .bg_texture
+            .as_ref()
+            .context("cell-color bitmap is missing")?
+            .clone();
+        let row_pitch = align_to(cols as usize * 4, 256) as u32;
+        let upload = create_upload_buffer(&self.device, u64::from(row_pitch) * u64::from(rows))?;
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            upload.Map(
+                0,
+                Some(&D3D12_RANGE { Begin: 0, End: 0 }),
+                Some(&mut mapped),
+            )
+        }
+        .context("failed to map the cell-color upload buffer")?;
+        for y in 0..rows as usize {
+            let source = &cells[y * cols as usize..][..cols as usize];
+            let destination = unsafe { (mapped as *mut u8).add(y * row_pitch as usize) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source.as_ptr() as *const u8,
+                    destination,
+                    source.len() * 4,
+                );
+            }
+        }
+        unsafe { upload.Unmap(0, None) };
+
+        if self.bg_state != D3D12_RESOURCE_STATE_COPY_DEST {
+            transition_resource(
+                command_list,
+                &texture,
+                self.bg_state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            self.bg_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+
+        let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let mut source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(upload.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: cols,
+                        Height: rows,
+                        Depth: 1,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        unsafe {
+            command_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+            ManuallyDrop::drop(&mut destination.pResource);
+            ManuallyDrop::drop(&mut source.pResource);
+        }
+        transition_resource(
+            command_list,
+            &texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        self.bg_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        Ok(upload)
+    }
+
     fn draw_layers(
         &self,
         command_list: &ID3D12GraphicsCommandList,
@@ -655,30 +1309,8 @@ impl TextPipeline {
             return;
         }
 
-        let view = D3D12_VERTEX_BUFFER_VIEW {
-            BufferLocation: unsafe { self.instance_buffer.GetGPUVirtualAddress() },
-            SizeInBytes: (self.instances.len() * size_of::<Instance>()) as u32,
-            StrideInBytes: size_of::<Instance>() as u32,
-        };
-        let viewport = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
-            TopLeftX: self.viewport[0],
-            TopLeftY: self.viewport[1],
-            Width: self.viewport[2],
-            Height: self.viewport[3],
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-
+        self.bind_draw_state(command_list);
         unsafe {
-            command_list.SetGraphicsRootSignature(&self.root_signature);
-            command_list.SetPipelineState(&self.pipeline_state);
-            command_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
-            command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            command_list.IASetVertexBuffers(0, Some(&[view]));
-            command_list.RSSetViewports(&[viewport]);
-            command_list.RSSetScissorRects(&[self.scissor]);
-            command_list.SetGraphicsRootDescriptorTable(0, self.srv_gpu_start);
-
             for batch in self.batches[range.clone()]
                 .iter()
                 .filter(|batch| include(batch.layer))
@@ -705,24 +1337,63 @@ impl TextPipeline {
                     BatchKind::Solid => (2u32, None),
                 };
 
-                let constants = [
-                    self.position_scale[0].to_bits(),
-                    self.position_scale[1].to_bits(),
-                    mode,
-                    0,
-                ];
-                command_list.SetGraphicsRoot32BitConstants(
-                    1,
-                    constants.len() as u32,
-                    constants.as_ptr() as *const c_void,
-                    0,
-                );
-
+                self.set_draw_constants(command_list, mode, 0);
                 if let Some(descriptor) = descriptor {
                     command_list.SetGraphicsRootDescriptorTable(0, descriptor);
                 }
                 command_list.DrawInstanced(6, batch.count, 0, batch.start);
             }
+        }
+    }
+
+    fn bind_draw_state(&self, command_list: &ID3D12GraphicsCommandList) {
+        let view = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: unsafe { self.instance_buffer.GetGPUVirtualAddress() },
+            SizeInBytes: (self.instances.len().max(1) * size_of::<Instance>()) as u32,
+            StrideInBytes: size_of::<Instance>() as u32,
+        };
+        let viewport = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: self.viewport[0],
+            TopLeftY: self.viewport[1],
+            Width: self.viewport[2],
+            Height: self.viewport[3],
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            command_list.SetGraphicsRootSignature(&self.root_signature);
+            command_list.SetPipelineState(&self.pipeline_state);
+            command_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            command_list.IASetVertexBuffers(0, Some(&[view]));
+            command_list.RSSetViewports(&[viewport]);
+            command_list.RSSetScissorRects(&[self.scissor]);
+            command_list.SetGraphicsRootDescriptorTable(0, self.srv_gpu_start);
+        }
+    }
+
+    fn set_draw_constants(
+        &self,
+        command_list: &ID3D12GraphicsCommandList,
+        mode: u32,
+        overlay_rgba: u32,
+    ) {
+        let constants = [
+            self.position_scale[0].to_bits(),
+            self.position_scale[1].to_bits(),
+            mode,
+            overlay_rgba,
+            self.draw_origin[0].to_bits(),
+            self.draw_origin[1].to_bits(),
+            self.draw_scale.to_bits(),
+        ];
+        unsafe {
+            command_list.SetGraphicsRoot32BitConstants(
+                1,
+                constants.len() as u32,
+                constants.as_ptr() as *const c_void,
+                0,
+            );
         }
     }
 
@@ -868,6 +1539,149 @@ fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
     [color.r, color.g, color.b, alpha]
 }
 
+impl PaneGeometry {
+    fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            bg_cells: Vec::new(),
+            cols: 0,
+            row_count: 0,
+            cell_size: [1.0, 1.0],
+            instances: Vec::new(),
+            batches: Vec::new(),
+            cursor: None,
+        }
+    }
+}
+
+fn assemble_pane_geometry(
+    geometry: &mut PaneGeometry,
+    cursor_items: &[(Layer, BatchKind, Instance)],
+) {
+    let mut builders: Vec<BatchBuilder> = Vec::new();
+    for row in &geometry.rows {
+        for &(layer, kind, instance) in &row.items {
+            let index = builder_index(&mut builders, layer, kind);
+            builders[index].instances.push(instance);
+        }
+    }
+    for &(layer, kind, instance) in cursor_items {
+        let index = builder_index(&mut builders, layer, kind);
+        builders[index].instances.push(instance);
+    }
+    builders.sort_by_key(|builder| {
+        (
+            builder.layer as u8,
+            match builder.kind {
+                BatchKind::Atlas { kind, .. } => match kind {
+                    AtlasKind::Alpha => 0u8,
+                    AtlasKind::Color => 1u8,
+                },
+                BatchKind::Solid => 2u8,
+            },
+            match builder.kind {
+                BatchKind::Atlas { page, .. } => page,
+                BatchKind::Solid => 0,
+            },
+        )
+    });
+
+    geometry.instances.clear();
+    geometry.batches.clear();
+    for builder in builders {
+        let start = geometry.instances.len() as u32;
+        let count = builder.instances.len() as u32;
+        if count == 0 {
+            continue;
+        }
+        geometry.instances.extend_from_slice(&builder.instances);
+        geometry.batches.push(Batch {
+            layer: builder.layer,
+            kind: builder.kind,
+            start,
+            count,
+        });
+    }
+}
+
+fn solid_instance(position: [f32; 2], size: [f32; 2], color: [u8; 4]) -> Instance {
+    Instance {
+        position,
+        size,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color,
+    }
+}
+
+fn push_cell_glyphs(
+    cache: &mut GlyphCache,
+    cell: &RenderCell,
+    cell_origin_x: f32,
+    baseline: f32,
+    fg: [u8; 4],
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    let runs = cell_shaped_runs(cache, cell);
+    let mut pen_x = cell_origin_x;
+    for run in runs {
+        for glyph in &run.glyphs {
+            if let Some(region) = cache.glyph(run.face, glyph.glyph_id, cell.style.bold()) {
+                items.push((
+                    Layer::Text,
+                    BatchKind::Atlas {
+                        kind: region.kind,
+                        page: region.page,
+                    },
+                    Instance {
+                        position: [
+                            (pen_x + glyph.x_offset).round() + region.left as f32,
+                            (baseline - glyph.y_offset).round() - region.top as f32,
+                        ],
+                        size: [region.width as f32, region.height as f32],
+                        uv: region.uv(),
+                        color: fg,
+                    },
+                ));
+            }
+            pen_x += glyph.x_advance;
+        }
+    }
+}
+
+fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun> {
+    let bold = cell.style.bold();
+    let codepoint = cell.raw.codepoint();
+    if cell.grapheme.is_empty() {
+        let Some(ch) = char::from_u32(codepoint) else {
+            return Vec::new();
+        };
+        if ch == '\0' || ch == ' ' {
+            return Vec::new();
+        }
+        if let Some(run) = cache.shape_simple_style(ch, bold) {
+            return vec![run];
+        }
+        let mut tmp = [0u8; 4];
+        let text = ch.encode_utf8(&mut tmp);
+        // Full shape still uses the regular face path; the cmap fast path
+        // above covers the common bold ASCII case with the bold face.
+        return cache.shape(text);
+    }
+
+    let text = cell_text(cell);
+    if text.is_empty() || text == " " {
+        return Vec::new();
+    }
+    if bold
+        && text.chars().count() == 1
+        && let Some(ch) = text.chars().next()
+        && let Some(run) = cache.shape_simple_style(ch, true)
+    {
+        return vec![run];
+    }
+    cache.shape(&text)
+}
+
 fn cell_text(cell: &RenderCell) -> String {
     let mut text = String::new();
     let codepoint = cell.raw.codepoint();
@@ -901,33 +1715,6 @@ fn builder_index(builders: &mut Vec<BatchBuilder>, layer: Layer, kind: BatchKind
     }
 }
 
-fn push_solid(
-    builders: &mut Vec<BatchBuilder>,
-    layer: Layer,
-    position: [f32; 2],
-    size: [f32; 2],
-    color: [u8; 4],
-) {
-    let index = builder_index(builders, layer, BatchKind::Solid);
-    builders[index].instances.push(Instance {
-        position,
-        size,
-        uv: [0.0; 4],
-        color,
-    });
-}
-
-fn push_atlas(
-    builders: &mut Vec<BatchBuilder>,
-    layer: Layer,
-    kind: AtlasKind,
-    page: u32,
-    instance: Instance,
-) {
-    let index = builder_index(builders, layer, BatchKind::Atlas { kind, page });
-    builders[index].instances.push(instance);
-}
-
 /// Bar cursor width in pixels.
 const BAR_WIDTH: f32 = 2.0;
 /// Underline cursor thickness in pixels.
@@ -949,12 +1736,11 @@ impl CursorState {
     fn new(
         state: &RenderState,
         colors: &ColorConfig,
-        cell_width: f32,
-        cell_height: f32,
-        origin_x: f32,
-        origin_y: f32,
+        [cell_width, cell_height]: [f32; 2],
+        [origin_x, origin_y]: [f32; 2],
+        focused: bool,
     ) -> Option<Self> {
-        if !state.cursor.visible {
+        if !focused || !state.cursor.visible {
             return None;
         }
         let viewport = state.cursor.viewport?;
@@ -1016,7 +1802,7 @@ impl CursorState {
         }
     }
 
-    fn push(&self, builders: &mut Vec<BatchBuilder>) {
+    fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {
         let x = self.origin_x + self.x as f32 * self.cell_width;
         let y = self.origin_y + self.y as f32 * self.cell_height;
         let width = self.cell_width * self.width_cells as f32;
@@ -1024,66 +1810,80 @@ impl CursorState {
 
         match self.style {
             cursor::Style::Block => {
-                push_solid(
-                    builders,
+                items.push((
                     Layer::Background,
-                    [x, y],
-                    [width, height],
-                    self.color,
-                );
+                    BatchKind::Solid,
+                    solid_instance([x, y], [width, height], self.color),
+                ));
             }
             cursor::Style::BlockHollow => {
                 let thickness = 1.0;
-                push_solid(
-                    builders,
+                items.push((
                     Layer::Overlay,
-                    [x, y],
-                    [width, thickness],
-                    self.color,
-                );
-                push_solid(
-                    builders,
+                    BatchKind::Solid,
+                    solid_instance([x, y], [width, thickness], self.color),
+                ));
+                items.push((
                     Layer::Overlay,
-                    [x, y + height - thickness],
-                    [width, thickness],
-                    self.color,
-                );
-                push_solid(
-                    builders,
+                    BatchKind::Solid,
+                    solid_instance([x, y + height - thickness], [width, thickness], self.color),
+                ));
+                items.push((
                     Layer::Overlay,
-                    [x, y],
-                    [thickness, height],
-                    self.color,
-                );
-                push_solid(
-                    builders,
+                    BatchKind::Solid,
+                    solid_instance([x, y], [thickness, height], self.color),
+                ));
+                items.push((
                     Layer::Overlay,
-                    [x + width - thickness, y],
-                    [thickness, height],
-                    self.color,
-                );
+                    BatchKind::Solid,
+                    solid_instance([x + width - thickness, y], [thickness, height], self.color),
+                ));
             }
             cursor::Style::Bar => {
-                push_solid(
-                    builders,
+                items.push((
                     Layer::Overlay,
-                    [x, y],
-                    [BAR_WIDTH.min(width), height],
-                    self.color,
-                );
+                    BatchKind::Solid,
+                    solid_instance([x, y], [BAR_WIDTH.min(width), height], self.color),
+                ));
             }
             cursor::Style::Underline => {
                 let thickness = UNDERLINE_THICKNESS.min(height);
-                push_solid(
-                    builders,
+                items.push((
                     Layer::Overlay,
-                    [x, y + height - thickness],
-                    [width, thickness],
-                    self.color,
-                );
+                    BatchKind::Solid,
+                    solid_instance([x, y + height - thickness], [width, thickness], self.color),
+                ));
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_focused_panes_build_cursor_geometry() {
+    use crate::terminal::render::CursorViewport;
+
+    let mut state = RenderState::new();
+    state.cursor.viewport = Some(CursorViewport {
+        x: 1,
+        y: 1,
+        wide_tail: false,
+    });
+    let colors = ColorConfig::default();
+    for focused in [true, false, true] {
+        let cursor = CursorState::new(&state, &colors, [8.0, 16.0], [0.0, 0.0], focused);
+        assert_eq!(
+            cursor.is_some_and(|c| c.is_block() && c.covers(1, 1)),
+            focused
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn text_shaders_compile_with_pane_draw_constants() {
+    compile_shader(include_str!("../shaders/text_vs.hlsl"), s!("vs_5_1")).unwrap();
+    compile_shader(include_str!("../shaders/text_ps.hlsl"), s!("ps_5_1")).unwrap();
 }
 
 pub(super) fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
@@ -1156,7 +1956,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 4,
+                    Num32BitValues: 7,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,

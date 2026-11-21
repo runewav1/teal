@@ -29,6 +29,8 @@
 //!   frame after the PTY batch that contained it.
 //! - **Wide cursors.** Like Partty, the target uses the real cursor width, so
 //!   a cursor over a wide character trails from two cells.
+//! - **Cursor mask.** The mask follows the live cursor even while the trail
+//!   target waits for debounce.
 //! - **Scheduling.** There is no `requestAnimationFrame`; the host asks
 //!   [`CursorTrail::next_wakeup`] and redraws at its own frame cadence.
 //! - **Reduced motion.** Backends disable the trail when the OS asks for
@@ -346,6 +348,8 @@ impl CursorTrail {
         self.opacity = 0.0;
         self.motion_at = None;
         self.opacity_at = None;
+        self.positioned = None;
+        self.positioned_at = None;
     }
 
     /// Advance the trail to `now` with this frame's observation. Returns the
@@ -448,6 +452,10 @@ impl CursorTrail {
             target_changed = self.update_target(cursor);
         }
 
+        if !was_animating && !target_changed {
+            return;
+        }
+
         // A fresh start after an idle period must not snap to the new target
         // because of the idle gap: the first step uses dt = 0.
         let dt = match self.motion_at {
@@ -491,7 +499,8 @@ impl CursorTrail {
     fn update_corners(&mut self, gdx: f32, gdy: f32, dt: f32) {
         let (threshold_x, threshold_y) = self.options.start_threshold;
         let threshold_active = threshold_x > 0 || threshold_y > 0;
-        let skip = if self.cursor.is_none() && self.opacity <= 0.0 {
+        let skip = if self.options.decay.1 == 0.0 || (self.cursor.is_none() && self.opacity <= 0.0)
+        {
             true
         } else if threshold_active && !self.needs_render {
             // Kitty measures the previous top-right corner against the new
@@ -592,6 +601,9 @@ impl CursorTrail {
             (self.edge_x[CORNER_X[i]] - self.corner_x[i]).abs() >= threshold_x
                 || (self.edge_y[CORNER_Y[i]] - self.corner_y[i]).abs() >= threshold_y
         });
+        if !self.needs_render {
+            self.snap_corners();
+        }
     }
 
     fn quad(&self) -> Option<TrailQuad> {
@@ -604,12 +616,9 @@ impl CursorTrail {
         let corners = std::array::from_fn(|i| [self.corner_x[i] * w, self.corner_y[i] * h]);
         Some(TrailQuad {
             corners,
-            cursor_rect: [
-                self.edge_x[0] * w,
-                self.edge_y[0] * h,
-                self.edge_x[1] * w,
-                self.edge_y[1] * h,
-            ],
+            // The animation target may lag the drawn cursor during debounce.
+            // An empty mask lets a hidden cursor's trail fade unobstructed.
+            cursor_rect: self.cursor.unwrap_or([-1.0; 4]),
             color: self.color.map(|c| f32::from(c) / 255.0),
             opacity: self.opacity,
         })
@@ -726,6 +735,46 @@ mod tests {
         let mut resized = frame(40.0, 20.0, 0);
         resized.surface = [1000.0, 700.0];
         assert_eq!(trail.update(&resized, at(t0, 516)), None);
+    }
+
+    #[test]
+    fn reset_discards_the_previous_panes_pending_debounce() {
+        let mut trail = trail();
+        let t0 = Instant::now();
+        trail.update(&frame(0.0, 0.0, 9), t0);
+        trail.update(&frame(40.0, 20.0, 10), at(t0, 500));
+        assert_eq!(
+            trail.next_wakeup(at(t0, 500)),
+            Some(Wakeup::At(at(t0, 505)))
+        );
+
+        trail.reset();
+        assert_eq!(trail.update(&frame(60.0, 20.0, 2), at(t0, 501)), None);
+        assert_eq!(trail.next_wakeup(at(t0, 501)), None);
+    }
+
+    #[test]
+    fn an_active_trail_masks_the_drawn_cursor_during_debounce() {
+        let mut trail = trail();
+        let t0 = Instant::now();
+        trail.update(&frame(0.0, 0.0, 0), t0);
+        trail.update(&frame(40.0, 20.0, 0), at(t0, 500));
+
+        let next = frame(5.0, 2.0, 1);
+        let quad = trail.update(&next, at(t0, 501)).unwrap();
+        assert_eq!(quad.cursor_rect, next.cursor.unwrap());
+    }
+
+    #[test]
+    fn zero_decay_never_leaves_a_one_frame_ghost() {
+        let mut trail = CursorTrail::new(CursorTrailOptions {
+            decay: (0.0, 0.0),
+            ..CursorTrailOptions::enabled_default()
+        });
+        let t0 = Instant::now();
+        trail.update(&frame(0.0, 0.0, 0), t0);
+        assert_eq!(trail.update(&frame(40.0, 20.0, 0), at(t0, 500)), None);
+        assert_eq!(trail.next_wakeup(at(t0, 500)), None);
     }
 
     #[test]

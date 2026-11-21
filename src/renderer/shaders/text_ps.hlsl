@@ -7,7 +7,9 @@ cbuffer Constants : register(b0)
 {
     float2 positionScale;
     uint atlasMode;
-    uint padding;
+    uint overlayRgba;
+    float2 drawOrigin;
+    float drawScale;
 };
 
 Texture2D<float4> glyphAtlas : register(t0);
@@ -25,6 +27,15 @@ float4 main(PSInput input) : SV_Target
     if (atlasMode == 2)
     {
         return input.color;
+    }
+    if (atlasMode == 3)
+    {
+        return float4((overlayRgba >> uint4(0, 8, 16, 24)) & 255u) / 255.0;
+    }
+    if (atlasMode == 4)
+    {
+        // Cell-color bitmap: t0 is rebound to the cols×rows bg texture.
+        return glyphAtlas.Sample(glyphSampler, input.uv);
     }
 
     float4 sample = glyphAtlas.Sample(glyphSampler, input.uv);

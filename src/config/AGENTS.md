@@ -280,7 +280,8 @@ Wired:
   `selection-background`, `selection-foreground`, `bold-color`,
   `faint-opacity`, `palette`, `cursor-style`, `cursor-style-blink`; backdrop
   `background-opacity`,
-  `background-blur`; `font-family` (first entry), `font-size`;
+   `background-blur`, `unfocused-split-opacity`, `unfocused-split-fill`;
+   `font-family` (first entry), `font-size`;
   `scrollback-limit-bytes`/`-lines`.
 
 Not wired yet, roughly in priority order:
@@ -303,14 +304,14 @@ Not wired yet, roughly in priority order:
 7. Multi-window extras still open: `confirm-close-surface`,
    `quit-after-last-window-closed*`, `key-remap`, `command-palette-entry`.
    Tabs, tiled splits, and floating/follow panes are wired through
-   `workspace` (`window-show-tab-bar`, `unfocused-split-*`,
+    `workspace` (`window-show-tab-bar`,
    `split-divider-color`, and inherit-cwd options still need polish).
 8. Not applicable on Windows: `macos-*`, `gtk-*`, `linux-cgroup*`,
    `quick-terminal-*` (no quick terminal yet), `x11-instance-name`, `class`.
 
 ## Next
 
-1. Polish split appearance (`unfocused-split-opacity`, divider color) and
+1. Polish split appearance (divider color) and
    inherit-cwd for new splits/tabs.
 2. Teach the formatter about any new fields.
 3. Add system appearance detection behind `conditional::State`.

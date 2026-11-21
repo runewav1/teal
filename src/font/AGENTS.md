@@ -34,8 +34,12 @@ only at this boundary.
 - Fallback is per grapheme cluster. Emoji clusters try color faces first;
   otherwise the primary face wins, then the curated fallback list, then a
   full system database scan.
-- Only regular faces are loaded today. Bold uses swash's synthetic embolden;
-  real bold/italic face selection is a follow-up.
+- The primary family's bold weight is loaded when available (Cascadia Mono
+  Bold, Consolas Bold, …). SGR bold uses that face without synthetic
+  embolden. Synthetic embolden is the fallback only, at Ghostty's FreeType
+  strength (`size_px / 32`). Italic / bold-italic face selection is still a
+  follow-up. `bold-color` stays unset by default (Ghostty / Alacritty);
+  Windows Terminal's default is bright-only (`bold-color = bright`).
 - Atlas pages are 1024x1024 with one pixel of padding. Alpha pages are R8;
   color pages are RGBA8. Dirty regions are coarse rectangles for upload.
 

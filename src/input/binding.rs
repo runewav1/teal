@@ -686,6 +686,8 @@ pub enum Action {
 
     /// Focus a split.
     GotoSplit(SplitFocusDirection),
+    /// Exchange the focused tiled pane with its neighbor.
+    SwapSplit(SplitResizeDirection),
 
     /// Focus a window.
     GotoWindow(GotoWindow),
@@ -1023,6 +1025,9 @@ impl Action {
                 param,
             )?)?)),
             "goto_window" => Ok(Self::GotoWindow(GotoWindow::parse(required(param)?)?)),
+            "swap_split" => Ok(Self::SwapSplit(SplitResizeDirection::parse(required(
+                param,
+            )?)?)),
             "toggle_split_zoom" => {
                 no_param(param)?;
                 Ok(Self::ToggleSplitZoom)
@@ -1261,6 +1266,7 @@ impl Action {
             | Self::ToggleTabOverview
             | Self::NewSplit(_)
             | Self::GotoSplit(_)
+            | Self::SwapSplit(_)
             | Self::GotoWindow(_)
             | Self::ToggleSplitZoom
             | Self::ToggleReadonly
@@ -1331,6 +1337,7 @@ impl Action {
             Self::SetWindowTitle(_) => "set_window_title",
             Self::NewSplit(_) => "new_split",
             Self::GotoSplit(_) => "goto_split",
+            Self::SwapSplit(_) => "swap_split",
             Self::GotoWindow(_) => "goto_window",
             Self::ToggleSplitZoom => "toggle_split_zoom",
             Self::ToggleReadonly => "toggle_readonly",
@@ -1464,6 +1471,7 @@ impl fmt::Display for Action {
             | Self::WriteSelectionFile(v) => write!(f, ":{v}"),
             Self::NewSplit(v) => write!(f, ":{v}"),
             Self::GotoSplit(v) => write!(f, ":{v}"),
+            Self::SwapSplit(v) => write!(f, ":{v}"),
             Self::GotoWindow(v) => write!(f, ":{v}"),
             Self::ResizeSplit(v) => write!(f, ":{v}"),
             Self::Inspector(v) => write!(f, ":{v}"),
