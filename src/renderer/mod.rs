@@ -5,6 +5,8 @@
 //! Ghostty OpenGL/Metal ports.
 
 use crate::config::Config;
+use crate::terminal::color::RGB;
+use crate::terminal::style::BoldColor;
 
 // The trail compares floating-point decays directly to mirror Kitty; the
 // negated comparisons deliberately treat NaN as "no motion".
@@ -190,6 +192,103 @@ impl Insets {
     }
 }
 
+/// A color that is fixed or follows the cell it is drawn on, Ghostty's
+/// `Config.TerminalColor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellColor {
+    /// A fixed color.
+    Rgb(RGB),
+    /// The cell's foreground (its background when the cell is inverse).
+    CellForeground,
+    /// The cell's background (its foreground when the cell is inverse).
+    CellBackground,
+}
+
+impl CellColor {
+    fn from_config(color: crate::config::color::TerminalColor) -> Self {
+        use crate::config::color::TerminalColor;
+        match color {
+            TerminalColor::Rgb(c) => Self::Rgb(RGB::new(c.r, c.g, c.b)),
+            TerminalColor::CellForeground => Self::CellForeground,
+            TerminalColor::CellBackground => Self::CellBackground,
+        }
+    }
+
+    /// Resolve against a cell's style colors. `fg` and `bg` are the cell's
+    /// own foreground and background before inversion.
+    pub fn resolve(self, fg: RGB, bg: RGB, inverse: bool) -> RGB {
+        match self {
+            Self::Rgb(color) => color,
+            Self::CellForeground if inverse => bg,
+            Self::CellForeground => fg,
+            Self::CellBackground if inverse => fg,
+            Self::CellBackground => bg,
+        }
+    }
+}
+
+/// Cell, selection, and cursor color options, Ghostty's renderer-side color
+/// configuration.
+///
+/// `cursor-color` set to a fixed color reaches the renderer through the
+/// terminal's dynamic cursor color, so an OSC 12 override still wins; only the
+/// cell references are needed here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorConfig {
+    /// `cursor-color` when it is `cell-foreground` or `cell-background`.
+    pub cursor_color: Option<CellColor>,
+    /// `cursor-text`: the text color under a block cursor; `None` uses the
+    /// terminal background.
+    pub cursor_text: Option<CellColor>,
+    /// `selection-background`; `None` uses the terminal foreground.
+    pub selection_background: Option<CellColor>,
+    /// `selection-foreground`; `None` uses the terminal background.
+    pub selection_foreground: Option<CellColor>,
+    /// `bold-color`.
+    pub bold: Option<BoldColor>,
+    /// `faint-opacity`, `0.0..=1.0`.
+    pub faint_opacity: f32,
+    /// `cursor-opacity`, `0.0..=1.0`.
+    pub cursor_opacity: f32,
+}
+
+impl Default for ColorConfig {
+    fn default() -> Self {
+        Self {
+            cursor_color: None,
+            cursor_text: None,
+            selection_background: None,
+            selection_foreground: None,
+            bold: None,
+            faint_opacity: 0.5,
+            cursor_opacity: 1.0,
+        }
+    }
+}
+
+impl ColorConfig {
+    pub fn from_config(config: &Config) -> Self {
+        use crate::config::color::{BoldColor as ConfigBold, TerminalColor};
+        let colors = &config.colors;
+        let unit = |value: f64| if value.is_finite() { value.clamp(0.0, 1.0) as f32 } else { 1.0 };
+        Self {
+            cursor_color: colors.cursor_color.and_then(|color| match color {
+                TerminalColor::Rgb(_) => None,
+                cell => Some(CellColor::from_config(cell)),
+            }),
+            cursor_text: colors.cursor_text.map(CellColor::from_config),
+            selection_background: colors.selection_background.map(CellColor::from_config),
+            selection_foreground: colors.selection_foreground.map(CellColor::from_config),
+            bold: colors.bold_color.map(|bold| match bold {
+                ConfigBold::Rgb(c) => BoldColor::Color(RGB::new(c.r, c.g, c.b)),
+                ConfigBold::Bright => BoldColor::Bright,
+            }),
+            faint_opacity: unit(config.faint_opacity),
+            cursor_opacity: unit(config.cursor.opacity),
+        }
+    }
+}
+
 /// Renderer text and layout configuration.
 ///
 /// This is the platform-neutral subset of [`Config`] the renderer consumes at
@@ -203,6 +302,8 @@ pub struct RendererConfig {
     pub font_size: f32,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
+    /// Cell, selection, and cursor colors.
+    pub colors: ColorConfig,
 }
 
 impl Default for RendererConfig {
@@ -218,6 +319,7 @@ impl Default for RendererConfig {
                 bottom: 8,
                 left: 8,
             },
+            colors: ColorConfig::default(),
         }
     }
 }
@@ -237,6 +339,7 @@ impl RendererConfig {
                 bottom: config.window.padding_y.bottom_right,
                 left: config.window.padding_x.top_left,
             },
+            colors: ColorConfig::from_config(config),
         }
     }
 }
@@ -326,5 +429,51 @@ mod tests {
         assert!(options.enabled);
         assert!((options.opacity - 0.75).abs() < f32::EPSILON);
         assert_eq!(options.tint, Some([0x10, 0x20, 0x30]));
+    }
+
+    #[test]
+    fn cell_colors_follow_inverse() {
+        let fg = RGB::new(1, 1, 1);
+        let bg = RGB::new(2, 2, 2);
+        let fixed = RGB::new(9, 9, 9);
+        assert_eq!(CellColor::Rgb(fixed).resolve(fg, bg, false), fixed);
+        assert_eq!(CellColor::CellForeground.resolve(fg, bg, false), fg);
+        assert_eq!(CellColor::CellForeground.resolve(fg, bg, true), bg);
+        assert_eq!(CellColor::CellBackground.resolve(fg, bg, false), bg);
+        assert_eq!(CellColor::CellBackground.resolve(fg, bg, true), fg);
+    }
+
+    #[test]
+    fn maps_configuration_to_color_options() {
+        use crate::config::color::{BoldColor as ConfigBold, Color, TerminalColor};
+
+        let defaults = ColorConfig::from_config(&Config::default());
+        assert_eq!(defaults, ColorConfig::default());
+
+        let mut config = Config::default();
+        let red = Color { r: 0xFF, g: 0, b: 0 };
+        // A fixed cursor color reaches the renderer through the terminal.
+        config.colors.cursor_color = Some(TerminalColor::Rgb(red));
+        config.colors.cursor_text = Some(TerminalColor::CellBackground);
+        config.colors.selection_background = Some(TerminalColor::Rgb(red));
+        config.colors.selection_foreground = Some(TerminalColor::CellForeground);
+        config.colors.bold_color = Some(ConfigBold::Bright);
+        config.faint_opacity = 0.25;
+        config.cursor.opacity = 2.0;
+
+        let colors = ColorConfig::from_config(&config);
+        assert_eq!(colors.cursor_color, None);
+        assert_eq!(colors.cursor_text, Some(CellColor::CellBackground));
+        assert_eq!(colors.selection_background, Some(CellColor::Rgb(RGB::new(0xFF, 0, 0))));
+        assert_eq!(colors.selection_foreground, Some(CellColor::CellForeground));
+        assert!(matches!(colors.bold, Some(BoldColor::Bright)));
+        assert_eq!(colors.faint_opacity, 0.25);
+        assert_eq!(colors.cursor_opacity, 1.0);
+
+        config.colors.cursor_color = Some(TerminalColor::CellForeground);
+        assert_eq!(
+            ColorConfig::from_config(&config).cursor_color,
+            Some(CellColor::CellForeground)
+        );
     }
 }

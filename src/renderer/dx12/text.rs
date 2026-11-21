@@ -57,11 +57,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{PCSTR, s};
 
 use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE};
+use crate::renderer::ColorConfig;
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
-use crate::terminal::page::Wide;
+use crate::terminal::page::{Cell as PageCell, Wide};
 use crate::terminal::render::{RenderCell, RenderState};
-use crate::terminal::style::Fg;
+use crate::terminal::style::{Fg, Style};
 
 const MAX_SRV_DESCRIPTORS: u32 = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
@@ -232,6 +233,7 @@ impl TextPipeline {
         &mut self,
         cache: &mut GlyphCache,
         state: &RenderState,
+        colors: &ColorConfig,
         origin_x: f32,
         origin_y: f32,
     ) -> Result<()> {
@@ -243,8 +245,9 @@ impl TextPipeline {
         let cell_height = metrics.cell_height.max(1) as f32;
         let baseline_in_cell = (metrics.cell_height - metrics.cell_baseline) as f32;
         let default_bg = rgba(state.colors.background, 255);
+        let faint_alpha = unit_alpha(colors.faint_opacity);
 
-        let cursor = CursorState::new(state, cell_width, cell_height, origin_x, origin_y);
+        let cursor = CursorState::new(state, colors, cell_width, cell_height, origin_x, origin_y);
         let mut builders: Vec<BatchBuilder> = Vec::new();
 
         let range = state.row_data_range();
@@ -269,23 +272,38 @@ impl TextPipeline {
                     .map(|selection| x >= u32::from(selection[0]) && x <= u32::from(selection[1]))
                     .unwrap_or(false);
 
-                let (mut bg, mut fg) = cell_colors(state, cell);
-                if cell.style.inverse() {
-                    std::mem::swap(&mut bg, &mut fg);
-                }
+                let (style_fg, style_bg) = cell_colors(state, colors, cell);
+                let inverse = cell.style.inverse();
+                let (mut bg, mut fg) = if inverse {
+                    (style_fg, style_bg)
+                } else {
+                    (style_bg, style_fg)
+                };
                 if selected {
-                    bg = state.colors.foreground;
-                    fg = state.colors.background;
+                    bg = colors
+                        .selection_background
+                        .map_or(state.colors.foreground, |color| {
+                            color.resolve(style_fg, style_bg, inverse)
+                        });
+                    fg = colors
+                        .selection_foreground
+                        .map_or(state.colors.background, |color| {
+                            color.resolve(style_fg, style_bg, inverse)
+                        });
                 }
 
                 let cursor_block = cursor
                     .as_ref()
                     .is_some_and(|cursor| cursor.is_block() && cursor.covers(x, y));
                 if cursor_block {
-                    fg = state.colors.background;
+                    fg = colors
+                        .cursor_text
+                        .map_or(state.colors.background, |color| {
+                            color.resolve(style_fg, style_bg, inverse)
+                        });
                 }
 
-                let alpha = if cell.style.faint() { 160 } else { 255 };
+                let alpha = if cell.style.faint() { faint_alpha } else { 255 };
                 let bg = rgba(bg, 255);
                 let fg = rgba(fg, alpha);
 
@@ -740,17 +758,32 @@ impl TextPipeline {
     }
 }
 
-fn cell_colors(state: &RenderState, cell: &RenderCell) -> (RGB, RGB) {
-    let bg = cell
-        .style
-        .bg(&cell.raw, &state.colors.palette)
+/// A cell's style colors `(fg, bg)` before inversion and selection, with
+/// `bold-color` applied.
+fn cell_colors(state: &RenderState, colors: &ColorConfig, cell: &RenderCell) -> (RGB, RGB) {
+    style_colors(state, colors, cell.style, &cell.raw)
+}
+
+fn style_colors(
+    state: &RenderState,
+    colors: &ColorConfig,
+    style: Style,
+    raw: &PageCell,
+) -> (RGB, RGB) {
+    let bg = style
+        .bg(raw, &state.colors.palette)
         .unwrap_or(state.colors.background);
-    let fg = cell.style.fg(Fg {
+    let fg = style.fg(Fg {
         default: state.colors.foreground,
         palette: &state.colors.palette,
-        bold: None,
+        bold: colors.bold,
     });
-    (bg, fg)
+    (fg, bg)
+}
+
+/// Convert a `0.0..=1.0` opacity to an 8-bit alpha.
+fn unit_alpha(opacity: f32) -> u8 {
+    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
@@ -837,6 +870,7 @@ struct CursorState {
 impl CursorState {
     fn new(
         state: &RenderState,
+        colors: &ColorConfig,
         cell_width: f32,
         cell_height: f32,
         origin_x: f32,
@@ -856,12 +890,19 @@ impl CursorState {
         } else {
             viewport.x
         };
+        let color = state.colors.cursor.unwrap_or_else(|| {
+            colors.cursor_color.map_or(state.colors.foreground, |color| {
+                let style = state.cursor.style;
+                let (fg, bg) = style_colors(state, colors, style, &state.cursor.cell);
+                color.resolve(fg, bg, style.inverse())
+            })
+        });
         Some(Self {
             x: u32::from(x),
             y: u32::from(viewport.y),
             width_cells,
             style: state.cursor.visual_style,
-            color: rgba(state.colors.cursor.unwrap_or(state.colors.foreground), 255),
+            color: rgba(color, unit_alpha(colors.cursor_opacity)),
             origin_x,
             origin_y,
             cell_width,

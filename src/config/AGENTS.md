@@ -275,17 +275,19 @@ Wired:
 - Window: `title`, `window-width`/`window-height` (cells), `window-position-x`
   /`-y`, `maximize`, `fullscreen` (borderless on Windows),
   `window-decoration = none`, `window-theme`, `window-padding-x`/`-y`.
-- Colors and cursor: `background`, `foreground`, `cursor-color`, `palette`,
-  `cursor-style`, `cursor-style-blink`; backdrop `background-opacity`,
+- Colors and cursor: `background`, `foreground`, `cursor-color` (including
+  `cell-foreground`/`cell-background`), `cursor-text`, `cursor-opacity`,
+  `selection-background`, `selection-foreground`, `bold-color`,
+  `faint-opacity`, `palette`, `cursor-style`, `cursor-style-blink`; backdrop
+  `background-opacity`,
   `background-blur`; `font-family` (first entry), `font-size`;
   `scrollback-limit-bytes`/`-lines`.
 
 Not wired yet, roughly in priority order:
 
-1. Renderer colors: `cursor-text`, `cursor-opacity`, `selection-background`/
-   `-foreground`, `bold-color`, `faint-opacity`, `minimum-contrast`,
-   `background-opacity-cells`, `window-padding-balance`,
-   `window-padding-color`, `palette-generate`/`-harmonious`.
+1. Renderer colors: `minimum-contrast`, `background-opacity-cells`,
+   `window-padding-balance`, `window-padding-color`,
+   `palette-generate`/`-harmonious`.
 2. Fonts: styled families, `font-style*`, `font-feature`, `font-variation*`,
    `font-codepoint-map`, `font-synthetic-style`, `font-thicken*`, `adjust-*`.
 3. Mouse and selection gestures (need selection input): `copy-on-select`,

@@ -521,8 +521,13 @@ impl Renderer {
         if rebuild {
             let margin_x = self.padding.left as f32;
             let margin_y = self.padding.top as f32;
-            self.text
-                .build(&mut self.glyph_cache, state, margin_x, margin_y)?;
+            self.text.build(
+                &mut self.glyph_cache,
+                state,
+                &self.config.colors,
+                margin_x,
+                margin_y,
+            )?;
         }
 
         let now = Instant::now();
