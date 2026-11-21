@@ -165,7 +165,11 @@ impl Scroller {
     /// and high-resolution deltas, `discrete` is lines per wheel notch.
     /// Non-finite or non-positive values keep the defaults.
     pub fn set_multipliers(&mut self, precise: f64, discrete: f64) {
-        self.precise_multiplier = if precise.is_finite() && precise > 0.0 { precise } else { 1.0 };
+        self.precise_multiplier = if precise.is_finite() && precise > 0.0 {
+            precise
+        } else {
+            1.0
+        };
         self.discrete_multiplier = if discrete.is_finite() && discrete > 0.0 {
             discrete
         } else {

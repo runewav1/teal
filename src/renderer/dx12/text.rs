@@ -227,6 +227,16 @@ impl TextPipeline {
         };
     }
 
+    /// Clip subsequent draws to a pane rectangle in surface pixels.
+    pub(super) fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        self.scissor = RECT {
+            left: x as i32,
+            top: y as i32,
+            right: x.saturating_add(width.max(1)) as i32,
+            bottom: y.saturating_add(height.max(1)) as i32,
+        };
+    }
+
     /// Convert the terminal render state into background, glyph, decoration,
     /// and cursor instances.
     pub(super) fn build(
@@ -296,11 +306,9 @@ impl TextPipeline {
                     .as_ref()
                     .is_some_and(|cursor| cursor.is_block() && cursor.covers(x, y));
                 if cursor_block {
-                    fg = colors
-                        .cursor_text
-                        .map_or(state.colors.background, |color| {
-                            color.resolve(style_fg, style_bg, inverse)
-                        });
+                    fg = colors.cursor_text.map_or(state.colors.background, |color| {
+                        color.resolve(style_fg, style_bg, inverse)
+                    });
                 }
 
                 let alpha = if cell.style.faint() { faint_alpha } else { 255 };
@@ -891,11 +899,13 @@ impl CursorState {
             viewport.x
         };
         let color = state.colors.cursor.unwrap_or_else(|| {
-            colors.cursor_color.map_or(state.colors.foreground, |color| {
-                let style = state.cursor.style;
-                let (fg, bg) = style_colors(state, colors, style, &state.cursor.cell);
-                color.resolve(fg, bg, style.inverse())
-            })
+            colors
+                .cursor_color
+                .map_or(state.colors.foreground, |color| {
+                    let style = state.cursor.style;
+                    let (fg, bg) = style_colors(state, colors, style, &state.cursor.cell);
+                    color.resolve(fg, bg, style.inverse())
+                })
         });
         Some(Self {
             x: u32::from(x),

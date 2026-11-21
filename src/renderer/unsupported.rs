@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use winit::window::Window;
 
-use crate::renderer::{BackdropOptions, CursorTrailOptions, Insets, RendererConfig};
+use crate::renderer::{
+    BackdropOptions, CursorTrailOptions, Insets, PaneFrame, RendererConfig, SurfaceRect,
+    TabBarFrame,
+};
 use crate::terminal::render::RenderState;
 
 pub struct Renderer;
@@ -58,8 +61,17 @@ impl Renderer {
     }
 
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
-        let cols = (width / 8).max(1);
-        let rows = (height / 16).max(1);
+        self.grid_size_in(SurfaceRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+    }
+
+    pub fn grid_size_in(&self, rect: SurfaceRect) -> (u16, u16) {
+        let cols = (rect.width / 8).max(1);
+        let rows = (rect.height / 16).max(1);
         (
             cols.clamp(1, u32::from(u16::MAX)) as u16,
             rows.clamp(1, u32::from(u16::MAX)) as u16,
@@ -80,6 +92,15 @@ impl Renderer {
     }
 
     pub fn render_frame(&mut self, _state: &RenderState, _generation: u64) -> Result<()> {
+        bail!("mina: no renderer backend for this platform yet")
+    }
+
+    pub fn render_panes(
+        &mut self,
+        _panes: &[PaneFrame<'_>],
+        _tab_bar: Option<&TabBarFrame>,
+        _clear_rgb: [u8; 3],
+    ) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")
     }
 

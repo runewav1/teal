@@ -18,7 +18,7 @@ use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
@@ -54,7 +54,9 @@ use crate::font::{FontStack, GlyphCache};
 use crate::renderer::cursor_trail::{
     CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
 };
-use crate::renderer::{BackdropOptions, Insets, RendererConfig};
+use crate::renderer::{
+    BackdropOptions, Insets, PaneFrame, RendererConfig, SurfaceRect, TabBarFrame,
+};
 use crate::terminal::render::RenderState;
 
 use self::acrylic::Backdrop;
@@ -320,11 +322,21 @@ impl Renderer {
 
     /// Grid dimensions that fit the given surface size.
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
+        self.grid_size_in(SurfaceRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+    }
+
+    /// Grid dimensions that fit inside a pane rectangle, honoring padding.
+    pub fn grid_size_in(&self, rect: SurfaceRect) -> (u16, u16) {
         let (cell_width, cell_height) = self.cell_size();
         let usable_width =
-            (width as f32 - (self.padding.left + self.padding.right) as f32).max(1.0);
+            (rect.width as f32 - (self.padding.left + self.padding.right) as f32).max(1.0);
         let usable_height =
-            (height as f32 - (self.padding.top + self.padding.bottom) as f32).max(1.0);
+            (rect.height as f32 - (self.padding.top + self.padding.bottom) as f32).max(1.0);
         let cols = (usable_width / cell_width as f32).floor() as u32;
         let rows = (usable_height / cell_height as f32).floor() as u32;
         (
@@ -499,6 +511,23 @@ impl Renderer {
         Ok(())
     }
 
+    /// Render multiple panes (and an optional tab bar) into one frame.
+    ///
+    /// Each pane is built and drawn sequentially with a scissor matching its
+    /// rectangle. The cursor trail runs only for the focused pane. Geometry
+    /// caching is skipped; call this on every redraw while more than one pane
+    /// is visible.
+    pub fn render_panes(
+        &mut self,
+        panes: &[PaneFrame<'_>],
+        tab_bar: Option<&TabBarFrame>,
+        clear_rgb: [u8; 3],
+    ) -> Result<()> {
+        self.built_generation = None;
+        let opacity = self.frame_opacity();
+        self.present_panes(panes, tab_bar, clear_rgb, opacity)
+    }
+
     fn frame_opacity(&self) -> f32 {
         if self.backdrop.is_some() {
             self.options.opacity
@@ -555,9 +584,54 @@ impl Renderer {
                 .context("failed to reset the command list")?;
         }
 
-        // The list must be closed even when recording fails, or every later
-        // `Reset` fails too.
         let recorded = self.record(index, state_before, state, opacity, trail_quad.as_ref());
+        let closed =
+            unsafe { self.command_list.Close() }.context("failed to close the command list");
+        let _atlas_keepalive = recorded?;
+        closed?;
+
+        unsafe {
+            self.queue
+                .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
+            let present = self
+                .swap_chain()?
+                .Present(1, DXGI_PRESENT(0))
+                .ok()
+                .context("failed to present the swap chain");
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.commit()?;
+            }
+            self.wait_for_gpu()?;
+            present?;
+        }
+        self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
+
+        Ok(())
+    }
+
+    fn present_panes(
+        &mut self,
+        panes: &[PaneFrame<'_>],
+        tab_bar: Option<&TabBarFrame>,
+        clear_rgb: [u8; 3],
+        opacity: f32,
+    ) -> Result<()> {
+        let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
+        let state_before = self.buffer_states[index];
+        let now = Instant::now();
+        self.last_frame_at = Some(now);
+
+        unsafe {
+            self.command_allocator
+                .Reset()
+                .context("failed to reset the command allocator")?;
+            self.command_list
+                .Reset(&self.command_allocator, None::<&ID3D12PipelineState>)
+                .context("failed to reset the command list")?;
+        }
+
+        let recorded =
+            self.record_panes(index, state_before, panes, tab_bar, clear_rgb, opacity, now);
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
         let _atlas_keepalive = recorded?;
@@ -645,6 +719,130 @@ impl Renderer {
         );
 
         Ok(atlas_keepalive)
+    }
+
+    fn record_panes(
+        &mut self,
+        index: usize,
+        state_before: D3D12_RESOURCE_STATES,
+        panes: &[PaneFrame<'_>],
+        tab_bar: Option<&TabBarFrame>,
+        clear_rgb: [u8; 3],
+        opacity: f32,
+        now: Instant,
+    ) -> Result<Vec<ID3D12Resource>> {
+        self.transition(
+            &self.back_buffers[index],
+            state_before,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+
+        let tint = self.options.tint.unwrap_or(clear_rgb);
+        let clear = [
+            f32::from(tint[0]) / 255.0 * opacity,
+            f32::from(tint[1]) / 255.0 * opacity,
+            f32::from(tint[2]) / 255.0 * opacity,
+            opacity,
+        ];
+        let rtv = self.rtv_handles[index];
+        unsafe {
+            self.command_list.OMSetRenderTargets(
+                1,
+                Some(&rtv as *const D3D12_CPU_DESCRIPTOR_HANDLE),
+                false,
+                None,
+            );
+            self.command_list.ClearRenderTargetView(rtv, &clear, None);
+        }
+
+        if let Some(bar) = tab_bar {
+            self.clear_rect(rtv, bar.rect, bar.inactive, opacity);
+            if let Some(active) = bar.tabs.get(bar.active) {
+                self.clear_rect(rtv, *active, bar.active_color, opacity);
+            }
+        }
+
+        let mut atlas_keepalive = Vec::new();
+        let (cell_width, cell_height) = self.cell_size();
+        let mut focused_trail = None;
+
+        for pane in panes {
+            let origin_x = pane.rect.x as f32 + self.padding.left as f32;
+            let origin_y = pane.rect.y as f32 + self.padding.top as f32;
+            self.text.build(
+                &mut self.glyph_cache,
+                pane.state,
+                &self.config.colors,
+                origin_x,
+                origin_y,
+            )?;
+            atlas_keepalive.extend(
+                self.text
+                    .upload_atlases(&self.command_list, &self.glyph_cache)?,
+            );
+            self.text
+                .set_scissor(pane.rect.x, pane.rect.y, pane.rect.width, pane.rect.height);
+
+            if pane.focused {
+                let drawn = self.text.cursor();
+                let foreground = pane.state.colors.foreground;
+                let trail_frame = TrailFrame {
+                    surface: [self.width as f32, self.height as f32],
+                    cell: [cell_width as f32, cell_height as f32],
+                    cursor: drawn.map(|cursor| cursor.rect),
+                    cursor_color: drawn.map_or(
+                        [foreground.r, foreground.g, foreground.b],
+                        |cursor| cursor.color,
+                    ),
+                    positioned_by_client: pane.state.cursor.positioned_by_client,
+                };
+                focused_trail = self.cursor_trail.update(&trail_frame, now);
+            }
+
+            self.text.draw_background(&self.command_list);
+            if pane.focused
+                && let Some(quad) = focused_trail.as_ref()
+            {
+                self.trail.draw(&self.command_list, quad)?;
+            }
+            self.text.draw_foreground(&self.command_list);
+        }
+
+        // Restore full-surface scissor for any later draws.
+        self.text.set_scissor(0, 0, self.width, self.height);
+
+        self.transition(
+            &self.back_buffers[index],
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+
+        Ok(atlas_keepalive)
+    }
+
+    fn clear_rect(
+        &self,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        rect: SurfaceRect,
+        rgb: [u8; 3],
+        opacity: f32,
+    ) {
+        let color = [
+            f32::from(rgb[0]) / 255.0 * opacity,
+            f32::from(rgb[1]) / 255.0 * opacity,
+            f32::from(rgb[2]) / 255.0 * opacity,
+            opacity,
+        ];
+        let area = RECT {
+            left: rect.x as i32,
+            top: rect.y as i32,
+            right: rect.x.saturating_add(rect.width.max(1)) as i32,
+            bottom: rect.y.saturating_add(rect.height.max(1)) as i32,
+        };
+        unsafe {
+            self.command_list
+                .ClearRenderTargetView(rtv, &color, Some(&[area]));
+        }
     }
 
     fn swap_chain(&self) -> Result<&IDXGISwapChain3> {

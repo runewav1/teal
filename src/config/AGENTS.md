@@ -300,15 +300,18 @@ Not wired yet, roughly in priority order:
 6. Rendering extras: `background-image*`, `custom-shader*`, `scrollbar`,
    `window-vsync`, `resize-overlay*`, `window-step-resize`,
    `osc-color-report-format`, `vt-kam-allowed`, search colors.
-7. Multi-window/tab/split options, `confirm-close-surface`,
+7. Multi-window extras still open: `confirm-close-surface`,
    `quit-after-last-window-closed*`, `key-remap`, `command-palette-entry`.
+   Tabs, tiled splits, and floating/follow panes are wired through
+   `workspace` (`window-show-tab-bar`, `unfocused-split-*`,
+   `split-divider-color`, and inherit-cwd options still need polish).
 8. Not applicable on Windows: `macos-*`, `gtk-*`, `linux-cgroup*`,
    `quick-terminal-*` (no quick terminal yet), `x11-instance-name`, `class`.
 
 ## Next
 
-1. Wire the remaining fields listed under "Runtime wiring", starting with the
-   renderer colors.
-2. Teach the formatter about the new fields.
+1. Polish split appearance (`unfocused-split-opacity`, divider color) and
+   inherit-cwd for new splits/tabs.
+2. Teach the formatter about any new fields.
 3. Add system appearance detection behind `conditional::State`.
 4. Add a `validate-config` CLI.

@@ -20,16 +20,18 @@
 use std::collections::HashSet;
 use std::process::Command;
 
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window};
 
 use crate::config::Config;
+use crate::config::window::WindowNewTabPosition;
 use crate::input::binding::Action;
 use crate::input::paste;
 use crate::input::{clipboard, winit_bridge};
-use crate::renderer::{BackdropOptions, Renderer, RendererConfig};
-use crate::session::Session;
+use crate::renderer::{BackdropOptions, Renderer, RendererConfig, SurfaceRect};
+use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
+use crate::workspace::{self, CloseResult, RectPx, Workspace};
 
 /// The live state an action may touch.
 pub struct Context<'a> {
@@ -42,8 +44,11 @@ pub struct Context<'a> {
     /// The renderer, if it has been created.
     pub renderer: Option<&'a mut Renderer>,
 
-    /// The terminal session, if it has been created.
-    pub session: Option<&'a mut Session>,
+    /// The window workspace (tabs, splits, floats).
+    pub workspace: Option<&'a mut Workspace>,
+
+    /// Used to spawn additional pane sessions.
+    pub proxy: &'a EventLoopProxy<SessionEvent>,
 
     /// Used by quit and close actions.
     pub event_loop: &'a ActiveEventLoop,
@@ -67,20 +72,20 @@ impl Context<'_> {
             | Action::Csi(_)
             | Action::Esc(_)
             | Action::Text(_)
-            | Action::CursorKey(_) => self.session.is_some(),
+            | Action::CursorKey(_) => self.workspace.is_some(),
 
             Action::CopyToClipboard(_) => self
-                .session
+                .workspace
                 .as_ref()
-                .is_some_and(|session| session.has_selection()),
-            Action::CopyTitleToClipboard => self.session.is_some(),
-            Action::PasteFromClipboard | Action::PasteFromSelection => self.session.is_some(),
+                .is_some_and(|workspace| workspace.focused().has_selection()),
+            Action::CopyTitleToClipboard => self.workspace.is_some(),
+            Action::PasteFromClipboard | Action::PasteFromSelection => self.workspace.is_some(),
 
             Action::IncreaseFontSize(_)
             | Action::DecreaseFontSize(_)
             | Action::ResetFontSize
             | Action::SetFontSize(_) => {
-                self.renderer.is_some() && self.session.is_some() && self.window.is_some()
+                self.renderer.is_some() && self.workspace.is_some() && self.window.is_some()
             }
 
             Action::Reset
@@ -92,12 +97,28 @@ impl Context<'_> {
             | Action::ScrollPageUp
             | Action::ScrollPageDown
             | Action::ScrollPageFractional(_)
-            | Action::ScrollPageLines(_) => self.session.is_some(),
+            | Action::ScrollPageLines(_) => self.workspace.is_some(),
+
+            Action::NewSplit(_)
+            | Action::GotoSplit(_)
+            | Action::ToggleSplitZoom
+            | Action::ResizeSplit(_)
+            | Action::EqualizeSplits
+            | Action::ToggleFloat
+            | Action::NewFloatingPane
+            | Action::ToggleFloatFollow
+            | Action::NewTab
+            | Action::PreviousTab
+            | Action::NextTab
+            | Action::LastTab
+            | Action::GotoTab(_)
+            | Action::MoveTab(_)
+            | Action::CloseTab(_)
+            | Action::CloseSurface => self.workspace.is_some(),
 
             Action::OpenConfig(_)
             | Action::ReloadConfig
             | Action::Quit
-            | Action::CloseSurface
             | Action::CloseWindow
             | Action::CloseAllWindows
             | Action::ToggleFullscreen
@@ -127,10 +148,9 @@ impl Context<'_> {
             }
             Action::Text(value) => self.write_input(value.as_bytes()),
             Action::CursorKey(value) => {
-                let application = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.terminal().modes.get(Mode::CursorKeys));
+                let application = self.workspace.as_ref().is_some_and(|workspace| {
+                    workspace.focused().terminal().modes.get(Mode::CursorKeys)
+                });
                 let sequence = if application {
                     &value.application
                 } else {
@@ -140,20 +160,20 @@ impl Context<'_> {
             }
 
             Action::Reset => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.reset();
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().reset();
                 }
                 self.request_redraw();
             }
             Action::ClearScreen => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.clear_screen();
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().clear_screen();
                 }
                 self.request_redraw();
             }
             Action::SelectAll => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.select_all();
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().select_all();
                 }
                 self.request_redraw();
             }
@@ -183,20 +203,20 @@ impl Context<'_> {
             Action::SetFontSize(size) => self.set_font_size(size.get()),
 
             Action::ScrollToTop => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.scroll_to_top();
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().scroll_to_top();
                 }
                 self.request_redraw();
             }
             Action::ScrollToBottom => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.scroll_to_bottom();
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().scroll_to_bottom();
                 }
                 self.request_redraw();
             }
             Action::ScrollToRow(row) => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.scroll_to_row(*row);
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().scroll_to_row(*row);
                 }
                 self.request_redraw();
             }
@@ -206,8 +226,8 @@ impl Context<'_> {
                 self.scroll_lines(pages.get());
             }
             Action::ScrollPageLines(lines) => {
-                if let Some(session) = self.session.as_deref_mut() {
-                    session.scroll_viewport(isize::from(*lines));
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    workspace.focused_mut().scroll_viewport(isize::from(*lines));
                 }
                 self.request_redraw();
             }
@@ -236,51 +256,234 @@ impl Context<'_> {
                 }
             }
 
-            Action::Quit | Action::CloseSurface | Action::CloseWindow | Action::CloseAllWindows => {
-                self.event_loop.exit()
+            Action::NewSplit(direction) => {
+                let Some(session) = self.spawn_session_like_focused() else {
+                    return;
+                };
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.new_split(*direction, session);
+                }
+                self.apply_layout();
+                self.request_redraw();
             }
+            Action::GotoSplit(direction) => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.goto_split(*direction);
+                }
+                self.request_redraw();
+            }
+            Action::ToggleSplitZoom => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.toggle_split_zoom();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::ResizeSplit(param) => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.resize_split(*param);
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::EqualizeSplits => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.equalize_splits();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::ToggleFloat => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.toggle_float();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::NewFloatingPane => {
+                let Some(session) = self.spawn_session_like_focused() else {
+                    return;
+                };
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.new_floating_pane(session);
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::ToggleFloatFollow => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.toggle_float_follow();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+
+            Action::NewTab => {
+                let Some(session) = self.spawn_session_like_focused() else {
+                    return;
+                };
+                let after_current =
+                    self.config.window.new_tab_position == WindowNewTabPosition::Current;
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.new_tab(session, after_current);
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::PreviousTab => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.previous_tab();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::NextTab => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.next_tab();
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::LastTab => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.goto_tab(0);
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::GotoTab(n) => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.goto_tab(*n);
+                }
+                self.apply_layout();
+                self.request_redraw();
+            }
+            Action::MoveTab(delta) => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let _ = workspace.move_tab(*delta);
+                }
+                self.request_redraw();
+            }
+
+            Action::CloseSurface => self.close_surface(),
+            Action::CloseTab(mode) => {
+                let result = self
+                    .workspace
+                    .as_deref_mut()
+                    .map(|workspace| workspace.close_tab(*mode))
+                    .unwrap_or(CloseResult::Unchanged);
+                match result {
+                    CloseResult::Empty => self.event_loop.exit(),
+                    CloseResult::Closed => {
+                        self.apply_layout();
+                        self.request_redraw();
+                    }
+                    CloseResult::Unchanged => {}
+                }
+            }
+
+            Action::Quit | Action::CloseWindow | Action::CloseAllWindows => self.event_loop.exit(),
 
             _ => self.unsupported(action),
         }
     }
 
+    fn close_surface(&mut self) {
+        let result = self
+            .workspace
+            .as_deref_mut()
+            .map(Workspace::close_surface)
+            .unwrap_or(CloseResult::Unchanged);
+        match result {
+            CloseResult::Empty => self.event_loop.exit(),
+            CloseResult::Closed => {
+                self.apply_layout();
+                self.request_redraw();
+            }
+            CloseResult::Unchanged => {}
+        }
+    }
+
+    /// Spawn a session sized like the focused pane (or a default grid).
+    fn spawn_session_like_focused(&self) -> Option<Session> {
+        let (cols, rows, cell_width, cell_height) = match (
+            self.workspace.as_ref(),
+            self.renderer.as_ref(),
+        ) {
+            (Some(workspace), Some(renderer)) => {
+                let (cols, rows) = workspace.focused().grid_size();
+                let (cell_width, cell_height) = renderer.cell_size();
+                (cols.max(1), rows.max(1), cell_width, cell_height)
+            }
+            (_, Some(renderer)) => {
+                let (cell_width, cell_height) = renderer.cell_size();
+                (80, 24, cell_width, cell_height)
+            }
+            _ => return None,
+        };
+        match Session::spawn_with_config(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            self.proxy.clone(),
+            self.config,
+        ) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                eprintln!("mina: failed to spawn pane: {err:#}");
+                None
+            }
+        }
+    }
+
+    /// Resize every visible pane to match the current window layout.
+    pub fn apply_layout(&mut self) {
+        let (Some(workspace), Some(renderer), Some(window)) = (
+            self.workspace.as_deref_mut(),
+            self.renderer.as_deref(),
+            self.window,
+        ) else {
+            return;
+        };
+        apply_workspace_layout(workspace, renderer, window, self.config);
+    }
+
     /// Scroll a fraction of one page (positive values scroll toward newer
     /// output).
     fn scroll_lines(&mut self, pages: f32) {
-        let Some(session) = self.session.as_deref_mut() else {
+        let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
-        let rows = f32::from(session.grid_size().1);
+        let rows = f32::from(workspace.focused().grid_size().1);
         if !pages.is_finite() {
             return;
         }
         let delta = (rows * pages).round() as isize;
-        session.scroll_viewport(delta);
+        workspace.focused_mut().scroll_viewport(delta);
         self.request_redraw();
     }
 
     fn set_font_size(&mut self, size: f32) {
-        let (Some(renderer), Some(window), Some(session)) = (
-            self.renderer.as_deref_mut(),
-            self.window,
-            self.session.as_deref_mut(),
-        ) else {
-            return;
-        };
-        if let Err(err) = renderer.set_font_size(size) {
-            eprintln!("mina: font size change failed: {err:#}");
-            return;
+        {
+            let (Some(renderer), Some(workspace)) =
+                (self.renderer.as_deref_mut(), self.workspace.as_deref_mut())
+            else {
+                return;
+            };
+            if let Err(err) = renderer.set_font_size(size) {
+                eprintln!("mina: font size change failed: {err:#}");
+                return;
+            }
+            let (cell_width, cell_height) = renderer.cell_size();
+            for (_, session) in workspace.sessions_mut() {
+                if let Err(err) = session.set_cell_size(cell_width, cell_height) {
+                    eprintln!("mina: cell size update failed: {err:#}");
+                }
+            }
         }
-        let (cell_width, cell_height) = renderer.cell_size();
-        if let Err(err) = session.set_cell_size(cell_width, cell_height) {
-            eprintln!("mina: cell size update failed: {err:#}");
-        }
-        let surface = window.inner_size();
-        let (cols, rows) = renderer.grid_size(surface.width, surface.height);
-        if let Err(err) = session.resize(cols, rows) {
-            eprintln!("mina: terminal resize failed: {err:#}");
-        }
-        window.request_redraw();
+        self.apply_layout();
+        self.request_redraw();
     }
 
     /// Re-read the configuration and apply everything that can change live.
@@ -290,8 +493,10 @@ impl Context<'_> {
             eprintln!("mina: config: {diagnostic}");
         }
 
-        if let Some(session) = self.session.as_deref_mut() {
-            session.apply_config(self.config);
+        if let Some(workspace) = self.workspace.as_deref_mut() {
+            for (_, session) in workspace.sessions_mut() {
+                session.apply_config(self.config);
+            }
         }
         if let Some(window) = self.window {
             window.set_title(self.config.window.title.as_deref().unwrap_or("Mina"));
@@ -307,25 +512,8 @@ impl Context<'_> {
             }
         }
 
-        // Recompute the grid after a possible font or padding change.
-        if let (Some(renderer), Some(session), Some(window)) = (
-            self.renderer.as_deref_mut(),
-            self.session.as_deref_mut(),
-            self.window,
-        ) {
-            let (cell_width, cell_height) = renderer.cell_size();
-            if let Err(err) = session.set_cell_size(cell_width, cell_height) {
-                eprintln!("mina: cell size update failed: {err:#}");
-            }
-            let surface = window.inner_size();
-            let (cols, rows) = renderer.grid_size(surface.width, surface.height);
-            if let Err(err) = session.resize(cols, rows) {
-                eprintln!("mina: terminal resize failed: {err:#}");
-            }
-            window.request_redraw();
-        } else {
-            self.request_redraw();
-        }
+        self.apply_layout();
+        self.request_redraw();
     }
 
     fn open_config(&mut self) {
@@ -335,8 +523,6 @@ impl Context<'_> {
         };
         eprintln!("mina: opening configuration {}", path.display());
 
-        // No new dependencies: use the platform's default opener. On Windows
-        // `start` is a cmd builtin, so it must run through cmd.
         let result = if cfg!(windows) {
             Command::new("cmd")
                 .arg("/C")
@@ -355,27 +541,27 @@ impl Context<'_> {
     }
 
     fn write_input(&mut self, bytes: &[u8]) {
-        let Some(session) = self.session.as_deref_mut() else {
+        let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
-        if let Err(err) = session.write_input(bytes) {
+        if let Err(err) = workspace.focused_mut().write_input(bytes) {
             eprintln!("mina: action write failed: {err}");
         }
     }
 
     fn paste_clipboard(&mut self) -> bool {
-        let Some(session) = self.session.as_deref_mut() else {
+        let Some(workspace) = self.workspace.as_deref_mut() else {
             return false;
         };
-        paste_from_clipboard(session, &self.config.terminal)
+        paste_from_clipboard(workspace.focused_mut(), &self.config.terminal)
     }
 
     fn copy_selection(&mut self) {
-        let Some(session) = self.session.as_deref_mut() else {
+        let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
         let trim = self.config.terminal.clipboard_trim_trailing_spaces;
-        let Some(text) = session.selection_text(trim) else {
+        let Some(text) = workspace.focused_mut().selection_text(trim) else {
             eprintln!("mina: copy_to_clipboard: no selection");
             return;
         };
@@ -385,16 +571,16 @@ impl Context<'_> {
         }
         write_clipboard(&text);
         if self.config.terminal.selection_clear_on_copy {
-            session.clear_selection();
+            workspace.focused_mut().clear_selection();
             self.request_redraw();
         }
     }
 
     fn copy_title(&mut self) {
-        let Some(session) = self.session.as_ref() else {
+        let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
-        let title = String::from_utf8_lossy(&session.terminal().title).into_owned();
+        let title = String::from_utf8_lossy(&workspace.focused().terminal().title).into_owned();
         if title.is_empty() {
             eprintln!("mina: copy_title_to_clipboard: the terminal has no title");
             return;
@@ -412,6 +598,47 @@ impl Context<'_> {
         let name = action.name();
         if self.reported_unsupported.insert(name) {
             eprintln!("mina: action not supported yet: {name}");
+        }
+    }
+}
+
+/// Resize every visible pane to match the current window layout.
+pub(crate) fn apply_workspace_layout(
+    workspace: &mut Workspace,
+    renderer: &Renderer,
+    window: &Window,
+    config: &Config,
+) {
+    let size = window.inner_size();
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let show_bar = workspace::show_tab_bar(config.window.show_tab_bar, workspace.tab_count());
+    let layout = workspace.layout(
+        RectPx {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        },
+        show_bar,
+    );
+    let (cell_width, cell_height) = renderer.cell_size();
+    for pane in &layout.panes {
+        let surface = SurfaceRect {
+            x: pane.rect.x,
+            y: pane.rect.y,
+            width: pane.rect.width,
+            height: pane.rect.height,
+        };
+        let (cols, rows) = renderer.grid_size_in(surface);
+        if let Some(session) = workspace.session_mut(pane.id) {
+            if let Err(err) = session.set_cell_size(cell_width, cell_height) {
+                eprintln!("mina: cell size update failed: {err:#}");
+            }
+            if let Err(err) = session.resize(cols, rows) {
+                eprintln!("mina: terminal resize failed: {err:#}");
+            }
         }
     }
 }
@@ -451,8 +678,6 @@ pub(crate) fn paste_from_clipboard(
         return false;
     }
 
-    // Paste traffic is not key traffic: encode it directly and never run it
-    // through winit_bridge::encode_key.
     let bytes = winit_bridge::encode_paste(&mut data, opts);
     if bytes.is_empty() {
         return false;

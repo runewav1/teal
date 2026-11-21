@@ -22,7 +22,9 @@
 use crate::config::Config;
 use crate::config::terminal::ClipboardAccess;
 use crate::input::clipboard as system_clipboard;
-use crate::terminal::clipboard::{self, Content, ReadResult, ReadSuccess, WriteResult, WriteSuccess};
+use crate::terminal::clipboard::{
+    self, Content, ReadResult, ReadSuccess, WriteResult, WriteSuccess,
+};
 use crate::terminal::stream_terminal::{Handler, ResizeWindow};
 
 /// Something the host must act on after a drain.
@@ -129,7 +131,12 @@ fn on_resize_window(handler: &mut Handler, request: &ResizeWindow) {
 
 /// Decide whether a clipboard request may proceed. `ask` denies until a
 /// prompt exists.
-fn permitted(handler: &mut Handler, access: impl Fn(&SessionHost) -> ClipboardAccess, granted: bool, what: &str) -> bool {
+fn permitted(
+    handler: &mut Handler,
+    access: impl Fn(&SessionHost) -> ClipboardAccess,
+    granted: bool,
+    what: &str,
+) -> bool {
     if granted {
         return true;
     }
@@ -157,7 +164,12 @@ fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
         request.reply(WriteResult::Unsupported);
         return;
     }
-    if !permitted(handler, |host| host.clipboard_write, request.granted, "write") {
+    if !permitted(
+        handler,
+        |host| host.clipboard_write,
+        request.granted,
+        "write",
+    ) {
         request.reply(WriteResult::Denied);
         return;
     }

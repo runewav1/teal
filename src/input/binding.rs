@@ -698,6 +698,15 @@ pub enum Action {
     /// Equalize all splits.
     EqualizeSplits,
 
+    /// Toggle whether the focused pane is floating (Mina / Partty).
+    ToggleFloat,
+
+    /// Create a new floating pane (Mina / Partty).
+    NewFloatingPane,
+
+    /// Toggle whether a floating pane follows across tabs (Mina / Partty).
+    ToggleFloatFollow,
+
     /// Reset the window to its default size.
     ResetWindowSize,
 
@@ -1025,6 +1034,18 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::EqualizeSplits)
             }
+            "toggle_float" => {
+                no_param(param)?;
+                Ok(Self::ToggleFloat)
+            }
+            "new_floating_pane" => {
+                no_param(param)?;
+                Ok(Self::NewFloatingPane)
+            }
+            "toggle_float_follow" => {
+                no_param(param)?;
+                Ok(Self::ToggleFloatFollow)
+            }
             "reset_window_size" => {
                 no_param(param)?;
                 Ok(Self::ResetWindowSize)
@@ -1241,6 +1262,9 @@ impl Action {
             | Self::ToggleReadonly
             | Self::ResizeSplit(_)
             | Self::EqualizeSplits
+            | Self::ToggleFloat
+            | Self::NewFloatingPane
+            | Self::ToggleFloatFollow
             | Self::Inspector(_) => Scope::Surface,
         }
     }
@@ -1308,6 +1332,9 @@ impl Action {
             Self::ToggleReadonly => "toggle_readonly",
             Self::ResizeSplit(_) => "resize_split",
             Self::EqualizeSplits => "equalize_splits",
+            Self::ToggleFloat => "toggle_float",
+            Self::NewFloatingPane => "new_floating_pane",
+            Self::ToggleFloatFollow => "toggle_float_follow",
             Self::ResetWindowSize => "reset_window_size",
             Self::Inspector(_) => "inspector",
             Self::ShowGtkInspector => "show_gtk_inspector",
@@ -1378,6 +1405,9 @@ impl fmt::Display for Action {
             | Self::ToggleSplitZoom
             | Self::ToggleReadonly
             | Self::EqualizeSplits
+            | Self::ToggleFloat
+            | Self::NewFloatingPane
+            | Self::ToggleFloatFollow
             | Self::ResetWindowSize
             | Self::ShowGtkInspector
             | Self::ShowOnScreenKeyboard
@@ -3449,6 +3479,22 @@ mod tests {
     fn parse_action_with_enum() {
         let binding = parse_single("a=new_split:right").unwrap();
         assert_eq!(binding.action, Action::NewSplit(SplitDirection::Right));
+    }
+
+    #[test]
+    fn parse_float_pane_actions() {
+        assert_eq!(
+            parse_single("a=toggle_float").unwrap().action,
+            Action::ToggleFloat
+        );
+        assert_eq!(
+            parse_single("a=new_floating_pane").unwrap().action,
+            Action::NewFloatingPane
+        );
+        assert_eq!(
+            parse_single("a=toggle_float_follow").unwrap().action,
+            Action::ToggleFloatFollow
+        );
     }
 
     #[test]

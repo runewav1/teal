@@ -23,8 +23,11 @@ use crate::config::window::{Fullscreen as ConfigFullscreen, WindowDecoration, Wi
 use crate::effects::HostEvent;
 use crate::input::mouse;
 use crate::input::{cursor, ime, key_encode, mouse_encode, scroll, winit_bridge};
-use crate::renderer::{BackdropOptions, Renderer, RendererConfig};
+use crate::renderer::{
+    BackdropOptions, PaneFrame, Renderer, RendererConfig, SurfaceRect, TabBarFrame,
+};
 use crate::session::{Session, SessionEvent};
+use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
 use crate::terminal::focus;
 use crate::terminal::modes::Mode;
 use crate::terminal::mouse::Event as MouseEvent;
@@ -79,7 +82,9 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    session: Option<Session>,
+    workspace: Option<Workspace>,
+    /// Last computed pane layout for hit-testing and mouse encoding.
+    layout: Option<ContentLayout>,
     /// The loaded configuration, shared by the renderer and host.
     config: Config,
     /// Initial command from `-e`, if any.
@@ -131,7 +136,8 @@ impl App {
         Self {
             window: None,
             renderer: None,
-            session: None,
+            workspace: None,
+            layout: None,
             config,
             initial_command,
             proxy,
@@ -161,7 +167,7 @@ impl App {
     /// keeps the mouse for the terminal unless `mouse-shift-capture` (or the
     /// program, via XTSHIFTESCAPE) lets the program see shift.
     fn mouse_reporting(&self) -> bool {
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.workspace.as_ref().map(Workspace::focused) else {
             return false;
         };
         let terminal = session.terminal();
@@ -178,7 +184,11 @@ impl App {
         match self.config.terminal.mouse_shift_capture {
             Config::Never => false,
             Config::Always => true,
-            configured => match self.session.as_ref().map(|s| s.terminal().flags.mouse_shift_capture) {
+            configured => match self
+                .workspace
+                .as_ref()
+                .map(|w| w.focused().terminal().flags.mouse_shift_capture)
+            {
                 Some(Program::False) => false,
                 Some(Program::True) => true,
                 _ => configured == Config::True,
@@ -197,7 +207,7 @@ impl App {
             .window
             .title
             .clone()
-            .or_else(|| self.session.as_ref().and_then(Session::title))
+            .or_else(|| self.workspace.as_ref().and_then(|w| w.focused().title()))
             .unwrap_or_else(|| "Mina".to_owned());
         if self.bell_in_title {
             window.set_title(&format!("\u{1F514} {title}"));
@@ -208,15 +218,31 @@ impl App {
 
     /// Act on effect events from the last drain.
     fn handle_session_events(&mut self) {
-        let Some(session) = self.session.as_mut() else {
+        let Some(workspace) = self.workspace.as_mut() else {
             return;
         };
-        for event in session.take_events() {
-            match event {
-                HostEvent::TitleChanged => self.refresh_title(),
-                HostEvent::Bell => self.ring_bell(),
-                HostEvent::ResizeWindow { columns, rows } => self.resize_to_grid(columns, rows),
+        let mut title_changed = false;
+        let mut window_resize = None;
+        let mut bells = 0u32;
+        for (_, session) in workspace.sessions_mut() {
+            for event in session.take_events() {
+                match event {
+                    HostEvent::TitleChanged => title_changed = true,
+                    HostEvent::Bell => bells += 1,
+                    HostEvent::ResizeWindow { columns, rows } => {
+                        window_resize = Some((columns, rows));
+                    }
+                }
             }
+        }
+        for _ in 0..bells {
+            self.ring_bell();
+        }
+        if title_changed {
+            self.refresh_title();
+        }
+        if let Some((columns, rows)) = window_resize {
+            self.resize_to_grid(columns, rows);
         }
     }
 
@@ -240,7 +266,8 @@ impl App {
             self.bell_in_title = true;
             self.refresh_title();
         }
-        if (features.audio || features.border) && self.reported_unsupported.insert("bell-features") {
+        if (features.audio || features.border) && self.reported_unsupported.insert("bell-features")
+        {
             eprintln!("mina: bell-features audio and border are not supported yet");
         }
     }
@@ -255,12 +282,12 @@ impl App {
     /// Resize the window so the grid is `columns` x `rows`; zero keeps the
     /// current value. Used for XTWINOPS when `vt-window-resize-allowed`.
     fn resize_to_grid(&mut self, columns: u16, rows: u16) {
-        let (Some(window), Some(renderer), Some(session)) =
-            (&self.window, &self.renderer, &self.session)
+        let (Some(window), Some(renderer), Some(workspace)) =
+            (&self.window, &self.renderer, &self.workspace)
         else {
             return;
         };
-        let (current_cols, current_rows) = session.grid_size();
+        let (current_cols, current_rows) = workspace.focused().grid_size();
         let columns = if columns == 0 { current_cols } else { columns };
         let rows = if rows == 0 { current_rows } else { rows };
         let _ = window.request_inner_size(grid_inner_size(renderer, columns, rows));
@@ -274,13 +301,15 @@ impl App {
         if self.awaiting_close {
             return;
         }
-        let Some(session) = self.session.as_mut() else {
+        let Some(workspace) = self.workspace.as_mut() else {
             event_loop.exit();
             return;
         };
+        let session = workspace.focused_mut();
         let status = session.try_wait().ok().flatten();
         let runtime = session.spawned_at().elapsed();
-        let abnormal = runtime.as_millis() < u128::from(self.config.terminal.abnormal_command_exit_runtime)
+        let abnormal = runtime.as_millis()
+            < u128::from(self.config.terminal.abnormal_command_exit_runtime)
             && status.as_ref().is_some_and(|status| !status.success());
 
         if !abnormal && !self.config.terminal.wait_after_command {
@@ -289,7 +318,10 @@ impl App {
         }
 
         let message = if abnormal {
-            let code = status.map_or_else(|| "unknown".to_owned(), |status| status.exit_code().to_string());
+            let code = status.map_or_else(
+                || "unknown".to_owned(),
+                |status| status.exit_code().to_string(),
+            );
             format!(
                 "\r\n\x1b[1;31mThe process exited abnormally (exit code {code}) after {} ms.\x1b[0m\r\n\
                  Press any key to close the window.\r\n",
@@ -307,9 +339,9 @@ impl App {
 
     /// The height of one scroll line in physical pixels.
     fn scroll_line_px(&self) -> f64 {
-        self.session
+        self.workspace
             .as_ref()
-            .map(|session| f64::from(session.cell_size().1))
+            .map(|workspace| f64::from(workspace.focused().cell_size().1))
             .unwrap_or(16.0)
     }
 
@@ -321,7 +353,7 @@ impl App {
         if steps.is_zero() {
             return;
         }
-        if self.session.is_none() {
+        if self.workspace.is_none() {
             return;
         }
         if self.mouse_reporting() {
@@ -342,7 +374,7 @@ impl App {
             return;
         }
 
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
             return;
         };
         let terminal = session.terminal();
@@ -371,7 +403,7 @@ impl App {
 
     /// Paste the system clipboard through the bracketed-paste encoder.
     fn paste_clipboard(&mut self) -> bool {
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
             return false;
         };
         action::paste_from_clipboard(session, &self.config.terminal)
@@ -401,10 +433,10 @@ impl App {
 
     /// Apply the terminal's current mouse shape to the window cursor.
     fn sync_cursor(&mut self) {
-        let (Some(window), Some(session)) = (self.window.as_ref(), self.session.as_ref()) else {
+        let (Some(window), Some(workspace)) = (self.window.as_ref(), self.workspace.as_ref()) else {
             return;
         };
-        let icon = cursor::cursor_icon(session.terminal().mouse_shape);
+        let icon = cursor::cursor_icon(workspace.focused().terminal().mouse_shape);
         if icon == self.cursor_icon {
             return;
         }
@@ -417,14 +449,33 @@ impl App {
         if !self.mouse_reporting() {
             return;
         }
-        let (Some(session), Some(window), Some(renderer)) = (
-            self.session.as_mut(),
-            self.window.as_ref(),
-            self.renderer.as_ref(),
-        ) else {
+        let (Some(workspace), Some(renderer)) = (self.workspace.as_mut(), self.renderer.as_ref())
+        else {
             return;
         };
-        let size = window.inner_size();
+        let focused_id = workspace.focused_id();
+        let pane_rect = self
+            .layout
+            .as_ref()
+            .and_then(|layout| {
+                layout
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id == focused_id)
+                    .map(|pane| pane.rect)
+            })
+            .unwrap_or_else(|| {
+                self.window.as_ref().map_or(RectPx::default(), |window| {
+                    let size = window.inner_size();
+                    RectPx {
+                        x: 0,
+                        y: 0,
+                        width: size.width,
+                        height: size.height,
+                    }
+                })
+            });
+        let session = workspace.focused_mut();
         let (cell_width, cell_height) = session.cell_size();
         let padding = renderer.padding_insets();
         let options = mouse_encode::Options {
@@ -432,8 +483,8 @@ impl App {
             format: session.terminal().flags.mouse_format,
             size: mouse_encode::Size {
                 screen: mouse_encode::ScreenSize {
-                    width: size.width,
-                    height: size.height,
+                    width: pane_rect.width,
+                    height: pane_rect.height,
                 },
                 cell: mouse_encode::CellSize {
                     width: cell_width,
@@ -454,8 +505,8 @@ impl App {
             button,
             mods: winit_bridge::mods_from_winit(self.modifiers),
             pos: mouse_encode::Pos {
-                x: self.mouse_position.x as f32,
-                y: self.mouse_position.y as f32,
+                x: (self.mouse_position.x - f64::from(pane_rect.x)) as f32,
+                y: (self.mouse_position.y - f64::from(pane_rect.y)) as f32,
             },
         };
         let mut bytes = Vec::new();
@@ -514,7 +565,8 @@ impl App {
                 config: &mut self.config,
                 window: self.window.as_deref(),
                 renderer: self.renderer.as_mut(),
-                session: self.session.as_mut(),
+                workspace: self.workspace.as_mut(),
+                proxy: &self.proxy,
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
@@ -542,7 +594,87 @@ impl App {
         flags.consumed
     }
 
-    fn initialize(&self, event_loop: &ActiveEventLoop) -> Result<(Arc<Window>, Renderer, Session)> {
+    /// Recompute and store the pane layout for the current window size.
+    fn update_layout(&mut self) {
+        let (Some(workspace), Some(window)) = (&self.workspace, self.window.as_deref()) else {
+            self.layout = None;
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let show_bar =
+            workspace::show_tab_bar(self.config.window.show_tab_bar, workspace.tab_count());
+        self.layout = Some(workspace.layout(
+            RectPx {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            },
+            show_bar,
+        ));
+    }
+
+    /// Resize every pane to match the window and refresh the stored layout.
+    fn apply_layout(&mut self) {
+        let (Some(workspace), Some(renderer), Some(window)) = (
+            self.workspace.as_mut(),
+            self.renderer.as_ref(),
+            self.window.as_deref(),
+        ) else {
+            return;
+        };
+        action::apply_workspace_layout(workspace, renderer, window, &self.config);
+        self.update_layout();
+    }
+
+    /// Handle exited child processes: close panes in a multi-pane workspace, or
+    /// keep the lone pane open with a prompt when configured.
+    fn handle_exited_panes(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(workspace) = self.workspace.as_mut() else {
+            event_loop.exit();
+            return;
+        };
+
+        let exited: Vec<PaneId> = workspace
+            .sessions_mut()
+            .filter_map(|(id, session)| session.try_wait().ok().flatten().map(|_| id))
+            .collect();
+        if exited.is_empty() {
+            return;
+        }
+
+        let pane_count = workspace.sessions_mut().count();
+        if pane_count == 1 && exited.len() == 1 {
+            self.handle_child_exit(event_loop);
+            return;
+        }
+
+        let mut closed = false;
+        for id in exited {
+            match workspace.close_pane_id(id) {
+                CloseResult::Empty => {
+                    event_loop.exit();
+                    return;
+                }
+                CloseResult::Closed => closed = true,
+                CloseResult::Unchanged => {}
+            }
+        }
+        if closed {
+            self.apply_layout();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
+    fn initialize(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(Arc<Window>, Renderer, Workspace)> {
         // Resolve the backdrop before creating the window: the no-redirection
         // style can only be requested at creation time.
         let backdrop = BackdropOptions::from_config(&self.config);
@@ -559,7 +691,8 @@ impl App {
             .with_theme(window_theme(&self.config))
             .with_maximized(window_config.maximize);
         if let (Some(x), Some(y)) = (window_config.position_x, window_config.position_y) {
-            attributes = attributes.with_position(PhysicalPosition::new(i32::from(x), i32::from(y)));
+            attributes =
+                attributes.with_position(PhysicalPosition::new(i32::from(x), i32::from(y)));
         }
         if window_config.fullscreen != ConfigFullscreen::False {
             // Windows has one fullscreen style; every variant is borderless.
@@ -598,7 +731,8 @@ impl App {
         if sized_in_cells {
             let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
             let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
-            if let Some(size) = window.request_inner_size(grid_inner_size(&renderer, columns, rows)) {
+            if let Some(size) = window.request_inner_size(grid_inner_size(&renderer, columns, rows))
+            {
                 let _ = renderer.resize(size.width, size.height);
             }
             window.set_visible(true);
@@ -615,7 +749,7 @@ impl App {
             &self.config,
             self.initial_command.as_deref(),
         )?;
-        Ok((window, renderer, session))
+        Ok((window, renderer, Workspace::new(session)))
     }
 }
 
@@ -626,12 +760,15 @@ impl ApplicationHandler<SessionEvent> for App {
         }
 
         match self.initialize(event_loop) {
-            Ok((window, renderer, mut session)) => {
-                session.drain();
-                window.request_redraw();
+            Ok((window, renderer, mut workspace)) => {
+                workspace.drain_all();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
-                self.session = Some(session);
+                self.workspace = Some(workspace);
+                self.apply_layout();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
                 self.sync_cursor();
             }
             Err(err) => {
@@ -677,11 +814,11 @@ impl ApplicationHandler<SessionEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
             SessionEvent::Wakeup => {
-                if let Some(session) = self.session.as_mut()
-                    && session.drain()
-                    && self.config.terminal.scroll_to_bottom.output
-                {
-                    session.scroll_to_bottom();
+                if let Some(workspace) = self.workspace.as_mut() {
+                    let changed = workspace.drain_all();
+                    if changed && self.config.terminal.scroll_to_bottom.output {
+                        workspace.focused_mut().scroll_to_bottom();
+                    }
                 }
                 self.handle_session_events();
                 self.sync_cursor();
@@ -691,11 +828,11 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             SessionEvent::Closed => {
                 // Output can still be queued behind the EOF.
-                if let Some(session) = self.session.as_mut() {
-                    session.drain();
+                if let Some(workspace) = self.workspace.as_mut() {
+                    workspace.drain_all();
                 }
                 self.handle_session_events();
-                self.handle_child_exit(event_loop);
+                self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {
                 eprintln!("mina: PTY error: {err}");
@@ -727,12 +864,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     eprintln!("mina: resize failed: {err:#}");
                     return;
                 }
-                let (cols, rows) = renderer.grid_size(size.width, size.height);
-                if let Some(session) = self.session.as_mut()
-                    && let Err(err) = session.resize(cols, rows)
-                {
-                    eprintln!("mina: terminal resize failed: {err:#}");
-                }
+                self.apply_layout();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -748,9 +880,10 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.ime.reset();
                     self.paste_release = None;
                 }
-                let Some(session) = self.session.as_mut() else {
+                let Some(workspace) = self.workspace.as_mut() else {
                     return;
                 };
+                let session = workspace.focused_mut();
                 if !session.terminal().modes.get(Mode::FocusEvent) {
                     return;
                 }
@@ -797,6 +930,15 @@ impl ApplicationHandler<SessionEvent> for App {
                 };
                 match state {
                     ElementState::Pressed => {
+                        if let (Some(workspace), Some(layout)) =
+                            (self.workspace.as_mut(), self.layout.as_ref())
+                        {
+                            let x = self.mouse_position.x as u32;
+                            let y = self.mouse_position.y as u32;
+                            if let Some(id) = workspace.pane_at(layout, x, y) {
+                                workspace.focus(id);
+                            }
+                        }
                         if !self.pressed_buttons.contains(&button) {
                             self.pressed_buttons.push(button);
                         }
@@ -860,7 +1002,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 }
 
-                let Some(session) = self.session.as_mut() else {
+                let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
                 let options = key_encode::Options::from_terminal(session.terminal());
@@ -895,7 +1037,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // paste data. Write them once, directly, without sanitizing
                 // (which is paste-specific) or key encoding (which would
                 // synthesize a physical-key sequence).
-                let Some(session) = self.session.as_mut() else {
+                let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
                 if let Err(err) = session.write_input(text.as_bytes()) {
@@ -903,24 +1045,63 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(renderer), Some(session)) =
-                    (self.renderer.as_mut(), self.session.as_ref())
+                self.update_layout();
+                let (Some(renderer), Some(workspace)) =
+                    (self.renderer.as_mut(), self.workspace.as_ref())
                 else {
                     return;
                 };
-                if session.viewport_generation() != self.rendered_viewport {
-                    self.rendered_viewport = session.viewport_generation();
+                let focused = workspace.focused();
+                if focused.viewport_generation() != self.rendered_viewport {
+                    self.rendered_viewport = focused.viewport_generation();
                     renderer.reset_cursor_trail();
                 }
-                if let Err(err) =
-                    renderer.render_frame(session.render_state(), session.render_generation())
-                {
+                let Some(layout) = self.layout.as_ref() else {
+                    return;
+                };
+                let focused_id = workspace.focused_id();
+                let mut panes = Vec::with_capacity(layout.panes.len());
+                for pane in &layout.panes {
+                    let Some(session) = workspace.session(pane.id) else {
+                        continue;
+                    };
+                    panes.push(PaneFrame {
+                        state: session.render_state(),
+                        generation: session.render_generation(),
+                        rect: surface_rect(pane.rect),
+                        focused: pane.id == focused_id,
+                    });
+                }
+                let bg = self.config.colors.background;
+                let clear_rgb = [bg.r, bg.g, bg.b];
+                let tab_bar = layout.tab_bar.as_ref().map(|bar| TabBarFrame {
+                    rect: surface_rect(bar.rect),
+                    tabs: bar.tabs.iter().copied().map(surface_rect).collect(),
+                    active: bar.active,
+                    inactive: dim_rgb(clear_rgb, 0.72),
+                    active_color: clear_rgb,
+                });
+                if let Err(err) = renderer.render_panes(&panes, tab_bar.as_ref(), clear_rgb) {
                     eprintln!("mina: render failed: {err:#}");
                 }
             }
             _ => {}
         }
     }
+}
+
+fn surface_rect(rect: RectPx) -> SurfaceRect {
+    SurfaceRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+/// Scale each channel toward black by `factor` in `0.0..=1.0`.
+fn dim_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
+    rgb.map(|channel| ((f32::from(channel)) * factor).round() as u8)
 }
 
 /// The window inner size that fits a `columns` x `rows` grid plus padding.
@@ -955,7 +1136,11 @@ fn window_theme(config: &Config) -> Option<Theme> {
             let bg = config.colors.background;
             let luminance =
                 0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b);
-            Some(if luminance > 127.5 { Theme::Light } else { Theme::Dark })
+            Some(if luminance > 127.5 {
+                Theme::Light
+            } else {
+                Theme::Dark
+            })
         }
     }
 }

@@ -17,7 +17,6 @@ use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
 use crate::config::terminal::XtChecksumExtension;
 use crate::config::{Config, CursorStyle};
 use crate::effects::{self, HostEvent};
-use crate::terminal::xt_checksum;
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
@@ -30,6 +29,7 @@ use crate::terminal::terminal::{
     CellSizePx, Colors as TerminalColors, Options as TerminalOptions, Resize as TerminalResize,
     ScrollViewport, Terminal,
 };
+use crate::terminal::xt_checksum;
 
 /// Event sent from the PTY reader thread to the application event loop.
 #[derive(Debug, Clone)]
@@ -691,11 +691,13 @@ fn working_directory(dir: Option<&WorkingDirectory>) -> Option<PathBuf> {
     match dir? {
         WorkingDirectory::Home => home_dir(),
         WorkingDirectory::Inherit => std::env::current_dir().ok(),
-        WorkingDirectory::Path(path) => match path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
-            Some(rest) => home_dir().map(|home| home.join(rest)),
-            None if path == "~" => home_dir(),
-            None => Some(PathBuf::from(path)),
-        },
+        WorkingDirectory::Path(path) => {
+            match path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
+                Some(rest) => home_dir().map(|home| home.join(rest)),
+                None if path == "~" => home_dir(),
+                None => Some(PathBuf::from(path)),
+            }
+        }
     }
 }
 
@@ -787,7 +789,10 @@ mod tests {
             split_command_line(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#),
             [r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]
         );
-        assert_eq!(split_command_line(r#"cmd /k "echo \"hi\"""#), ["cmd", "/k", r#"echo "hi""#]);
+        assert_eq!(
+            split_command_line(r#"cmd /k "echo \"hi\"""#),
+            ["cmd", "/k", r#"echo "hi""#]
+        );
         assert_eq!(split_command_line(r#"a "" b"#), ["a", "", "b"]);
         assert!(split_command_line("   ").is_empty());
     }
@@ -804,7 +809,9 @@ mod tests {
             undrawn: true,
             full: true,
         });
-        assert!(flags.positive && flags.no_attributes && flags.no_trim && flags.undrawn && flags.full);
+        assert!(
+            flags.positive && flags.no_attributes && flags.no_trim && flags.undrawn && flags.full
+        );
     }
 
     #[test]
@@ -825,7 +832,19 @@ mod tests {
         let mut config = Config::default();
         config.app.env.parse("FOO=bar").unwrap();
         let builder = launch_command(&config, None);
-        assert_eq!(builder.get_env("FOO").map(|v| v.to_string_lossy().into_owned()).as_deref(), Some("bar"));
-        assert_eq!(builder.get_env("TERM_PROGRAM").map(|v| v.to_string_lossy().into_owned()).as_deref(), Some("mina"));
+        assert_eq!(
+            builder
+                .get_env("FOO")
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+            Some("bar")
+        );
+        assert_eq!(
+            builder
+                .get_env("TERM_PROGRAM")
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+            Some("mina")
+        );
     }
 }

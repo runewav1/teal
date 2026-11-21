@@ -15,6 +15,47 @@ pub mod cursor_trail;
 
 pub use cursor_trail::CursorTrailOptions;
 
+/// A pixel rectangle in the swap-chain surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceRect {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+}
+
+/// One pane to draw in a multi-pane frame.
+#[derive(Clone, Copy)]
+pub struct PaneFrame<'a> {
+    /// Terminal render state.
+    pub state: &'a crate::terminal::render::RenderState,
+    /// [`crate::session::Session::render_generation`] for this pane.
+    pub generation: u64,
+    /// Destination rectangle in surface pixels.
+    pub rect: SurfaceRect,
+    /// Whether this pane has keyboard focus (drives the cursor trail).
+    pub focused: bool,
+}
+
+/// Optional tab-bar chrome for a multi-pane frame.
+#[derive(Debug, Clone)]
+pub struct TabBarFrame {
+    /// Full tab bar rectangle.
+    pub rect: SurfaceRect,
+    /// Per-tab rectangles in order.
+    pub tabs: Vec<SurfaceRect>,
+    /// Active tab index.
+    pub active: usize,
+    /// Background for inactive tabs.
+    pub inactive: [u8; 3],
+    /// Background for the active tab.
+    pub active_color: [u8; 3],
+}
+
 /// Default tint opacity for the acrylic backdrop when it is enabled by
 /// environment variable without an explicit opacity.
 pub const DEFAULT_BACKDROP_OPACITY: f32 = 0.85;
@@ -270,7 +311,13 @@ impl ColorConfig {
     pub fn from_config(config: &Config) -> Self {
         use crate::config::color::{BoldColor as ConfigBold, TerminalColor};
         let colors = &config.colors;
-        let unit = |value: f64| if value.is_finite() { value.clamp(0.0, 1.0) as f32 } else { 1.0 };
+        let unit = |value: f64| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            }
+        };
         Self {
             cursor_color: colors.cursor_color.and_then(|color| match color {
                 TerminalColor::Rgb(_) => None,
@@ -451,7 +498,11 @@ mod tests {
         assert_eq!(defaults, ColorConfig::default());
 
         let mut config = Config::default();
-        let red = Color { r: 0xFF, g: 0, b: 0 };
+        let red = Color {
+            r: 0xFF,
+            g: 0,
+            b: 0,
+        };
         // A fixed cursor color reaches the renderer through the terminal.
         config.colors.cursor_color = Some(TerminalColor::Rgb(red));
         config.colors.cursor_text = Some(TerminalColor::CellBackground);
@@ -464,7 +515,10 @@ mod tests {
         let colors = ColorConfig::from_config(&config);
         assert_eq!(colors.cursor_color, None);
         assert_eq!(colors.cursor_text, Some(CellColor::CellBackground));
-        assert_eq!(colors.selection_background, Some(CellColor::Rgb(RGB::new(0xFF, 0, 0))));
+        assert_eq!(
+            colors.selection_background,
+            Some(CellColor::Rgb(RGB::new(0xFF, 0, 0)))
+        );
         assert_eq!(colors.selection_foreground, Some(CellColor::CellForeground));
         assert!(matches!(colors.bold, Some(BoldColor::Bright)));
         assert_eq!(colors.faint_opacity, 0.25);

@@ -5,9 +5,9 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Only the cross-platform default bindings that a single-window Mina build
-//!   can use are installed. Tab, split, inspector, quick-terminal, and
-//!   macOS-menu bindings are omitted until the corresponding actions exist.
+//! - Inspector, quick-terminal, and macOS-menu bindings are omitted until the
+//!   corresponding actions exist. Tab and split bindings match Ghostty's
+//!   defaults where Mina implements the action.
 //! - There are no named key tables. Ghostty's `Set` already supports chained
 //!   bindings, but the table container is not ported.
 //! - Binding-set insertion order is not observable because [`Set`] uses a
@@ -71,6 +71,19 @@ const DEFAULTS: &[&str] = &[
     "shift+PageUp=scroll_page_up",
     "shift+PageDown=scroll_page_down",
     "super+shift+a=select_all",
+    "ctrl+shift+o=new_split:right",
+    "ctrl+shift+e=new_split:down",
+    "super+t=new_tab",
+    "super+w=close_surface",
+    "super+shift+left_bracket=previous_tab",
+    "super+shift+right_bracket=next_tab",
+    "super+alt+left=goto_split:left",
+    "super+alt+right=goto_split:right",
+    "super+alt+up=goto_split:up",
+    "super+alt+down=goto_split:down",
+    "alt+o=new_floating_pane",
+    "ctrl+shift+f=toggle_float",
+    "alt+f=toggle_float_follow",
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -96,6 +109,19 @@ const DEFAULTS: &[&str] = &[
     "shift+PageUp=scroll_page_up",
     "shift+PageDown=scroll_page_down",
     "ctrl+shift+a=select_all",
+    "ctrl+shift+o=new_split:right",
+    "ctrl+shift+e=new_split:down",
+    "ctrl+shift+t=new_tab",
+    "ctrl+shift+w=close_surface",
+    "ctrl+tab=next_tab",
+    "ctrl+shift+tab=previous_tab",
+    "ctrl+alt+left=goto_split:left",
+    "ctrl+alt+right=goto_split:right",
+    "ctrl+alt+up=goto_split:up",
+    "ctrl+alt+down=goto_split:down",
+    "alt+o=new_floating_pane",
+    "ctrl+shift+f=toggle_float",
+    "alt+f=toggle_float_follow",
 ];
 
 #[cfg(test)]
