@@ -9,6 +9,7 @@
 
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
@@ -105,6 +106,18 @@ pub(super) struct DrawnCursor {
     /// `[left, top, right, bottom]` in pixels.
     pub rect: [f32; 4],
     pub color: [u8; 3],
+}
+
+/// The batches produced by one pane build.
+///
+/// Instance data for all panes lives in one buffer; a pane draws only its own
+/// contiguous batch range.
+#[derive(Debug, Clone)]
+pub(super) struct PaneDraw {
+    /// Batch range within [`TextPipeline::batches`].
+    pub batch_range: Range<usize>,
+    /// The pane's cursor, if visible.
+    pub cursor: Option<DrawnCursor>,
 }
 
 struct BatchBuilder {
@@ -247,9 +260,31 @@ impl TextPipeline {
         origin_x: f32,
         origin_y: f32,
     ) -> Result<()> {
+        self.begin_frame();
+        self.build_pane(cache, state, colors, origin_x, origin_y)?;
+        self.finish_frame()
+    }
+
+    /// Start a multi-pane frame by clearing the previous frame's geometry.
+    pub(super) fn begin_frame(&mut self) {
         self.instances.clear();
         self.batches.clear();
+    }
 
+    /// Append one pane to the current frame.
+    ///
+    /// The caller must call [`Self::begin_frame`] first, then
+    /// [`Self::finish_frame`] after all panes are built. Each pane returns the
+    /// batch range that [`Self::draw_background_range`] and
+    /// [`Self::draw_foreground_range`] should draw.
+    pub(super) fn build_pane(
+        &mut self,
+        cache: &mut GlyphCache,
+        state: &RenderState,
+        colors: &ColorConfig,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> Result<PaneDraw> {
         let metrics = *cache.metrics();
         let cell_width = metrics.cell_width.max(1) as f32;
         let cell_height = metrics.cell_height.max(1) as f32;
@@ -435,6 +470,7 @@ impl TextPipeline {
             )
         });
 
+        let batch_start = self.batches.len();
         for builder in builders {
             let start = self.instances.len() as u32;
             let count = builder.instances.len() as u32;
@@ -450,6 +486,14 @@ impl TextPipeline {
             });
         }
 
+        Ok(PaneDraw {
+            batch_range: batch_start..self.batches.len(),
+            cursor: self.cursor,
+        })
+    }
+
+    /// Upload the completed frame's instance data.
+    pub(super) fn finish_frame(&mut self) -> Result<()> {
         self.ensure_instance_capacity(self.instances.len())?;
         self.upload_instances()
     }
@@ -571,20 +615,43 @@ impl TextPipeline {
     /// Record the cell-background layer: backgrounds, under/overlines, and a
     /// block cursor.
     pub(super) fn draw_background(&self, command_list: &ID3D12GraphicsCommandList) {
-        self.draw_layers(command_list, |layer| layer == Layer::Background);
+        self.draw_background_range(command_list, &(0..self.batches.len()));
+    }
+
+    /// Record the cell-background layer for one pane's batch range.
+    pub(super) fn draw_background_range(
+        &self,
+        command_list: &ID3D12GraphicsCommandList,
+        range: &Range<usize>,
+    ) {
+        self.draw_layers(command_list, |layer| layer == Layer::Background, range);
     }
 
     /// Record glyphs and the overlay layer (strikethrough, non-block cursors).
     pub(super) fn draw_foreground(&self, command_list: &ID3D12GraphicsCommandList) {
-        self.draw_layers(command_list, |layer| layer != Layer::Background);
+        self.draw_foreground_range(command_list, &(0..self.batches.len()));
+    }
+
+    /// Record glyphs and overlays for one pane's batch range.
+    pub(super) fn draw_foreground_range(
+        &self,
+        command_list: &ID3D12GraphicsCommandList,
+        range: &Range<usize>,
+    ) {
+        self.draw_layers(command_list, |layer| layer != Layer::Background, range);
     }
 
     fn draw_layers(
         &self,
         command_list: &ID3D12GraphicsCommandList,
         include: impl Fn(Layer) -> bool,
+        range: &Range<usize>,
     ) {
-        if self.instances.is_empty() || !self.batches.iter().any(|batch| include(batch.layer)) {
+        if self.instances.is_empty()
+            || !self.batches[range.clone()]
+                .iter()
+                .any(|batch| include(batch.layer))
+        {
             return;
         }
 
@@ -612,7 +679,10 @@ impl TextPipeline {
             command_list.RSSetScissorRects(&[self.scissor]);
             command_list.SetGraphicsRootDescriptorTable(0, self.srv_gpu_start);
 
-            for batch in self.batches.iter().filter(|batch| include(batch.layer)) {
+            for batch in self.batches[range.clone()]
+                .iter()
+                .filter(|batch| include(batch.layer))
+            {
                 let (mode, descriptor) = match batch.kind {
                     BatchKind::Atlas { kind, page } => {
                         let Some(page_entry) = self

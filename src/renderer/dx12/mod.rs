@@ -67,6 +67,14 @@ const FRAME_COUNT: usize = 2;
 /// Animation frame interval until the host reports the display refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// Per-frame values shared by every pane in a frame.
+#[derive(Clone, Copy)]
+struct FrameParams {
+    clear_rgb: [u8; 3],
+    opacity: f32,
+    now: Instant,
+}
+
 pub struct Renderer {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -630,8 +638,17 @@ impl Renderer {
                 .context("failed to reset the command list")?;
         }
 
-        let recorded =
-            self.record_panes(index, state_before, panes, tab_bar, clear_rgb, opacity, now);
+        let recorded = self.record_panes(
+            index,
+            state_before,
+            panes,
+            tab_bar,
+            FrameParams {
+                clear_rgb,
+                opacity,
+                now,
+            },
+        );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
         let _atlas_keepalive = recorded?;
@@ -727,10 +744,13 @@ impl Renderer {
         state_before: D3D12_RESOURCE_STATES,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
-        clear_rgb: [u8; 3],
-        opacity: f32,
-        now: Instant,
+        params: FrameParams,
     ) -> Result<Vec<ID3D12Resource>> {
+        let FrameParams {
+            clear_rgb,
+            opacity,
+            now,
+        } = params;
         self.transition(
             &self.back_buffers[index],
             state_before,
@@ -764,48 +784,66 @@ impl Renderer {
 
         let mut atlas_keepalive = Vec::new();
         let (cell_width, cell_height) = self.cell_size();
-        let mut focused_trail = None;
 
+        // Build every pane into one instance buffer. D3D12 executes draws after
+        // recording, so rebuilding/uploading per pane would make every draw
+        // read the last pane's instances.
+        self.text.begin_frame();
+        let mut draws = Vec::with_capacity(panes.len());
         for pane in panes {
+            if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+                eprintln!(
+                    "mina: pane {}x{} at {},{} focused={}",
+                    pane.rect.width, pane.rect.height, pane.rect.x, pane.rect.y, pane.focused
+                );
+            }
             let origin_x = pane.rect.x as f32 + self.padding.left as f32;
             let origin_y = pane.rect.y as f32 + self.padding.top as f32;
-            self.text.build(
+            let draw = self.text.build_pane(
                 &mut self.glyph_cache,
                 pane.state,
                 &self.config.colors,
                 origin_x,
                 origin_y,
             )?;
-            atlas_keepalive.extend(
-                self.text
-                    .upload_atlases(&self.command_list, &self.glyph_cache)?,
-            );
+            draws.push((pane, draw));
+        }
+        atlas_keepalive.extend(
+            self.text
+                .upload_atlases(&self.command_list, &self.glyph_cache)?,
+        );
+        self.text.finish_frame()?;
+
+        let mut focused_trail = None;
+        for (pane, draw) in draws {
             self.text
                 .set_scissor(pane.rect.x, pane.rect.y, pane.rect.width, pane.rect.height);
 
             if pane.focused {
-                let drawn = self.text.cursor();
                 let foreground = pane.state.colors.foreground;
                 let trail_frame = TrailFrame {
                     surface: [self.width as f32, self.height as f32],
                     cell: [cell_width as f32, cell_height as f32],
-                    cursor: drawn.map(|cursor| cursor.rect),
-                    cursor_color: drawn.map_or(
-                        [foreground.r, foreground.g, foreground.b],
-                        |cursor| cursor.color,
-                    ),
+                    cursor: draw.cursor.map(|cursor| cursor.rect),
+                    cursor_color: draw
+                        .cursor
+                        .map_or([foreground.r, foreground.g, foreground.b], |cursor| {
+                            cursor.color
+                        }),
                     positioned_by_client: pane.state.cursor.positioned_by_client,
                 };
                 focused_trail = self.cursor_trail.update(&trail_frame, now);
             }
 
-            self.text.draw_background(&self.command_list);
+            self.text
+                .draw_background_range(&self.command_list, &draw.batch_range);
             if pane.focused
                 && let Some(quad) = focused_trail.as_ref()
             {
                 self.trail.draw(&self.command_list, quad)?;
             }
-            self.text.draw_foreground(&self.command_list);
+            self.text
+                .draw_foreground_range(&self.command_list, &draw.batch_range);
         }
 
         // Restore full-surface scissor for any later draws.

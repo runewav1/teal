@@ -1,6 +1,6 @@
 //! Pixel layout for tabs, tiled splits, and floating panes.
 
-use super::{prune_floating, FloatingState, PaneId, Workspace};
+use super::{FloatingState, PaneId, Workspace, prune_floating};
 use crate::config::window::WindowShowTabBar;
 use crate::datastruct::split_tree::Slot;
 
@@ -32,10 +32,8 @@ impl RectPx {
     pub fn slot(self, slot: Slot) -> RectPx {
         let x = self.x + (slot.x * self.width as f32).round().max(0.0) as u32;
         let y = self.y + (slot.y * self.height as f32).round().max(0.0) as u32;
-        let right =
-            self.x + (slot.max_x() * self.width as f32).round().max(0.0) as u32;
-        let bottom =
-            self.y + (slot.max_y() * self.height as f32).round().max(0.0) as u32;
+        let right = self.x + (slot.max_x() * self.width as f32).round().max(0.0) as u32;
+        let bottom = self.y + (slot.max_y() * self.height as f32).round().max(0.0) as u32;
         RectPx {
             x,
             y,
@@ -154,16 +152,12 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
         } else if !tiled.is_empty() {
             let spatial = tiled.spatial();
             for (handle, id) in tiled.iter() {
-                let slot = spatial
-                    .slots
-                    .get(handle.idx())
-                    .copied()
-                    .unwrap_or(Slot {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 1.0,
-                        height: 1.0,
-                    });
+                let slot = spatial.slots.get(handle.idx()).copied().unwrap_or(Slot {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                });
                 panes.push(PaneRect {
                     id: *id,
                     rect: content.slot(slot),

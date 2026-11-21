@@ -4,10 +4,9 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - There is no app runtime or action-execution layer in Mina yet. [`Action`]
-//!   is therefore a data-only enum: parsing, formatting, cloning, equality,
-//!   hashing, and scope classification are ported, but executing an action is
-//!   intentionally absent.
+//! - There is no action execution in this module. [`Action`] is a data-only
+//!   enum: parsing, formatting, cloning, equality, hashing, and scope
+//!   classification live here; the host executes actions in [`crate::action`].
 //! - The libghostty C ABI mirrors (`Trigger.C`, `Action.C`, `Flags.C`, and
 //!   the GTK `getGObjectType` decl) are omitted. The packed [`Flags`] bit
 //!   layout is still exposed through [`Flags::cval`].
@@ -50,6 +49,11 @@
 //!   If the mapping produces more than one codepoint, the original codepoint
 //!   is used, matching upstream's documented fallback (the full `uucode` case
 //!   folding table is not available in this std-only port).
+//! - When neither the produced text nor the platform unshifted codepoint is
+//!   available, [`Set::get_event`] falls back to the US-QWERTY codepoint of
+//!   physical letter and digit keys. This exists for Windows hosts that
+//!   suppress text under Ctrl/Alt; layouts that report a different unshifted
+//!   codepoint still match through that value first.
 //! - `Action` float payloads are wrapped in [`ActionFloat`]. Equality and
 //!   hashing compare the `f32` bit patterns so that [`Eq`] and [`Hash`] remain
 //!   consistent. This means `-0.0` and `0.0` compare unequal, unlike
@@ -1844,6 +1848,53 @@ impl fmt::Display for Trigger {
     }
 }
 
+/// US-QWERTY codepoint for a physical letter or digit key.
+///
+/// Used when the platform does not report an unshifted codepoint, so bindings
+/// written as `ctrl+shift+o` (unicode) still match a `KeyO` press.
+fn unicode_from_physical_key(key: Key) -> Option<u32> {
+    let cp = match key {
+        Key::KeyA => 'a',
+        Key::KeyB => 'b',
+        Key::KeyC => 'c',
+        Key::KeyD => 'd',
+        Key::KeyE => 'e',
+        Key::KeyF => 'f',
+        Key::KeyG => 'g',
+        Key::KeyH => 'h',
+        Key::KeyI => 'i',
+        Key::KeyJ => 'j',
+        Key::KeyK => 'k',
+        Key::KeyL => 'l',
+        Key::KeyM => 'm',
+        Key::KeyN => 'n',
+        Key::KeyO => 'o',
+        Key::KeyP => 'p',
+        Key::KeyQ => 'q',
+        Key::KeyR => 'r',
+        Key::KeyS => 's',
+        Key::KeyT => 't',
+        Key::KeyU => 'u',
+        Key::KeyV => 'v',
+        Key::KeyW => 'w',
+        Key::KeyX => 'x',
+        Key::KeyY => 'y',
+        Key::KeyZ => 'z',
+        Key::Digit0 => '0',
+        Key::Digit1 => '1',
+        Key::Digit2 => '2',
+        Key::Digit3 => '3',
+        Key::Digit4 => '4',
+        Key::Digit5 => '5',
+        Key::Digit6 => '6',
+        Key::Digit7 => '7',
+        Key::Digit8 => '8',
+        Key::Digit9 => '9',
+        _ => return None,
+    };
+    Some(cp as u32)
+}
+
 /// The codepoint(s) used for folded comparisons.
 ///
 /// Case folding can produce more than one codepoint, but upstream falls back
@@ -2468,6 +2519,16 @@ impl Set {
 
         if event.unshifted_codepoint > 0 {
             trigger.key = TriggerKey::Unicode(event.unshifted_codepoint);
+            if let Some(value) = self.get(trigger) {
+                return Some(value);
+            }
+        }
+
+        // Ctrl/Alt often suppress `text` and the unshifted codepoint on
+        // Windows. Map physical letter and digit keys to their US-QWERTY
+        // codepoints so unicode triggers like `ctrl+shift+o` still match.
+        if let Some(cp) = unicode_from_physical_key(event.key) {
+            trigger.key = TriggerKey::Unicode(cp);
             if let Some(value) = self.get(trigger) {
                 return Some(value);
             }

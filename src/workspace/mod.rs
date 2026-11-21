@@ -7,13 +7,11 @@
 
 pub mod layout;
 
-pub use layout::{show_tab_bar, ContentLayout, PaneRect, RectPx, TabBarLayout};
+pub use layout::{ContentLayout, PaneRect, RectPx, TabBarLayout, show_tab_bar};
 
 use std::collections::{HashMap, HashSet};
 
-use crate::datastruct::split_tree::{
-    Direction, Goto, Handle, Layout, SplitTree, Slot,
-};
+use crate::datastruct::split_tree::{Direction, Goto, Handle, Layout, Slot, SplitTree};
 use crate::input::binding::{
     CloseTabMode, SplitDirection, SplitFocusDirection, SplitResizeDirection, SplitResizeParameter,
 };
@@ -197,7 +195,11 @@ impl Workspace {
 
     /// Borrow the focused session mutably.
     pub fn focused_mut(&mut self) -> &mut Session {
-        &mut self.panes.get_mut(&self.focused).expect("focused pane").session
+        &mut self
+            .panes
+            .get_mut(&self.focused)
+            .expect("focused pane")
+            .session
     }
 
     /// Borrow a session by id.
@@ -580,10 +582,7 @@ impl Workspace {
                 }
                 let keep_id = self.tabs[self.active_tab].id;
                 let mut changed = false;
-                loop {
-                    let Some(index) = self.tabs.iter().position(|tab| tab.id != keep_id) else {
-                        break;
-                    };
+                while let Some(index) = self.tabs.iter().position(|tab| tab.id != keep_id) {
                     match self.close_tab_at(index) {
                         CloseResult::Empty => return CloseResult::Empty,
                         CloseResult::Closed => changed = true,
@@ -802,13 +801,10 @@ fn first_tiled_leaf(tab: &Tab) -> Option<PaneId> {
 
 fn prune_floating(tree: &SplitTree<PaneId>, floating: &HashSet<PaneId>) -> SplitTree<PaneId> {
     let mut result = tree.clone();
-    loop {
-        let Some(handle) = result
-            .iter()
-            .find_map(|(handle, id)| floating.contains(id).then_some(handle))
-        else {
-            break;
-        };
+    while let Some(handle) = result
+        .iter()
+        .find_map(|(handle, id)| floating.contains(id).then_some(handle))
+    {
         if result.iter().count() <= 1 {
             break;
         }
@@ -874,12 +870,7 @@ mod tests {
     fn prune_removes_floating_leaves() {
         let a = PaneId(1);
         let b = PaneId(2);
-        let tree = SplitTree::new(a).split(
-            Handle::ROOT,
-            Direction::Right,
-            0.5,
-            &SplitTree::new(b),
-        );
+        let tree = SplitTree::new(a).split(Handle::ROOT, Direction::Right, 0.5, &SplitTree::new(b));
         let mut floating = HashSet::new();
         floating.insert(b);
         let tiled = prune_floating(&tree, &floating);

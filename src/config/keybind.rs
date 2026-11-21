@@ -155,4 +155,85 @@ mod tests {
         assert!(keybinds.parse("not-a-binding").is_err());
         assert!(keybinds.parse("ctrl+shift+x=not_an_action").is_err());
     }
+
+    #[test]
+    fn defaults_resolve_split_tab_and_float_chords() {
+        use crate::input::binding::{Action, SplitDirection, Value};
+        use crate::input::key::{Action as KeyAction, Key, KeyEvent};
+        use crate::input::key_mods::Mods;
+
+        let keybinds = Keybinds::with_defaults();
+
+        // Simulate Windows Ctrl+Shift+O: physical KeyO, no text, no unshifted
+        // codepoint from the platform. Lookup must still find `new_split`.
+        let event = KeyEvent {
+            action: KeyAction::Press,
+            key: Key::KeyO,
+            mods: Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+            consumed_mods: Mods::default(),
+            composing: false,
+            utf8: "",
+            unshifted_codepoint: 0,
+        };
+        match keybinds.set.get_event(&event) {
+            Some(Value::Leaf(leaf)) => {
+                assert_eq!(leaf.action, Action::NewSplit(SplitDirection::Right));
+            }
+            other => panic!("expected new_split leaf, got {other:?}"),
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let tab = KeyEvent {
+                action: KeyAction::Press,
+                key: Key::KeyT,
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+                consumed_mods: Mods::default(),
+                composing: false,
+                utf8: "",
+                unshifted_codepoint: 0,
+            };
+            assert_eq!(
+                keybinds
+                    .set
+                    .get_event(&tab)
+                    .unwrap()
+                    .as_leaf()
+                    .unwrap()
+                    .action,
+                Action::NewTab
+            );
+
+            let float = KeyEvent {
+                action: KeyAction::Press,
+                key: Key::KeyO,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                consumed_mods: Mods::default(),
+                composing: false,
+                utf8: "",
+                unshifted_codepoint: 0,
+            };
+            assert_eq!(
+                keybinds
+                    .set
+                    .get_event(&float)
+                    .unwrap()
+                    .as_leaf()
+                    .unwrap()
+                    .action,
+                Action::NewFloatingPane
+            );
+        }
+    }
 }

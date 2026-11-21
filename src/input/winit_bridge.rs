@@ -378,11 +378,62 @@ pub fn key_event_from_winit_composing<'a>(
 
 /// Extracts Ghostty's unshifted codepoint approximation from a winit event.
 ///
-/// Only a single-character `Key::Character` can be represented. Named keys,
-/// dead keys, unidentified keys, and multi-codepoint strings return `0`.
+/// Prefers `key_without_modifiers()` when it yields a single character. When
+/// that is missing (common for Ctrl/Alt chords on Windows), falls back to the
+/// US-QWERTY codepoint for physical letter and digit keys so unicode keybinds
+/// like `ctrl+shift+o` still resolve.
 fn unshifted_codepoint(event: &WinitKeyEvent) -> u32 {
-    match event.key_without_modifiers() {
-        winit::keyboard::Key::Character(text) => text.chars().next().map(u32::from).unwrap_or(0),
+    if let winit::keyboard::Key::Character(text) = event.key_without_modifiers()
+        && let Some(cp) = text.chars().next().map(u32::from)
+        && cp != 0
+    {
+        return cp;
+    }
+    physical_unshifted_codepoint(event.physical_key)
+}
+
+/// US-QWERTY unshifted codepoint for a physical key, or `0` when unknown.
+fn physical_unshifted_codepoint(key: PhysicalKey) -> u32 {
+    let PhysicalKey::Code(code) = key else {
+        return 0;
+    };
+    match code {
+        KeyCode::KeyA => 'a' as u32,
+        KeyCode::KeyB => 'b' as u32,
+        KeyCode::KeyC => 'c' as u32,
+        KeyCode::KeyD => 'd' as u32,
+        KeyCode::KeyE => 'e' as u32,
+        KeyCode::KeyF => 'f' as u32,
+        KeyCode::KeyG => 'g' as u32,
+        KeyCode::KeyH => 'h' as u32,
+        KeyCode::KeyI => 'i' as u32,
+        KeyCode::KeyJ => 'j' as u32,
+        KeyCode::KeyK => 'k' as u32,
+        KeyCode::KeyL => 'l' as u32,
+        KeyCode::KeyM => 'm' as u32,
+        KeyCode::KeyN => 'n' as u32,
+        KeyCode::KeyO => 'o' as u32,
+        KeyCode::KeyP => 'p' as u32,
+        KeyCode::KeyQ => 'q' as u32,
+        KeyCode::KeyR => 'r' as u32,
+        KeyCode::KeyS => 's' as u32,
+        KeyCode::KeyT => 't' as u32,
+        KeyCode::KeyU => 'u' as u32,
+        KeyCode::KeyV => 'v' as u32,
+        KeyCode::KeyW => 'w' as u32,
+        KeyCode::KeyX => 'x' as u32,
+        KeyCode::KeyY => 'y' as u32,
+        KeyCode::KeyZ => 'z' as u32,
+        KeyCode::Digit0 => '0' as u32,
+        KeyCode::Digit1 => '1' as u32,
+        KeyCode::Digit2 => '2' as u32,
+        KeyCode::Digit3 => '3' as u32,
+        KeyCode::Digit4 => '4' as u32,
+        KeyCode::Digit5 => '5' as u32,
+        KeyCode::Digit6 => '6' as u32,
+        KeyCode::Digit7 => '7' as u32,
+        KeyCode::Digit8 => '8' as u32,
+        KeyCode::Digit9 => '9' as u32,
         _ => 0,
     }
 }

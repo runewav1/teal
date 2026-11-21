@@ -257,11 +257,20 @@ impl Context<'_> {
             }
 
             Action::NewSplit(direction) => {
+                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                    eprintln!(
+                        "mina: new_split {direction:?} workspace={}",
+                        self.workspace.is_some()
+                    );
+                }
                 let Some(session) = self.spawn_session_like_focused() else {
                     return;
                 };
                 if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.new_split(*direction, session);
+                    let result = workspace.new_split(*direction, session);
+                    if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                        eprintln!("mina: new_split result={result:?}");
+                    }
                 }
                 self.apply_layout();
                 self.request_redraw();
@@ -406,21 +415,19 @@ impl Context<'_> {
 
     /// Spawn a session sized like the focused pane (or a default grid).
     fn spawn_session_like_focused(&self) -> Option<Session> {
-        let (cols, rows, cell_width, cell_height) = match (
-            self.workspace.as_ref(),
-            self.renderer.as_ref(),
-        ) {
-            (Some(workspace), Some(renderer)) => {
-                let (cols, rows) = workspace.focused().grid_size();
-                let (cell_width, cell_height) = renderer.cell_size();
-                (cols.max(1), rows.max(1), cell_width, cell_height)
-            }
-            (_, Some(renderer)) => {
-                let (cell_width, cell_height) = renderer.cell_size();
-                (80, 24, cell_width, cell_height)
-            }
-            _ => return None,
-        };
+        let (cols, rows, cell_width, cell_height) =
+            match (self.workspace.as_ref(), self.renderer.as_ref()) {
+                (Some(workspace), Some(renderer)) => {
+                    let (cols, rows) = workspace.focused().grid_size();
+                    let (cell_width, cell_height) = renderer.cell_size();
+                    (cols.max(1), rows.max(1), cell_width, cell_height)
+                }
+                (_, Some(renderer)) => {
+                    let (cell_width, cell_height) = renderer.cell_size();
+                    (80, 24, cell_width, cell_height)
+                }
+                _ => return None,
+            };
         match Session::spawn_with_config(
             cols,
             rows,

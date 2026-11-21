@@ -27,12 +27,12 @@ use crate::renderer::{
     BackdropOptions, PaneFrame, Renderer, RendererConfig, SurfaceRect, TabBarFrame,
 };
 use crate::session::{Session, SessionEvent};
-use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
 use crate::terminal::focus;
 use crate::terminal::modes::Mode;
 use crate::terminal::mouse::Event as MouseEvent;
 use crate::terminal::point::Coordinate;
 use crate::terminal::screen_set::Key as ScreenKey;
+use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
 
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
@@ -433,7 +433,8 @@ impl App {
 
     /// Apply the terminal's current mouse shape to the window cursor.
     fn sync_cursor(&mut self) {
-        let (Some(window), Some(workspace)) = (self.window.as_ref(), self.workspace.as_ref()) else {
+        let (Some(window), Some(workspace)) = (self.window.as_ref(), self.workspace.as_ref())
+        else {
             return;
         };
         let icon = cursor::cursor_icon(workspace.focused().terminal().mouse_shape);
@@ -535,6 +536,9 @@ impl App {
 
         let key_event =
             winit_bridge::key_event_from_winit_composing(event, self.modifiers, composing);
+        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+            eprintln!("mina: key event {key_event:?}");
+        }
         let (actions, flags, sequence) = {
             let Some(value) = self.config.keybinds.set.get_event(&key_event) else {
                 return false;
@@ -557,6 +561,10 @@ impl App {
                 eprintln!("mina: keybinding sequences are not supported yet");
             }
             return true;
+        }
+
+        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+            eprintln!("mina: keybinding -> {actions:?}");
         }
 
         let pasted;
@@ -958,6 +966,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 is_synthetic,
                 ..
             } => {
+                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                    eprintln!(
+                        "mina: key state={:?} logical={:?} physical={:?} mods={:?} text={:?}",
+                        event.state,
+                        event.logical_key,
+                        event.physical_key,
+                        self.modifiers,
+                        event.text
+                    );
+                }
                 if is_synthetic {
                     return;
                 }
