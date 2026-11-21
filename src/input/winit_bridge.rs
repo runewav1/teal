@@ -29,11 +29,20 @@
 //!   winit does not report which modifiers were consumed to produce `text`
 //!   (for example, shift for an uppercase character or Option for a composed
 //!   macOS character). Ghostty apprts compute this themselves.
-//! - **IME and composition.** [`KeyEvent::composing`] is always `false` and
-//!   `text` is used as-is for `utf8`. Dead-key and IME preedit state is
-//!   delivered separately via `WindowEvent::Ime` in winit; there is no
-//!   per-key "composing" flag. Hosts that implement IME should bypass the key
-//!   path while a composition is active.
+//! - **IME and composition.** Dead-key and IME preedit state is delivered
+//!   separately via `WindowEvent::Ime` in winit; there is no per-key
+//!   "composing" flag. [`key_event_from_winit`] therefore leaves
+//!   [`KeyEvent::composing`] `false` and uses `text` as-is for `utf8`. Hosts
+//!   that implement IME pass their composition state to
+//!   [`key_event_from_winit_composing`] or [`encode_key_composing`], which
+//!   sets `composing` so the encoders drop the key sequence and keep only
+//!   plain modifier keys.
+//! - **Paste.** winit has no paste event. [`is_paste_shortcut`] and
+//!   [`paste_shortcut_key`] recognize the host-level Ctrl+Shift+V and
+//!   Shift+Insert bindings; the host reads the clipboard and encodes it with
+//!   [`encode_paste`] instead of the key path. Returning the physical key lets
+//!   the host swallow the matching release so Kitty event reporting does not
+//!   see a release without a press.
 //! - **Unshifted codepoint.** winit has no direct equivalent of Ghostty's
 //!   unshifted codepoint. [`key_event_from_winit`] approximates it from
 //!   `KeyEventExtModifierSupplement::key_without_modifiers()`: the first
@@ -43,16 +52,18 @@
 //!   approximate or absent. This is the same limitation the upstream macOS
 //!   and GTK apprts work around with native keycode tables.
 //! - **Key coverage.** [`key_from_winit`] explicitly maps every winit
-//!   `KeyCode` that has a Ghostty [`Key`] counterpart. The following winit
-//!   codes have no exact counterpart and map to [`Key::Unidentified`]:
-//!   `Lang1`..`Lang5`, `Hiragana`, `Katakana`, `NumpadHash`, `NumpadStar`,
-//!   the legacy `Meta`/`Hyper`/`Turbo`/`Abort`/`Resume`/`Suspend` modifiers,
-//!   the Sun keys (`Again`, `Find`, `Open`, `Props`, `Select`, `Undo`), and
-//!   `F26`..`F35`. Ghostty's extended numpad keys (`NumpadSeparator`,
-//!   `NumpadUp`..`NumpadBegin`, `NumpadHome`..`NumpadPageDown`) have no winit
-//!   `KeyCode`, so this bridge can never produce them. Ghostty's `F25` is the
-//!   highest function key winit agrees on. `KeyCode` is `#[non_exhaustive]`,
-//!   so future winit variants also fall through to `Unidentified`.
+//!   `KeyCode` that has a Ghostty [`Key`] counterpart. `NumpadStar`, the
+//!   phone/remote-control `*` key, maps to [`Key::NumpadMultiply`] because
+//!   Ghostty has no separate star key. The following winit codes have no exact
+//!   counterpart and map to [`Key::Unidentified`]: `Lang1`..`Lang5`,
+//!   `Hiragana`, `Katakana`, `NumpadHash`, the legacy
+//!   `Meta`/`Hyper`/`Turbo`/`Abort`/`Resume`/`Suspend` modifiers, the Sun keys
+//!   (`Again`, `Find`, `Open`, `Props`, `Select`, `Undo`), and `F26`..`F35`.
+//!   Ghostty's extended numpad keys (`NumpadSeparator`, `NumpadUp`..
+//!   `NumpadBegin`, `NumpadHome`..`NumpadPageDown`) have no winit `KeyCode`,
+//!   so this bridge can never produce them. Ghostty's `F25` is the highest
+//!   function key winit agrees on. `KeyCode` is `#[non_exhaustive]`, so future
+//!   winit variants also fall through to `Unidentified`.
 //! - **Mouse buttons.** [`mouse_button_from_winit`] maps winit's named
 //!   buttons and the X11 extra-button numbers 8 through 11. winit's
 //!   `MouseButton::Other(n)` value is platform-native (an X11 button number,
@@ -63,6 +74,9 @@
 //!   access to the cell height or Ghostty's scroll multiplier configuration.
 //!   A single winit wheel event can carry both axes; [`scroll_button`]
 //!   returns only the dominant axis, while [`scroll_buttons`] exposes both.
+//!   Hosts that know the cell height use [`scroll_delta`] with
+//!   [`crate::input::scroll::Scroller`] instead, which accumulates fractional
+//!   deltas and adds touchpad momentum.
 //! - **Motion.** `ElementState` has only pressed/released, so
 //!   [`mouse_action_from_winit`] never returns [`mouse::Action::Motion`].
 //!   Hosts must construct motion events directly from cursor movement.
@@ -79,6 +93,7 @@ use crate::input::key_encode;
 use crate::input::key_mods::Mods;
 use crate::input::mouse;
 use crate::input::paste;
+use crate::input::scroll;
 
 /// The number of pixels treated as one scroll line for
 /// [`MouseScrollDelta::PixelDelta`].
@@ -219,6 +234,7 @@ pub fn key_from_winit(code: KeyCode) -> Key {
         C::NumpadMemoryStore => Key::NumpadMemoryStore,
         C::NumpadMemorySubtract => Key::NumpadMemorySubtract,
         C::NumpadMultiply => Key::NumpadMultiply,
+        C::NumpadStar => Key::NumpadMultiply,
         C::NumpadParenLeft => Key::NumpadParenLeft,
         C::NumpadParenRight => Key::NumpadParenRight,
         C::NumpadSubtract => Key::NumpadSubtract,
@@ -285,9 +301,9 @@ pub fn key_from_winit(code: KeyCode) -> Key {
         C::Cut => Key::Cut,
         C::Paste => Key::Paste,
 
-        // Lang1..=Lang5, Hiragana, Katakana, NumpadHash, NumpadStar, Meta,
-        // Hyper, Turbo, Abort, Resume, Suspend, Again, Find, Open, Props,
-        // Select, Undo, F26..=F35, and future winit variants.
+        // Lang1..=Lang5, Hiragana, Katakana, NumpadHash, Meta, Hyper, Turbo,
+        // Abort, Resume, Suspend, Again, Find, Open, Props, Select, Undo,
+        // F26..=F35, and future winit variants.
         _ => Key::Unidentified,
     }
 }
@@ -329,6 +345,21 @@ pub fn action_from_winit(state: ElementState, repeat: bool) -> Action {
 /// `consumed_mods` stays empty and `composing` stays `false`; see the module
 /// documentation for why winit cannot supply them.
 pub fn key_event_from_winit<'a>(event: &'a WinitKeyEvent, mods: ModifiersState) -> KeyEvent<'a> {
+    key_event_from_winit_composing(event, mods, false)
+}
+
+/// Builds a [`KeyEvent`] with an explicit IME composition flag.
+///
+/// This is [`key_event_from_winit`] plus the one piece of state winit does not
+/// attach to the key event. The host tracks composition from
+/// [`winit::event::WindowEvent::Ime`] and passes [`crate::input::ime::State::composing`]
+/// here. With `composing` true the encoders emit only plain modifier keys and
+/// never treat the preedit text as committed input.
+pub fn key_event_from_winit_composing<'a>(
+    event: &'a WinitKeyEvent,
+    mods: ModifiersState,
+    composing: bool,
+) -> KeyEvent<'a> {
     let key = match event.physical_key {
         PhysicalKey::Code(code) => key_from_winit(code),
         PhysicalKey::Unidentified(_) => Key::Unidentified,
@@ -339,7 +370,7 @@ pub fn key_event_from_winit<'a>(event: &'a WinitKeyEvent, mods: ModifiersState) 
         key,
         mods: mods_from_winit(mods),
         consumed_mods: Mods::default(),
-        composing: false,
+        composing,
         utf8: event.text.as_deref().unwrap_or(""),
         unshifted_codepoint: unshifted_codepoint(event),
     }
@@ -366,10 +397,63 @@ pub fn encode_key(
     mods: ModifiersState,
     opts: key_encode::Options,
 ) -> Vec<u8> {
-    let key_event = key_event_from_winit(event, mods);
+    encode_key_composing(event, mods, opts, false)
+}
+
+/// Encodes a winit key event while an IME composition is active.
+///
+/// This is [`encode_key`] with [`key_event_from_winit_composing`]. While
+/// composing, both the Kitty and legacy encoders suppress the key sequence and
+/// preedit text; only plain modifier keys are reported.
+pub fn encode_key_composing(
+    event: &WinitKeyEvent,
+    mods: ModifiersState,
+    opts: key_encode::Options,
+    composing: bool,
+) -> Vec<u8> {
+    let key_event = key_event_from_winit_composing(event, mods, composing);
     let mut out = Vec::new();
     key_encode::encode(&mut out, &key_event, opts);
     out
+}
+
+/// Returns true when a key event is the host's clipboard paste shortcut.
+///
+/// The bindings are Ctrl+Shift+V and Shift+Insert, matching common terminal
+/// conventions. The check is physical-key based so it works on every layout.
+/// Releases and key repeats are ignored: holding the shortcut pastes once, just
+/// like a single press, rather than flooding the PTY.
+///
+/// Alt and Super must be absent from both bindings. Ctrl+Shift+V also requires
+/// Ctrl, and Shift+Insert requires that Ctrl is absent so Ctrl+Shift+Insert
+/// does not paste.
+pub fn is_paste_shortcut(event: &WinitKeyEvent, mods: ModifiersState) -> bool {
+    paste_shortcut_key(event, mods).is_some()
+}
+
+/// Returns the physical key of a paste-shortcut press, if this event is one.
+///
+/// The returned key lets the host swallow the matching release as well. That
+/// matters for Kitty keyboard reporting, where a release would otherwise be
+/// forwarded even though the press became a paste. Releases and key repeats
+/// return `None`.
+pub fn paste_shortcut_key(event: &WinitKeyEvent, mods: ModifiersState) -> Option<KeyCode> {
+    if event.state != ElementState::Pressed || event.repeat {
+        return None;
+    }
+    if mods.alt_key() || mods.super_key() {
+        return None;
+    }
+
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return None;
+    };
+
+    match code {
+        KeyCode::KeyV if mods.control_key() && mods.shift_key() => Some(code),
+        KeyCode::Insert if mods.shift_key() && !mods.control_key() => Some(code),
+        _ => None,
+    }
 }
 
 /// Maps a winit mouse button to a Ghostty [`mouse::Button`].
@@ -411,9 +495,11 @@ pub fn mouse_action_from_winit(state: ElementState) -> mouse::Action {
 /// [`mouse::Button::Six`] (left) and [`mouse::Button::Seven`] (right). A zero
 /// axis returns `None`.
 ///
-/// winit's positive deltas mean "reveal content to the right/down", which is
-/// wheel down/right, matching the button choice above. Pixel deltas are
-/// divided by [`PIXELS_PER_SCROLL_LINE`]; line deltas are rounded directly.
+/// winit's positive deltas mean the content moves right/down, revealing
+/// content to the left/above, which is wheel up/left. Pushing a mouse wheel
+/// away therefore reports wheel up, and the OS touchpad direction setting
+/// (natural or traditional) is preserved. Pixel deltas are divided by
+/// [`PIXELS_PER_SCROLL_LINE`]; line deltas are rounded directly.
 pub fn scroll_buttons(delta: MouseScrollDelta) -> ScrollSteps {
     let (x, y, units_per_line) = match delta {
         LineDelta(x, y) => (f64::from(x), f64::from(y), 1.0),
@@ -421,9 +507,28 @@ pub fn scroll_buttons(delta: MouseScrollDelta) -> ScrollSteps {
     };
 
     (
-        scroll_axis(y, units_per_line, mouse::Button::Four, mouse::Button::Five),
-        scroll_axis(x, units_per_line, mouse::Button::Six, mouse::Button::Seven),
+        scroll_axis(y, units_per_line, mouse::Button::Five, mouse::Button::Four),
+        scroll_axis(x, units_per_line, mouse::Button::Seven, mouse::Button::Six),
     )
+}
+
+/// Converts a winit scroll delta into a [`scroll::Delta`] for the scroller.
+///
+/// The result uses the scroller's convention (positive scrolls down/right),
+/// which is the negation of winit's content-movement convention; see
+/// [`scroll_buttons`]. `invert` reverses both axes for users who want the
+/// opposite of the OS direction.
+pub fn scroll_delta(delta: MouseScrollDelta, invert: bool) -> scroll::Delta {
+    let sign = if invert { 1.0 } else { -1.0 };
+    let (x, y, unit) = match delta {
+        LineDelta(x, y) => (f64::from(x), f64::from(y), scroll::Unit::Lines),
+        PixelDelta(pos) => (pos.x, pos.y, scroll::Unit::Pixels),
+    };
+    scroll::Delta {
+        x: x * sign,
+        y: y * sign,
+        unit,
+    }
 }
 
 /// Converts a winit scroll delta into a single wheel button and repeat count.

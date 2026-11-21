@@ -1,0 +1,121 @@
+//! Background image and split appearance configuration.
+//!
+//! This ports the background-image and split-related fields of Ghostty's
+//! `src/config/Config.zig`.
+//!
+//! # Divergence from Ghostty
+//!
+//! - `background-opacity` itself stays on [`super::Config`] because the
+//!   renderer already reads it there.
+//! - Image data is not loaded or validated here; only the path and display
+//!   options are stored.
+
+use super::color::Color;
+use super::path::PathValue;
+use super::value::{config_enum, flags_struct};
+
+config_enum! {
+    /// Where a background image is anchored.
+    ///
+    /// Mirrors `Config.BackgroundImagePosition`. `center` is accepted as an
+    /// alias for `center-center`.
+    pub enum BackgroundImagePosition {
+        /// Top left corner.
+        TopLeft = "top-left",
+        /// Top center.
+        TopCenter = "top-center",
+        /// Top right corner.
+        TopRight = "top-right",
+        /// Center left.
+        CenterLeft = "center-left",
+        /// Center.
+        CenterCenter = "center-center",
+        /// Center right.
+        CenterRight = "center-right",
+        /// Bottom left corner.
+        BottomLeft = "bottom-left",
+        /// Bottom center.
+        BottomCenter = "bottom-center",
+        /// Bottom right corner.
+        BottomRight = "bottom-right",
+        /// Center, matching the upstream `center` spelling.
+        #[default]
+        Center = "center",
+    }
+}
+
+config_enum! {
+    /// How a background image is scaled.
+    ///
+    /// Mirrors `Config.BackgroundImageFit`.
+    pub enum BackgroundImageFit {
+        /// Scale to fit inside the terminal.
+        #[default]
+        Contain = "contain",
+        /// Scale to cover the terminal.
+        Cover = "cover",
+        /// Stretch to the terminal size.
+        Stretch = "stretch",
+        /// Do not scale.
+        None = "none",
+    }
+}
+
+flags_struct! {
+    /// When a zoomed split survives layout changes.
+    ///
+    /// Mirrors `Config.SplitPreserveZoom`.
+    pub struct SplitPreserveZoom {
+        /// Preserve zoom when navigating to another split.
+        navigation = "navigation" : false,
+    }
+}
+
+/// Background image and split appearance options.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundConfig {
+    /// `background-image`.
+    pub image: Option<PathValue>,
+    /// `background-image-opacity`.
+    pub image_opacity: f32,
+    /// `background-image-position`.
+    pub image_position: BackgroundImagePosition,
+    /// `background-image-fit`.
+    pub image_fit: BackgroundImageFit,
+    /// `background-image-repeat`.
+    pub image_repeat: bool,
+    /// `background-opacity-cells`.
+    pub opacity_cells: bool,
+    /// `unfocused-split-opacity`, clamped to `0.15..=1.0`.
+    pub unfocused_split_opacity: f64,
+    /// `unfocused-split-fill`.
+    pub unfocused_split_fill: Option<Color>,
+    /// `split-divider-color`.
+    pub split_divider_color: Option<Color>,
+    /// `split-preserve-zoom`.
+    pub split_preserve_zoom: SplitPreserveZoom,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self {
+            image: None,
+            image_opacity: 1.0,
+            image_position: BackgroundImagePosition::Center,
+            image_fit: BackgroundImageFit::Contain,
+            image_repeat: false,
+            opacity_cells: false,
+            unfocused_split_opacity: 0.7,
+            unfocused_split_fill: None,
+            split_divider_color: None,
+            split_preserve_zoom: SplitPreserveZoom::default(),
+        }
+    }
+}
+
+impl BackgroundConfig {
+    /// Clamp values that Ghostty clamps during `Config.finalize`.
+    pub fn finalize(&mut self) {
+        self.unfocused_split_opacity = self.unfocused_split_opacity.clamp(0.15, 1.0);
+    }
+}

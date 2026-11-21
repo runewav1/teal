@@ -1,0 +1,229 @@
+//! `+help` / `--help`.
+//!
+//! Ports `src/cli/help.zig` and the per-action help dispatch in
+//! `src/cli/ghostty.zig`. The upstream help strings are generated from Zig doc
+//! comments; Mina keeps a small hand-written table instead.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Help text is hand-written and only covers options Mina implements.
+//! - There is no `help_strings` comptime table; [`run_action`] matches on
+//!   [`Action`].
+
+use anyhow::Result;
+
+use super::Action;
+
+/// Print general help.
+pub fn run() -> Result<u8> {
+    println!(
+        "\
+Usage: mina [+action] [options]
+
+Run the Mina terminal emulator or a specific helper action.
+
+If no `+action` is specified, run the Mina terminal emulator.
+All configuration keys are available as command line options.
+To specify a configuration key, use the `--<key>=<value>` syntax
+where key and value are the same format you'd put into a configuration
+file. For example, `--font-size=12` or `--font-family=\"Fira Code\"`.
+
+A special command line argument `-e <command>` is reserved for running
+the given command inside the terminal. Mina currently records this
+argument but does not spawn the command yet.
+
+Available actions:
+"
+    );
+
+    for action in Action::ALL {
+        println!("  +{}", action.name());
+    }
+
+    println!();
+    println!("Specify `+<action> --help` to see the help for a specific action.");
+    Ok(0)
+}
+
+/// Print help for one action.
+pub fn run_action(action: Action) -> Result<u8> {
+    println!("{}", help_text(action));
+    Ok(0)
+}
+
+/// The help text for one action.
+pub fn help_text(action: Action) -> &'static str {
+    match action {
+        Action::Version => {
+            "\
+Usage: mina +version
+
+Show the version and build information for Mina.
+Recognized as either `+version` or `--version`."
+        }
+        Action::Help => {
+            "\
+Usage: mina +help
+
+Show general help about Mina and list the available actions.
+Recognized as either `+help`, `--help`, or `-h`."
+        }
+        Action::ListFonts => {
+            "\
+Usage: mina +list-fonts [options]
+
+List the fonts available through Mina's system font discovery.
+
+When executed with no options, monospaced fonts are listed, sorted by
+family name and then face name. With `--family`, matching families are
+listed in discovery order.
+
+Options:
+  --family=<name>  Only show families whose name contains <name>
+  --style=<name>   Only show faces with a matching style
+  --bold           Only show bold (or heavier) faces
+  --italic         Only show italic/oblique faces"
+        }
+        Action::ListKeybinds => {
+            "\
+Usage: mina +list-keybinds [options]
+
+List the effective keybindings in `keybind = trigger=action` form.
+
+Only single-action leaf bindings are representable. Chained actions and
+leader sequences are omitted.
+
+Options:
+  --default  List the built-in defaults instead of the loaded config
+  --docs     Accepted for compatibility; documentation is not printed
+  --plain    Accepted for compatibility; output is always plain"
+        }
+        Action::ListThemes => {
+            "\
+Usage: mina +list-themes [options]
+
+List themes from the user theme directory and MINA_RESOURCES_DIR/themes.
+
+Options:
+  --path                 Show the full path to each theme
+  --plain                Accepted for compatibility; output is always plain
+  --color=<all|dark|light>
+                         Filter themes by background luminance"
+        }
+        Action::ListColors => {
+            "\
+Usage: mina +list-colors [options]
+
+List the X11 named RGB colors.
+
+Options:
+  --plain  Accepted for compatibility; output is always plain"
+        }
+        Action::ListActions => {
+            "\
+Usage: mina +list-actions [options]
+
+List the actions available to the command palette and keybindings.
+
+Options:
+  --docs  Include each command's title and description"
+        }
+        Action::EditConfig => {
+            "\
+Usage: mina +edit-config
+
+Open the default configuration file with $VISUAL, $EDITOR, or the OS
+default editor. The file and its parent directory are created when
+missing.
+
+This command does not reload a running Mina instance."
+        }
+        Action::ShowConfig => {
+            "\
+Usage: mina +show-config [options]
+
+Print the effective configuration in a valid configuration file format.
+
+Options:
+  --default       Show the built-in defaults instead of the loaded config
+  --changes-only  Only show values that differ from the defaults (default: true)
+  --docs          Accepted for compatibility; documentation is not printed
+  --no-pager      Accepted for compatibility; there is no pager"
+        }
+        Action::ExplainConfig => {
+            "\
+Usage: mina +explain-config <option>[=<value>]
+       mina +explain-config --option=<option>
+       mina +explain-config --keybind=<action>
+
+Report the effective value of a configuration option. When a value is
+given (`font-size=14`), it is applied first, so the resulting value is
+the one that would take effect with that override.
+
+Options:
+  --option=<name>   Look up a configuration option
+  --keybind=<name>  Explain a keybind action instead
+  --no-pager        Accepted for compatibility; there is no pager"
+        }
+        Action::ValidateConfig => {
+            "\
+Usage: mina +validate-config [options]
+
+Load and finalize the configuration and print any diagnostics. Exits
+with status 1 when at least one diagnostic was produced.
+
+Options:
+  --config-file=<path>  Validate a specific file instead of the default"
+        }
+        Action::ShowFace => {
+            "\
+Usage: mina +show-face <codepoint>
+
+Not implemented yet. The font layer does not expose codepoint-to-face
+diagnostics through the CLI."
+        }
+        Action::Ssh => {
+            "\
+Usage: mina +ssh [options]
+
+Not implemented yet. Mina has no SSH integration or remote terminfo
+installation."
+        }
+        Action::SshCache => {
+            "\
+Usage: mina +ssh-cache [options]
+
+Not implemented yet. Mina has no SSH terminfo cache."
+        }
+        Action::CrashReport => {
+            "\
+Usage: mina +crash-report [options]
+
+Not implemented yet. Mina has no crash reporter."
+        }
+        Action::Boo => {
+            "\
+Usage: mina +boo
+
+Not implemented yet."
+        }
+        Action::NewWindow => {
+            "\
+Usage: mina +new-window
+
+Not implemented yet. Mina has no app IPC."
+        }
+        Action::NewTab => {
+            "\
+Usage: mina +new-tab
+
+Not implemented yet. Mina has no app IPC."
+        }
+        Action::ToggleQuickTerminal => {
+            "\
+Usage: mina +toggle-quick-terminal
+
+Not implemented yet. Mina has no quick terminal or app IPC."
+        }
+    }
+}

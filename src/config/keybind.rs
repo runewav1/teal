@@ -1,0 +1,132 @@
+//! Keybinding configuration.
+//!
+//! This wraps [`crate::input::binding::Set`] with the default bindings from
+//! Ghostty's `Config.Keybinds.init` and the `keybind` config key.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Only the cross-platform default bindings that a single-window Mina build
+//!   can use are installed. Tab, split, inspector, quick-terminal, and
+//!   macOS-menu bindings are omitted until the corresponding actions exist.
+//! - There are no named key tables. Ghostty's `Set` already supports chained
+//!   bindings, but the table container is not ported.
+//! - Binding-set insertion order is not observable because [`Set`] uses a
+//!   `HashMap`; see the input module documentation.
+
+use crate::input::binding;
+
+/// The keybindings for one configuration.
+#[derive(Debug, Clone)]
+pub struct Keybinds {
+    /// The binding set, including the defaults below and any `keybind` entries.
+    pub set: binding::Set,
+}
+
+impl Default for Keybinds {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl Keybinds {
+    /// Create a set with Ghostty's default bindings for this platform.
+    pub fn with_defaults() -> Self {
+        let mut set = binding::Set::default();
+        for entry in DEFAULTS {
+            // The constants are part of the build; a failure here is a porting
+            // bug, not user input. Keep loading so a bad entry cannot prevent
+            // startup.
+            debug_assert!(
+                set.parse_and_put(entry).is_ok(),
+                "invalid default keybind: {entry}"
+            );
+        }
+        Self { set }
+    }
+
+    /// Parse one `trigger=action` entry.
+    ///
+    /// Later entries for the same trigger replace earlier ones, matching
+    /// upstream.
+    pub fn parse(&mut self, value: &str) -> Result<(), binding::Error> {
+        self.set.parse_and_put(value)
+    }
+}
+
+#[cfg(target_os = "macos")]
+const DEFAULTS: &[&str] = &[
+    "super+shift+,=reload_config",
+    "super+,=open_config",
+    "Copy=copy_to_clipboard",
+    "Paste=paste_from_clipboard",
+    "super+c=copy_to_clipboard",
+    "super+v=paste_from_clipboard",
+    // `+==` is ctrl/super plus the '=' key; `++` is plus on a dedicated key.
+    "super+==increase_font_size:1",
+    "super++=increase_font_size:1",
+    "super+-=decrease_font_size:1",
+    "super+0=reset_font_size",
+    "shift+Home=scroll_to_top",
+    "shift+End=scroll_to_bottom",
+    "shift+PageUp=scroll_page_up",
+    "shift+PageDown=scroll_page_down",
+    "super+shift+a=select_all",
+];
+
+#[cfg(not(target_os = "macos"))]
+const DEFAULTS: &[&str] = &[
+    "ctrl+shift+,=reload_config",
+    "ctrl+,=open_config",
+    // Dedicated Copy/Paste keys, then the platform-conventional shortcuts.
+    "Copy=copy_to_clipboard",
+    "Paste=paste_from_clipboard",
+    "ctrl+Insert=copy_to_clipboard",
+    "shift+Insert=paste_from_clipboard",
+    "ctrl+shift+c=copy_to_clipboard",
+    "ctrl+shift+v=paste_from_clipboard",
+    // Increase font size on both the '=' and '+' unshifted keys so layouts
+    // with a dedicated plus key work like upstream. `+==` is the '=' key;
+    // `++` is the plus key.
+    "ctrl+==increase_font_size:1",
+    "ctrl++=increase_font_size:1",
+    "ctrl+-=decrease_font_size:1",
+    "ctrl+0=reset_font_size",
+    "shift+Home=scroll_to_top",
+    "shift+End=scroll_to_bottom",
+    "shift+PageUp=scroll_page_up",
+    "shift+PageDown=scroll_page_down",
+    "ctrl+shift+a=select_all",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_platform_defaults() {
+        let keybinds = Keybinds::with_defaults();
+        assert!(!keybinds.set.bindings.is_empty());
+
+        #[cfg(not(target_os = "macos"))]
+        let trigger = binding::Trigger::parse("ctrl+shift+v").unwrap();
+        #[cfg(target_os = "macos")]
+        let trigger = binding::Trigger::parse("super+v").unwrap();
+
+        assert!(keybinds.set.bindings.contains_key(&trigger));
+    }
+
+    #[test]
+    fn parses_and_overwrites_a_binding() {
+        let mut keybinds = Keybinds::with_defaults();
+        keybinds.parse("ctrl+shift+x=ignore").unwrap();
+        let trigger = binding::Trigger::parse("ctrl+shift+x").unwrap();
+        assert!(keybinds.set.bindings.contains_key(&trigger));
+    }
+
+    #[test]
+    fn rejects_invalid_bindings() {
+        let mut keybinds = Keybinds::with_defaults();
+        assert!(keybinds.parse("not-a-binding").is_err());
+        assert!(keybinds.parse("ctrl+shift+x=not_an_action").is_err());
+    }
+}

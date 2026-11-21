@@ -1,0 +1,238 @@
+//! Configuration file syntax and default locations.
+//!
+//! This ports `cli.args.LineIterator` from Ghostty's `src/cli/args.zig` and the
+//! path discovery parts of `src/config/file_load.zig`.
+//!
+//! Each non-empty, non-comment line is `key = value`. Whitespace around the key
+//! and value is trimmed, one layer of surrounding double quotes is removed, and
+//! a line without `=` has no value (a bare boolean flag, matching the CLI
+//! parser's `--key` form). Lines beginning with `#` are comments.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Lines are yielded from a `&str` instead of a streaming `std.Io.Reader`.
+//!   The 4096-byte line cap is not enforced; see [`MAX_LINE_SIZE`].
+//! - The default config path is `$MINA_CONFIG`, then `$XDG_CONFIG_HOME/mina/config`
+//!   or `~/.config/mina/config` on every platform, including Windows. Ghostty
+//!   uses `ghostty/config.ghostty` and its legacy paths.
+//! - Theme lookup searches the user theme directory and then the installed
+//!   resources directory (`MINA_RESOURCES_DIR`, or `<prefix>/share/mina`).
+//!   Ghostty ships built-in themes; Mina does not.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Ghostty's maximum config line length. Mina does not reject longer lines
+/// because it reads whole files, but the constant documents the upstream
+/// expectation.
+pub const MAX_LINE_SIZE: usize = 4096;
+
+/// One parsed configuration line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line<'a> {
+    /// 1-based line number in the source.
+    pub number: usize,
+    /// The trimmed key.
+    pub key: &'a str,
+    /// The trimmed, unquoted value; `None` for a bare key.
+    pub value: Option<&'a str>,
+}
+
+/// Iterate over the meaningful lines of a configuration file.
+pub fn lines(source: &str) -> Lines<'_> {
+    Lines {
+        source,
+        offset: 0,
+        number: 0,
+    }
+}
+
+/// Iterator returned by [`lines`].
+#[derive(Debug)]
+pub struct Lines<'a> {
+    source: &'a str,
+    offset: usize,
+    number: usize,
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = Line<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.offset >= self.source.len() {
+                return None;
+            }
+
+            let rest = &self.source[self.offset..];
+            let (raw, next) = match rest.find('\n') {
+                Some(idx) => (&rest[..idx], self.offset + idx + 1),
+                None => (rest, self.source.len()),
+            };
+            self.offset = next;
+            self.number += 1;
+
+            let trimmed = raw.trim_matches([' ', '\t', '\r']);
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+
+            if let Some(idx) = trimmed.find('=') {
+                let key = trimmed[..idx].trim_matches([' ', '\t']);
+                let value = trimmed[idx + 1..].trim_matches([' ', '\t']);
+                return Some(Line {
+                    number: self.number,
+                    key,
+                    value: Some(super::value::unquote(value)),
+                });
+            }
+
+            return Some(Line {
+                number: self.number,
+                key: trimmed,
+                value: None,
+            });
+        }
+    }
+}
+
+/// Strip a UTF-8 byte order mark, if present.
+pub fn strip_bom(source: &str) -> &str {
+    source.strip_prefix('\u{feff}').unwrap_or(source)
+}
+
+/// Read a configuration file as UTF-8.
+pub fn read(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
+}
+
+/// The user configuration directory.
+///
+/// The same `mina` directory under the XDG config root is used on every
+/// platform so a config file is portable between them: `$XDG_CONFIG_HOME/mina`
+/// when set, otherwise `~/.config/mina`. On Windows `~` is the user profile.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let xdg = PathBuf::from(xdg);
+        if xdg.is_absolute() {
+            return Some(xdg.join("mina"));
+        }
+    }
+
+    super::path::home_dir().map(|home| home.join(".config").join("mina"))
+}
+
+/// The directory searched for `theme = name` entries.
+pub fn theme_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("themes"))
+}
+
+/// The installed resources directory, used for bundled themes and assets.
+///
+/// `MINA_RESOURCES_DIR` overrides the location. Otherwise the conventional
+/// `<prefix>/share/mina` layout is assumed relative to the executable.
+pub fn resources_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MINA_RESOURCES_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("..").join("share").join("mina"))
+}
+
+/// All directories searched for themes, in priority order.
+///
+/// The user theme directory comes first, then the installed resources
+/// directory. Directories that do not exist are still returned; callers check
+/// for the file itself.
+pub fn theme_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = theme_dir() {
+        dirs.push(dir);
+    }
+    if let Some(dir) = resources_dir() {
+        dirs.push(dir.join("themes"));
+    }
+    dirs
+}
+
+/// The preferred configuration file path.
+///
+/// `MINA_CONFIG` overrides the default. The path is not required to exist.
+pub fn default_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MINA_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    config_dir().map(|dir| dir.join("config"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mirrors `cli/args.zig` "LineIterator".
+    #[test]
+    fn parses_simple_lines() {
+        let parsed: Vec<_> = lines("a = 42\nb = hello\n").collect();
+        assert_eq!(
+            parsed,
+            vec![
+                Line {
+                    number: 1,
+                    key: "a",
+                    value: Some("42")
+                },
+                Line {
+                    number: 2,
+                    key: "b",
+                    value: Some("hello")
+                },
+            ]
+        );
+    }
+
+    // Mirrors "LineIterator end in newline".
+    #[test]
+    fn handles_trailing_newline() {
+        let parsed: Vec<_> = lines("a = 42\n").collect();
+        assert_eq!(parsed.len(), 1);
+    }
+
+    // Mirrors "LineIterator spaces around '='".
+    #[test]
+    fn trims_spaces_around_equals() {
+        let parsed: Vec<_> = lines("  a   =   b  ").collect();
+        assert_eq!(parsed[0].key, "a");
+        assert_eq!(parsed[0].value, Some("b"));
+    }
+
+    // Mirrors "LineIterator no value".
+    #[test]
+    fn bare_key_has_no_value() {
+        let parsed: Vec<_> = lines("font-thicken").collect();
+        assert_eq!(parsed[0].key, "font-thicken");
+        assert_eq!(parsed[0].value, None);
+    }
+
+    // Mirrors "LineIterator with CRLF line endings".
+    #[test]
+    fn handles_crlf() {
+        let parsed: Vec<_> = lines("a = 1\r\nb = 2\r\n").collect();
+        assert_eq!(parsed[0].value, Some("1"));
+        assert_eq!(parsed[1].value, Some("2"));
+    }
+
+    #[test]
+    fn skips_comments_and_blank_lines() {
+        let parsed: Vec<_> = lines("# comment\n\n   \na = 1\n  # indented comment\n").collect();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].number, 4);
+    }
+
+    #[test]
+    fn strips_one_layer_of_quotes() {
+        let parsed: Vec<_> = lines("title = \"hello world\"\n").collect();
+        assert_eq!(parsed[0].value, Some("hello world"));
+    }
+}

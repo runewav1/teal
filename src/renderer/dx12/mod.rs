@@ -9,10 +9,13 @@
 //! heaps, and frame fence are the pieces that survive unchanged once glyph
 //! atlases and instanced cell quads are added.
 
+mod acrylic;
 mod text;
+mod trail;
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
@@ -30,31 +33,48 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGIOutput,
-    IDXGISwapChain3,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{IUnknown, Interface, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+use windows::core::{BOOL, IUnknown, Interface, PCWSTR};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::font::{FontStack, GlyphCache};
+use crate::renderer::cursor_trail::{
+    CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
+};
+use crate::renderer::{BackdropOptions, Insets, RendererConfig};
 use crate::terminal::render::RenderState;
 
+use self::acrylic::Backdrop;
 use self::text::TextPipeline;
+use self::trail::TrailPipeline;
 
 const FRAME_COUNT: usize = 2;
-const TERMINAL_MARGIN: f32 = 8.0;
+/// Animation frame interval until the host reports the display refresh rate.
+const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub struct Renderer {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    swap_chain: IDXGISwapChain3,
+    factory: IDXGIFactory4,
+    hwnd: HWND,
+    /// Created for the window; `None` only during `set_backdrop` transitions.
+    swap_chain: Option<IDXGISwapChain3>,
+    /// Must be dropped before `swap_chain`; it holds a DComp reference to it.
+    backdrop: Option<Backdrop>,
+    options: BackdropOptions,
     rtv_heap: ID3D12DescriptorHeap,
     rtv_descriptor_size: u32,
     back_buffers: Vec<ID3D12Resource>,
@@ -68,6 +88,16 @@ pub struct Renderer {
     fence_event: HANDLE,
     text: TextPipeline,
     glyph_cache: GlyphCache,
+    cursor_trail: CursorTrail,
+    trail: TrailPipeline,
+    /// Render generation the text instances were last built from; `None`
+    /// forces a rebuild.
+    built_generation: Option<u64>,
+    last_frame_at: Option<Instant>,
+    frame_interval: Duration,
+    config: RendererConfig,
+    /// Padding in physical pixels, recomputed whenever the layout changes.
+    padding: Insets,
     scale_factor: f32,
     width: u32,
     height: u32,
@@ -75,6 +105,35 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(window: &Window) -> Result<Self> {
+        Self::new_with(window, BackdropOptions::from_env())
+    }
+
+    /// Create the renderer with explicit backdrop options.
+    ///
+    /// The host builds these from [`crate::config::Config`] via
+    /// [`BackdropOptions::from_config`]. The window must already have been
+    /// created with `WS_EX_NOREDIRECTIONBITMAP` when the backdrop is enabled.
+    pub fn new_with(window: &Window, options: BackdropOptions) -> Result<Self> {
+        Self::new_inner(window, options, RendererConfig::default())
+    }
+
+    /// Create the renderer with backdrop and text/layout configuration.
+    ///
+    /// This is [`Self::new_with`] plus the font family, font size, and window
+    /// padding consumed from the loaded configuration.
+    pub fn new_configured(
+        window: &Window,
+        options: BackdropOptions,
+        config: RendererConfig,
+    ) -> Result<Self> {
+        Self::new_inner(window, options, config)
+    }
+
+    fn new_inner(
+        window: &Window,
+        options: BackdropOptions,
+        config: RendererConfig,
+    ) -> Result<Self> {
         let debug = std::env::var_os("MINA_DX12_DEBUG").is_some();
         enable_debug_layer(debug);
 
@@ -104,35 +163,16 @@ impl Renderer {
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width,
-            Height: height,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: FRAME_COUNT as u32,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: 0,
-        };
         let hwnd = win32_hwnd(window)?;
-        let swap_chain: IDXGISwapChain3 = unsafe {
-            factory.CreateSwapChainForHwnd(
-                &queue,
-                hwnd,
-                &swap_chain_desc,
-                None,
-                None::<&IDXGIOutput>,
-            )
+        let options = options.normalized();
+        if debug {
+            eprintln!(
+                "mina: initial surface {width}x{height} (scale factor {})",
+                window.scale_factor()
+            );
         }
-        .context("failed to create the DXGI swap chain")?
-        .cast()
-        .context("the swap chain does not support IDXGISwapChain3")?;
+        let (swap_chain, backdrop) =
+            create_surface(&factory, &queue, hwnd, width, height, options)?;
 
         let rtv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -171,17 +211,26 @@ impl Renderer {
             .context("failed to create the frame fence event")?;
 
         let scale_factor = window.scale_factor() as f32;
-        let font_px = 16.0 * scale_factor;
-        let font_stack =
-            FontStack::load(None, font_px).context("failed to load a terminal font")?;
+        let font_px = config.font_size.max(1.0) * scale_factor;
+        let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
+            .context("failed to load a terminal font")?;
         let glyph_cache = GlyphCache::new(font_stack);
+        let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
+        let mut trail = TrailPipeline::new(&device);
+        trail.set_viewport(width, height);
+        let mut cursor_trail = CursorTrail::new(CursorTrailOptions::from_env());
+        cursor_trail.set_reduced_motion(os_reduced_motion());
 
         Ok(Self {
             device,
             queue,
-            swap_chain,
+            factory,
+            hwnd,
+            swap_chain: Some(swap_chain),
+            backdrop,
+            options,
             rtv_heap,
             rtv_descriptor_size,
             back_buffers,
@@ -195,10 +244,58 @@ impl Renderer {
             fence_event,
             text,
             glyph_cache,
+            cursor_trail,
+            trail,
+            built_generation: None,
+            last_frame_at: None,
+            frame_interval: DEFAULT_FRAME_INTERVAL,
+            config,
+            padding,
             scale_factor,
             width,
             height,
         })
+    }
+
+    /// Replace the cursor trail configuration. Takes effect on the next
+    /// frame; in-flight motion continues unless the trail is disabled.
+    ///
+    /// The trail also stays off while Windows' "Show animations in Windows"
+    /// setting is off, which is re-read here.
+    pub fn set_cursor_trail(&mut self, options: CursorTrailOptions) {
+        self.cursor_trail.set_options(options);
+        self.cursor_trail.set_reduced_motion(os_reduced_motion());
+    }
+
+    /// The current cursor trail configuration.
+    pub fn cursor_trail(&self) -> &CursorTrailOptions {
+        self.cursor_trail.options()
+    }
+
+    /// Drop any in-flight cursor trail, for example after a viewport scroll
+    /// so the trail does not animate across the scroll.
+    pub fn reset_cursor_trail(&mut self) {
+        self.cursor_trail.reset();
+    }
+
+    /// Set the animation frame interval, normally from the display refresh
+    /// rate.
+    pub fn set_frame_interval(&mut self, interval: Duration) {
+        if !interval.is_zero() {
+            self.frame_interval = interval;
+        }
+    }
+
+    /// When the host should redraw for an animation, if anything animates.
+    pub fn next_frame_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        match self.cursor_trail.next_wakeup(now)? {
+            Wakeup::Frame => Some(
+                self.last_frame_at
+                    .map_or(now, |last| (last + self.frame_interval).max(now)),
+            ),
+            Wakeup::At(at) => Some(at),
+        }
     }
 
     /// Cell dimensions in physical pixels.
@@ -209,22 +306,125 @@ impl Renderer {
 
     /// Padding between the surface edge and the grid, in whole physical
     /// pixels so glyphs stay pixel-aligned.
+    pub fn padding_insets(&self) -> Insets {
+        self.padding
+    }
+
+    /// Legacy uniform padding accessor.
+    ///
+    /// New callers should use [`Self::padding_insets`] so asymmetric
+    /// `window-padding-x`/`window-padding-y` values are honored.
     pub fn padding(&self) -> u32 {
-        (TERMINAL_MARGIN * self.scale_factor).round() as u32
+        self.padding.left
     }
 
     /// Grid dimensions that fit the given surface size.
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
         let (cell_width, cell_height) = self.cell_size();
-        let margin = self.padding() as f32;
-        let usable_width = (width as f32 - 2.0 * margin).max(1.0);
-        let usable_height = (height as f32 - 2.0 * margin).max(1.0);
+        let usable_width =
+            (width as f32 - (self.padding.left + self.padding.right) as f32).max(1.0);
+        let usable_height =
+            (height as f32 - (self.padding.top + self.padding.bottom) as f32).max(1.0);
         let cols = (usable_width / cell_width as f32).floor() as u32;
         let rows = (usable_height / cell_height as f32).floor() as u32;
         (
             cols.clamp(1, u32::from(u16::MAX)) as u16,
             rows.clamp(1, u32::from(u16::MAX)) as u16,
         )
+    }
+
+    /// The configured font size in points.
+    pub fn font_size(&self) -> f32 {
+        self.config.font_size
+    }
+
+    /// Change the font size in points and reset the glyph cache.
+    ///
+    /// The caller should read [`Self::cell_size`] afterwards, forward the new
+    /// cell geometry to the terminal session, and recompute the grid.
+    pub fn set_font_size(&mut self, size: f32) -> Result<()> {
+        let size = if size.is_finite() {
+            size.clamp(1.0, 255.0)
+        } else {
+            self.config.font_size
+        };
+        let px = size * self.scale_factor;
+        self.glyph_cache
+            .set_size(px)
+            .context("failed to change the font size")?;
+        self.config.font_size = size;
+        self.built_generation = None;
+        Ok(())
+    }
+
+    /// Apply a new text and layout configuration.
+    ///
+    /// A font family or size change reloads the font stack and drops the old
+    /// atlas. Padding changes only affect the grid and draw origin, so they
+    /// apply on the next frame.
+    pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
+        let font_px = config.font_size.max(1.0) * self.scale_factor;
+        let family_changed = config.font_family != self.config.font_family;
+        let size_changed =
+            (font_px - self.config.font_size.max(1.0) * self.scale_factor).abs() > f32::EPSILON;
+        if family_changed || size_changed {
+            let stack = FontStack::load(config.font_family.as_deref(), font_px)
+                .context("failed to reload the terminal font")?;
+            self.glyph_cache = GlyphCache::new(stack);
+        }
+        self.padding = config.padding.scaled(self.scale_factor);
+        self.config = config;
+        self.built_generation = None;
+        Ok(())
+    }
+
+    /// Replace the window backdrop configuration.
+    ///
+    /// Changing between opaque and composited rendering recreates the swap
+    /// chain; changing only the opacity or tint is free and applies from the
+    /// next frame. Configuration code should call this on settings changes,
+    /// not every frame.
+    ///
+    /// If the platform cannot provide acrylic, the renderer keeps (or returns
+    /// to) the opaque HWND swap chain and the call still succeeds.
+    pub fn set_backdrop(&mut self, options: BackdropOptions) -> Result<()> {
+        let options = options.normalized();
+        if self.backdrop.is_some() == options.enabled {
+            self.options = options;
+            return Ok(());
+        }
+
+        // Drop every reference to the old back buffers before replacing the
+        // surface. DirectComposition must also detach the old swap chain before
+        // another one is attached to the same HWND.
+        self.wait_for_gpu()?;
+        self.back_buffers.clear();
+        self.backdrop = None;
+        self.swap_chain = None;
+
+        let (swap_chain, backdrop) = create_surface(
+            &self.factory,
+            &self.queue,
+            self.hwnd,
+            self.width,
+            self.height,
+            options,
+        )?;
+
+        let (back_buffers, rtv_handles) = create_back_buffers(
+            &self.device,
+            &swap_chain,
+            &self.rtv_heap,
+            self.rtv_descriptor_size,
+        )?;
+
+        self.swap_chain = Some(swap_chain);
+        self.backdrop = backdrop;
+        self.back_buffers = back_buffers;
+        self.rtv_handles = rtv_handles;
+        self.buffer_states = vec![D3D12_RESOURCE_STATE_COMMON; FRAME_COUNT];
+        self.options = options;
+        Ok(())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -237,8 +437,12 @@ impl Renderer {
         self.wait_for_gpu()?;
         self.back_buffers.clear();
 
+        // Composition swap chains resize in place like HWND ones; the
+        // DirectComposition visual and the backdrop material stay attached,
+        // and the next `Present` + `Commit` shows the new size.
+        let swap_chain = self.swap_chain()?.clone();
         unsafe {
-            self.swap_chain.ResizeBuffers(
+            swap_chain.ResizeBuffers(
                 FRAME_COUNT as u32,
                 width,
                 height,
@@ -248,9 +452,20 @@ impl Renderer {
         }
         .context("failed to resize the swap chain")?;
 
+        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+            let bounds = match unsafe { swap_chain.GetBuffer::<ID3D12Resource>(0) } {
+                Ok(buffer) => {
+                    let desc = unsafe { buffer.GetDesc() };
+                    Some((desc.Width, desc.Height))
+                }
+                Err(_) => None,
+            };
+            eprintln!("mina: resize {width}x{height} (back buffer {bounds:?})");
+        }
+
         let (back_buffers, rtv_handles) = create_back_buffers(
             &self.device,
-            &self.swap_chain,
+            &swap_chain,
             &self.rtv_heap,
             self.rtv_descriptor_size,
         )?;
@@ -260,16 +475,71 @@ impl Renderer {
         self.width = width;
         self.height = height;
         self.text.set_viewport(width, height);
+        self.trail.set_viewport(width, height);
+        self.built_generation = None;
         Ok(())
     }
 
+    /// Render a frame, always rebuilding the cell geometry.
     pub fn render(&mut self, state: &RenderState) -> Result<()> {
-        let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
-        let state_before = self.buffer_states[index];
+        self.built_generation = None;
+        let opacity = self.frame_opacity();
+        self.present_frame(state, opacity, true)
+    }
 
-        let margin = self.padding() as f32;
-        self.text
-            .build(&mut self.glyph_cache, state, margin, margin)?;
+    /// Render a frame, reusing the cell geometry when `generation` (from
+    /// [`crate::session::Session::render_generation`]) matches the last
+    /// build. Animation-only frames, such as a moving cursor trail, then cost
+    /// a clear and a few draws instead of a full rebuild.
+    pub fn render_frame(&mut self, state: &RenderState, generation: u64) -> Result<()> {
+        let rebuild = self.built_generation != Some(generation);
+        let opacity = self.frame_opacity();
+        self.present_frame(state, opacity, rebuild)?;
+        self.built_generation = Some(generation);
+        Ok(())
+    }
+
+    fn frame_opacity(&self) -> f32 {
+        if self.backdrop.is_some() {
+            self.options.opacity
+        } else {
+            1.0
+        }
+    }
+
+    fn present_frame(&mut self, state: &RenderState, opacity: f32, rebuild: bool) -> Result<()> {
+        let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
+        let state_before = self.buffer_states[index];
+        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+            eprintln!(
+                "mina: render {width}x{height} index {index} opacity {opacity:.2}",
+                width = self.width,
+                height = self.height
+            );
+        }
+
+        if rebuild {
+            let margin_x = self.padding.left as f32;
+            let margin_y = self.padding.top as f32;
+            self.text
+                .build(&mut self.glyph_cache, state, margin_x, margin_y)?;
+        }
+
+        let now = Instant::now();
+        let (cell_width, cell_height) = self.cell_size();
+        let drawn = self.text.cursor();
+        let foreground = state.colors.foreground;
+        let trail_frame = TrailFrame {
+            surface: [self.width as f32, self.height as f32],
+            cell: [cell_width as f32, cell_height as f32],
+            cursor: drawn.map(|cursor| cursor.rect),
+            cursor_color: drawn.map_or([foreground.r, foreground.g, foreground.b], |cursor| {
+                cursor.color
+            }),
+            positioned_by_client: state.cursor.positioned_by_client,
+        };
+        let trail_quad = self.cursor_trail.update(&trail_frame, now);
+        self.last_frame_at = Some(now);
 
         unsafe {
             self.command_allocator
@@ -282,8 +552,9 @@ impl Renderer {
 
         // The list must be closed even when recording fails, or every later
         // `Reset` fails too.
-        let recorded = self.record(index, state_before, state);
-        let closed = unsafe { self.command_list.Close() }.context("failed to close the command list");
+        let recorded = self.record(index, state_before, state, opacity, trail_quad.as_ref());
+        let closed =
+            unsafe { self.command_list.Close() }.context("failed to close the command list");
         let _atlas_keepalive = recorded?;
         closed?;
 
@@ -291,10 +562,13 @@ impl Renderer {
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
             let present = self
-                .swap_chain
+                .swap_chain()?
                 .Present(1, DXGI_PRESENT(0))
                 .ok()
                 .context("failed to present the swap chain");
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.commit()?;
+            }
             self.wait_for_gpu()?;
             present?;
         }
@@ -310,6 +584,8 @@ impl Renderer {
         index: usize,
         state_before: D3D12_RESOURCE_STATES,
         state: &RenderState,
+        opacity: f32,
+        trail_quad: Option<&TrailQuad>,
     ) -> Result<Vec<ID3D12Resource>> {
         let atlas_keepalive = self
             .text
@@ -321,12 +597,21 @@ impl Renderer {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
 
+        // Acrylic uses a premultiplied composition surface: the clear color is
+        // `tint * opacity` with alpha `opacity`. The text pipeline blends
+        // straight-alpha glyphs with ONE/INV_SRC_ALPHA for alpha, which keeps
+        // the premultiplied invariant. With no backdrop this reduces to the
+        // original opaque clear.
         let background = state.colors.background;
+        let tint = self
+            .options
+            .tint
+            .unwrap_or([background.r, background.g, background.b]);
         let clear = [
-            f32::from(background.r) / 255.0,
-            f32::from(background.g) / 255.0,
-            f32::from(background.b) / 255.0,
-            1.0,
+            f32::from(tint[0]) / 255.0 * opacity,
+            f32::from(tint[1]) / 255.0 * opacity,
+            f32::from(tint[2]) / 255.0 * opacity,
+            opacity,
         ];
 
         let rtv = self.rtv_handles[index];
@@ -340,7 +625,13 @@ impl Renderer {
             self.command_list.ClearRenderTargetView(rtv, &clear, None);
         }
 
-        self.text.draw(&self.command_list);
+        // Kitty's order: the trail goes over cell backgrounds and under glyphs
+        // and the live cursor (its shader masks the cursor rectangle).
+        self.text.draw_background(&self.command_list);
+        if let Some(quad) = trail_quad {
+            self.trail.draw(&self.command_list, quad)?;
+        }
+        self.text.draw_foreground(&self.command_list);
 
         self.transition(
             &self.back_buffers[index],
@@ -349,6 +640,12 @@ impl Renderer {
         );
 
         Ok(atlas_keepalive)
+    }
+
+    fn swap_chain(&self) -> Result<&IDXGISwapChain3> {
+        self.swap_chain
+            .as_ref()
+            .context("the swap chain is not initialized")
     }
 
     fn transition(
@@ -408,6 +705,129 @@ impl Drop for Renderer {
     }
 }
 
+/// Create the swap chain and, when requested, the acrylic backdrop for it.
+///
+/// The composited path keeps its composition swap chain even when the blur API
+/// is unavailable: the host creates the window without a redirection bitmap in
+/// that mode, so an HWND swap chain is not a viable fallback. Only a failure to
+/// create the composition swap chain itself falls back to the opaque path.
+fn create_surface(
+    factory: &IDXGIFactory4,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    options: BackdropOptions,
+) -> Result<(IDXGISwapChain3, Option<Backdrop>)> {
+    if options.enabled {
+        match create_composition_swap_chain(factory, queue, width, height) {
+            Ok(swap_chain) => match Backdrop::attach(hwnd, &swap_chain) {
+                Ok(backdrop) => {
+                    let tint = match options.tint {
+                        Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+                        None => "terminal background".to_owned(),
+                    };
+                    eprintln!(
+                        "mina: backdrop enabled: {} (opacity {:.2}, tint {tint})",
+                        backdrop.kind().name(),
+                        options.opacity
+                    );
+                    return Ok((swap_chain, Some(backdrop)));
+                }
+                Err(err) => {
+                    // The window has no redirection surface in this mode, so
+                    // keep the composition swap chain and render an opaque
+                    // background through it. `frame_opacity` is 1.0 without a
+                    // backdrop, and the clear color is premultiplied.
+                    eprintln!(
+                        "mina: acrylic backdrop unavailable; continuing with an \
+                         opaque composition surface: {err:#}"
+                    );
+                    return Ok((swap_chain, None));
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "mina: composition swap chain unavailable ({err:#}); \
+                     falling back to an opaque window. Restart without \
+                     MINA_ACRYLIC to use a normally redirected window."
+                );
+            }
+        }
+    }
+
+    let swap_chain = create_hwnd_swap_chain(factory, queue, hwnd, width, height)?;
+    Ok((swap_chain, None))
+}
+
+/// Opaque swap chain used when acrylic is disabled or unavailable.
+///
+/// DWM ignores the alpha channel of HWND swap chains, so this path keeps the
+/// original `DXGI_ALPHA_MODE_IGNORE` / `FLIP_DISCARD` configuration.
+fn create_hwnd_swap_chain(
+    factory: &IDXGIFactory4,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> Result<IDXGISwapChain3> {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: FRAME_COUNT as u32,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: 0,
+    };
+
+    unsafe { factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None::<&IDXGIOutput>) }
+        .context("failed to create the DXGI swap chain")?
+        .cast()
+        .context("the swap chain does not support IDXGISwapChain3")
+}
+
+/// Premultiplied composition swap chain attached to the window through
+/// DirectComposition. DWM composites it with per-pixel alpha, which HWND swap
+/// chains do not support.
+fn create_composition_swap_chain(
+    factory: &IDXGIFactory4,
+    queue: &ID3D12CommandQueue,
+    width: u32,
+    height: u32,
+) -> Result<IDXGISwapChain3> {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: FRAME_COUNT as u32,
+        // Composition surfaces are presented 1:1; the renderer resizes them
+        // with the window instead of letting DWM scale stale buffers.
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        Flags: 0,
+    };
+
+    unsafe { factory.CreateSwapChainForComposition(queue, &desc, None::<&IDXGIOutput>) }
+        .context("failed to create the composition swap chain")?
+        .cast()
+        .context("the composition swap chain does not support IDXGISwapChain3")
+}
+
 fn create_back_buffers(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -430,6 +850,21 @@ fn create_back_buffers(
     }
 
     Ok((buffers, handles))
+}
+
+/// Whether Windows asks apps to reduce motion ("Show animations in Windows"
+/// is off), the platform equivalent of `prefers-reduced-motion`.
+fn os_reduced_motion() -> bool {
+    let mut animations = BOOL(1);
+    let queried = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut animations as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    queried.is_ok() && !animations.as_bool()
 }
 
 fn enable_debug_layer(enabled: bool) {

@@ -3,7 +3,11 @@
 //! The terminal VT core lives in [`terminal`]. The application, renderer,
 //! font, PTY, and windowing layers will be added on top of it.
 
+pub mod action;
 pub mod app;
+pub mod cli;
+pub mod config;
+pub mod effects;
 pub mod font;
 pub mod input;
 pub mod pty;

@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
     D3D12_BLEND_OP_ADD, D3D12_BLEND_SRC_ALPHA, D3D12_COLOR_WRITE_ENABLE_ALL,
     D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEPTH_STENCIL_DESC,
+    D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FILL_MODE_SOLID,
     D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -39,16 +40,15 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
     D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
     D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_TEX2D_SRV,
     D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_SAMPLER_DESC, D3D12_SUBRESOURCE_FOOTPRINT,
-    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_VERTEX_BUFFER_VIEW,
-    D3D12SerializeRootSignature, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+    D3D12_TEX2D_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_VERTEX_BUFFER_VIEW, D3D12SerializeRootSignature,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_FLOAT,
@@ -91,9 +91,19 @@ enum BatchKind {
 
 #[derive(Clone, Copy)]
 struct Batch {
+    layer: Layer,
     kind: BatchKind,
     start: u32,
     count: u32,
+}
+
+/// The cursor as drawn in the last [`TextPipeline::build`], for effects that
+/// track it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DrawnCursor {
+    /// `[left, top, right, bottom]` in pixels.
+    pub rect: [f32; 4],
+    pub color: [u8; 3],
 }
 
 struct BatchBuilder {
@@ -126,6 +136,7 @@ pub(super) struct TextPipeline {
     instance_capacity: usize,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
+    cursor: Option<DrawnCursor>,
     position_scale: [f32; 2],
     viewport: [f32; 4],
     scissor: RECT,
@@ -190,6 +201,7 @@ impl TextPipeline {
             instance_capacity,
             instances: Vec::new(),
             batches: Vec::new(),
+            cursor: None,
             position_scale: [1.0, 1.0],
             viewport: [0.0, 0.0, 1.0, 1.0],
             scissor: RECT {
@@ -335,10 +347,8 @@ impl TextPipeline {
                                         // The atlas is point-sampled, so
                                         // quads must sit on whole pixels.
                                         position: [
-                                            (pen_x + glyph.x_offset).round()
-                                                + region.left as f32,
-                                            (baseline - glyph.y_offset).round()
-                                                - region.top as f32,
+                                            (pen_x + glyph.x_offset).round() + region.left as f32,
+                                            (baseline - glyph.y_offset).round() - region.top as f32,
                                         ],
                                         size: [region.width as f32, region.height as f32],
                                         uv: region.uv(),
@@ -366,6 +376,10 @@ impl TextPipeline {
             }
         }
 
+        self.cursor = cursor.as_ref().map(|cursor| DrawnCursor {
+            rect: cursor.rect(),
+            color: [cursor.color[0], cursor.color[1], cursor.color[2]],
+        });
         if let Some(cursor) = cursor {
             cursor.push(&mut builders);
         }
@@ -403,6 +417,7 @@ impl TextPipeline {
             }
             self.instances.extend_from_slice(&builder.instances);
             self.batches.push(Batch {
+                layer: builder.layer,
                 kind: builder.kind,
                 start,
                 count,
@@ -522,9 +537,28 @@ impl TextPipeline {
         Ok(keepalive)
     }
 
-    /// Record the instanced draws for the staged text.
-    pub(super) fn draw(&self, command_list: &ID3D12GraphicsCommandList) {
-        if self.instances.is_empty() || self.batches.is_empty() {
+    /// The cursor drawn by the last [`Self::build`], if it was visible.
+    pub(super) fn cursor(&self) -> Option<DrawnCursor> {
+        self.cursor
+    }
+
+    /// Record the cell-background layer: backgrounds, under/overlines, and a
+    /// block cursor.
+    pub(super) fn draw_background(&self, command_list: &ID3D12GraphicsCommandList) {
+        self.draw_layers(command_list, |layer| layer == Layer::Background);
+    }
+
+    /// Record glyphs and the overlay layer (strikethrough, non-block cursors).
+    pub(super) fn draw_foreground(&self, command_list: &ID3D12GraphicsCommandList) {
+        self.draw_layers(command_list, |layer| layer != Layer::Background);
+    }
+
+    fn draw_layers(
+        &self,
+        command_list: &ID3D12GraphicsCommandList,
+        include: impl Fn(Layer) -> bool,
+    ) {
+        if self.instances.is_empty() || !self.batches.iter().any(|batch| include(batch.layer)) {
             return;
         }
 
@@ -552,7 +586,7 @@ impl TextPipeline {
             command_list.RSSetScissorRects(&[self.scissor]);
             command_list.SetGraphicsRootDescriptorTable(0, self.srv_gpu_start);
 
-            for batch in &self.batches {
+            for batch in self.batches.iter().filter(|batch| include(batch.layer)) {
                 let (mode, descriptor) = match batch.kind {
                     BatchKind::Atlas { kind, page } => {
                         let Some(page_entry) = self
@@ -783,6 +817,11 @@ fn push_atlas(
     builders[index].instances.push(instance);
 }
 
+/// Bar cursor width in pixels.
+const BAR_WIDTH: f32 = 2.0;
+/// Underline cursor thickness in pixels.
+const UNDERLINE_THICKNESS: f32 = 2.0;
+
 struct CursorState {
     x: u32,
     y: u32,
@@ -838,6 +877,24 @@ impl CursorState {
         y == self.y && x >= self.x && x < self.x + self.width_cells
     }
 
+    /// The bounding rectangle of what [`Self::push`] draws, as
+    /// `[left, top, right, bottom]`. Hollow blocks use the full cell, like
+    /// Kitty and Partty's outline cursor.
+    fn rect(&self) -> [f32; 4] {
+        let x = self.origin_x + self.x as f32 * self.cell_width;
+        let y = self.origin_y + self.y as f32 * self.cell_height;
+        let width = self.cell_width * self.width_cells as f32;
+        let height = self.cell_height;
+        match self.style {
+            cursor::Style::Block | cursor::Style::BlockHollow => [x, y, x + width, y + height],
+            cursor::Style::Bar => [x, y, x + BAR_WIDTH.min(width), y + height],
+            cursor::Style::Underline => {
+                let thickness = UNDERLINE_THICKNESS.min(height);
+                [x, y + height - thickness, x + width, y + height]
+            }
+        }
+    }
+
     fn push(&self, builders: &mut Vec<BatchBuilder>) {
         let x = self.origin_x + self.x as f32 * self.cell_width;
         let y = self.origin_y + self.y as f32 * self.cell_height;
@@ -890,12 +947,12 @@ impl CursorState {
                     builders,
                     Layer::Overlay,
                     [x, y],
-                    [2.0f32.min(width), height],
+                    [BAR_WIDTH.min(width), height],
                     self.color,
                 );
             }
             cursor::Style::Underline => {
-                let thickness = 2.0f32.min(height);
+                let thickness = UNDERLINE_THICKNESS.min(height);
                 push_solid(
                     builders,
                     Layer::Overlay,
@@ -908,7 +965,7 @@ impl CursorState {
     }
 }
 
-fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
+pub(super) fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
     let mut blob: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let mut flags = D3DCOMPILE_ENABLE_STRICTNESS;
@@ -946,7 +1003,7 @@ fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
-fn blob_message(blob: &ID3DBlob) -> String {
+pub(super) fn blob_message(blob: &ID3DBlob) -> String {
     let bytes = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
     };

@@ -16,11 +16,20 @@ Ported:
 - `mouse_encode.rs` — X10/UTF-8/SGR/urxvt/SGR-pixels encoding
 - `paste.rs` — bracketed paste and unsafe-byte sanitization
 - `winit_bridge.rs` — winit key/mouse/scroll conversions and key encoding
+- `scroll.rs` — host glue (not a Ghostty port): line accumulation and touchpad
+  momentum ported from xterm.js `Gesture._inertia`
+- `binding.rs` — keybinding triggers, parser, flags, action data, and set
+- `command.rs` — command palette table and default commands
 
 Not yet ported:
 
-- `Binding.zig` / `command.zig` — keybinding parser and actions
+- `keyboard.zig` — keyboard layout detection (macOS-oriented)
 - `KeymapDarwin.zig` / `KeymapNoop.zig` — platform keymaps
+
+`binding.rs` is data-only: actions are not executed until an apprt/action layer
+exists. Actions own their string payloads, and the binding set uses
+`std::collections::HashMap`, so insertion order is not observable and duplicate
+reverse-map entries may resolve differently than upstream's ordered map.
 
 ## Contracts
 

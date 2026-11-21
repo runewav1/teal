@@ -5,18 +5,30 @@
 //! thread, which keeps the raw-pointer handler invariant contained here.
 
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use winit::event_loop::EventLoopProxy;
 
+use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
+use crate::config::terminal::XtChecksumExtension;
+use crate::config::{Config, CursorStyle};
+use crate::effects::{self, HostEvent};
+use crate::terminal::xt_checksum;
 use crate::pty::{CommandBuilder, Pty, PtySize};
+use crate::terminal::color::{DynamicPalette, DynamicRGB};
+use crate::terminal::csi;
+use crate::terminal::cursor;
 use crate::terminal::render::RenderState;
+use crate::terminal::screen::SelectionString;
 use crate::terminal::stream;
 use crate::terminal::stream_terminal;
 use crate::terminal::terminal::{
-    CellSizePx, Options as TerminalOptions, Resize as TerminalResize, Terminal,
+    CellSizePx, Colors as TerminalColors, Options as TerminalOptions, Resize as TerminalResize,
+    ScrollViewport, Terminal,
 };
 
 /// Event sent from the PTY reader thread to the application event loop.
@@ -46,16 +58,96 @@ pub struct Session {
     cell_height: u32,
     cols: u16,
     rows: u16,
+    /// Bumped on every render state update; see [`Self::render_generation`].
+    render_generation: u64,
+    /// See [`Self::viewport_generation`].
+    viewport_generation: u64,
+    /// Whether the viewport was scrolled away from the active area at the
+    /// last render state update.
+    viewport_scrolled: bool,
+    /// When the child process was spawned.
+    spawned_at: Instant,
+    /// Effect events collected from the handler by [`Self::drain`].
+    events: Vec<HostEvent>,
 }
 
 impl Session {
     /// Spawn the default shell in a PTY of the given grid dimensions.
+    ///
+    /// This keeps the original pre-config constructor; configuration-aware
+    /// hosts should call [`Self::spawn_with_config`].
     pub fn spawn(
         cols: u16,
         rows: u16,
         cell_width: u32,
         cell_height: u32,
         proxy: EventLoopProxy<SessionEvent>,
+    ) -> Result<Self> {
+        let mut builder = CommandBuilder::new_default_prog();
+        builder.env("TERM", DEFAULT_TERM);
+        builder.env("COLORTERM", "truecolor");
+        Self::spawn_inner(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            TerminalOptions::default(),
+            builder,
+            None,
+        )
+    }
+
+    /// Spawn a shell with terminal colors, cursor style, and scrollback from
+    /// the loaded configuration.
+    pub fn spawn_with_config(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+    ) -> Result<Self> {
+        Self::spawn_with_config_command(cols, rows, cell_width, cell_height, proxy, config, None)
+    }
+
+    /// Spawn the configured command (or the default shell) with configuration.
+    ///
+    /// `command` is the `-e` tail: the first element is the program and the
+    /// remaining elements are its arguments. It takes precedence over
+    /// `initial-command` and `command`. The launch also applies
+    /// `working-directory`, `env`, and `term`; see [`launch_command`].
+    pub fn spawn_with_config_command(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        command: Option<&[String]>,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            terminal_options(config),
+            launch_command(config, command),
+            Some(config),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        proxy: EventLoopProxy<SessionEvent>,
+        mut options: TerminalOptions,
+        builder: CommandBuilder,
+        config: Option<&Config>,
     ) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -64,13 +156,11 @@ impl Session {
         let pixel_width = u32::from(cols).saturating_mul(cell_width);
         let pixel_height = u32::from(rows).saturating_mul(cell_height);
 
+        options.cols = cols;
+        options.rows = rows;
         let mut terminal = Box::new(
-            Terminal::init(TerminalOptions {
-                cols,
-                rows,
-                ..Default::default()
-            })
-            .map_err(|err| anyhow!("failed to initialize the terminal: {err:?}"))?,
+            Terminal::init(options)
+                .map_err(|err| anyhow!("failed to initialize the terminal: {err:?}"))?,
         );
         terminal
             .resize(TerminalResize {
@@ -83,11 +173,11 @@ impl Session {
             })
             .map_err(|err| anyhow!("failed to size the terminal: {err:?}"))?;
 
-        let mut command = CommandBuilder::new_default_prog();
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
+        let terminfo_name = builder
+            .get_env("TERM")
+            .map(|term| term.to_string_lossy().into_owned().into_bytes());
         let mut pty = Pty::spawn(
-            command,
+            builder,
             PtySize {
                 rows,
                 cols,
@@ -110,12 +200,28 @@ impl Session {
                 let _ = writer.flush();
             }
         });
+        handler.terminfo_name = terminfo_name;
+        if let Some(config) = config {
+            effects::install(&mut handler, config);
+        }
         let mut options = stream::Options::new(handler);
         options.allocator = true;
         let stream = stream_terminal::Stream::new(options);
 
         let mut render_state = RenderState::new();
         render_state.update(&mut terminal);
+
+        // ConPTY keeps the output pipe open after the child exits (until the
+        // pseudoconsole is closed), so the reader never sees EOF there; watch
+        // the process itself instead.
+        #[cfg(windows)]
+        if let Some(pid) = pty.process_id() {
+            let exit_proxy = proxy.clone();
+            std::thread::Builder::new()
+                .name("mina-child-watch".into())
+                .spawn(move || watch_child_exit(pid, exit_proxy))
+                .context("failed to start the child exit watcher")?;
+        }
 
         let (tx, output) = mpsc::channel();
         std::thread::Builder::new()
@@ -134,7 +240,60 @@ impl Session {
             cell_height,
             cols,
             rows,
+            render_generation: 0,
+            viewport_generation: 0,
+            viewport_scrolled: false,
+            spawned_at: Instant::now(),
+            events: Vec::new(),
         })
+    }
+
+    /// When the child process was started.
+    pub fn spawned_at(&self) -> Instant {
+        self.spawned_at
+    }
+
+    /// Take the effect events (bell, title, resize requests) produced by the
+    /// output drained so far.
+    pub fn take_events(&mut self) -> Vec<HostEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The terminal title set by the program (OSC 0/2), if any.
+    pub fn title(&self) -> Option<String> {
+        let title = &self.terminal.title;
+        (!title.is_empty()).then(|| String::from_utf8_lossy(title).into_owned())
+    }
+
+    /// Refresh the render state from the terminal.
+    fn update_render_state(&mut self) {
+        let previous_viewport = self.render_state.viewport_pin;
+        self.render_state.update(&mut self.terminal);
+        self.render_generation = self.render_generation.wrapping_add(1);
+
+        // Output scrolling the live screen also moves the viewport; only
+        // movement into, within, or out of scrollback is a user scroll.
+        let scrolled = !self.terminal.screens.active().viewport_is_bottom();
+        if (scrolled || self.viewport_scrolled)
+            && previous_viewport != self.render_state.viewport_pin
+        {
+            self.viewport_generation = self.viewport_generation.wrapping_add(1);
+        }
+        self.viewport_scrolled = scrolled;
+    }
+
+    /// A value that changes whenever the viewport scrolls into, within, or
+    /// out of scrollback. Hosts reset viewport-anchored animations, such as
+    /// the cursor trail, when it changes. Compare for equality only.
+    pub fn viewport_generation(&self) -> u64 {
+        self.viewport_generation
+    }
+
+    /// A value that changes whenever [`Self::render_state`] changes. Renderers
+    /// compare it to skip rebuilding cell geometry on animation-only frames.
+    /// Compare for equality only; it wraps.
+    pub fn render_generation(&self) -> u64 {
+        self.render_generation
     }
 
     /// Drain all available PTY bytes and update the terminal/render state.
@@ -145,9 +304,20 @@ impl Session {
             changed = true;
         }
         if changed {
-            self.render_state.update(&mut self.terminal);
+            self.events
+                .extend(effects::take_events(&mut self.stream.handler));
+            self.update_render_state();
         }
         changed
+    }
+
+    /// Process `bytes` as if the child had written them, for host messages
+    /// such as "Process exited".
+    pub fn feed_output(&mut self, bytes: &[u8]) {
+        self.stream.next_slice(bytes);
+        self.events
+            .extend(effects::take_events(&mut self.stream.handler));
+        self.update_render_state();
     }
 
     /// Resize the terminal, render state, and PTY together.
@@ -179,8 +349,123 @@ impl Session {
             .context("failed to resize the PTY")?;
         self.cols = cols;
         self.rows = rows;
-        self.render_state.update(&mut self.terminal);
+        self.update_render_state();
         Ok(())
+    }
+
+    /// Re-apply colors and cursor appearance from a reloaded configuration.
+    pub fn apply_config(&mut self, config: &Config) {
+        effects::apply_config(&mut self.stream.handler, config);
+        self.terminal.colors = terminal_colors(config);
+        self.terminal
+            .set_default_cursor_style(cursor_style(config.cursor.style));
+        self.terminal.set_default_cursor_blink(cursor_blink(config));
+        self.terminal
+            .set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
+        self.terminal
+            .set_scrollback_max_lines(scrollback_limit(config.terminal.scrollback_limit_lines));
+        self.update_render_state();
+    }
+
+    /// Update the cell geometry after a font-size or DPI change.
+    ///
+    /// Unlike [`Self::resize`], this always forwards the new pixel geometry to
+    /// the terminal and PTY even when the grid dimensions are unchanged.
+    pub fn set_cell_size(&mut self, cell_width: u32, cell_height: u32) -> Result<()> {
+        let cell_width = cell_width.max(1);
+        let cell_height = cell_height.max(1);
+        if (cell_width, cell_height) == (self.cell_width, self.cell_height) {
+            return Ok(());
+        }
+        self.cell_width = cell_width;
+        self.cell_height = cell_height;
+        self.terminal
+            .resize(TerminalResize {
+                cols: self.cols,
+                rows: self.rows,
+                cell_size_px: Some(CellSizePx {
+                    width: cell_width,
+                    height: cell_height,
+                }),
+            })
+            .map_err(|err| anyhow!("failed to resize the terminal cells: {err:?}"))?;
+        self.pty
+            .resize(PtySize {
+                rows: self.rows,
+                cols: self.cols,
+                pixel_width: u16::try_from(u32::from(self.cols).saturating_mul(cell_width))
+                    .unwrap_or(u16::MAX),
+                pixel_height: u16::try_from(u32::from(self.rows).saturating_mul(cell_height))
+                    .unwrap_or(u16::MAX),
+            })
+            .context("failed to resize the PTY cells")?;
+        self.update_render_state();
+        Ok(())
+    }
+
+    /// Full terminal reset (RIS).
+    pub fn reset(&mut self) {
+        self.terminal.full_reset();
+        self.update_render_state();
+    }
+
+    /// Clear the viewport and the primary screen's scrollback.
+    pub fn clear_screen(&mut self) {
+        self.terminal
+            .erase_display(csi::EraseDisplay::Scrollback, false);
+        self.terminal
+            .erase_display(csi::EraseDisplay::Complete, false);
+        self.update_render_state();
+    }
+
+    /// Scroll the viewport to the oldest row.
+    pub fn scroll_to_top(&mut self) {
+        self.terminal.scroll_viewport(ScrollViewport::Top);
+        self.update_render_state();
+    }
+
+    /// Scroll to an absolute row; the top row is zero.
+    pub fn scroll_to_row(&mut self, row: usize) {
+        self.terminal.scroll_viewport(ScrollViewport::Row(row));
+        self.update_render_state();
+    }
+
+    /// Select all written text on the active screen.
+    pub fn select_all(&mut self) -> bool {
+        let Some(selection) = self.terminal.screens.active_mut().select_all() else {
+            return false;
+        };
+        self.terminal.screens.active_mut().select(Some(selection));
+        self.update_render_state();
+        true
+    }
+
+    /// Whether the active screen has a selection.
+    pub fn has_selection(&self) -> bool {
+        self.terminal.screens.active().selection.is_some()
+    }
+
+    /// The active screen's selected text, or `None` without a selection.
+    pub fn selection_text(&mut self, trim: bool) -> Option<String> {
+        let selection = self.terminal.screens.active().selection?;
+        Some(
+            self.terminal
+                .screens
+                .active_mut()
+                .selection_string(SelectionString {
+                    sel: selection,
+                    trim,
+                }),
+        )
+    }
+
+    /// Clear the active screen's selection, if any.
+    pub fn clear_selection(&mut self) {
+        if self.terminal.screens.active().selection.is_none() {
+            return;
+        }
+        self.terminal.screens.active_mut().clear_selection();
+        self.update_render_state();
     }
 
     /// Write user input or paste bytes to the child process.
@@ -191,6 +476,26 @@ impl Session {
             .map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
         writer.write_all(data)?;
         writer.flush()
+    }
+
+    /// Scroll the viewport by `rows` (positive is toward newer output) and
+    /// refresh the render state.
+    pub fn scroll_viewport(&mut self, rows: isize) {
+        if rows == 0 {
+            return;
+        }
+        self.terminal.scroll_viewport(ScrollViewport::Delta(rows));
+        self.update_render_state();
+    }
+
+    /// Return the viewport to the active area. Returns whether it moved.
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        if self.terminal.screens.active().viewport_is_bottom() {
+            return false;
+        }
+        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.update_render_state();
+        true
     }
 
     /// The latest render handoff.
@@ -219,6 +524,231 @@ impl Session {
     }
 }
 
+/// Map the terminal colors from the loaded configuration.
+///
+/// The terminal core stores background, foreground, cursor, and the 256-color
+/// palette. `cursor-text`, `selection-*`, and `bold-color` are not represented
+/// there yet, so they are consumed by the renderer once it grows those layers.
+fn terminal_colors(config: &Config) -> TerminalColors {
+    let mut colors = TerminalColors::default_colors();
+    colors.background = DynamicRGB::init(config.colors.background);
+    colors.foreground = DynamicRGB::init(config.colors.foreground);
+    if let Some(color) = config.colors.cursor_color.and_then(|color| color.to_rgb()) {
+        colors.cursor = DynamicRGB::init(color);
+    }
+    colors.palette = DynamicPalette::new(config.colors.palette.colors);
+    colors
+}
+
+/// Terminal construction options derived from the configuration.
+fn terminal_options(config: &Config) -> TerminalOptions {
+    TerminalOptions {
+        colors: terminal_colors(config),
+        default_cursor_style: cursor_style(config.cursor.style),
+        default_cursor_blink: cursor_blink(config),
+        max_scrollback_bytes: scrollback_limit(config.terminal.scrollback_limit_bytes),
+        max_scrollback_lines: scrollback_limit(config.terminal.scrollback_limit_lines),
+        kitty_image_storage_limit: usize::try_from(config.terminal.image_storage_limit)
+            .unwrap_or(usize::MAX),
+        default_xt_checksum: xt_checksum_flags(config.terminal.vt_xt_checksum_extension),
+        ..Default::default()
+    }
+}
+
+/// Map `vt-xt-checksum-extension` to the checksum flags restored by resets.
+/// The config names the features that are on; the flags name the
+/// departures from the DEC default.
+fn xt_checksum_flags(extension: XtChecksumExtension) -> xt_checksum::Flags {
+    xt_checksum::Flags {
+        positive: !extension.negate,
+        no_attributes: !extension.attributes,
+        no_trim: !extension.trim,
+        undrawn: extension.undrawn,
+        full: extension.full,
+    }
+}
+
+/// `TERM` used when the configured `term` is Ghostty's default. Mina does not
+/// ship the `xterm-ghostty` terminfo entry, so advertising it would break
+/// curses programs, WSL, and ssh sessions that cannot find it.
+const DEFAULT_TERM: &str = "xterm-256color";
+
+/// Ghostty's default `term`, replaced by [`DEFAULT_TERM`].
+const GHOSTTY_TERM: &str = "xterm-ghostty";
+
+/// Build the child process from the configuration, mirroring Ghostty's
+/// `termio/Exec.zig` launch: the `-e` tail, else `initial-command` (this is
+/// the first and only surface), else `command`, else the platform default
+/// shell; then `working-directory`, `env`, and `term`.
+fn launch_command(config: &Config, cli: Option<&[String]>) -> CommandBuilder {
+    let mut builder = match cli {
+        Some([program, args @ ..]) => {
+            let mut builder = CommandBuilder::new(program);
+            builder.args(args);
+            builder
+        }
+        _ => match config
+            .app
+            .initial_command
+            .as_ref()
+            .or(config.app.command.as_ref())
+        {
+            Some(command) => command_builder(command),
+            None => CommandBuilder::new_default_prog(),
+        },
+    };
+
+    if let Some(dir) = working_directory(config.app.working_directory.as_ref()) {
+        builder.cwd(dir);
+    }
+
+    let term = match config.terminal.term.as_str() {
+        "" | GHOSTTY_TERM => DEFAULT_TERM,
+        term => term,
+    };
+    builder.env("TERM", term);
+    builder.env("COLORTERM", "truecolor");
+    builder.env("TERM_PROGRAM", "mina");
+    builder.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+
+    for (key, value) in &config.app.env.entries {
+        builder.env(key, value);
+    }
+    builder
+}
+
+fn command_builder(command: &ConfigCommand) -> CommandBuilder {
+    let argv = match command {
+        ConfigCommand::Direct(argv) => argv.clone(),
+        ConfigCommand::Shell(line) => shell_argv(line),
+    };
+    match argv.split_first() {
+        Some((program, args)) => {
+            let mut builder = CommandBuilder::new(program);
+            builder.args(args);
+            builder
+        }
+        None => CommandBuilder::new_default_prog(),
+    }
+}
+
+/// Expand a `shell:` command. Ghostty runs it through `/bin/sh -c`; Windows
+/// has no POSIX shell, so the line is split into arguments with the
+/// `CommandLineToArgvW` quoting rules and run directly, which keeps
+/// `command = pwsh -NoLogo` working without an extra `cmd.exe` layer.
+#[cfg(windows)]
+fn shell_argv(line: &str) -> Vec<String> {
+    split_command_line(line)
+}
+
+#[cfg(not(windows))]
+fn shell_argv(line: &str) -> Vec<String> {
+    vec!["/bin/sh".to_owned(), "-c".to_owned(), line.to_owned()]
+}
+
+/// Split a Windows command line: whitespace separates arguments, double
+/// quotes group, `\"` is a literal quote, and backslashes are literal
+/// otherwise.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'"') => {
+                chars.next();
+                current.push('"');
+                in_arg = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                in_arg = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            ch => {
+                current.push(ch);
+                in_arg = true;
+            }
+        }
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
+}
+
+/// Resolve `working-directory`. `None` keeps the PTY default (the home
+/// directory for the default shell).
+fn working_directory(dir: Option<&WorkingDirectory>) -> Option<PathBuf> {
+    match dir? {
+        WorkingDirectory::Home => home_dir(),
+        WorkingDirectory::Inherit => std::env::current_dir().ok(),
+        WorkingDirectory::Path(path) => match path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
+            Some(rest) => home_dir().map(|home| home.join(rest)),
+            None if path == "~" => home_dir(),
+            None => Some(PathBuf::from(path)),
+        },
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// Convert a configured limit to the terminal's `Option<usize>` form.
+///
+/// `None` means unlimited, and a value too large for the platform is clamped
+/// to the largest representable limit rather than wrapping.
+fn scrollback_limit(limit: crate::config::value::Limit) -> Option<usize> {
+    limit
+        .optional()
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+}
+
+/// Map a configuration cursor style to the terminal's cursor shape.
+fn cursor_style(style: CursorStyle) -> cursor::Style {
+    match style {
+        CursorStyle::Block => cursor::Style::Block,
+        CursorStyle::Bar => cursor::Style::Bar,
+        CursorStyle::Underline => cursor::Style::Underline,
+        CursorStyle::BlockHollow => cursor::Style::BlockHollow,
+    }
+}
+
+/// Keep the terminal's pre-config default when `cursor-blink` is unset.
+fn cursor_blink(config: &Config) -> Option<bool> {
+    config.cursor.blink.or(Some(false))
+}
+
+/// Block until process `pid` exits, then report [`SessionEvent::Closed`].
+#[cfg(windows)]
+fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: the handle is only waited on and closed by this thread.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return;
+    };
+    let waited = unsafe { WaitForSingleObject(handle, INFINITE) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if waited == WAIT_OBJECT_0 {
+        let _ = proxy.send_event(SessionEvent::Closed);
+    }
+}
+
 fn read_pty(
     mut reader: Box<dyn Read + Send>,
     output: mpsc::Sender<Vec<u8>>,
@@ -244,4 +774,58 @@ fn read_pty(
         }
     }
     let _ = proxy.send_event(SessionEvent::Closed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_windows_command_lines() {
+        assert_eq!(split_command_line("pwsh -NoLogo"), ["pwsh", "-NoLogo"]);
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#),
+            [r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]
+        );
+        assert_eq!(split_command_line(r#"cmd /k "echo \"hi\"""#), ["cmd", "/k", r#"echo "hi""#]);
+        assert_eq!(split_command_line(r#"a "" b"#), ["a", "", "b"]);
+        assert!(split_command_line("   ").is_empty());
+    }
+
+    #[test]
+    fn maps_xt_checksum_extension_to_flags() {
+        let defaults = xt_checksum_flags(XtChecksumExtension::default());
+        assert_eq!(defaults, xt_checksum::Flags::default());
+
+        let flags = xt_checksum_flags(XtChecksumExtension {
+            negate: false,
+            attributes: false,
+            trim: false,
+            undrawn: true,
+            full: true,
+        });
+        assert!(flags.positive && flags.no_attributes && flags.no_trim && flags.undrawn && flags.full);
+    }
+
+    #[test]
+    fn keeps_a_portable_term_for_the_ghostty_default() {
+        let mut config = Config::default();
+        let term = |config: &Config| {
+            launch_command(config, None)
+                .get_env("TERM")
+                .map(|term| term.to_string_lossy().into_owned())
+        };
+        assert_eq!(term(&config).as_deref(), Some(DEFAULT_TERM));
+        config.terminal.term = "xterm-kitty".to_owned();
+        assert_eq!(term(&config).as_deref(), Some("xterm-kitty"));
+    }
+
+    #[test]
+    fn applies_configured_environment() {
+        let mut config = Config::default();
+        config.app.env.parse("FOO=bar").unwrap();
+        let builder = launch_command(&config, None);
+        assert_eq!(builder.get_env("FOO").map(|v| v.to_string_lossy().into_owned()).as_deref(), Some("bar"));
+        assert_eq!(builder.get_env("TERM_PROGRAM").map(|v| v.to_string_lossy().into_owned()).as_deref(), Some("mina"));
+    }
 }

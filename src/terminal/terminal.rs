@@ -119,6 +119,14 @@ pub struct Terminal {
 
     /// Packed terminal flags.
     pub flags: Flags,
+
+    /// Count of explicit cursor positionings by the client: CUP/HVP and VPA,
+    /// but not CHA/HPA or relative movement. Wraps on overflow; compare for
+    /// equality only.
+    ///
+    /// Not part of upstream Ghostty. Renderers debounce the cursor trail on
+    /// changes to this, mirroring Kitty's `position_changed_by_client_at`.
+    pub cursor_positioned_by_client: u64,
 }
 
 /// The terminal color state, usually seeded from configuration.
@@ -479,6 +487,7 @@ impl Terminal {
             glyph_glossary: glyph::Glossary::new(),
             kitty_dnd: None,
             flags: Flags::default(),
+            cursor_positioned_by_client: 0,
         };
         result.flags.xt_checksum = opts.default_xt_checksum;
         result.set_cursor_style(ansi::CursorStyle::Default);

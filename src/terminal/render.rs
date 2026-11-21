@@ -143,6 +143,10 @@ pub struct RenderCursor {
 
     /// Cursor blink state as determined by the terminal mode.
     pub blinking: bool,
+
+    /// [`Terminal::cursor_positioned_by_client`] at the last update. Not part
+    /// of upstream Ghostty; the cursor trail debounces on changes to it.
+    pub positioned_by_client: u64,
 }
 
 impl Default for RenderCursor {
@@ -156,6 +160,7 @@ impl Default for RenderCursor {
             password_input: false,
             visible: true,
             blinking: false,
+            positioned_by_client: 0,
         }
     }
 }
@@ -715,6 +720,7 @@ impl RenderState {
         self.cursor.password_input = t.flags.password_input;
         self.cursor.visible = t.modes.get(super::modes::Mode::CursorVisible);
         self.cursor.blinking = t.modes.get(super::modes::Mode::CursorBlinking);
+        self.cursor.positioned_by_client = t.cursor_positioned_by_client;
         self.cursor.viewport = None;
 
         // Colors.

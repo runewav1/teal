@@ -289,6 +289,11 @@ pub struct Handler {
     /// Optional host sink for PTY-bound effect output.
     pub write_pty_hook: Option<WritePtyHook>,
 
+    /// Host-owned state for [`Effects`] callbacks, which are bare function
+    /// pointers and cannot capture it. The host downcasts it in its callbacks.
+    /// Not part of upstream Ghostty, where effects carry a userdata pointer.
+    pub host: Option<Box<dyn std::any::Any>>,
+
     /// Whether CSI 21 t may report the terminal title.
     pub title_report: bool,
 
@@ -351,6 +356,7 @@ impl Handler {
             semantic_failure: false,
             effects: Effects::READONLY,
             write_pty_hook: None,
+            host: None,
             title_report: false,
             xt_checksum_report: false,
             apc_handler: apc::Handler::new(),
@@ -564,14 +570,18 @@ impl Handler {
             Action::CursorRight(value) => {
                 self.terminal_mut().cursor_right(usize::from(value.value))
             }
-            Action::CursorPos(value) => self
-                .terminal_mut()
-                .set_cursor_pos(usize::from(value.row), usize::from(value.col)),
+            Action::CursorPos(value) => {
+                let t = self.terminal_mut();
+                t.set_cursor_pos(usize::from(value.row), usize::from(value.col));
+                t.cursor_positioned_by_client = t.cursor_positioned_by_client.wrapping_add(1);
+            }
             Action::CursorCol(value) => {
                 self.terminal_mut().set_cursor_col(usize::from(value.value))
             }
             Action::CursorRow(value) => {
-                self.terminal_mut().set_cursor_row(usize::from(value.value))
+                let t = self.terminal_mut();
+                t.set_cursor_row(usize::from(value.value));
+                t.cursor_positioned_by_client = t.cursor_positioned_by_client.wrapping_add(1);
             }
             Action::CursorColRelative(value) => self
                 .terminal_mut()

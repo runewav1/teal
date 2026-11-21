@@ -1,0 +1,183 @@
+//! Command-line interface and helper actions.
+//!
+//! This ports the action dispatch in `src/cli/ghostty.zig` plus the commands
+//! under `src/cli/` that Mina's current configuration and font layers can
+//! support. [`args`] ports the argument semantics of `src/cli/args.zig` and the
+//! `+action` detection of `src/cli/action.zig`.
+//!
+//! Every action is invoked as `mina +<action>`. `--version` always maps to
+//! [`Action::Version`] and `--help`/`-h` fall back to [`Action::Help`] unless a
+//! `+action` is present.
+//!
+//! # Divergence from Ghostty
+//!
+//! - Help text and command documentation are hand-written instead of being
+//!   generated from Zig doc comments.
+//! - There is no pager or terminal UI. Output is always the plain listing that
+//!   upstream emits when stdout is not a TTY.
+//! - `-e` is parsed and retained by [`args`], but the GUI host cannot spawn an
+//!   initial command yet. Launching `mina -e cmd` opens the terminal and warns
+//!   that the command was ignored; see [`args::Parsed::command`].
+//! - Upstream actions that depend on app IPC, SSH integration, crash reporting,
+//!   or renderer diagnostics are stubs that print `not implemented` and exit
+//!   with status 1.
+//! - `+edit-config` uses the OS default opener when `$VISUAL`/`$EDITOR` is
+//!   unset. Upstream always requires an editor on Unix and rejects Windows.
+
+pub mod args;
+
+mod edit_config;
+mod explain_config;
+mod help;
+mod list_actions;
+mod list_colors;
+mod list_fonts;
+mod list_keybinds;
+mod list_themes;
+mod show_config;
+mod validate_config;
+mod version;
+
+use anyhow::Result;
+
+/// A special command selected by `+action` or a shorthand flag.
+///
+/// The declaration order matches `cli/ghostty.zig`; [`Action::ALL`] is used for
+/// help output and detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Output the version and exit.
+    Version,
+    /// Output help information for the CLI or a configuration key.
+    Help,
+    /// List available fonts.
+    ListFonts,
+    /// List available keybinds.
+    ListKeybinds,
+    /// List available themes.
+    ListThemes,
+    /// List named RGB colors.
+    ListColors,
+    /// List keybind actions.
+    ListActions,
+    /// Wrap `ssh` to configure terminal integration on a remote host.
+    Ssh,
+    /// Manage the SSH terminfo cache.
+    SshCache,
+    /// Edit the configuration file in the configured editor.
+    EditConfig,
+    /// Dump the effective configuration to stdout.
+    ShowConfig,
+    /// Explain a single configuration option or keybind action.
+    ExplainConfig,
+    /// Validate the configuration.
+    ValidateConfig,
+    /// Show which font face a codepoint comes from.
+    ShowFace,
+    /// List or view crash reports.
+    CrashReport,
+    /// Boo!
+    Boo,
+    /// Use IPC to open a new window.
+    NewWindow,
+    /// Use IPC to open a new tab.
+    NewTab,
+    /// Use IPC to toggle the quick terminal.
+    ToggleQuickTerminal,
+}
+
+impl Action {
+    /// Every action, in upstream declaration order.
+    pub const ALL: &[Action] = &[
+        Self::Version,
+        Self::Help,
+        Self::ListFonts,
+        Self::ListKeybinds,
+        Self::ListThemes,
+        Self::ListColors,
+        Self::ListActions,
+        Self::Ssh,
+        Self::SshCache,
+        Self::EditConfig,
+        Self::ShowConfig,
+        Self::ExplainConfig,
+        Self::ValidateConfig,
+        Self::ShowFace,
+        Self::CrashReport,
+        Self::Boo,
+        Self::NewWindow,
+        Self::NewTab,
+        Self::ToggleQuickTerminal,
+    ];
+
+    /// The `+action` spelling without the leading `+`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Help => "help",
+            Self::ListFonts => "list-fonts",
+            Self::ListKeybinds => "list-keybinds",
+            Self::ListThemes => "list-themes",
+            Self::ListColors => "list-colors",
+            Self::ListActions => "list-actions",
+            Self::Ssh => "ssh",
+            Self::SshCache => "ssh-cache",
+            Self::EditConfig => "edit-config",
+            Self::ShowConfig => "show-config",
+            Self::ExplainConfig => "explain-config",
+            Self::ValidateConfig => "validate-config",
+            Self::ShowFace => "show-face",
+            Self::CrashReport => "crash-report",
+            Self::Boo => "boo",
+            Self::NewWindow => "new-window",
+            Self::NewTab => "new-tab",
+            Self::ToggleQuickTerminal => "toggle-quick-terminal",
+        }
+    }
+
+    /// Parse an action name, without the leading `+`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|action| action.name() == name)
+    }
+}
+
+/// Run one action and return its process exit code.
+///
+/// A `--help`/`-h` anywhere on the command line selects the action's own help
+/// text, mirroring upstream. `args` is the full argv without the executable
+/// name; each command skips the `+action` token itself.
+pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
+    if help && action != Action::Help {
+        return help::run_action(action);
+    }
+
+    match action {
+        Action::Version => version::run(),
+        Action::Help => help::run(),
+        Action::ListFonts => list_fonts::run(args),
+        Action::ListKeybinds => list_keybinds::run(args),
+        Action::ListThemes => list_themes::run(args),
+        Action::ListColors => list_colors::run(args),
+        Action::ListActions => list_actions::run(args),
+        Action::EditConfig => edit_config::run(args),
+        Action::ShowConfig => show_config::run(args),
+        Action::ExplainConfig => explain_config::run(args),
+        Action::ValidateConfig => validate_config::run(args),
+        Action::Ssh
+        | Action::SshCache
+        | Action::ShowFace
+        | Action::CrashReport
+        | Action::Boo
+        | Action::NewWindow
+        | Action::NewTab
+        | Action::ToggleQuickTerminal => not_implemented(action),
+    }
+}
+
+fn not_implemented(action: Action) -> Result<u8> {
+    println!("+{}: not implemented", action.name());
+    Ok(1)
+}

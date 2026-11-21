@@ -3,9 +3,12 @@
 //! Keeping this module compilable lets the host and terminal layers build on
 //! Linux and macOS while their real backends are pending.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, bail};
 use winit::window::Window;
 
+use crate::renderer::{BackdropOptions, CursorTrailOptions, Insets, RendererConfig};
 use crate::terminal::render::RenderState;
 
 pub struct Renderer;
@@ -15,12 +18,43 @@ impl Renderer {
         bail!("mina: no renderer backend for this platform yet")
     }
 
+    /// API parity with the Direct3D 12 backend. Backdrop options are accepted
+    /// and ignored; there is no surface to composite yet.
+    pub fn new_with(_window: &Window, _options: BackdropOptions) -> Result<Self> {
+        bail!("mina: no renderer backend for this platform yet")
+    }
+
+    /// API parity with the Direct3D 12 backend.
+    pub fn new_configured(
+        _window: &Window,
+        _options: BackdropOptions,
+        _config: RendererConfig,
+    ) -> Result<Self> {
+        bail!("mina: no renderer backend for this platform yet")
+    }
+
     pub fn cell_size(&self) -> (u32, u32) {
         (8, 16)
     }
 
     pub fn padding(&self) -> u32 {
         0
+    }
+
+    pub fn padding_insets(&self) -> Insets {
+        Insets::default()
+    }
+
+    pub fn font_size(&self) -> f32 {
+        16.0
+    }
+
+    pub fn set_font_size(&mut self, _size: f32) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn apply_config(&mut self, _config: RendererConfig) -> Result<()> {
+        Ok(())
     }
 
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
@@ -36,7 +70,37 @@ impl Renderer {
         bail!("mina: no renderer backend for this platform yet")
     }
 
+    /// Backdrop support is optional; this backend has no surface at all.
+    pub fn set_backdrop(&mut self, _options: BackdropOptions) -> Result<()> {
+        Ok(())
+    }
+
     pub fn render(&mut self, _state: &RenderState) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")
+    }
+
+    pub fn render_frame(&mut self, _state: &RenderState, _generation: u64) -> Result<()> {
+        bail!("mina: no renderer backend for this platform yet")
+    }
+
+    /// Cursor trail options are accepted and ignored.
+    pub fn set_cursor_trail(&mut self, _options: CursorTrailOptions) {}
+
+    pub fn cursor_trail(&self) -> &CursorTrailOptions {
+        const DISABLED: CursorTrailOptions = CursorTrailOptions {
+            stationary: Duration::ZERO,
+            decay: crate::renderer::cursor_trail::DEFAULT_CURSOR_TRAIL_DECAY,
+            start_threshold: crate::renderer::cursor_trail::DEFAULT_CURSOR_TRAIL_START_THRESHOLD,
+            color: None,
+        };
+        &DISABLED
+    }
+
+    pub fn reset_cursor_trail(&mut self) {}
+
+    pub fn set_frame_interval(&mut self, _interval: Duration) {}
+
+    pub fn next_frame_deadline(&self) -> Option<Instant> {
+        None
     }
 }
