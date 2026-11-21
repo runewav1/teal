@@ -7,6 +7,7 @@ pub mod action;
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod datastruct;
 pub mod effects;
 pub mod font;
 pub mod input;
