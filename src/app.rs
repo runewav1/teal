@@ -628,7 +628,7 @@ impl App {
 
     /// Resize the window so the grid is `columns` x `rows`; zero keeps the
     /// current value. Used for XTWINOPS when `vt-window-resize-allowed`.
-    fn resize_to_grid(&mut self, columns: u16, rows: u16) {
+    fn resize_to_grid(&self, columns: u16, rows: u16) {
         let (Some(window), Some(renderer), Some(workspace)) =
             (&self.window, &self.renderer, &self.workspace)
         else {
@@ -697,6 +697,36 @@ impl App {
                 [f64::from(width), f64::from(height)]
             })
             .unwrap_or([8.0, 16.0])
+    }
+
+    #[cfg(windows)]
+    fn native_wheel_rows(&self) -> f64 {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+
+        let mut rows = 0u32;
+        // SAFETY: SPI_GETWHEELSCROLLLINES writes a UINT to the provided pointer.
+        if unsafe {
+            SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                Some((&mut rows as *mut u32).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_err()
+        {
+            return scroll::DISCRETE_LINES;
+        }
+        // WHEEL_PAGESCROLL requests one viewport per wheel notch.
+        if rows == u32::MAX {
+            rows = self
+                .workspace
+                .as_ref()
+                .map_or(1, |workspace| u32::from(workspace.focused().grid_size().1));
+        }
+        f64::from(rows)
     }
 
     fn scroll_route(&self) -> ScrollRoute {
@@ -1144,7 +1174,7 @@ impl App {
             .font_motion
             .as_ref()
             .filter(|motion| motion.pane == id)
-            .map_or(previous.max(1) as f32, |motion| motion.height(now));
+            .map_or_else(|| previous.max(1) as f32, |motion| motion.height(now));
         self.font_motion = if self.pressed_buttons.is_empty()
             && self.float_resize.is_none()
             && !crate::renderer::os_reduced_motion()
@@ -1334,7 +1364,7 @@ impl App {
 
     /// Continue a manual window resize. Returns true while the drag owns the
     /// pointer.
-    fn drag_window_resize(&mut self, position: PhysicalPosition<f64>) -> bool {
+    fn drag_window_resize(&self, position: PhysicalPosition<f64>) -> bool {
         let Some(resize) = &self.window_resize else {
             return false;
         };
@@ -1864,9 +1894,15 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let route = self.sync_scroll_route();
                 let delta = winit_bridge::scroll_delta(delta, INVERT_SCROLL);
-                let steps = self
-                    .scroller
-                    .scroll(delta, self.scroll_cell_px(), Instant::now());
+                let cell = self.scroll_cell_px();
+                #[cfg(windows)]
+                if route == ScrollRoute::Viewport && delta.unit == scroll::Unit::Lines {
+                    let rows = self.native_wheel_rows();
+                    let steps = self.scroller.native_wheel(delta, rows, cell[1]);
+                    self.apply_scroll(steps, route);
+                    return;
+                }
+                let steps = self.scroller.scroll(delta, cell, Instant::now());
                 self.apply_scroll(steps, route);
             }
             WindowEvent::KeyboardInput {
@@ -2144,6 +2180,28 @@ fn scroll_inertia_starts_at_release_and_integrates_across_delayed_frames() {
 
 #[cfg(test)]
 #[test]
+fn native_wheel_uses_one_default_scale_for_full_and_fractional_packets() {
+    let mut scroller = scroll::Scroller::new(true);
+    let wheel = |y| scroll::Delta {
+        x: 0.0,
+        y,
+        unit: scroll::Unit::Lines,
+    };
+    let input = [1.0, 0.5, 0.25, 0.125, 0.125];
+    let total: i32 = input
+        .into_iter()
+        .map(|y| scroller.native_wheel(wheel(y), 5.0, 16.0).y)
+        .sum();
+    assert_eq!(total, 10);
+    assert_eq!(scroller.next_wakeup(), None);
+
+    assert_eq!(scroller.native_wheel(wheel(0.125), 5.0, 16.0).y, 1);
+    assert_eq!(scroller.native_wheel(wheel(-0.125), 5.0, 16.0).y, -1);
+    assert_eq!(scroller.native_wheel(wheel(1.0), 0.0, 16.0).y, 0);
+}
+
+#[cfg(test)]
+#[test]
 fn separate_scroll_gestures_do_not_share_velocity_samples() {
     let now = Instant::now();
     let cell = [10.0; 2];
@@ -2270,8 +2328,10 @@ fn window_theme(config: &Config) -> Option<Theme> {
         WindowTheme::System => None,
         WindowTheme::Auto | WindowTheme::Ghostty => {
             let bg = config.colors.background;
-            let luminance =
-                0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b);
+            let luminance = 0.0722f64.mul_add(
+                f64::from(bg.b),
+                0.7152f64.mul_add(f64::from(bg.g), 0.2126 * f64::from(bg.r)),
+            );
             Some(if luminance > 127.5 {
                 Theme::Light
             } else {

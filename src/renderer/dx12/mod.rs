@@ -1314,7 +1314,7 @@ fn create_back_buffers(
 
 /// Whether Windows asks apps to reduce motion ("Show animations in Windows"
 /// is off), the platform equivalent of `prefers-reduced-motion`.
-pub(crate) fn os_reduced_motion() -> bool {
+pub fn os_reduced_motion() -> bool {
     let mut animations = BOOL(1);
     let queried = unsafe {
         SystemParametersInfoW(

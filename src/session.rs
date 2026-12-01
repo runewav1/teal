@@ -897,7 +897,7 @@ fn working_directory(dir: Option<&WorkingDirectory>) -> Option<PathBuf> {
         WorkingDirectory::Home => home_dir(),
         WorkingDirectory::Inherit => std::env::current_dir().ok(),
         WorkingDirectory::Path(path) => {
-            match path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
+            match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
                 Some(rest) => home_dir().map(|home| home.join(rest)),
                 None if path == "~" => home_dir(),
                 None => Some(PathBuf::from(path)),

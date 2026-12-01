@@ -61,7 +61,10 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// Write `kind` to the cache if missing or contents changed; return its path.
 pub fn ensure_script(kind: ScriptKind) -> io::Result<PathBuf> {
     let dir = cache_dir().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no shell-integration cache directory")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no shell-integration cache directory",
+        )
     })?;
     let path = dir.join(kind.file_name());
     let contents = kind.contents();

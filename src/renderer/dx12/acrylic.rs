@@ -72,7 +72,7 @@ const ACCENT_TRANSPARENT_TINT: u32 = 0x0000_0000;
 
 /// Which Windows composition path ended up providing the blur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BackdropKind {
+pub enum BackdropKind {
     /// Windows 11 22H2+ `DWMSBT_TRANSIENTWINDOW` acrylic.
     SystemBackdrop,
     /// Windows 10 `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
@@ -115,7 +115,7 @@ type SetWindowCompositionAttributeFn =
 /// Dropping this detaches the swap chain from the visual and asks Windows to
 /// stop compositing the blur, so the renderer can fall back to the opaque HWND
 /// swap chain at runtime.
-pub(crate) struct Backdrop {
+pub struct Backdrop {
     hwnd: HWND,
     device: IDCompositionDesktopDevice,
     /// Held to keep the composition target (and its root visual) alive.

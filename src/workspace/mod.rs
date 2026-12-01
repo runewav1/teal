@@ -1052,7 +1052,7 @@ fn common_ancestor(tree: &SplitTree<PaneId>, a: Handle, b: Handle, at: Handle) -
         let (left_count, left) = search(tree, a, b, split.left);
         let (right_count, right) = search(tree, a, b, split.right);
         let count = left_count + right_count;
-        (count, left.or(right).or((count == 2).then_some(at)))
+        (count, left.or(right).or_else(|| (count == 2).then_some(at)))
     }
     search(tree, a, b, at).1
 }

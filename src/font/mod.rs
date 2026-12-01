@@ -411,14 +411,12 @@ fn resolve_primary(db: &Database, family: Option<&str>) -> Result<fontdb::ID> {
 
 /// Find a bold weight for the same family as the primary face.
 fn resolve_bold(db: &Database, primary: fontdb::ID, family: Option<&str>) -> Option<fontdb::ID> {
-    let family_name = family
-        .map(str::to_owned)
-        .or_else(|| {
-            db.face(primary)?
-                .families
-                .first()
-                .map(|(name, _)| name.clone())
-        })?;
+    let family_name = family.map(str::to_owned).or_else(|| {
+        db.face(primary)?
+            .families
+            .first()
+            .map(|(name, _)| name.clone())
+    })?;
     let bold = db.query(&Query {
         families: &[Family::Name(family_name.as_str())],
         weight: Weight::BOLD,

@@ -85,20 +85,20 @@ impl Placement {
             let x_scale = p_cols_px / img_width_f64.max(1.0);
             p_scale_x_scale = x_scale;
             p_scale_y_scale = x_scale;
-            p_scale_y_offset = (p_rows_px - img_height_f64 * p_scale_y_scale) / 2.0;
+            p_scale_y_offset = f64::mul_add(img_height_f64, -p_scale_y_scale, p_rows_px) / 2.0;
         } else {
             // Image is taller than the grid; fit height and center width.
             let y_scale = p_rows_px / img_height_f64.max(1.0);
             p_scale_x_scale = y_scale;
             p_scale_y_scale = y_scale;
-            p_scale_x_offset = (p_cols_px - img_width_f64 * p_scale_x_scale) / 2.0;
+            p_scale_x_offset = f64::mul_add(img_width_f64, -p_scale_x_scale, p_cols_px) / 2.0;
         }
 
         // Scale the original image according to the aspect ratio and padding.
         let img_scaled_x_offset = p_scale_x_offset / p_scale_x_scale;
         let img_scaled_y_offset = p_scale_y_offset / p_scale_y_scale;
-        let img_scaled_width = img_width_f64 + (img_scaled_x_offset * 2.0);
-        let img_scaled_height = img_height_f64 + (img_scaled_y_offset * 2.0);
+        let img_scaled_width = f64::mul_add(img_scaled_x_offset, 2.0, img_width_f64);
+        let img_scaled_height = f64::mul_add(img_scaled_y_offset, 2.0, img_height_f64);
 
         let vp_width = f64::from(self.width);
         let vp_height = f64::from(self.height);
@@ -123,7 +123,7 @@ impl Placement {
             let offset = img_scaled_y_offset - src_y;
             src_height -= offset;
             dest_y_offset = offset;
-            dest_height -= offset * p_scale_y_scale;
+            dest_height = f64::mul_add(offset, -p_scale_y_scale, dest_height);
             src_y = 0.0;
 
             if src_height > img_height_f64 {
@@ -144,7 +144,7 @@ impl Placement {
             let offset = img_scaled_x_offset - src_x;
             src_width -= offset;
             dest_x_offset = offset;
-            dest_width -= offset * p_scale_x_scale;
+            dest_width = f64::mul_add(offset, -p_scale_x_scale, dest_width);
             src_x = 0.0;
 
             if src_width > img_width_f64 {

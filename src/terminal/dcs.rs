@@ -110,8 +110,8 @@ impl Handler {
                     b's' => Decrqss::Decslrm,
                     _ => Decrqss::None,
                 },
-                2 => match (data[0], data[1]) {
-                    (b' ', b'q') => Decrqss::Decscusr,
+                2 => match data {
+                    [b' ', b'q'] => Decrqss::Decscusr,
                     _ => Decrqss::None,
                 },
                 _ => unreachable!("DECRQSS buffers at most two bytes"),

@@ -1829,8 +1829,8 @@ impl CursorState {
     /// `[left, top, right, bottom]`. Hollow blocks use the full cell, like
     /// Kitty and Partty's outline cursor.
     fn rect(&self) -> [f32; 4] {
-        let x = self.origin_x + self.x as f32 * self.cell_width;
-        let y = self.origin_y + self.y as f32 * self.cell_height;
+        let x = (self.x as f32).mul_add(self.cell_width, self.origin_x);
+        let y = (self.y as f32).mul_add(self.cell_height, self.origin_y);
         let width = self.cell_width * self.width_cells as f32;
         let height = self.cell_height;
         match self.style {
@@ -1844,8 +1844,8 @@ impl CursorState {
     }
 
     fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {
-        let x = self.origin_x + self.x as f32 * self.cell_width;
-        let y = self.origin_y + self.y as f32 * self.cell_height;
+        let x = (self.x as f32).mul_add(self.cell_width, self.origin_x);
+        let y = (self.y as f32).mul_add(self.cell_height, self.origin_y);
         let width = self.cell_width * self.width_cells as f32;
         let height = self.cell_height;
 

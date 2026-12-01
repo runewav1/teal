@@ -324,13 +324,13 @@ pub fn read_prompt_exempt(data_mimes: usize) -> bool {
 pub(crate) mod base64 {
     /// A strict base64 decoding error.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct Base64Error;
+    pub struct Base64Error;
 
     /// Decode strict RFC 4648 standard-alphabet base64: characters outside
     /// the alphabet (including whitespace) and misplaced padding are errors
     /// rather than being skipped, and the input must be padded to a multiple
     /// of four bytes (RFC 4648 section 3.2).
-    pub(crate) fn decode_strict(input: &[u8]) -> Result<Vec<u8>, Base64Error> {
+    pub fn decode_strict(input: &[u8]) -> Result<Vec<u8>, Base64Error> {
         // Padding can only be a suffix of at most two bytes; any '='
         // elsewhere is rejected by the decoding pass below.
         let mut pad = 0;
@@ -422,7 +422,7 @@ pub(crate) mod base64 {
     /// terminal padding resets the decoder so the next feed starts a fresh
     /// stream, exactly like the kitty reference implementation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub(crate) struct Streaming {
+    pub struct Streaming {
         /// Partial group carried between feeds; a group only decodes once
         /// all four of its characters have arrived.
         carry: [u8; 4],
@@ -523,7 +523,7 @@ pub(crate) mod base64 {
     }
 
     /// Append standard base64 with padding to `out`.
-    pub(crate) fn encode_into(input: &[u8], out: &mut Vec<u8>) {
+    pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
         out.reserve(input.len().div_ceil(3) * 4);
         for chunk in input.chunks(3) {
             let b0 = chunk[0];

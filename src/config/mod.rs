@@ -812,7 +812,7 @@ impl Config {
                 path.expand(
                     origin
                         .and_then(|o| o.path.parent())
-                        .unwrap_or(Path::new(".")),
+                        .unwrap_or_else(|| Path::new(".")),
                 );
                 self.includes.push(path);
             }

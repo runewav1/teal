@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use super::{ContentLayout, PaneId, RectPx};
 
-pub(crate) fn swap_duration(configured: crate::config::value::Duration) -> Duration {
+pub fn swap_duration(configured: crate::config::value::Duration) -> Duration {
     duration_override("MINA_PANE_SWAP_MS", configured)
 }
 
-pub(crate) fn zoom_duration(configured: crate::config::value::Duration) -> Duration {
+pub fn zoom_duration(configured: crate::config::value::Duration) -> Duration {
     duration_override("MINA_PANE_ZOOM_MS", configured)
 }
 
@@ -17,8 +17,8 @@ fn duration_override(key: &str, configured: crate::config::value::Duration) -> D
     std::env::var(key)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(
-            Duration::from_nanos(configured.duration),
+        .map_or_else(
+            || Duration::from_nanos(configured.duration),
             Duration::from_millis,
         )
         .min(max)
@@ -30,7 +30,7 @@ fn ease_out(now: Instant, started: Instant, duration: Duration) -> f64 {
     1.0 - (1.0 - linear).powi(3)
 }
 
-pub(crate) struct FontMotion {
+pub struct FontMotion {
     pub(crate) pane: PaneId,
     from_height: f32,
     to_height: f32,
@@ -62,7 +62,7 @@ impl FontMotion {
 
     pub(crate) fn height(&self, now: Instant) -> f32 {
         let t = ease_out(now, self.started, self.duration) as f32;
-        self.from_height + (self.to_height - self.from_height) * t
+        (self.to_height - self.from_height).mul_add(t, self.from_height)
     }
 
     pub(crate) fn scale(&self, now: Instant) -> f32 {
@@ -70,7 +70,7 @@ impl FontMotion {
     }
 }
 
-pub(crate) struct LayoutMotion {
+pub struct LayoutMotion {
     start: ContentLayout,
     pub(crate) target: ContentLayout,
     started: Instant,
@@ -127,7 +127,8 @@ impl LayoutMotion {
 }
 
 fn tween_rect(from: RectPx, to: RectPx, t: f64) -> RectPx {
-    let lerp = |a: u32, b: u32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u32;
+    let lerp =
+        |a: u32, b: u32| f64::mul_add(f64::from(b) - f64::from(a), t, f64::from(a)).round() as u32;
     let x = lerp(from.x, to.x);
     let y = lerp(from.y, to.y);
     let right = lerp(

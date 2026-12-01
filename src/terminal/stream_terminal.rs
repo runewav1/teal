@@ -3132,7 +3132,7 @@ mod tests {
         take_writes();
 
         let max_name = vec![b'a'; MAX_TERMINFO_NAME_BYTES];
-        s.handler.terminfo_name = Some(max_name.clone());
+        s.handler.terminfo_name = Some(max_name);
         s.next_slice(query.as_bytes());
         let mut expected = String::from("\x1bP1+r544E=");
         for _ in 0..MAX_TERMINFO_NAME_BYTES {

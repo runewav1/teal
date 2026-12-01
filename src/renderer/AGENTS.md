@@ -246,9 +246,9 @@ and corner order match it; divergences are listed in `cursor_trail.rs`.
   a `TrailFrame` (surface and cell size, the drawn cursor rect from
   `TextPipeline::cursor`, cursor color, `RenderCursor::positioned_by_client`)
   and draws the returned `TrailQuad`.
-- Debounce: `Terminal::cursor_positioned_by_client` counts CUP/HVP and VPA
-  only, Kitty's `position_changed_by_client_at` call sites. The model stamps a
-  change when it first sees it.
+- Retargeting: `Terminal::cursor_positioned_by_client` counts CUP/HVP and VPA.
+  The first visible move starts a bounded coalescing window. Repeated commands
+  neither restart that window nor start one if the cursor stays put.
 - Draw order: cell-background layer, trail, then glyphs and overlay cursors.
   The PSO blends premultiplied `ONE`/`INV_SRC_ALPHA`, which also matches the
   acrylic composition swap chain.

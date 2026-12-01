@@ -376,7 +376,7 @@ impl<V> SplitTree<V> {
 
             let dx = slot.x - target.x;
             let dy = slot.y - target.y;
-            let distance = (dx * dx + dy * dy).sqrt();
+            let distance = dx.hypot(dy);
             if let Some((_, best)) = result
                 && distance >= best
             {
@@ -472,7 +472,7 @@ impl<V> SplitTree<V> {
                             height: slot.height,
                         };
                         slots[split.right.idx()] = Slot {
-                            x: slot.x + slot.width * split.ratio,
+                            x: slot.width.mul_add(split.ratio, slot.x),
                             y: slot.y,
                             width: slot.width * (1.0 - split.ratio),
                             height: slot.height,
@@ -487,7 +487,7 @@ impl<V> SplitTree<V> {
                         };
                         slots[split.right.idx()] = Slot {
                             x: slot.x,
-                            y: slot.y + slot.height * split.ratio,
+                            y: slot.height.mul_add(split.ratio, slot.y),
                             width: slot.width,
                             height: slot.height * (1.0 - split.ratio),
                         };
@@ -1252,6 +1252,7 @@ mod tests {
         let tree: SplitTree<TestView> = SplitTree::default();
         let clone = tree.clone();
         assert_eq!(text(&clone), "empty");
+        assert_eq!(text(&tree), "empty");
     }
 
     // Mirrors "SplitTree: zoom".

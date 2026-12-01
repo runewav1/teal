@@ -360,9 +360,6 @@ impl SlidingWindow {
                     start: start_map.y as CellCountInt,
                     end: end_map.y as CellCountInt + 1,
                 });
-                prune_meta = index;
-                prune_data = prior_meta_consumed;
-                break;
             } else {
                 // The match starts in this page and continues into the next.
                 let map = meta.cell_map[meta_i];
@@ -373,11 +370,11 @@ impl SlidingWindow {
                     start: map.y as CellCountInt,
                     end: meta.rows,
                 });
-                prune_meta = index;
-                prune_data = prior_meta_consumed;
                 bottom_right = Some((index + 1, meta_consumed));
-                break;
             }
+            prune_meta = index;
+            prune_data = prior_meta_consumed;
+            break;
         }
         assert!(found_start, "match start not found in window data");
 

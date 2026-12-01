@@ -1465,7 +1465,7 @@ mod tests {
         search.deinit(t.screens.active_mut());
     }
 
-    fn fill_cells(page: &mut crate::terminal::page::Page, text: &[u8], row: usize) {
+    fn fill_cells(page: &crate::terminal::page::Page, text: &[u8], row: usize) {
         for (x, c) in text.iter().enumerate() {
             let rac = page.get_row_and_cell(x, row);
             unsafe { *rac.cell = Cell::init(u32::from(*c)) };

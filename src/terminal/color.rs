@@ -85,17 +85,25 @@ impl RGB {
     ///
     /// The result is normalized between 0 (black) and 1 (white).
     pub fn luminance(self) -> f64 {
-        0.2126 * component_luminance(self.r)
-            + 0.7152 * component_luminance(self.g)
-            + 0.0722 * component_luminance(self.b)
+        0.0722f64.mul_add(
+            component_luminance(self.b),
+            0.7152f64.mul_add(
+                component_luminance(self.g),
+                0.2126 * component_luminance(self.r),
+            ),
+        )
     }
 
     /// Calculate "perceived luminance", which is better for deciding whether
     /// a color is light or dark.
     pub fn perceived_luminance(self) -> f64 {
-        0.299 * (f64::from(self.r) / 255.0)
-            + 0.587 * (f64::from(self.g) / 255.0)
-            + 0.114 * (f64::from(self.b) / 255.0)
+        0.114f64.mul_add(
+            f64::from(self.b) / 255.0,
+            0.587f64.mul_add(
+                f64::from(self.g) / 255.0,
+                0.299 * (f64::from(self.r) / 255.0),
+            ),
+        )
     }
 
     /// Parse a color specification.
@@ -629,31 +637,31 @@ impl Lab {
         // Step 3: Convert linear RGB to CIE XYZ using the sRGB to XYZ
         // transformation matrix (D65 illuminant), normalized by the white
         // point reference values.
-        let mut x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
-        let mut y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
-        let mut z = (r * 0.0193339 + g * 0.119192 + b * 0.9503041) / 1.08883;
+        let mut x = f32::mul_add(b, 0.1804375, f32::mul_add(g, 0.3575761, r * 0.4124564)) / 0.95047;
+        let mut y = f32::mul_add(b, 0.0721750, f32::mul_add(g, 0.7151522, r * 0.2126729));
+        let mut z = f32::mul_add(b, 0.9503041, f32::mul_add(g, 0.119192, r * 0.0193339)) / 1.08883;
 
         // Step 4: Apply the CIE f(t) nonlinear transform to each XYZ
         // component.
         x = if x > 0.008856 {
             x.cbrt()
         } else {
-            7.787 * x + 16.0 / 116.0
+            7.787f32.mul_add(x, 16.0 / 116.0)
         };
         y = if y > 0.008856 {
             y.cbrt()
         } else {
-            7.787 * y + 16.0 / 116.0
+            7.787f32.mul_add(y, 16.0 / 116.0)
         };
         z = if z > 0.008856 {
             z.cbrt()
         } else {
-            7.787 * z + 16.0 / 116.0
+            7.787f32.mul_add(z, 16.0 / 116.0)
         };
 
         // Step 5: Compute the final CIELAB values from the transformed XYZ.
         Lab {
-            l: 116.0 * y - 16.0,
+            l: 116.0f32.mul_add(y, -16.0),
             a: 500.0 * (x - y),
             b: 200.0 * (y - z),
         }
@@ -688,23 +696,23 @@ impl Lab {
         }) * 1.08883;
 
         // Step 3: Convert CIE XYZ back to linear RGB.
-        let mut r = xf * 3.2404542 - yf * 1.5371385 - zf * 0.4985314;
-        let mut g = -xf * 0.969266 + yf * 1.8760108 + zf * 0.0415560;
-        let mut b = xf * 0.0556434 - yf * 0.2040259 + zf * 1.0572252;
+        let mut r = f32::mul_add(zf, -0.4985314, f32::mul_add(yf, -1.5371385, xf * 3.2404542));
+        let mut g = f32::mul_add(zf, 0.0415560, f32::mul_add(yf, 1.8760108, -xf * 0.969266));
+        let mut b = f32::mul_add(zf, 1.0572252, f32::mul_add(yf, -0.2040259, xf * 0.0556434));
 
         // Step 4: Apply sRGB companding (gamma correction).
         r = if r > 0.0031308 {
-            1.055 * r.powf(1.0 / 2.4) - 0.055
+            1.055f32.mul_add(r.powf(1.0 / 2.4), -0.055)
         } else {
             12.92 * r
         };
         g = if g > 0.0031308 {
-            1.055 * g.powf(1.0 / 2.4) - 0.055
+            1.055f32.mul_add(g.powf(1.0 / 2.4), -0.055)
         } else {
             12.92 * g
         };
         b = if b > 0.0031308 {
-            1.055 * b.powf(1.0 / 2.4) - 0.055
+            1.055f32.mul_add(b.powf(1.0 / 2.4), -0.055)
         } else {
             12.92 * b
         };
@@ -721,15 +729,15 @@ impl Lab {
     /// Linearly interpolate between two LAB colors component-wise.
     fn lerp(t: f32, a: Lab, b: Lab) -> Lab {
         Lab {
-            l: a.l + t * (b.l - a.l),
-            a: a.a + t * (b.a - a.a),
-            b: a.b + t * (b.b - a.b),
+            l: t.mul_add(b.l - a.l, a.l),
+            a: t.mul_add(b.a - a.a, a.a),
+            b: t.mul_add(b.b - a.b, a.b),
         }
     }
 }
 
 fn to_channel(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    value.clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8
 }
 
 /// Color names in the standard 8 or 16 color palette.

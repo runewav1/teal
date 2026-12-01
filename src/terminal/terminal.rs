@@ -1286,15 +1286,19 @@ impl Terminal {
 
     /// Restore cursor position and related state for the active screen.
     pub fn restore_cursor(&mut self) {
-        let saved = self.screens.active().saved_cursor.unwrap_or(SavedCursor {
-            x: 0,
-            y: 0,
-            style: style::Style::DEFAULT,
-            protected: false,
-            pending_wrap: false,
-            origin: false,
-            charset: screen::CharsetState::default(),
-        });
+        let saved = self
+            .screens
+            .active()
+            .saved_cursor
+            .unwrap_or_else(|| SavedCursor {
+                x: 0,
+                y: 0,
+                style: style::Style::DEFAULT,
+                protected: false,
+                pending_wrap: false,
+                origin: false,
+                charset: screen::CharsetState::default(),
+            });
 
         {
             let screen = self.screens.active_mut();
@@ -1371,7 +1375,7 @@ impl Terminal {
             Action::NewCommand => {
                 let command = osc::semantic_prompt::Command {
                     action: Action::FreshLineNewPrompt,
-                    options_unvalidated: cmd.options_unvalidated.clone(),
+                    options_unvalidated: cmd.options_unvalidated,
                 };
                 self.semantic_prompt(command)?;
             }

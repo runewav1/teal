@@ -704,8 +704,8 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
     }
 
     let header = decoded.header;
-    let max_scrollback_bytes = native_scrollback_limit(header.max_scrollback_bytes);
-    let max_scrollback_lines = native_scrollback_limit(header.max_scrollback_rows);
+    let max_scrollback_bytes = header.max_scrollback_bytes.map(native_scrollback_limit);
+    let max_scrollback_lines = header.max_scrollback_rows.map(native_scrollback_limit);
 
     let mut result = Terminal::init(TerminalOptions {
         cols: header.columns,
@@ -771,15 +771,10 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
     Ok(result)
 }
 
-fn native_scrollback_limit(value: Option<u64>) -> Option<usize> {
-    value.map(|present| {
-        present.min(
-            usize::MAX
-                .checked_sub(1)
-                .map(|max| max as u64)
-                .unwrap_or(present),
-        ) as usize
-    })
+fn native_scrollback_limit(present: u64) -> usize {
+    // Keep one value in reserve for sentinels used by the native snapshot
+    // format, matching the original checked clamp.
+    present.min((usize::MAX - 1) as u64) as usize
 }
 
 #[cfg(test)]

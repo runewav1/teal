@@ -304,7 +304,7 @@ config_enum! {
 }
 
 /// macOS, GTK, and Linux options.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformConfig {
     /// `macos-non-native-fullscreen`.
     pub macos_non_native_fullscreen: NonNativeFullscreen,

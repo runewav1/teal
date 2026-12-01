@@ -254,7 +254,7 @@ mod tests {
             assert!(reader.next_header().is_err());
         }
 
-        let mut invalid_checksum = csi.clone();
+        let mut invalid_checksum = csi;
         invalid_checksum[6] ^= 1;
         let mut reader = record::Reader::new(&invalid_checksum);
         assert_eq!(Err(Error::InvalidChecksum), reader.next_header());

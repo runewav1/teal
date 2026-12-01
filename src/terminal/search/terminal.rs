@@ -133,8 +133,8 @@ impl TerminalSearch {
                 }
             }
             None => {
-                for index in 0..2 {
-                    if let Some(search) = self.screens[index].take() {
+                for screen in &mut self.screens {
+                    if let Some(search) = screen.take() {
                         search.deinit_screen_invalid();
                     }
                 }
@@ -270,8 +270,8 @@ impl TerminalSearch {
             Err(_) => {}
         }
 
-        for index in 0..2 {
-            let Some(search) = self.screens[index].as_mut() else {
+        for (index, slot) in self.screens.iter_mut().enumerate() {
+            let Some(search) = slot.as_mut() else {
                 continue;
             };
             if !search.state().needs_feed() {

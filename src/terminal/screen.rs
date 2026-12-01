@@ -3083,8 +3083,8 @@ impl Screen {
             return PromptClickMove::ZERO;
         }
 
+        let mut count = 0usize;
         if self.pages.pin_before(cursor_pin, click_pin) {
-            let mut count = 0usize;
             let mut row_it =
                 self.pages
                     .pin_row_iterator(cursor_pin, Direction::RightDown, Some(click_pin));
@@ -3141,7 +3141,6 @@ impl Screen {
                 right: count,
             }
         } else {
-            let mut count = 0usize;
             let mut row_it =
                 self.pages
                     .pin_row_iterator(cursor_pin, Direction::LeftUp, Some(click_pin));

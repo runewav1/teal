@@ -40,7 +40,7 @@ pub fn parse(value: &[u8]) -> Option<f64> {
         if !d.is_ascii_digit() {
             return None;
         }
-        int_part = int_part * 10.0 + f64::from(d - b'0');
+        int_part = int_part.mul_add(10.0, f64::from(d - b'0'));
         i += 1;
     }
 

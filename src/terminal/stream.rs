@@ -54,7 +54,7 @@ use crate::terminal::xt_checksum;
 use parser::State;
 
 /// The possible actions emitted by [`Stream`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Print(u32),
     PrintSlice(PrintSlice),

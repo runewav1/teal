@@ -4771,7 +4771,7 @@ impl ReflowCursor {
             return Ok(());
         }
 
-        let cap = self.compute_and_memoize_cap(list, src_page, row.node);
+        let cap = self.compute_and_memoize_cap(src_page, row.node);
 
         while self.new_rows > 0 {
             self.cursor_scroll_or_new_page(list, cap)?;
@@ -4879,7 +4879,7 @@ impl ReflowCursor {
             return Ok(());
         }
 
-        let cap = self.compute_and_memoize_cap(list, src_page, row.node);
+        let cap = self.compute_and_memoize_cap(src_page, row.node);
         while self.new_rows > 0 {
             self.cursor_scroll_or_new_page(list, cap)?;
             self.new_rows -= 1;
@@ -4902,12 +4902,7 @@ impl ReflowCursor {
         Ok(())
     }
 
-    fn compute_and_memoize_cap(
-        &mut self,
-        list: &mut PageList,
-        src_page: *const Page,
-        src_node: NodeId,
-    ) -> Capacity {
+    fn compute_and_memoize_cap(&mut self, src_page: *const Page, src_node: NodeId) -> Capacity {
         if let Some((node, cap)) = self.cap_memo
             && node == src_node
         {
@@ -4925,7 +4920,6 @@ impl ReflowCursor {
                     cap
                 }
             };
-        let _ = list;
         self.cap_memo = Some((src_node, cap));
         cap
     }
@@ -5084,7 +5078,7 @@ impl ReflowCursor {
                     Ok(id) => {
                         unsafe {
                             (*self.page_row).set_styled(true);
-                            (*self.page_cell).set_style_id(id.unwrap_or(cell.style_id()));
+                            (*self.page_cell).set_style_id(id.unwrap_or_else(|| cell.style_id()));
                         }
                         break;
                     }

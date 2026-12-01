@@ -71,7 +71,7 @@ impl GlyphContent {
 }
 
 /// A rasterized glyph plus its placement relative to the baseline origin.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RasterizedGlyph {
     /// Bitmap width in pixels.
     pub width: u32,

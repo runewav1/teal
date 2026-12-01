@@ -331,7 +331,11 @@ impl Tracker {
         let rest: &[u8] = match restart {
             Some(r) => {
                 for c in [0x1B, r.final_] {
-                    debug_assert_eq!(scanner.next(c), Effect::Uncommitted);
+                    // `next` mutates the scanner state that classifies `rest`
+                    // below, so it must run in release builds too. Keep the
+                    // assertion separate from the state transition.
+                    let effect = scanner.next(c);
+                    debug_assert_eq!(effect, Effect::Uncommitted);
                     out.push(c);
                 }
                 &self.bytes[r.idx + 1..]

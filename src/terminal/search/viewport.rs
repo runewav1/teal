@@ -172,7 +172,7 @@ impl Fingerprint {
     ///
     /// Returns true if it changed. The viewport can have at most one entry per
     /// visible row; the buffer is reused and only shrunk when it got shorter.
-    fn update(&mut self, pages: &mut PageList) -> bool {
+    fn update(&mut self, pages: &PageList) -> bool {
         let target_capacity = usize::from(pages.rows);
         if self.entries.capacity() < target_capacity {
             self.entries.reserve(target_capacity - self.entries.len());

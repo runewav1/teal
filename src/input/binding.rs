@@ -2438,7 +2438,7 @@ impl Set {
 
     /// Add a binding with explicit flags.
     pub fn put_flags(&mut self, trigger: Trigger, action: Action, flags: Flags) {
-        self.put_flags_local(trigger, action.clone(), flags);
+        self.put_flags_local(trigger, action, flags);
         self.chain_parent = Some(ChainParent {
             path: Vec::new(),
             trigger,
@@ -4449,12 +4449,14 @@ mod tests {
             let action = Action::Ignore;
             let cloned = action.clone();
             assert_eq!(cloned, Action::Ignore);
+            assert_eq!(action, Action::Ignore);
         }
 
         {
             let action = Action::Text("foo".to_string());
             let cloned = action.clone();
             assert_eq!(cloned, Action::Text("foo".to_string()));
+            assert_eq!(action, Action::Text("foo".to_string()));
         }
     }
 

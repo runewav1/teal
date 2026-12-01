@@ -38,7 +38,7 @@ impl Coverage {
 }
 
 /// Response to a glyph APC request, formatted for the wire protocol.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
     /// Support query response listing supported payload formats.
     Support { fmt: Formats },

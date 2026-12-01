@@ -112,13 +112,13 @@ impl FaceMetrics {
     pub fn underline_thickness(&self) -> f64 {
         self.underline_thickness
             .filter(|value| *value > 0.0)
-            .unwrap_or(0.15 * self.ex_height())
+            .unwrap_or_else(|| 0.15 * self.ex_height())
     }
 
     /// Underline position relative to the baseline, +Y up.
     pub fn underline_position(&self) -> f64 {
         self.underline_position
-            .unwrap_or(-self.underline_thickness())
+            .unwrap_or_else(|| -self.underline_thickness())
     }
 
     /// Strikethrough thickness, falling back to the underline thickness.
@@ -131,7 +131,7 @@ impl FaceMetrics {
     /// Strikethrough position, centered on the x-height by default.
     pub fn strikethrough_position(&self) -> f64 {
         self.strikethrough_position
-            .unwrap_or((self.ex_height() + self.strikethrough_thickness()) * 0.5)
+            .unwrap_or_else(|| (self.ex_height() + self.strikethrough_thickness()) * 0.5)
     }
 }
 

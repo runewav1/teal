@@ -747,6 +747,10 @@ impl LoadingImage {
     }
 
     /// Read image data from a POSIX shared memory object.
+    ///
+    /// The unix implementation writes `self.data`; the non-unix stub does not,
+    /// so only that configuration can take `&self`.
+    #[cfg_attr(not(unix), allow(clippy::needless_pass_by_ref_mut))]
     fn read_shared_memory(&mut self, t: Transmission, path: &[u8]) -> Result<()> {
         // The Kitty protocol requires terminals to pass shared memory names
         // unmodified to shm_open, including names without a leading slash.

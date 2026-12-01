@@ -172,7 +172,7 @@ pub struct Entry {
 }
 
 /// Stored glyph payload variants.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Glyph {
     /// A TrueType simple glyph outline.
     Glyf(Outline),

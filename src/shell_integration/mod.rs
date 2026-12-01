@@ -14,8 +14,8 @@ mod scripts;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::config::app::{ShellIntegration, ShellIntegrationFeatures};
 use crate::config::Config;
+use crate::config::app::{ShellIntegration, ShellIntegrationFeatures};
 use crate::pty::CommandBuilder;
 
 use scripts::ScriptKind;
@@ -80,7 +80,10 @@ pub fn apply(builder: &mut CommandBuilder, config: &Config) {
 }
 
 /// Encode features the way Ghostty's scripts expect (`cursor:blink,path,…`).
-pub fn features_env_value(features: &ShellIntegrationFeatures, cursor_blink: bool) -> Option<String> {
+pub fn features_env_value(
+    features: &ShellIntegrationFeatures,
+    cursor_blink: bool,
+) -> Option<String> {
     let mut parts = Vec::new();
     if features.cursor {
         parts.push(if cursor_blink {
@@ -146,12 +149,9 @@ fn windows_default_shell() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    for candidate in windows_known_shell_paths() {
-        if executable_exists(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    windows_known_shell_paths()
+        .into_iter()
+        .find(|candidate| executable_exists(candidate))
 }
 
 #[cfg(windows)]
@@ -170,18 +170,9 @@ fn windows_known_shell_paths() -> Vec<PathBuf> {
         out.extend(versioned_pwsh(root.join("PowerShell")));
     }
     if let Some(local) = &local_app {
-        out.extend(versioned_pwsh(
-            local
-                .join("Microsoft")
-                .join("WindowsApps"),
-        ));
+        out.extend(versioned_pwsh(local.join("Microsoft").join("WindowsApps")));
         // Store / user install layouts.
-        out.push(
-            local
-                .join("Microsoft")
-                .join("WindowsApps")
-                .join("pwsh.exe"),
-        );
+        out.push(local.join("Microsoft").join("WindowsApps").join("pwsh.exe"));
     }
     if let Some(root) = system_root {
         out.push(
@@ -214,7 +205,7 @@ fn versioned_pwsh(root: PathBuf) -> Vec<PathBuf> {
             versions.push((std::cmp::Reverse(major), exe));
         }
     }
-    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    versions.sort_by_key(|a| a.0);
     versions.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -341,10 +332,7 @@ fn inject_bash(builder: &mut CommandBuilder) {
 
 fn argv_has_flag(argv: &[std::ffi::OsString], flag: &str) -> bool {
     argv.iter().any(|arg| {
-        arg.eq_ignore_ascii_case(flag)
-            || arg
-                .to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(flag))
+        arg.eq_ignore_ascii_case(flag) || arg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(flag))
     })
 }
 
@@ -445,15 +433,20 @@ mod tests {
             .as_deref(),
             Some("ssh-env,sudo")
         );
-        assert!(features_env_value(&ShellIntegrationFeatures {
-            cursor: false,
-            sudo: false,
-            title: false,
-            ssh_env: false,
-            ssh_terminfo: false,
-            path: false,
-        }, true)
-        .is_none());
+        assert!(
+            features_env_value(
+                &ShellIntegrationFeatures {
+                    cursor: false,
+                    sudo: false,
+                    title: false,
+                    ssh_env: false,
+                    ssh_terminfo: false,
+                    path: false,
+                },
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]

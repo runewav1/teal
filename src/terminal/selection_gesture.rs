@@ -468,7 +468,7 @@ impl SelectionGesture {
         // If the click is too far away from the initial click we can't continue.
         let dx = p.xpos - self.left_click_xpos;
         let dy = p.ypos - self.left_click_ypos;
-        let distance = (dx * dx + dy * dy).sqrt();
+        let distance = dx.hypot(dy);
         if distance > p.max_distance {
             return Err(PressRequiresReset);
         }

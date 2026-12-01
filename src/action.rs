@@ -696,7 +696,7 @@ impl Context<'_> {
         self.request_redraw();
     }
 
-    fn open_config(&mut self) {
+    fn open_config(&self) {
         let Some(path) = crate::config::file::default_path() else {
             eprintln!("mina: cannot locate the configuration file");
             return;
@@ -756,7 +756,7 @@ impl Context<'_> {
         }
     }
 
-    fn copy_title(&mut self) {
+    fn copy_title(&self) {
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };

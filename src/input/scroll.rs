@@ -25,7 +25,8 @@
 //!   wheel notches scroll [`DISCRETE_LINES`] lines each with no momentum,
 //!   matching Ghostty's default `mouse-scroll-multiplier = discrete:3`.
 //! - **Platform momentum.** macOS already delivers system momentum events, so
-//!   the host disables inertia there to avoid doubling it.
+//!   the host disables inertia there to avoid doubling it. Windows viewport
+//!   wheel messages use [`Scroller::native_wheel`] for the same reason.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -123,10 +124,10 @@ impl Axis {
         let next = if dt >= stop {
             0.0
         } else {
-            self.speed + FRICTION * dt
+            FRICTION.mul_add(dt, self.speed)
         };
         let dt = dt.min(stop);
-        let distance = self.dir * (self.speed * 0.5 + next * 0.5) * dt;
+        let distance = self.dir * f64::mul_add(next, 0.5, self.speed * 0.5) * dt;
         self.speed = next;
         finite(distance)
     }
@@ -201,6 +202,36 @@ impl Scroller {
         self.glide = None;
         self.samples.clear();
         self.remainder = [0.0; 2];
+    }
+
+    /// Scroll the viewport from native Windows wheel notches, including
+    /// fractional notches. Windows supplies the touchpad's momentum in the
+    /// same stream; the magnitude of a packet doesn't identify its device.
+    pub fn native_wheel(&mut self, delta: Delta, rows_per_notch: f64, row_px: f64) -> Steps {
+        self.glide = None;
+        self.samples.clear();
+        if rows_per_notch == 0.0 {
+            self.remainder[1] = 0.0;
+            return Steps::default();
+        }
+        if delta.y == 0.0 {
+            return Steps::default();
+        }
+        let sensitivity = if delta.is_precise() {
+            self.precise_multiplier
+        } else {
+            self.discrete_multiplier / DISCRETE_LINES
+        };
+        let row_px = finite(row_px).max(1.0);
+        // Like Windows Terminal's fractional scrollbar position, round to the
+        // nearest row but keep the signed error, including on a reversal.
+        let rows = self.remainder[1] / row_px + finite(delta.y * rows_per_notch * sensitivity);
+        let whole = rows.round();
+        self.remainder[1] = (rows - whole) * row_px;
+        Steps {
+            x: 0,
+            y: whole as i32,
+        }
     }
 
     /// Feed one raw delta. `cell_px` is the cell width and height in physical pixels.

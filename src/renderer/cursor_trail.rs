@@ -16,17 +16,16 @@
 //! Kitty's NDC, so the motion matches Kitty exactly, including the effect of
 //! the cell aspect ratio.
 //!
-//! The trail only retargets once the cursor has been stationary for
-//! [`CursorTrailOptions::stationary`] after the client last positioned it
-//! explicitly (CUP/HVP/VPA, see
-//! [`crate::terminal::render::RenderCursor::positioned_by_client`]). Moves
-//! within [`CursorTrailOptions::start_threshold`] cells snap without a trail.
+//! Explicit client positioning (CUP/HVP/VPA) starts a short coalescing window
+//! of [`CursorTrailOptions::stationary`]. The trail follows the latest visible
+//! position when the window expires, even if the client is still moving it.
+//! Moves within [`CursorTrailOptions::start_threshold`] cells snap without a trail.
 //!
 //! # Divergence from Kitty and Partty
 //!
-//! - **Debounce timestamp.** Kitty records the time at parse. Mina records it
-//!   when the renderer first observes a new positioning count, which is the
-//!   frame after the PTY batch that contained it.
+//! - **Retarget delay.** Kitty waits after the last positioning command. Mina
+//!   starts the delay on the first observed explicit move and does not restart
+//!   it for subsequent commands in the same window.
 //! - **Wide cursors.** Like Partty, the target uses the real cursor width, so
 //!   a cursor over a wide character trails from two cells.
 //! - **Cursor mask.** The mask follows the live cursor even while the trail
@@ -70,8 +69,8 @@ const EDGE_EPSILON: f32 = 5e-7;
 /// use the same value syntax.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorTrailOptions {
-    /// How long the cursor must stay where the client positioned it before
-    /// the trail follows. Zero disables the trail (Kitty's default).
+    /// Maximum delay before the trail follows explicit cursor moves.
+    /// Zero disables the trail (Kitty's default).
     pub stationary: Duration,
     /// `(fast, slow)` decay times in seconds. Leading corners use `fast`,
     /// trailing corners `slow`, and the trail fades in and out over `slow`.
@@ -331,9 +330,15 @@ impl CursorTrail {
         }
 
         if self.positioned != Some(frame.positioned_by_client) {
-            // The first observation only records the count; the cursor has not
-            // been moved since we started watching.
-            if self.positioned.is_some() {
+            // Redraws can position the cursor repeatedly, even when it ends
+            // up in the same cell. Only a visible move starts the window.
+            if self.positioned.is_some()
+                && self.has_geometry
+                && self.positioned_at.is_none()
+                && frame.cursor.is_some_and(|cursor| {
+                    Some(cursor) != self.cursor && self.normalize(cursor) != self.edges()
+                })
+            {
                 self.positioned_at = Some(now);
             }
             self.positioned = Some(frame.positioned_by_client);
@@ -368,7 +373,8 @@ impl CursorTrail {
     }
 
     fn debounce_deadline(&self) -> Option<Instant> {
-        self.positioned_at.map(|at| at + self.options.stationary)
+        self.positioned_at
+            .and_then(|at| at.checked_add(self.options.stationary))
     }
 
     fn debounce_passed(&self, now: Instant) -> bool {
@@ -410,8 +416,9 @@ impl CursorTrail {
         let was_animating = self.needs_render;
         let mut target_changed = false;
         if let Some(cursor) = self.cursor
-            && self.debounce_passed(now)
+            && (self.normalize(cursor) == self.edges() || self.debounce_passed(now))
         {
+            self.positioned_at = None;
             target_changed = self.update_target(cursor);
         }
 
@@ -486,7 +493,7 @@ impl CursorTrail {
         let center_y = (self.edge_y[0] + self.edge_y[1]) * 0.5;
         let edge_dx = self.edge_x[1] - self.edge_x[0];
         let edge_dy = self.edge_y[1] - self.edge_y[0];
-        let half_diagonal = (edge_dx * edge_dx + edge_dy * edge_dy).sqrt() * 0.5;
+        let half_diagonal = edge_dx.hypot(edge_dy) * 0.5;
 
         let mut dx = [0.0f32; 4];
         let mut dy = [0.0f32; 4];
@@ -499,7 +506,7 @@ impl CursorTrail {
             if dxi.abs() < EDGE_EPSILON && dyi.abs() < EDGE_EPSILON {
                 continue;
             }
-            let length = (dxi * dxi + dyi * dyi).sqrt();
+            let length = dxi.hypot(dyi);
             let denom = if half_diagonal > 0.0 {
                 half_diagonal
             } else {
@@ -508,7 +515,7 @@ impl CursorTrail {
             dx[i] = dxi;
             dy[i] = dyi;
             dot[i] = if denom > 0.0 {
-                (dxi * (ax - center_x) + dyi * (ay - center_y)) / denom
+                dyi.mul_add(ay - center_y, dxi * (ax - center_x)) / denom
             } else {
                 0.0
             };
@@ -534,8 +541,8 @@ impl CursorTrail {
             } else {
                 1.0
             };
-            self.corner_x[i] += dx[i] * step;
-            self.corner_y[i] += dy[i] * step;
+            self.corner_x[i] = f32::mul_add(dx[i], step, self.corner_x[i]);
+            self.corner_y[i] = f32::mul_add(dy[i], step, self.corner_y[i]);
         }
     }
 
@@ -686,6 +693,26 @@ mod tests {
             Some(Wakeup::At(at(t0, 505)))
         );
         assert!(trail.update(&frame(40.0, 20.0, 1), at(t0, 505)).is_some());
+    }
+
+    #[test]
+    fn continuous_client_positioning_retargets_to_the_latest_visible_cursor() {
+        let mut trail = trail();
+        let t0 = Instant::now();
+        trail.update(&frame(0.0, 0.0, 0), t0);
+        // A TUI can issue CUP even on a repaint that leaves the cursor in place.
+        trail.update(&frame(0.0, 0.0, 1), at(t0, 498));
+        assert_eq!(trail.next_wakeup(at(t0, 498)), None);
+        assert_eq!(trail.update(&frame(3.0, 0.0, 2), at(t0, 500)), None);
+        assert_eq!(trail.update(&frame(4.0, 0.0, 3), at(t0, 503)), None);
+        assert_eq!(
+            trail.next_wakeup(at(t0, 503)),
+            Some(Wakeup::At(at(t0, 505)))
+        );
+        let latest = frame(5.0, 0.0, 4);
+        let quad = trail.update(&latest, at(t0, 505)).unwrap();
+        assert_eq!(quad.cursor_rect, latest.cursor.unwrap());
+        assert_eq!(trail.edges(), trail.normalize(latest.cursor.unwrap()));
     }
 
     #[test]

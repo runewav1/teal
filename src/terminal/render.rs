@@ -928,8 +928,8 @@ impl RenderState {
         };
         let br = br_point.coord();
 
-        for index in range.start..range.end {
-            let pin = self.row_data[index].pin;
+        for row in &mut self.row_data[range.start..range.end] {
+            let pin = row.pin;
             let Some(p) = pages.point_from_pin(Tag::Screen, pin) else {
                 continue;
             };
@@ -937,9 +937,9 @@ impl RenderState {
             let row_sel = sel.contained_row_cached(pages, cache.tl_pin, br_pin, pin, tl, br, p);
             match row_sel {
                 None => {
-                    if self.row_data[index].selection.is_some() {
-                        self.row_data[index].selection = None;
-                        self.row_data[index].dirty = true;
+                    if row.selection.is_some() {
+                        row.selection = None;
+                        row.dirty = true;
                         any_dirty = true;
                     }
                 }
@@ -960,7 +960,7 @@ impl RenderState {
                     } else {
                         start.x
                     };
-                    self.row_data[index].selection = Some([start_x, end.x]);
+                    row.selection = Some([start_x, end.x]);
                 }
             }
         }
@@ -1127,8 +1127,7 @@ impl RenderState {
         let start = vp_start.min(self.row_data.len());
         let end = (vp_start + rows).min(self.row_data.len());
 
-        for y in start..end {
-            let row = &self.row_data[y];
+        for (y, row) in self.row_data.iter().enumerate().take(end).skip(start) {
             for (x, cell) in row.cells.iter().enumerate() {
                 let cp = cell.raw.codepoint();
                 let ch = char::from_u32(cp).ok_or(std::fmt::Error)?;
@@ -1529,9 +1528,9 @@ fn update_slow(state: &mut RenderState, t: &mut Terminal, roots_stale: bool) {
         let cell_height = t.height_px.checked_div(rows).unwrap_or(0);
         let storage = &t.screens.active().kitty_images;
         let range = state.row_data_range();
-        for index in range.start..range.end {
-            let pin = state.row_data[index].pin;
-            let runs = &mut state.row_data[index].placeholders;
+        for row in &mut state.row_data[range.start..range.end] {
+            let pin = row.pin;
+            let runs = &mut row.placeholders;
             for run in runs {
                 if !roots_stale && run.state != PlaceholderState::Stale {
                     continue;
@@ -1559,7 +1558,7 @@ fn placed_eql(a: &[ImagePlacement], b: &[ImagePlacement]) -> bool {
 }
 
 /// Build `state.kitty.placed` from `state.kitty.roots`.
-fn place_roots(state: &mut RenderState, pages: &mut PageList) {
+fn place_roots(state: &mut RenderState, pages: &PageList) {
     std::mem::swap(&mut state.kitty.placed, &mut state.kitty.placed_prev);
     state.kitty.placed.clear();
     if state.kitty.roots.is_empty() {
@@ -2240,8 +2239,7 @@ mod tests {
             assert_eq!('A' as u32, cell.raw.codepoint());
             assert!(cell.style.bold());
         }
-        for x in 1..10 {
-            let cell = &state.row_data[0].cells[x];
+        for cell in &state.row_data[0].cells[1..10] {
             assert_eq!(ContentTag::BgColorPalette, cell.raw.content_tag());
             assert_eq!(
                 t.colors.palette.current[1],
@@ -2933,9 +2931,11 @@ mod tests {
         assert_eq!(0, range.start);
         assert_eq!(13, range.end);
         let mut ids = Vec::new();
-        for i in range.start..range.end {
-            ids.push(state.row_data[i].id());
-        }
+        ids.extend(
+            state.row_data[range.start..range.end]
+                .iter()
+                .map(|row| row.id()),
+        );
 
         for i in 0..ids.len() {
             for j in i + 1..ids.len() {

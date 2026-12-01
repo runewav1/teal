@@ -405,7 +405,7 @@ config_enum! {
 }
 
 /// Window title, size, decorations, padding, and theme.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowConfig {
     /// `title`. `None` means programs may set the title.
     pub title: Option<String>,

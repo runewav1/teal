@@ -165,7 +165,7 @@ impl ColorFilter {
         let red = f32::from(background.r) / 255.0;
         let green = f32::from(background.g) / 255.0;
         let blue = f32::from(background.b) / 255.0;
-        let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        let luminance = 0.0722f32.mul_add(blue, 0.7152f32.mul_add(green, 0.2126 * red));
         let is_dark = luminance < 0.5;
 
         match self {

@@ -751,7 +751,7 @@ mod tests {
         msg.extend_from_slice(b"QUE");
         let fill = MAX_SEQUENCE_BYTES - b"\x1b]7501;state=idle:".len() - b"\x1b\\".len();
 
-        let mut cases: Vec<(Vec<u8>, bool)> = vec![
+        let cases: Vec<(Vec<u8>, bool)> = vec![
             // A missing or unknown state.
             (b"7501;".to_vec(), false),
             (b"7501;app=cargo".to_vec(), false),
@@ -825,7 +825,7 @@ mod tests {
             (b"7501".to_vec(), false),
         ];
 
-        for (input, expected) in cases.drain(..) {
+        for (input, expected) in cases {
             p.reset();
             p.next_slice(&input);
             assert_eq!(p.end(Some(0x1b)).is_some(), expected);
