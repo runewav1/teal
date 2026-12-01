@@ -642,9 +642,7 @@ impl TextPipeline {
             rows: (0..row_count)
                 .map(|_| RowGeometry { items: Vec::new() })
                 .collect(),
-            // Transparent default: the swap-chain clear carries
-            // `background-opacity` / acrylic; only non-default cell colors are
-            // written opaque, matching the old per-cell solid skip.
+            // Default cells keep the pane clear; encoded fills replace it.
             bg_cells: vec![[0, 0, 0, 0]; usize::from(cols) * usize::from(row_count)],
             cols,
             row_count,
@@ -742,8 +740,9 @@ impl TextPipeline {
             for (x, cell) in row.cells.iter().enumerate().take(cols) {
                 let x_u = x as u32;
                 let wide = cell.raw.wide();
-                // Wide bases paint both cells; do not overwrite with the default.
-                if matches!(wide, Wide::SpacerTail | Wide::SpacerHead) {
+                // Only a tail shares the wide base's fill. A head occupies
+                // the last column of the previous row and owns that cell's fill.
+                if wide == Wide::SpacerTail {
                     continue;
                 }
                 let width_cells = if matches!(wide, Wide::Wide) { 2 } else { 1 };
@@ -792,7 +791,7 @@ impl TextPipeline {
                     bg_row[x + 1] = cell_bg;
                 }
 
-                if cell.style.invisible() {
+                if wide == Wide::SpacerHead || cell.style.invisible() {
                     continue;
                 }
 
@@ -1948,6 +1947,55 @@ fn only_focused_panes_build_cursor_geometry() {
             focused
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_row_replaces_old_background_at_a_wide_wrap() {
+    use crate::font::FontStack;
+    use crate::terminal::{
+        sgr::Attribute,
+        terminal::{Options, Terminal},
+    };
+
+    let mut terminal = Terminal::init(Options {
+        cols: 10,
+        rows: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    terminal.set_cursor_pos(1, 10);
+    terminal
+        .set_attribute(Attribute::DirectColorBg(RGB::new(255, 0, 0)))
+        .unwrap();
+    terminal.print('x' as u32).unwrap();
+    let mut state = RenderState::new();
+    state.update(&mut terminal);
+    let mut cache = GlyphCache::new(FontStack::load(None, 12.0).unwrap());
+    let colors = ColorConfig::default();
+    let mut uploads = Vec::new();
+    let (mut geometry, _) =
+        TextPipeline::build_pane_geometry(&mut cache, &state, &colors, false, &mut uploads)
+            .unwrap();
+    assert_eq!(geometry.bg_cells[9], [255, 0, 0, 1]);
+
+    state.clean();
+    terminal.set_cursor_pos(1, 10);
+    terminal.set_attribute(Attribute::Unset).unwrap();
+    terminal.print('界' as u32).unwrap();
+    state.update(&mut terminal);
+    let row = &state.row_data[state.row_data_range().start];
+    assert_eq!(row.cells[9].raw.wide(), Wide::SpacerHead);
+    TextPipeline::patch_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        false,
+        &mut geometry,
+        &mut uploads,
+    )
+    .unwrap();
+    assert_eq!(geometry.bg_cells[9], [0; 4]);
 }
 
 #[cfg(test)]
