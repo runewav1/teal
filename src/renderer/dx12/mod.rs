@@ -10,6 +10,7 @@
 //! atlases and instanced cell quads are added.
 
 mod acrylic;
+mod cell_glyph;
 mod shell;
 mod text;
 mod trail;
@@ -252,7 +253,7 @@ impl Renderer {
         let font_px = super::raster_font_px(config.font_size, scale_factor);
         let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
             .context("failed to load a terminal font")?;
-        let glyph_cache = GlyphCache::new(font_stack);
+        let glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
         let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
@@ -479,7 +480,11 @@ impl Renderer {
             let stack = FontStack::load(config.font_family.as_deref(), font_px)
                 .context("failed to reload the terminal font")?;
             self.wait_for_previous_frame()?;
-            self.glyph_cache = GlyphCache::new(stack);
+            self.glyph_cache = GlyphCache::with_hinting(stack, config.font_hinting);
+            self.text.invalidate_atlas_geometry();
+        } else if config.font_hinting != self.config.font_hinting {
+            self.wait_for_previous_frame()?;
+            self.glyph_cache.set_hinting(config.font_hinting);
             self.text.invalidate_atlas_geometry();
         }
         self.padding = config.padding.scaled(self.scale_factor);

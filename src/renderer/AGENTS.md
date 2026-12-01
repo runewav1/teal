@@ -138,8 +138,14 @@ against a cached one on the same binary.
   so the swap-chain clear — which carries `background-opacity` / acrylic —
   shows through; only non-default colors are opaque.
 - Single-codepoint cells use a cmap fast path (`GlyphCache::shape_simple`) and
-  skip HarfBuzz. Multi-codepoint graphemes still shape per cell; cross-cell
-  runs and ligatures are a follow-up.
+  skip HarfBuzz. Multi-codepoint graphemes shape per cell with script inference
+  and the same bold-face selection. Cross-cell runs and ligatures are a follow-up.
+- Block elements and solid uniform-weight box lines draw as pixel rectangles
+  in the text layer. Adjacent strokes share cell edges, independently of the
+  font outline and baseline. Other line styles fall back to the glyph atlas.
+- `freetype-load-flags = no-hinting` disables Swash outline hinting on DX12.
+  Switching hinting clears both CPU and GPU glyph caches without changing
+  the grid. The other FreeType-specific flags do not affect Swash.
 - Underline/overline are drawn under glyphs and strikethrough over them,
   matching Ghostty's layer order.
 - Block cursors are drawn before text and invert the cursor cell's glyph color;

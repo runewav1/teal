@@ -284,13 +284,6 @@ impl FontStack {
             };
         };
 
-        if bold
-            && let Some(bold_face) = self.bold
-            && self.has_glyph(bold_face, ch)
-        {
-            return bold_face;
-        }
-
         let emoji_pref = cluster.chars().any(|c| {
             let cp = c as u32;
             cp == 0xFE0F
@@ -298,6 +291,14 @@ impl FontStack {
                 || crate::terminal::unicode::is_emoji_presentation(cp)
                 || crate::terminal::unicode::is_emoji_modifier(cp)
         });
+
+        if bold
+            && !emoji_pref
+            && let Some(bold_face) = self.bold
+            && self.has_glyph(bold_face, ch)
+        {
+            return bold_face;
+        }
 
         self.face_for_char(ch, emoji_pref)
     }
@@ -388,7 +389,12 @@ impl FontStack {
 
     /// Shape `text` into runs of glyphs with per-cluster fallback.
     pub fn shape(&mut self, text: &str) -> Vec<ShapedRun> {
-        shape::shape_text(self, text)
+        self.shape_style(text, false)
+    }
+
+    /// Shape complete graphemes with the same face preference as simple cells.
+    pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
+        shape::shape_text(self, text, bold)
     }
 }
 

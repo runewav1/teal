@@ -824,7 +824,30 @@ impl TextPipeline {
                     ));
                 }
 
-                push_cell_glyphs(cache, cell, cell_origin_x, baseline, fg, &mut items);
+                let codepoint = cell.raw.codepoint();
+                let builtin = (0x2500..=0x259F).contains(&codepoint)
+                    && cell.grapheme.is_empty()
+                    && super::cell_glyph::rectangles(
+                        codepoint,
+                        [cell_width_px as u32, metrics.cell_height],
+                        metrics.box_thickness,
+                        |[left, top, right, bottom], coverage| {
+                            let mut color = fg;
+                            color[3] = ((u16::from(alpha) * u16::from(coverage) + 127) / 255) as u8;
+                            items.push((
+                                Layer::Text,
+                                BatchKind::Solid,
+                                solid_instance(
+                                    [cell_origin_x + left as f32, row_top + top as f32],
+                                    [(right - left) as f32, (bottom - top) as f32],
+                                    color,
+                                ),
+                            ));
+                        },
+                    );
+                if !builtin {
+                    push_cell_glyphs(cache, cell, cell_origin_x, baseline, fg, &mut items);
+                }
 
                 if cell.style.strikethrough() {
                     items.push((
@@ -1704,9 +1727,7 @@ fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun>
         }
         let mut tmp = [0u8; 4];
         let text = ch.encode_utf8(&mut tmp);
-        // Full shape still uses the regular face path; the cmap fast path
-        // above covers the common bold ASCII case with the bold face.
-        return cache.shape(text);
+        return cache.shape_style(text, bold);
     }
 
     let text = cell_text(cell);
@@ -1720,7 +1741,7 @@ fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun>
     {
         return vec![run];
     }
-    cache.shape(&text)
+    cache.shape_style(&text, bold)
 }
 
 fn cell_text(cell: &RenderCell) -> String {

@@ -20,11 +20,22 @@ pub struct GlyphCache {
 impl GlyphCache {
     /// Create a cache around an already-loaded font stack.
     pub fn new(stack: FontStack) -> Self {
+        Self::with_hinting(stack, true)
+    }
+
+    pub(crate) fn with_hinting(stack: FontStack, hinting: bool) -> Self {
         Self {
             stack,
-            rasterizer: Rasterizer::new(),
+            rasterizer: Rasterizer::with_hinting(hinting),
             atlas: AtlasSet::new(),
         }
+    }
+
+    /// Replace both caches: masks with different hinting share glyph keys.
+    #[cfg(windows)]
+    pub(crate) fn set_hinting(&mut self, hinting: bool) {
+        self.rasterizer = Rasterizer::with_hinting(hinting);
+        self.atlas = AtlasSet::new();
     }
 
     /// The font stack.
@@ -50,6 +61,11 @@ impl GlyphCache {
     /// Shape text with per-cluster fallback.
     pub fn shape(&mut self, text: &str) -> Vec<ShapedRun> {
         self.stack.shape(text)
+    }
+
+    /// Shape styled text with per-cluster fallback.
+    pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
+        self.stack.shape_style(text, bold)
     }
 
     /// Fast path for a single cell codepoint with no combining marks.

@@ -108,21 +108,28 @@ impl RasterizedGlyph {
 pub struct Rasterizer {
     context: ScaleContext,
     cache: HashMap<GlyphKey, RasterizedGlyph>,
+    hinting: bool,
 }
 
 impl Rasterizer {
     /// Create an empty rasterizer.
     pub fn new() -> Self {
+        Self::with_hinting(true)
+    }
+
+    /// Create a rasterizer with the given outline hinting policy.
+    pub fn with_hinting(hinting: bool) -> Self {
         Self {
             context: ScaleContext::new(),
             cache: HashMap::new(),
+            hinting,
         }
     }
 
     /// Rasterize a glyph, returning the cached result if present.
     pub fn rasterize(&mut self, face: &FaceData, key: GlyphKey) -> Option<&RasterizedGlyph> {
         if !self.cache.contains_key(&key) {
-            let glyph = render(&mut self.context, face, key)?;
+            let glyph = self.rasterize_uncached(face, key)?;
             self.cache.insert(key, glyph);
         }
         self.cache.get(&key)
@@ -134,7 +141,7 @@ impl Rasterizer {
         face: &FaceData,
         key: GlyphKey,
     ) -> Option<RasterizedGlyph> {
-        render(&mut self.context, face, key)
+        render(&mut self.context, face, key, self.hinting)
     }
 
     /// Drop every cached glyph, for example after a font size change.
@@ -166,10 +173,15 @@ const SOURCES: &[Source] = &[
     Source::Bitmap(StrikeWith::BestFit),
 ];
 
-fn render(context: &mut ScaleContext, face: &FaceData, key: GlyphKey) -> Option<RasterizedGlyph> {
+fn render(
+    context: &mut ScaleContext,
+    face: &FaceData,
+    key: GlyphKey,
+    hinting: bool,
+) -> Option<RasterizedGlyph> {
     let font = FontRef::from_index(&face.data, face.index as usize)?;
     let size_px = key.size.to_px();
-    let mut scaler = context.builder(font).size(size_px).hint(true).build();
+    let mut scaler = context.builder(font).size(size_px).hint(hinting).build();
 
     let mut render = Render::new(SOURCES);
     render.format(Format::Alpha);

@@ -413,8 +413,10 @@ impl SplitAppearance {
 pub struct RendererConfig {
     /// The first configured font family, or `None` for the default search.
     pub font_family: Option<String>,
-    /// The requested font size in points.
+    /// The requested font size in logical pixels.
     pub font_size: f32,
+    /// Whether Swash hints glyph outlines.
+    pub font_hinting: bool,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
     /// Cell, selection, and cursor colors.
@@ -432,6 +434,7 @@ impl Default for RendererConfig {
         Self {
             font_family: None,
             font_size: 16.0,
+            font_hinting: true,
             padding: Insets {
                 top: 8,
                 right: 8,
@@ -454,6 +457,7 @@ impl RendererConfig {
         Self {
             font_family: config.font.family.0.first().cloned(),
             font_size: config.font.size,
+            font_hinting: config.font.freetype_load_flags.hinting,
             padding: Insets {
                 top: config.window.padding_y.top_left,
                 right: config.window.padding_x.bottom_right,

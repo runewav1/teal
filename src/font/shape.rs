@@ -46,14 +46,14 @@ pub struct ShapedRun {
 }
 
 /// Shape `text` into face-homogeneous runs.
-pub(super) fn shape_text(stack: &mut FontStack, text: &str) -> Vec<ShapedRun> {
+pub(super) fn shape_text(stack: &mut FontStack, text: &str, bold: bool) -> Vec<ShapedRun> {
     if text.is_empty() {
         return Vec::new();
     }
 
     let mut runs: Vec<(FaceId, usize, usize)> = Vec::new();
     for range in grapheme_ranges(text) {
-        let face = stack.face_for_cluster(&text[range.clone()]);
+        let face = stack.face_for_cluster_style(&text[range.clone()], bold);
         if let Some(last) = runs.last_mut()
             && last.0 == face
             && last.2 == range.start
@@ -85,6 +85,9 @@ fn shape_run(
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(run);
     buffer.set_direction(Direction::LeftToRight);
+    // Preserve terminal cell order, but let HarfBuzz select the script's
+    // substitution and mark-positioning tables.
+    buffer.guess_segment_properties();
 
     let glyph_buffer = rustybuzz::shape(&rb_face, &[], buffer);
     let units_per_em = rb_face.units_per_em() as f32;
