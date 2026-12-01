@@ -4,22 +4,24 @@ use std::time::{Duration, Instant};
 
 use super::{ContentLayout, PaneId, RectPx};
 
-pub(crate) const SWAP_DURATION: Duration = Duration::from_millis(150);
-pub(crate) const ZOOM_DURATION: Duration = Duration::from_millis(120);
-
-pub(crate) fn swap_duration() -> Duration {
-    duration_override("MINA_PANE_SWAP_MS", SWAP_DURATION)
+pub(crate) fn swap_duration(configured: crate::config::value::Duration) -> Duration {
+    duration_override("MINA_PANE_SWAP_MS", configured)
 }
 
-pub(crate) fn zoom_duration() -> Duration {
-    duration_override("MINA_PANE_ZOOM_MS", ZOOM_DURATION)
+pub(crate) fn zoom_duration(configured: crate::config::value::Duration) -> Duration {
+    duration_override("MINA_PANE_ZOOM_MS", configured)
 }
 
-fn duration_override(key: &str, default: Duration) -> Duration {
+fn duration_override(key: &str, configured: crate::config::value::Duration) -> Duration {
+    let max = Duration::from_millis(crate::config::window::MAX_PANE_MOTION_MS);
     std::env::var(key)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(default, |ms| Duration::from_millis(ms.min(500)))
+        .map_or(
+            Duration::from_nanos(configured.duration),
+            Duration::from_millis,
+        )
+        .min(max)
 }
 
 fn ease_out(now: Instant, started: Instant, duration: Duration) -> f64 {

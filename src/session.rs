@@ -5,7 +5,7 @@
 //! thread, which keeps the raw-pointer handler invariant contained here.
 
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -96,7 +96,7 @@ impl Session {
         cell_height: u32,
         proxy: EventLoopProxy<SessionEvent>,
     ) -> Result<Self> {
-        let mut builder = CommandBuilder::new_default_prog();
+        let mut builder = crate::shell_integration::default_command_builder();
         builder.env("TERM", DEFAULT_TERM);
         builder.env("COLORTERM", "truecolor");
         Self::spawn_inner(
@@ -121,7 +121,32 @@ impl Session {
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
     ) -> Result<Self> {
-        Self::spawn_with_config_command(cols, rows, cell_width, cell_height, proxy, config, None)
+        Self::spawn_with_config_cwd(cols, rows, cell_width, cell_height, proxy, config, None)
+    }
+
+    /// Like [`Self::spawn_with_config`], with an optional working-directory
+    /// override used for split/tab/window inheritance.
+    ///
+    /// When `cwd` is `Some`, it wins over `config.app.working_directory`.
+    pub fn spawn_with_config_cwd(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        Self::spawn_with_config_command_cwd(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            config,
+            None,
+            cwd,
+        )
     }
 
     /// Spawn the configured command (or the default shell) with configuration.
@@ -139,6 +164,30 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
     ) -> Result<Self> {
+        Self::spawn_with_config_command_cwd(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            config,
+            command,
+            None,
+        )
+    }
+
+    /// Like [`Self::spawn_with_config_command`], with a working-directory override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_config_command_cwd(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        command: Option<&[String]>,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
         Self::spawn_inner(
             cols,
             rows,
@@ -146,7 +195,7 @@ impl Session {
             cell_height,
             proxy,
             terminal_options(config),
-            launch_command(config, command),
+            launch_command(config, command, cwd),
             Some(config),
         )
     }
@@ -290,6 +339,15 @@ impl Session {
     pub fn title(&self) -> Option<String> {
         let title = &self.terminal.title;
         (!title.is_empty()).then(|| String::from_utf8_lossy(title).into_owned())
+    }
+
+    /// The shell working directory from OSC 7 / OSC 9;9 / iTerm CurrentDir.
+    ///
+    /// Returns `None` until the shell reports a path, or when the payload
+    /// cannot be decoded. Used for `*-inherit-working-directory` on new
+    /// splits, tabs, and windows.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        crate::terminal::pwd::path_from_report(self.terminal.get_pwd()?)
     }
 
     /// Refresh the render state from the terminal.
@@ -713,7 +771,14 @@ const GHOSTTY_TERM: &str = "xterm-ghostty";
 /// `termio/Exec.zig` launch: the `-e` tail, else `initial-command` (this is
 /// the first and only surface), else `command`, else the platform default
 /// shell; then `working-directory`, `env`, and `term`.
-fn launch_command(config: &Config, cli: Option<&[String]>) -> CommandBuilder {
+///
+/// `cwd_override` wins over `config.app.working_directory` when set (Ghostty
+/// `newConfig` / Partty `initial_cwd` for inherited panes).
+fn launch_command(
+    config: &Config,
+    cli: Option<&[String]>,
+    cwd_override: Option<&Path>,
+) -> CommandBuilder {
     let mut builder = match cli {
         Some([program, args @ ..]) => {
             let mut builder = CommandBuilder::new(program);
@@ -727,11 +792,13 @@ fn launch_command(config: &Config, cli: Option<&[String]>) -> CommandBuilder {
             .or(config.app.command.as_ref())
         {
             Some(command) => command_builder(command),
-            None => CommandBuilder::new_default_prog(),
+            None => crate::shell_integration::default_command_builder(),
         },
     };
 
-    if let Some(dir) = working_directory(config.app.working_directory.as_ref()) {
+    if let Some(dir) = cwd_override {
+        builder.cwd(dir);
+    } else if let Some(dir) = working_directory(config.app.working_directory.as_ref()) {
         builder.cwd(dir);
     }
 
@@ -747,6 +814,11 @@ fn launch_command(config: &Config, cli: Option<&[String]>) -> CommandBuilder {
     for (key, value) in &config.app.env.entries {
         builder.env(key, value);
     }
+
+    // Shell integration runs after user `env` so feature vars win over a
+    // stale GHOSTTY_SHELL_FEATURES the user might have inherited.
+    crate::shell_integration::apply(&mut builder, config);
+
     builder
 }
 
@@ -761,7 +833,7 @@ fn command_builder(command: &ConfigCommand) -> CommandBuilder {
             builder.args(args);
             builder
         }
-        None => CommandBuilder::new_default_prog(),
+        None => crate::shell_integration::default_command_builder(),
     }
 }
 
@@ -956,7 +1028,7 @@ mod tests {
     fn keeps_a_portable_term_for_the_ghostty_default() {
         let mut config = Config::default();
         let term = |config: &Config| {
-            launch_command(config, None)
+            launch_command(config, None, None)
                 .get_env("TERM")
                 .map(|term| term.to_string_lossy().into_owned())
         };
@@ -969,7 +1041,7 @@ mod tests {
     fn applies_configured_environment() {
         let mut config = Config::default();
         config.app.env.parse("FOO=bar").unwrap();
-        let builder = launch_command(&config, None);
+        let builder = launch_command(&config, None, None);
         assert_eq!(
             builder
                 .get_env("FOO")
@@ -984,5 +1056,24 @@ mod tests {
                 .as_deref(),
             Some("mina")
         );
+    }
+
+    #[test]
+    fn cwd_override_wins_over_configured_working_directory() {
+        let mut config = Config::default();
+        config.app.working_directory = Some(WorkingDirectory::Home);
+        let override_dir = std::env::temp_dir();
+        let builder = launch_command(&config, None, Some(override_dir.as_path()));
+        assert_eq!(builder.get_cwd().map(PathBuf::from), Some(override_dir));
+    }
+
+    #[test]
+    fn configured_working_directory_applies_without_override() {
+        let mut config = Config::default();
+        let dir = std::env::temp_dir();
+        config.app.working_directory =
+            Some(WorkingDirectory::Path(dir.to_string_lossy().into_owned()));
+        let builder = launch_command(&config, None, None);
+        assert_eq!(builder.get_cwd().map(PathBuf::from), Some(dir));
     }
 }

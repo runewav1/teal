@@ -19,12 +19,12 @@ use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window, Wi
 
 use crate::action;
 use crate::config::Config;
-use crate::config::window::{Fullscreen as ConfigFullscreen, WindowDecoration, WindowTheme};
+use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
 use crate::input::mouse;
 use crate::input::{cursor, ime, key_encode, mouse_encode, scroll, winit_bridge};
 use crate::renderer::{
-    BackdropOptions, PaneFrame, Renderer, RendererConfig, SurfaceRect, TabBarFrame,
+    BackdropOptions, PaneFrame, Renderer, RendererConfig, ShellFrame, SurfaceRect,
 };
 use crate::session::{Session, SessionEvent};
 use crate::terminal::focus;
@@ -47,6 +47,36 @@ const INVERT_SCROLL: bool = false;
 const SCROLL_INERTIA: bool = !cfg!(target_os = "macos");
 /// Bound the PTY work done by one wheel event or inertia tick.
 const MAX_WHEEL_REPORTS_PER_AXIS: usize = 256;
+
+/// Hit width of the custom window-resize border, in logical pixels.
+const WINDOW_RESIZE_BORDER: f64 = 4.0;
+/// Height of the invisible top drag band, including the resize border. The
+/// band above `WINDOW_RESIZE_BORDER` moves the window; nothing is drawn.
+const WINDOW_DRAG_TOP: f64 = 10.0;
+/// Smallest outer window size accepted by a custom resize.
+const MIN_WINDOW_WIDTH: u32 = 320;
+const MIN_WINDOW_HEIGHT: u32 = 200;
+/// Maximum gap between two clicks in the drag band that counts as a
+/// double-click.
+const CHROME_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+fn pane_pointer_point(position: PhysicalPosition<f64>) -> Option<(u32, u32)> {
+    let valid = |axis: f64| (0.0..=f64::from(u32::MAX)).contains(&axis);
+    (valid(position.x) && valid(position.y)).then_some((position.x as u32, position.y as u32))
+}
+
+#[test]
+fn pane_hit_test_coordinates_do_not_snap_outside_pointer_to_origin() {
+    assert_eq!(
+        pane_pointer_point(PhysicalPosition::new(8.5, 20.0)),
+        Some((8, 20))
+    );
+    assert_eq!(pane_pointer_point(PhysicalPosition::new(-0.5, 20.0)), None);
+    assert_eq!(
+        pane_pointer_point(PhysicalPosition::new(8.5, f64::NAN)),
+        None
+    );
+}
 
 fn wheel_zoom_steps(remainder: &mut f64, delta: MouseScrollDelta, dpi: f64) -> f32 {
     let notches = match delta {
@@ -73,6 +103,134 @@ fn wheel_zoom_accumulates_partial_deltas_and_ignores_horizontal_input() {
     assert_eq!(wheel_zoom_steps(&mut rest, line(-2.0), 1.0), -2.0);
     assert_eq!(wheel_zoom_steps(&mut rest, line(f32::NAN), 1.0), 0.0);
     assert_eq!(wheel_zoom_steps(&mut rest, line(100.0), 1.0), 8.0);
+}
+
+/// A manual window resize begun on a border or corner of the client-side
+/// frame. winit removes `WS_SIZEBOX` from undecorated windows on Windows, so a
+/// borderless window needs to drive the resize itself.
+struct WindowResize {
+    edges: [i32; 2],
+    start_cursor: PhysicalPosition<f64>,
+    start_outer: PhysicalPosition<i32>,
+    start_size: PhysicalSize<u32>,
+}
+
+impl WindowResize {
+    fn begin(window: &Window, cursor: PhysicalPosition<f64>) -> Option<Self> {
+        if window.fullscreen().is_some() || window.is_maximized() {
+            return None;
+        }
+        let start_size = window.outer_size();
+        let border = WINDOW_RESIZE_BORDER * window.scale_factor();
+        let edges = resize_edges(start_size, cursor, border);
+        if edges == [0, 0] {
+            return None;
+        }
+        Some(Self {
+            edges,
+            start_cursor: cursor,
+            start_outer: window.outer_position().ok()?,
+            start_size,
+        })
+    }
+
+    fn sample(&self, cursor: PhysicalPosition<f64>) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+        let dx = (cursor.x - self.start_cursor.x).round() as i32;
+        let dy = (cursor.y - self.start_cursor.y).round() as i32;
+        let (x, width) = resize_axis(
+            self.start_outer.x,
+            self.start_size.width as i32,
+            dx,
+            self.edges[0],
+            MIN_WINDOW_WIDTH as i32,
+        );
+        let (y, height) = resize_axis(
+            self.start_outer.y,
+            self.start_size.height as i32,
+            dy,
+            self.edges[1],
+            MIN_WINDOW_HEIGHT as i32,
+        );
+        (
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(width.max(1) as u32, height.max(1) as u32),
+        )
+    }
+}
+
+/// Apply one axis of a window resize, keeping the opposite edge anchored.
+fn resize_axis(start: i32, size: i32, delta: i32, edge: i32, minimum: i32) -> (i32, i32) {
+    // A collapsed (0-sized) axis has no opposite edge to hold; leave it alone.
+    if size <= 0 {
+        return (start, size);
+    }
+    match edge {
+        -1 => {
+            // The left/top edge moves; the right/bottom edge stays put and the
+            // minimum size clamps how far the moving edge may travel. A window
+            // already below the minimum does not move its leading edge.
+            if size <= minimum {
+                return (start, size);
+            }
+            let max_start = start + size - minimum;
+            let new_start = (start + delta).min(max_start);
+            (new_start, start + size - new_start)
+        }
+        1 => (start, (size + delta).max(minimum)),
+        _ => (start, size),
+    }
+}
+
+fn resize_edges(size: PhysicalSize<u32>, cursor: PhysicalPosition<f64>, border: f64) -> [i32; 2] {
+    let edge = |value: f64, extent: f64| {
+        if value < border {
+            -1
+        } else if value > extent - border {
+            1
+        } else {
+            0
+        }
+    };
+    [
+        edge(cursor.x, f64::from(size.width)),
+        edge(cursor.y, f64::from(size.height)),
+    ]
+}
+
+fn resize_cursor(edges: [i32; 2]) -> Option<CursorIcon> {
+    match edges {
+        [0, 0] => None,
+        [0, _] => Some(CursorIcon::NsResize),
+        [_, 0] => Some(CursorIcon::EwResize),
+        [-1, -1] | [1, 1] => Some(CursorIcon::NwseResize),
+        _ => Some(CursorIcon::NeswResize),
+    }
+}
+
+#[test]
+fn window_resize_keeps_the_opposite_edge_fixed() {
+    assert_eq!(resize_axis(100, 800, -50, -1, 320), (50, 850));
+    assert_eq!(resize_axis(100, 800, 50, -1, 320), (150, 750));
+    assert_eq!(resize_axis(100, 800, 50, 1, 320), (100, 850));
+    assert_eq!(resize_axis(100, 800, -500, 1, 320), (100, 320));
+    // The moving edge cannot cross the minimum-size limit.
+    assert_eq!(resize_axis(100, 800, 900, -1, 320), (580, 320));
+    assert_eq!(resize_axis(0, 0, -10, -1, 320), (0, 0));
+}
+
+#[test]
+fn window_resize_edges_and_cursor() {
+    let size = PhysicalSize::new(800, 600);
+    let at = |x, y| resize_edges(size, PhysicalPosition::new(x, y), 6.0);
+    assert_eq!(at(400.0, 300.0), [0, 0]);
+    assert_eq!(at(2.0, 2.0), [-1, -1]);
+    assert_eq!(at(798.0, 300.0), [1, 0]);
+    assert_eq!(at(400.0, 598.0), [0, 1]);
+    assert_eq!(resize_cursor([0, 0]), None);
+    assert_eq!(resize_cursor([-1, 0]), Some(CursorIcon::EwResize));
+    assert_eq!(resize_cursor([0, 1]), Some(CursorIcon::NsResize));
+    assert_eq!(resize_cursor([-1, 1]), Some(CursorIcon::NeswResize));
+    assert_eq!(resize_cursor([1, 1]), Some(CursorIcon::NwseResize));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,11 +296,20 @@ struct App {
     motion_frame_at: Option<Instant>,
     motion_interval: Duration,
     presented_motion: Option<ContentLayout>,
-    swap_duration: Duration,
-    zoom_duration: Duration,
     font_motion: Option<FontMotion>,
     wheel_zoom_remainder: f64,
     float_resize: Option<FloatResize>,
+    /// Active border/corner drag for a client-side window frame.
+    window_resize: Option<WindowResize>,
+    /// Time of the last click in the client chrome, for double-click maximize.
+    last_chrome_click: Option<Instant>,
+    /// Whether the pointer is currently over a window-resize edge, so leaving
+    /// the edge can restore the terminal's cursor icon.
+    hover_resize: bool,
+    /// Whether the window has no native frame, so Mina must resize it.
+    client_side: bool,
+    /// Whether the window has an invisible top drag band.
+    client_chrome: bool,
     /// Modifier state tracked from modifier key events.
     ///
     /// Winit normally reports this through `ModifiersChanged`; this fallback
@@ -231,6 +398,8 @@ impl App {
             config.mouse.scroll_multiplier_precise,
             config.mouse.scroll_multiplier_discrete,
         );
+        let client_side = config.window.decorations.client_side();
+        let client_chrome = config.window.decorations.client_chrome();
         Self {
             window: None,
             renderer: None,
@@ -240,11 +409,14 @@ impl App {
             motion_frame_at: None,
             motion_interval: Duration::from_millis(16),
             presented_motion: None,
-            swap_duration: workspace::motion::swap_duration(),
-            zoom_duration: workspace::motion::zoom_duration(),
             font_motion: None,
             wheel_zoom_remainder: 0.0,
             float_resize: None,
+            window_resize: None,
+            last_chrome_click: None,
+            hover_resize: false,
+            client_side,
+            client_chrome,
             config,
             initial_command,
             proxy,
@@ -903,8 +1075,7 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let show_bar =
-            workspace::show_tab_bar(self.config.window.show_tab_bar, workspace.tab_count());
+        // The terminal is the only surface: no tab bar or chrome strip.
         self.layout = Some(workspace.layout(
             RectPx {
                 x: 0,
@@ -912,7 +1083,7 @@ impl App {
                 width: size.width,
                 height: size.height,
             },
-            show_bar,
+            false,
         ));
     }
 
@@ -929,7 +1100,7 @@ impl App {
         ) else {
             return;
         };
-        action::apply_workspace_layout(workspace, renderer, window, &self.config);
+        action::apply_workspace_layout(workspace, renderer, window);
         self.update_layout();
     }
 
@@ -947,9 +1118,11 @@ impl App {
             && self.float_resize.is_none()
             && !crate::renderer::os_reduced_motion()
         {
-            self.layout_motion = previous
-                .zip(self.layout.clone())
-                .and_then(|(from, to)| LayoutMotion::new(from, to, now, self.swap_duration));
+            self.layout_motion = previous.zip(self.layout.clone()).and_then(|(from, to)| {
+                let duration =
+                    workspace::motion::swap_duration(self.config.window.pane_swap_duration);
+                LayoutMotion::new(from, to, now, duration)
+            });
         } else {
             self.layout_motion = None;
         }
@@ -976,7 +1149,8 @@ impl App {
             && self.float_resize.is_none()
             && !crate::renderer::os_reduced_motion()
         {
-            FontMotion::new(id, from, target, now, self.zoom_duration)
+            let duration = workspace::motion::zoom_duration(self.config.window.pane_zoom_duration);
+            FontMotion::new(id, from, target, now, duration)
         } else {
             None
         };
@@ -1002,13 +1176,32 @@ impl App {
         self.layout_motion.is_some() || self.font_motion.is_some()
     }
 
+    /// Use the same z-ordered hit test and focus effects for hover and clicks.
+    fn focus_pane_at_pointer(&mut self) {
+        let Some((x, y)) = pane_pointer_point(self.mouse_position) else {
+            return;
+        };
+        let (Some(workspace), Some(layout)) = (self.workspace.as_mut(), self.layout.as_ref())
+        else {
+            return;
+        };
+        let before = workspace.focused_id();
+        if let Some(id) = workspace.pane_at(layout, x, y)
+            && id != before
+            && workspace.focus(id)
+        {
+            self.pane_focus_changed(Some(before));
+        }
+    }
+
     fn handle_wheel_zoom(
         &mut self,
         event_loop: &ActiveEventLoop,
         delta: MouseScrollDelta,
         phase: TouchPhase,
     ) -> bool {
-        if self.binding_modifiers() != ModifiersState::CONTROL {
+        if !self.config.mouse.scroll_to_zoom || self.binding_modifiers() != ModifiersState::CONTROL
+        {
             self.wheel_zoom_remainder = 0.0;
             return false;
         }
@@ -1035,6 +1228,7 @@ impl App {
             self.wheel_zoom_remainder = 0.0;
         }
         if steps != 0.0 {
+            let delta = steps * self.config.mouse.scroll_zoom_step;
             let mut context = action::Context {
                 config: &mut self.config,
                 window: self.window.as_deref(),
@@ -1047,12 +1241,135 @@ impl App {
                 swapped: false,
                 zoomed: None,
             };
-            context.adjust_font_size(steps);
+            context.adjust_font_size(delta);
             if let Some((id, from, to)) = context.zoomed {
                 self.start_font_motion(id, from, to);
             }
         }
         true
+    }
+
+    /// The invisible drag band just below the top resize border.
+    ///
+    /// The terminal is the only visible surface, so window dragging uses a
+    /// narrow strip that draws nothing. The strip starts after the resize
+    /// border, leaving the top edge available for resizing.
+    fn chrome_band(&self) -> Option<RectPx> {
+        if !self.client_chrome {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let top = (WINDOW_RESIZE_BORDER * scale).round() as u32;
+        let bottom = (WINDOW_DRAG_TOP * scale).round() as u32;
+        (bottom > top).then_some(RectPx {
+            x: 0,
+            y: top,
+            width: size.width,
+            height: bottom - top,
+        })
+    }
+
+    fn chrome_contains(&self, position: PhysicalPosition<f64>) -> bool {
+        let Some(band) = self.chrome_band() else {
+            return false;
+        };
+        pane_pointer_point(position).is_some_and(|(x, y)| band.contains(x, y))
+    }
+
+    /// Begin a window resize, drag, or system menu from the client frame.
+    ///
+    /// Returns true when the press belongs to window chrome and must not reach
+    /// the terminal.
+    fn begin_window_chrome(&mut self, button: mouse::Button) -> bool {
+        if !self.client_side {
+            return false;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let position = self.mouse_position;
+
+        if button == mouse::Button::Left
+            && self.window_resize.is_none()
+            && let Some(resize) = WindowResize::begin(&window, position)
+        {
+            if let Some(icon) = resize_cursor(resize.edges) {
+                window.set_cursor(icon);
+                self.cursor_icon = icon;
+                self.hover_resize = true;
+            }
+            self.window_resize = Some(resize);
+            return true;
+        }
+
+        if !self.chrome_contains(position) {
+            return false;
+        }
+        match button {
+            mouse::Button::Left => {
+                let now = Instant::now();
+                let double = self
+                    .last_chrome_click
+                    .is_some_and(|last| now.duration_since(last) < CHROME_DOUBLE_CLICK);
+                self.last_chrome_click = Some(now);
+                if double {
+                    window.set_maximized(!window.is_maximized());
+                } else {
+                    let _ = window.drag_window();
+                }
+                true
+            }
+            mouse::Button::Right => {
+                window.show_window_menu(winit::dpi::Position::Physical(PhysicalPosition::new(
+                    position.x as i32,
+                    position.y as i32,
+                )));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Continue a manual window resize. Returns true while the drag owns the
+    /// pointer.
+    fn drag_window_resize(&mut self, position: PhysicalPosition<f64>) -> bool {
+        let Some(resize) = &self.window_resize else {
+            return false;
+        };
+        let (outer, size) = resize.sample(position);
+        if let Some(window) = &self.window {
+            window.set_outer_position(outer);
+            let _ = window.request_inner_size(size);
+        }
+        true
+    }
+
+    /// Show a resize cursor on the window border, or restore the terminal's
+    /// cursor after leaving it.
+    fn update_resize_cursor(&mut self, position: PhysicalPosition<f64>) {
+        if !self.client_side {
+            return;
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        if window.fullscreen().is_some() || window.is_maximized() {
+            return;
+        }
+        let border = WINDOW_RESIZE_BORDER * window.scale_factor();
+        let edges = resize_edges(window.outer_size(), position, border);
+        if let Some(icon) = resize_cursor(edges) {
+            if icon != self.cursor_icon {
+                window.set_cursor(icon);
+                self.cursor_icon = icon;
+            }
+            self.hover_resize = true;
+        } else if self.hover_resize {
+            self.hover_resize = false;
+            self.sync_cursor();
+        }
     }
 
     fn begin_float_resize(&mut self, button: mouse::Button) -> bool {
@@ -1165,11 +1482,14 @@ impl App {
         // `window-width`/`window-height` are in cells, which needs the
         // renderer's cell size: start hidden, size the window, then show it.
         let sized_in_cells = window_config.width > 0 && window_config.height > 0;
+        // Windows `auto` is client-side: the native caption is removed and the
+        // tab strip becomes the drag region. `server` keeps the native frame.
+        let client_side = window_config.decorations.client_side();
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
             .with_visible(!sized_in_cells)
-            .with_decorations(window_config.decorations != WindowDecoration::None)
+            .with_decorations(!client_side)
             .with_theme(window_theme(&self.config))
             .with_maximized(window_config.maximize);
         if let (Some(x), Some(y)) = (window_config.position_x, window_config.position_y) {
@@ -1188,13 +1508,21 @@ impl App {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes.with_no_redirection_bitmap(backdrop.enabled)
+            // Keep DWM's drop shadow on a borderless window; without it the
+            // client-side frame looks detached from the desktop.
+            attributes
+                .with_no_redirection_bitmap(backdrop.enabled)
+                .with_undecorated_shadow(client_side)
         };
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .context("failed to create the window")?,
         );
+        // Re-assert the frame after creation: winit can apply an initial
+        // undecorated style before the window is shown, and a later
+        // maximize/show would otherwise restore the native caption.
+        window.set_decorations(!client_side);
         // winit disables IME by default on Windows and enables it on macOS.
         // Asking for it unconditionally makes composition events available on
         // every platform; the IME state machine suppresses preedit text from
@@ -1257,6 +1585,11 @@ impl ApplicationHandler<SessionEvent> for App {
 
         match self.initialize(event_loop) {
             Ok((window, renderer, mut workspace)) => {
+                // The window and its PTY are live. If Explorer launched us
+                // with a private console, hide it so the client-side frame is
+                // the only window. A launch from an existing terminal keeps
+                // that terminal's console (and its stdout/stderr).
+                hide_private_console();
                 workspace.drain_all();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -1407,6 +1740,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.wheel_zoom_remainder = 0.0;
                     self.pressed_buttons.clear();
                     self.float_resize = None;
+                    self.window_resize = None;
+                    self.last_chrome_click = None;
+                    self.hover_resize = false;
                     self.last_mouse_cell = None;
                     self.modifiers = ModifiersState::empty();
                     self.physical_modifiers = ModifiersState::empty();
@@ -1448,12 +1784,24 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.show_cursor_after_typing();
+                let moved = self.mouse_position != position;
                 self.mouse_position = position;
+                if self.drag_window_resize(position) {
+                    return;
+                }
+                self.update_resize_cursor(position);
                 if self.drag_float_resize(position) {
                     return;
                 }
                 if !self.cursor_inside || self.pane_motion_active() {
                     return;
+                }
+                if self.config.window.focus_follows_mouse
+                    && self.focused
+                    && moved
+                    && self.pressed_buttons.is_empty()
+                {
+                    self.focus_pane_at_pointer();
                 }
                 let button = self.pressed_buttons.first().copied();
                 self.write_mouse(mouse::Action::Motion, button);
@@ -1465,10 +1813,19 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
+                if self.window_resize.is_some() {
+                    if button == mouse::Button::Left && state == ElementState::Released {
+                        self.window_resize = None;
+                    }
+                    return;
+                }
                 if self.float_resize.is_some() {
                     if button == mouse::Button::Left && state == ElementState::Released {
                         self.float_resize = None;
                     }
+                    return;
+                }
+                if state == ElementState::Pressed && self.begin_window_chrome(button) {
                     return;
                 }
                 if state == ElementState::Pressed && self.begin_float_resize(button) {
@@ -1476,17 +1833,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 match state {
                     ElementState::Pressed => {
-                        let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
-                        if let (Some(workspace), Some(layout)) =
-                            (self.workspace.as_mut(), self.layout.as_ref())
-                        {
-                            let x = self.mouse_position.x as u32;
-                            let y = self.mouse_position.y as u32;
-                            if let Some(id) = workspace.pane_at(layout, x, y) {
-                                workspace.focus(id);
-                            }
+                        if self.pressed_buttons.is_empty() {
+                            self.focus_pane_at_pointer();
                         }
-                        self.pane_focus_changed(focused_before);
                         if !self.pressed_buttons.contains(&button) {
                             self.pressed_buttons.push(button);
                         }
@@ -1663,6 +2012,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.motion_frame_at = self
                     .pane_motion_active()
                     .then_some(now + self.motion_interval);
+
                 let (Some(renderer), Some(workspace)) =
                     (self.renderer.as_mut(), self.workspace.as_ref())
                 else {
@@ -1702,15 +2052,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
-                let tab_bar = layout.tab_bar.as_ref().map(|bar| TabBarFrame {
-                    rect: surface_rect(bar.rect),
-                    tabs: bar.tabs.iter().copied().map(surface_rect).collect(),
-                    active: bar.active,
-                    inactive: dim_rgb(clear_rgb, 0.72),
-                    active_color: clear_rgb,
-                });
                 let pane_ids: Vec<_> = layout.panes.iter().map(|pane| pane.id).collect();
-                if let Err(err) = renderer.render_panes(&panes, tab_bar.as_ref(), clear_rgb) {
+                // The terminal fills the window. Shell panels stay empty until
+                // a command-palette view is opened.
+                if let Err(err) = renderer.render_panes(&panes, None, ShellFrame::EMPTY, clear_rgb)
+                {
                     eprintln!("mina: render failed: {err:#}");
                     return;
                 }
@@ -1865,11 +2211,6 @@ fn surface_rect(rect: RectPx) -> SurfaceRect {
     }
 }
 
-/// Scale each channel toward black by `factor` in `0.0..=1.0`.
-fn dim_rgb(rgb: [u8; 3], factor: f32) -> [u8; 3] {
-    rgb.map(|channel| ((f32::from(channel)) * factor).round() as u8)
-}
-
 /// The window inner size that fits a `columns` x `rows` grid plus padding.
 fn grid_inner_size(
     (cell_width, cell_height): (u32, u32),
@@ -1884,6 +2225,32 @@ fn grid_inner_size(
 }
 
 /// Play the OS alert sound (`bell-features = system`).
+/// Hide a console window that was created for this process alone.
+///
+/// A GUI launch from Explorer gets its own console because the binary is a
+/// console-subsystem executable. Launching from an existing terminal must keep
+/// that terminal visible, so the process count disambiguates the two cases.
+#[cfg(windows)]
+fn hide_private_console() {
+    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    // SAFETY: both calls are valid without a console; they return null/zero.
+    unsafe {
+        let window = GetConsoleWindow();
+        if window.0.is_null() {
+            return;
+        }
+        let mut processes = [0u32; 2];
+        if GetConsoleProcessList(&mut processes) == 1 {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_private_console() {}
+
 fn system_bell() {
     #[cfg(windows)]
     unsafe {

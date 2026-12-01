@@ -126,6 +126,35 @@ pub(super) struct PaneDraw {
     pub cell_size: [f32; 2],
 }
 
+fn required_bg_extent(draws: &[PaneDraw]) -> (u32, u32) {
+    draws
+        .iter()
+        .filter(|draw| draw.bg_cols != 0 && draw.bg_rows != 0)
+        .fold((0, 0), |(cols, rows), draw| {
+            (
+                cols.max(u32::from(draw.bg_cols)),
+                rows.max(u32::from(draw.bg_rows)),
+            )
+        })
+}
+
+#[test]
+fn background_extent_covers_both_axes_before_the_first_pane_draw() {
+    let pane = |cols, rows| PaneDraw {
+        batch_range: 0..0,
+        cursor: None,
+        bg_index: 0,
+        bg_cols: cols,
+        bg_rows: rows,
+        cell_size: [8.0, 16.0],
+    };
+    assert_eq!(required_bg_extent(&[pane(0, 400)]), (0, 0));
+    assert_eq!(
+        required_bg_extent(&[pane(80, 24), pane(160, 18), pane(40, 64), pane(0, 400)]),
+        (160, 64)
+    );
+}
+
 /// Everything a pane's cached geometry depends on besides content generation.
 ///
 /// Content changes are tracked with [`CachedPane::generation`] and
@@ -1059,6 +1088,16 @@ impl TextPipeline {
         unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
     }
 
+    /// Size the shared background texture before any pane records a draw.
+    /// Neither the texture nor its SRV may be replaced mid-command list.
+    pub(super) fn prepare_cell_backgrounds(&mut self) -> Result<()> {
+        let (cols, rows) = required_bg_extent(&self.frame_draws);
+        if cols != 0 && rows != 0 {
+            self.ensure_bg_texture(cols, rows)?;
+        }
+        Ok(())
+    }
+
     /// Upload one pane's cell-color bitmap and draw it as a grid-sized quad.
     ///
     /// The quad is `cols×cell_width` by `rows×cell_height` in pane-local
@@ -1085,7 +1124,9 @@ impl TextPipeline {
         if cells.is_empty() {
             return Ok(keepalive);
         }
-        self.ensure_bg_texture(cols, rows)?;
+        if self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1 {
+            bail!("cell-color bitmap was not prepared for the pane's {cols}x{rows} grid");
+        }
         keepalive.push(self.upload_bg_cells(command_list, &cells, cols, rows)?);
 
         let uv_max = [

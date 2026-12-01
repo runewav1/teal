@@ -15,10 +15,13 @@ Window-level tabs, tiled splits, and floating panes.
 ## Layout
 
 [`layout.rs`](layout.rs) turns the active tab + follow floats into pixel
-rectangles inside the window. The tab bar height is reserved when
-`window-show-tab-bar` says so. Callers resize each pane's PTY from those
-rectangles after each committed layout change. Animated swaps defer the fit to
-the final layout rather than resizing a PTY on every tween frame.
+rectangles inside the window. The window **is** the terminal workspace: the
+application passes `show_bar = false`, so the content rect is the full window
+and no tab bar or chrome strip is reserved. Tabs are switched with actions.
+The tab-bar layout code remains for a future overlay, but nothing above the
+terminal is drawn. Callers resize each pane's PTY from those rectangles after
+each committed layout change. Animated swaps defer the fit to the final layout
+rather than resizing a PTY on every tween frame.
 
 ## Actions
 
@@ -54,8 +57,14 @@ the configured size if it fits. Debug builds can set `MINA_WIDE_ZOOM=1` to
 test sizes from 2–128 without bypassing the pane-fit check or DX12's physical
 font size limits.
 
-`motion.rs` shares a cubic ease-out and monotonic clock for swap (150 ms) and
-font zoom (120 ms). Override with `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS`
+`focus-follows-mouse = true` focuses the visible pane under a moving pointer
+inside the active window. It does not change focus during drags or animations.
+`scroll-to-zoom` toggles Ctrl+wheel zoom; `scroll-zoom-step` sets the change per
+notch (default `1.0`).
+
+`motion.rs` shares a cubic ease-out and monotonic clock for swap and font zoom.
+Set `pane-swap-duration` (default `150ms`) and `pane-zoom-duration` (default
+`120ms`). `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` override the config
 (0–500 ms; `0` disables that transition). Windows reduced motion takes
 precedence. The PTY grid reflows once at the new font size; the remaining zoom
 frames apply only a visual scale. Keyboard input stays live; terminal pointer

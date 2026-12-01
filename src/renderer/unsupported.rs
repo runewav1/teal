@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 use winit::window::Window;
 
 use crate::renderer::{
-    BackdropOptions, CursorTrailOptions, Insets, PaneFrame, RendererConfig, SurfaceRect,
-    TabBarFrame,
+    BackdropOptions, CursorTrailOptions, Insets, PaneFrame, RendererConfig, ShellFrame,
+    SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
@@ -115,6 +115,7 @@ impl Renderer {
         &mut self,
         _panes: &[PaneFrame<'_>],
         _tab_bar: Option<&TabBarFrame>,
+        _shell: ShellFrame<'_>,
         _clear_rgb: [u8; 3],
     ) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")

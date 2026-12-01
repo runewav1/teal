@@ -33,6 +33,7 @@ pub mod parse_table;
 pub mod parser;
 pub mod paste;
 pub mod point;
+pub mod pwd;
 pub mod ref_counted_set;
 pub mod render;
 pub mod screen;

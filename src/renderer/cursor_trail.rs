@@ -38,11 +38,11 @@
 
 use std::time::{Duration, Instant};
 
-/// Kitty's default `cursor_trail_decay`, `(fast, slow)` in seconds.
-pub const DEFAULT_CURSOR_TRAIL_DECAY: (f32, f32) = (0.1, 0.4);
-
-/// Kitty's default `cursor_trail_start_threshold`, `(x, y)` in cells.
-pub const DEFAULT_CURSOR_TRAIL_START_THRESHOLD: (u32, u32) = (2, 2);
+pub use crate::config::cursor_trail::{
+    DEFAULT_DECAY as DEFAULT_CURSOR_TRAIL_DECAY,
+    DEFAULT_THRESHOLD as DEFAULT_CURSOR_TRAIL_START_THRESHOLD, parse_color, parse_decay,
+    parse_start_threshold,
+};
 
 /// Corner-to-edge maps, matching Kitty's `corner_index`: corner 0 is
 /// (right, top), 1 is (right, bottom), 2 is (left, bottom), 3 is (left, top).
@@ -56,12 +56,12 @@ const EDGE_EPSILON: f32 = 5e-7;
 
 /// Cursor trail configuration.
 ///
-/// The fields mirror Kitty's options one to one. Suggested Ghostty-style
-/// config keys, with the helpers that parse their values:
+/// The fields mirror Kitty's options one to one. Mina config keys and the
+/// helpers that parse their values:
 ///
 /// | Config key | Kitty option | Field | Parser |
 /// |---|---|---|---|
-/// | `cursor-trail` | `cursor_trail` (ms) | [`Self::stationary`] | integer milliseconds |
+/// | `cursor-trail` | `cursor_trail` (ms) | [`Self::stationary`] | duration or integer milliseconds |
 /// | `cursor-trail-decay` | `cursor_trail_decay` | [`Self::decay`] | [`parse_decay`] |
 /// | `cursor-trail-start-threshold` | `cursor_trail_start_threshold` | [`Self::start_threshold`] | [`parse_start_threshold`] |
 /// | `cursor-trail-color` | `cursor_trail_color` | [`Self::color`] | [`parse_color`] |
@@ -95,6 +95,15 @@ impl Default for CursorTrailOptions {
 }
 
 impl CursorTrailOptions {
+    pub(crate) fn from_config(config: crate::config::cursor_trail::CursorTrailConfig) -> Self {
+        Self {
+            stationary: Duration::from_nanos(config.stationary.duration),
+            decay: config.decay,
+            start_threshold: config.start_threshold,
+            color: config.color,
+        }
+    }
+
     /// Kitty-like enabled options: `cursor_trail 3` with default decay and
     /// threshold. Convenient for hosts and tests that just want a trail.
     pub fn enabled_default() -> Self {
@@ -172,52 +181,6 @@ impl CursorTrailOptions {
         self.decay = (fast, slow);
         self
     }
-}
-
-/// Parse a `cursor_trail_decay` value: two non-negative seconds, `FAST SLOW`,
-/// separated by whitespace or a comma. `slow` is raised to at least `fast`.
-pub fn parse_decay(value: &str) -> Option<(f32, f32)> {
-    let mut parts = value
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|part| !part.is_empty());
-    let fast: f32 = parts.next()?.parse().ok()?;
-    let slow: f32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !fast.is_finite() || !slow.is_finite() || fast < 0.0 || slow < 0.0
-    {
-        return None;
-    }
-    Some((fast, slow.max(fast)))
-}
-
-/// Parse a `cursor_trail_start_threshold` value: one cell count for both axes
-/// (Kitty), or `X Y` separated by whitespace or a comma (Partty).
-pub fn parse_start_threshold(value: &str) -> Option<(u32, u32)> {
-    let mut parts = value
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|part| !part.is_empty());
-    let x: u32 = parts.next()?.parse().ok()?;
-    let y = match parts.next() {
-        Some(y) => y.parse().ok()?,
-        None => x,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((x, y))
-}
-
-/// Parse a `cursor_trail_color` value: `none` for the cursor color, or a
-/// `RRGGBB` / `#RRGGBB` color. Returns `None` for an invalid value.
-pub fn parse_color(value: &str) -> Option<Option<[u8; 3]>> {
-    if value.eq_ignore_ascii_case("none") {
-        return Some(None);
-    }
-    let hex = value.strip_prefix('#').unwrap_or(value);
-    if hex.len() != 6 || !hex.is_ascii() {
-        return None;
-    }
-    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some(Some([channel(0)?, channel(2)?, channel(4)?]))
 }
 
 /// What the renderer observed in one frame.

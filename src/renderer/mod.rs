@@ -15,6 +15,11 @@ pub mod cursor_trail;
 
 pub use cursor_trail::CursorTrailOptions;
 
+/// Application shell geometry: chrome and the shared command island.
+pub mod shell;
+
+pub use shell::{IslandLayout, ShellFrame, ShellLayer, ShellPanel, island_layout};
+
 /// A pixel rectangle in the swap-chain surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SurfaceRect {
@@ -416,6 +421,8 @@ pub struct RendererConfig {
     pub colors: ColorConfig,
     /// Dimming of unfocused panes in a multi-pane workspace.
     pub splits: SplitAppearance,
+    /// Terminal cursor trail settings.
+    pub cursor_trail: cursor_trail::CursorTrailOptions,
 }
 
 impl Default for RendererConfig {
@@ -433,6 +440,7 @@ impl Default for RendererConfig {
             },
             colors: ColorConfig::default(),
             splits: SplitAppearance::default(),
+            cursor_trail: cursor_trail::CursorTrailOptions::default(),
         }
     }
 }
@@ -453,6 +461,7 @@ impl RendererConfig {
                 left: config.window.padding_x.top_left,
             },
             colors: ColorConfig::from_config(config),
+            cursor_trail: cursor_trail::CursorTrailOptions::from_config(config.cursor.trail),
             splits: SplitAppearance {
                 unfocused_opacity: config.background.unfocused_split_opacity,
                 unfocused_fill: config

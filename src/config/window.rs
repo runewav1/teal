@@ -137,6 +137,35 @@ impl WindowDecoration {
             },
         }
     }
+
+    /// Whether Mina draws the window frame instead of the platform.
+    ///
+    /// On Windows the default (`auto`) is client-side: Mina removes the native
+    /// caption and hosts the drag region and controls itself. `server` keeps
+    /// the native frame, and `none` is always borderless.
+    #[must_use]
+    pub const fn client_side(self) -> bool {
+        match self {
+            Self::None | Self::Client => true,
+            Self::Auto => cfg!(windows),
+            Self::Server => false,
+        }
+    }
+
+    /// Whether Mina provides an invisible top drag band for a borderless
+    /// window.
+    ///
+    /// Nothing is drawn in this band; the terminal remains the only visible
+    /// surface. `none` deliberately has no drag band, `client` and Windows
+    /// `auto` do.
+    #[must_use]
+    pub const fn client_chrome(self) -> bool {
+        match self {
+            Self::Client => true,
+            Self::Auto => cfg!(windows),
+            Self::None | Self::Server => false,
+        }
+    }
 }
 
 /// Which light/dark theme the window chrome follows.
@@ -438,6 +467,10 @@ pub struct WindowConfig {
     pub resize_overlay_duration: Duration,
     /// `focus-follows-mouse`.
     pub focus_follows_mouse: bool,
+    /// `pane-swap-duration`.
+    pub pane_swap_duration: Duration,
+    /// `pane-zoom-duration`.
+    pub pane_zoom_duration: Duration,
     /// `maximize`.
     pub maximize: bool,
     /// `fullscreen`.
@@ -483,6 +516,8 @@ impl Default for WindowConfig {
             resize_overlay_position: ResizeOverlayPosition::Center,
             resize_overlay_duration: Duration::from_millis(750),
             focus_follows_mouse: false,
+            pane_swap_duration: PANE_SWAP_DURATION,
+            pane_zoom_duration: PANE_ZOOM_DURATION,
             maximize: false,
             fullscreen: Fullscreen::False,
         }
@@ -499,6 +534,19 @@ impl WindowConfig {
             self.height = self.height.max(4);
         }
     }
+}
+
+pub(crate) const PANE_SWAP_DURATION: Duration = Duration::from_millis(150);
+pub(crate) const PANE_ZOOM_DURATION: Duration = Duration::from_millis(120);
+pub(crate) const MAX_PANE_MOTION_MS: u64 = 500;
+
+pub(crate) fn parse_pane_motion_duration(value: &str) -> Result<Duration, ValueError> {
+    let duration = Duration::parse(value)?;
+    Ok(Duration::from_nanos(
+        duration
+            .duration
+            .min(Duration::from_millis(MAX_PANE_MOTION_MS).duration),
+    ))
 }
 
 /// Clamp `background-opacity` to `0.0..=1.0`, preserving non-finite values as

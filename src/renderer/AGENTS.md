@@ -20,6 +20,8 @@ D2D code.
 | `dx12/acrylic.rs` | DirectComposition backdrop, acrylic/system-backdrop material |
 | `dx12/text.rs` | root signature, PSO, atlas textures, instance buffer, batches |
 | `dx12/trail.rs` | cursor trail root signature, PSO (lazy), root-constant draw |
+| `dx12/shell.rs` | application-shell rounded-panel root signature, PSO (lazy), root-constant draw |
+| `shell.rs` | platform-neutral shell panels and command-island geometry |
 | `cursor_trail.rs` | platform-neutral cursor trail options and animation model |
 | `shaders/text_vs.hlsl` | quad expansion from `SV_VertexID` and pixel-to-NDC transform |
 | `shaders/text_ps.hlsl` | R8 coverage / RGBA color atlas sampling and blending |
@@ -35,6 +37,9 @@ D2D code.
    (full / cold cache).
 4. Cell backgrounds fill a cols×rows color bitmap (shader mode 4); glyphs,
    decorations, and the cursor become instances.
+   The shared bitmap is sized once for the largest visible grid on each axis
+   before the first background draw. Its texture and SRV stay fixed while
+   recording; pane uploads and draws reuse them in GPU command order.
 5. Instances are grouped by layer (background/text/overlay) and atlas page.
 6. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
 7. One `DrawInstanced(6, count, 0, start)` per batch.
@@ -46,6 +51,50 @@ D2D code.
 The VS generates six quad corners from `SV_VertexID`, so there is no vertex or
 index buffer. The instance buffer is a persistently allocated upload heap
 resource.
+
+## Application shell layer
+
+`renderer/shell.rs` is the platform-neutral model: `ShellFrame` is an ordered
+list of `ShellPanel`s (rounded rectangles with per-corner radii, a premultiplied
+fill, and an optional border). `island_layout` computes the shared command
+island anchored under the chrome, with square top corners and rounded bottom
+corners, so the palette, settings, theme picker, and find bar can later morph
+inside one surface.
+
+`renderer/dx12/shell.rs` draws it. Each panel is one `DrawInstanced(6, 1)`
+whose rect, radii, colors, and border width arrive as root constants; there is
+no vertex or instance buffer because a frame has only a few panels. The shader
+computes a rounded-rect signed distance, one-pixel antialiasing, and an inner
+border, and outputs premultiplied `ONE`/`INV_SRC_ALPHA` like the trail and the
+composition swap chain. The PSO is created on the first non-empty frame, so a
+host with no shell surfaces pays nothing.
+
+`app.rs` builds the frame after terminal panes and passes it to
+`Renderer::render_panes`. The frame is empty until a command-palette view is
+opened; the island then hangs from the top edge of the terminal workspace.
+Nothing is reserved above the terminal and no shell surface is visible while
+the frame is empty.
+
+## Borderless window
+
+On Windows, `window-decoration = auto` is client-side: the native caption is
+removed and the terminal fills the entire window. `server` keeps the native
+frame; `none` is borderless without a drag band. There is no titlebar, tab bar,
+or visible chrome. The host implements the missing pieces itself:
+
+- an invisible 6 px band just below the 4 px top resize border calls
+  `Window::drag_window()`; nothing is drawn there;
+- double-click in that band toggles maximize;
+- right-click in that band calls `Window::show_window_menu` for the system
+  menu;
+- a 4 px border/corner drag resizes the window, because winit removes
+  `WS_SIZEBOX` from undecorated windows;
+- `window-decoration = client` requests the same behavior on other platforms.
+
+`mina` is a console-subsystem binary so CLI modes keep stdout/stderr. After
+the window is created, `app.rs` hides the console only when this process owns it
+(`GetConsoleProcessList` returns one); launching from an existing terminal
+leaves that terminal visible.
 
 ## Multi-pane geometry cache
 
@@ -220,10 +269,8 @@ and corner order match it; divergences are listed in `cursor_trail.rs`.
 
 ### Wiring into config
 
-`CursorTrailOptions` is the platform-neutral configuration, applied with
-`Renderer::set_cursor_trail` at startup and on reload. It is disabled by
-default, like Kitty. Suggested keys, with the value parsers in
-`cursor_trail.rs`:
+`CursorTrailOptions` is built from the file at startup and on reload. It is
+disabled by default, like Kitty. The parser is in `config/cursor_trail.rs`:
 
 | Key | Kitty option | Field | Value |
 |---|---|---|---|
@@ -232,11 +279,10 @@ default, like Kitty. Suggested keys, with the value parsers in
 | `cursor-trail-start-threshold` | `cursor_trail_start_threshold` | `start_threshold` | `N` or `X Y` cells, `parse_start_threshold` (default `2`) |
 | `cursor-trail-color` | `cursor_trail_color` | `color` | `none` or a color, `parse_color` (default `none` = cursor color) |
 
-Until config owns these, `Renderer` starts from `CursorTrailOptions::from_env`:
+The renderer applies the development overrides last:
 `MINA_CURSOR_TRAIL`, `MINA_CURSOR_TRAIL_DECAY`,
 `MINA_CURSOR_TRAIL_START_THRESHOLD`, and `MINA_CURSOR_TRAIL_COLOR`, with the
-same value syntax. A config mapping should call
-`CursorTrailOptions::with_env_overrides` last, as `BackdropOptions` does.
+same value syntax (the duration environment override takes bare milliseconds).
 
 ## Implemented
 
@@ -250,10 +296,16 @@ same value syntax. A config mapping should call
 - Mouse input, wheel viewport scrolling with touchpad inertia, cursor shapes
 - Clipboard paste and IME commit through the host input layer
 - Acrylic/system backdrop with configurable opacity and tint
-- Kitty-style cursor trail (options exposed; config keys not yet wired)
+- Kitty-style cursor trail
+- Borderless window with an invisible drag band, resize, maximize, and system menu
+- Rounded shell panels and the command-island geometry, dormant until a palette view opens
 
 ## Not yet implemented
 
+- Command-island view state (palette, settings, theme, find), morph
+  animation, and focus/overlay routing
+- Tab labels, window controls, and other shell text (the shell pipeline
+  currently draws rounded panels only)
 - Selection gestures and search highlights
 - Underline variants (double, curly, dotted, dashed)
 - Atlas eviction and dirty-rect atlas uploads

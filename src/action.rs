@@ -18,6 +18,7 @@
 //! startup-only size defaults.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Command;
 
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -31,7 +32,17 @@ use crate::input::{clipboard, winit_bridge};
 use crate::renderer::{BackdropOptions, Renderer, RendererConfig, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
-use crate::workspace::{self, CloseResult, RectPx, Workspace};
+use crate::terminal::pwd;
+use crate::workspace::{CloseResult, RectPx, Workspace};
+
+/// Which inherit-working-directory flag applies when spawning a new surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InheritKind {
+    Split,
+    Tab,
+    #[allow(dead_code)] // used when NewWindow is wired
+    Window,
+}
 
 fn zoom_limits() -> (f32, f32) {
     #[cfg(debug_assertions)]
@@ -308,7 +319,7 @@ impl Context<'_> {
                         self.workspace.is_some()
                     );
                 }
-                let Some(session) = self.spawn_session_like_focused() else {
+                let Some(session) = self.spawn_session_for(InheritKind::Split) else {
                     return;
                 };
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -367,7 +378,7 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::NewFloatingPane => {
-                let Some(session) = self.spawn_session_like_focused() else {
+                let Some(session) = self.spawn_session_for(InheritKind::Split) else {
                     return;
                 };
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -385,7 +396,7 @@ impl Context<'_> {
             }
 
             Action::NewTab => {
-                let Some(session) = self.spawn_session_like_focused() else {
+                let Some(session) = self.spawn_session_for(InheritKind::Tab) else {
                     return;
                 };
                 let after_current =
@@ -470,8 +481,8 @@ impl Context<'_> {
         }
     }
 
-    /// Spawn a session sized like the focused pane (or a default grid).
-    fn spawn_session_like_focused(&self) -> Option<Session> {
+    /// Spawn a session sized like the focused pane, optionally inheriting cwd.
+    fn spawn_session_for(&self, kind: InheritKind) -> Option<Session> {
         let (cols, rows, cell_width, cell_height) =
             match (self.workspace.as_ref(), self.renderer.as_ref()) {
                 (Some(workspace), Some(renderer)) => {
@@ -485,13 +496,15 @@ impl Context<'_> {
                 }
                 _ => return None,
             };
-        match Session::spawn_with_config(
+        let cwd = self.inherited_cwd(kind);
+        match Session::spawn_with_config_cwd(
             cols,
             rows,
             cell_width,
             cell_height,
             self.proxy.clone(),
             self.config,
+            cwd.as_deref(),
         ) {
             Ok(session) => Some(session),
             Err(err) => {
@@ -499,6 +512,21 @@ impl Context<'_> {
                 None
             }
         }
+    }
+
+    /// Focused pane cwd when the matching inherit flag is on and the path
+    /// exists as a directory; otherwise `None` (fall back to config).
+    fn inherited_cwd(&self, kind: InheritKind) -> Option<PathBuf> {
+        let inherit = match kind {
+            InheritKind::Split => self.config.window.split_inherit_working_directory,
+            InheritKind::Tab => self.config.window.tab_inherit_working_directory,
+            InheritKind::Window => self.config.window.inherit_working_directory,
+        };
+        if !inherit {
+            return None;
+        }
+        let cwd = self.workspace.as_ref()?.focused().cwd()?;
+        pwd::is_spawnable_cwd(&cwd).then_some(cwd)
     }
 
     /// Resize every visible pane to match the current window layout.
@@ -510,7 +538,7 @@ impl Context<'_> {
         ) else {
             return;
         };
-        apply_workspace_layout(workspace, renderer, window, self.config);
+        apply_workspace_layout(workspace, renderer, window);
     }
 
     /// Scroll a fraction of one page (positive values scroll toward newer
@@ -580,7 +608,7 @@ impl Context<'_> {
                     width: window_size.width,
                     height: window_size.height,
                 },
-                workspace::show_tab_bar(self.config.window.show_tab_bar, workspace.tab_count()),
+                false,
             );
             let Some(pane) = layout.panes.iter().find(|pane| pane.id == id) else {
                 return;
@@ -759,13 +787,12 @@ pub(crate) fn apply_workspace_layout(
     workspace: &mut Workspace,
     renderer: &Renderer,
     window: &Window,
-    config: &Config,
 ) {
     let size = window.inner_size();
     if size.width == 0 || size.height == 0 {
         return;
     }
-    let show_bar = workspace::show_tab_bar(config.window.show_tab_bar, workspace.tab_count());
+    // The terminal is the only surface: no tab bar or chrome strip is laid out.
     let layout = workspace.layout(
         RectPx {
             x: 0,
@@ -773,7 +800,7 @@ pub(crate) fn apply_workspace_layout(
             width: size.width,
             height: size.height,
         },
-        show_bar,
+        false,
     );
     for pane in &layout.panes {
         let surface = SurfaceRect {

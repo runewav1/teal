@@ -15,6 +15,7 @@ pub mod io_thread;
 pub mod pty;
 pub mod renderer;
 pub mod session;
+pub mod shell_integration;
 pub mod simd;
 pub mod terminal;
 pub mod workspace;

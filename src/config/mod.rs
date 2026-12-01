@@ -55,6 +55,7 @@ pub mod background;
 pub mod codepoint_map;
 pub mod color;
 pub mod conditional;
+pub mod cursor_trail;
 pub mod file;
 pub mod font;
 pub mod formatter;
@@ -84,6 +85,38 @@ use terminal::TerminalConfig;
 use window::{BackgroundBlur, WindowConfig};
 
 use self::value::{Limit, ValueError};
+
+#[test]
+fn pane_interaction_and_cursor_trail_settings_round_trip() {
+    let mut config = Config::default();
+    config.load_str(
+        "focus-follows-mouse = true\npane-swap-duration = 2s\npane-zoom-duration = 0\n\
+         scroll-to-zoom = false\nscroll-zoom-step = 0.25\ncursor-trail = 3\n\
+         cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
+         cursor-trail-color = ff0080\n",
+        None,
+    );
+    assert!(
+        config.diagnostics().is_empty(),
+        "{:?}",
+        config.diagnostics()
+    );
+    assert!(config.window.focus_follows_mouse);
+    assert_eq!(config.window.pane_swap_duration.as_millis(), 500);
+    assert_eq!(config.window.pane_zoom_duration.as_millis(), 0);
+    assert!(!config.mouse.scroll_to_zoom);
+    assert_eq!(config.mouse.scroll_zoom_step, 0.25);
+    assert_eq!(config.cursor.trail.stationary.as_millis(), 3);
+    assert_eq!(config.cursor.trail.decay, (0.4, 0.4));
+    assert_eq!(config.cursor.trail.start_threshold, (1, 3));
+    assert_eq!(config.cursor.trail.color, Some([255, 0, 128]));
+    let mut copy = Config::default();
+    copy.load_str(&formatter::format(&config), None);
+    assert!(copy.diagnostics().is_empty(), "{:?}", copy.diagnostics());
+    assert_eq!(copy.window, config.window);
+    assert_eq!(copy.mouse, config.mouse);
+    assert_eq!(copy.cursor, config.cursor);
+}
 
 /// One location in a configuration source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +244,8 @@ pub struct CursorConfig {
     pub blink: Option<bool>,
     /// Allow clicking the prompt to move the cursor.
     pub click_to_move: bool,
+    /// Optional animated terminal cursor trail.
+    pub trail: cursor_trail::CursorTrailConfig,
 }
 
 impl Default for CursorConfig {
@@ -220,6 +255,7 @@ impl Default for CursorConfig {
             opacity: 1.0,
             blink: None,
             click_to_move: true,
+            trail: cursor_trail::CursorTrailConfig::default(),
         }
     }
 }
@@ -229,6 +265,10 @@ impl Default for CursorConfig {
 pub struct MouseConfig {
     /// Hide the pointer while typing.
     pub hide_while_typing: bool,
+    /// Whether Ctrl+wheel changes the focused pane's font size.
+    pub scroll_to_zoom: bool,
+    /// Font size change per Ctrl+wheel notch.
+    pub scroll_zoom_step: f32,
     /// Multiplier for precise (touchpad) scroll deltas.
     pub scroll_multiplier_precise: f64,
     /// Multiplier for discrete wheel notches.
@@ -239,6 +279,8 @@ impl Default for MouseConfig {
     fn default() -> Self {
         Self {
             hide_while_typing: false,
+            scroll_to_zoom: true,
+            scroll_zoom_step: 1.0,
             scroll_multiplier_precise: 1.0,
             scroll_multiplier_discrete: 3.0,
         }
@@ -1163,6 +1205,20 @@ impl Config {
                 )?;
             }
             "focus-follows-mouse" => self.window.focus_follows_mouse = bool_value(value, false)?,
+            "pane-swap-duration" => {
+                self.window.pane_swap_duration = or_default(
+                    value,
+                    window::PANE_SWAP_DURATION,
+                    window::parse_pane_motion_duration,
+                )?;
+            }
+            "pane-zoom-duration" => {
+                self.window.pane_zoom_duration = or_default(
+                    value,
+                    window::PANE_ZOOM_DURATION,
+                    window::parse_pane_motion_duration,
+                )?;
+            }
             "maximize" => self.window.maximize = bool_value(value, false)?,
             "fullscreen" => {
                 self.window.fullscreen =
@@ -1190,6 +1246,42 @@ impl Config {
             }
             "cursor-style-blink" => self.cursor.blink = optional_bool(value)?,
             "cursor-click-to-move" => self.cursor.click_to_move = bool_value(value, true)?,
+            "cursor-trail" => {
+                self.cursor.trail.stationary =
+                    or_default(value, value::Duration::from_millis(0), |input| {
+                        input
+                            .parse::<u64>()
+                            .map(value::Duration::from_millis)
+                            .or_else(|_| value::Duration::parse(input))
+                    })?;
+            }
+            "cursor-trail-decay" => {
+                self.cursor.trail.decay =
+                    or_default(value, cursor_trail::DEFAULT_DECAY, |input| {
+                        cursor_trail::parse_decay(input).ok_or(ValueError::InvalidValue)
+                    })?;
+            }
+            "cursor-trail-start-threshold" => {
+                self.cursor.trail.start_threshold =
+                    or_default(value, cursor_trail::DEFAULT_THRESHOLD, |input| {
+                        cursor_trail::parse_start_threshold(input).ok_or(ValueError::InvalidValue)
+                    })?;
+            }
+            "cursor-trail-color" => {
+                self.cursor.trail.color = or_default(value, None, |input| {
+                    cursor_trail::parse_color(input).ok_or(ValueError::InvalidValue)
+                })?;
+            }
+            "scroll-to-zoom" => self.mouse.scroll_to_zoom = bool_value(value, true)?,
+            "scroll-zoom-step" => {
+                self.mouse.scroll_zoom_step = or_default(value, 1.0, |input| {
+                    let step = value::parse_f32(input)?;
+                    if !(0.05..=4.0).contains(&step) {
+                        return Err(ValueError::InvalidValue);
+                    }
+                    Ok(step)
+                })?;
+            }
 
             // ---- Mouse ----------------------------------------------------
             "mouse-hide-while-typing" => {

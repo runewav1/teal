@@ -70,11 +70,13 @@ pub struct TabBarLayout {
 /// Full layout for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentLayout {
-    /// Area available for panes (below the tab bar).
+    /// Area available for panes. The window is the terminal workspace; nothing
+    /// is reserved above it.
     pub content: RectPx,
     /// Visible panes, back-to-front (draw in order).
     pub panes: Vec<PaneRect>,
-    /// Tab bar, when present.
+    /// Tab bar, when a future host draws one. The application currently passes
+    /// `false`, so the terminal fills the window.
     pub tab_bar: Option<TabBarLayout>,
 }
 

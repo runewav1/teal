@@ -10,6 +10,7 @@
 //! atlases and instanced cell quads are added.
 
 mod acrylic;
+mod shell;
 mod text;
 mod trail;
 
@@ -55,11 +56,12 @@ use crate::renderer::cursor_trail::{
     CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
 };
 use crate::renderer::{
-    BackdropOptions, Insets, PaneFrame, RendererConfig, SurfaceRect, TabBarFrame,
+    BackdropOptions, Insets, PaneFrame, RendererConfig, ShellFrame, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
 use self::acrylic::Backdrop;
+use self::shell::ShellPipeline;
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
@@ -120,6 +122,8 @@ pub struct Renderer {
     cursor_trail: CursorTrail,
     trail_pane: Option<(u64, SurfaceRect)>,
     trail: TrailPipeline,
+    /// Rounded panels for window chrome and the command island.
+    shell: ShellPipeline,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
@@ -262,7 +266,9 @@ impl Renderer {
         text.set_cache_enabled(cache_enabled);
         let mut trail = TrailPipeline::new(&device);
         trail.set_viewport(width, height);
-        let mut cursor_trail = CursorTrail::new(CursorTrailOptions::from_env());
+        let mut shell = ShellPipeline::new(&device);
+        shell.set_viewport(width, height);
+        let mut cursor_trail = CursorTrail::new(config.cursor_trail.with_env_overrides());
         cursor_trail.set_reduced_motion(os_reduced_motion());
 
         Ok(Self {
@@ -290,6 +296,7 @@ impl Renderer {
             cursor_trail,
             trail_pane: None,
             trail,
+            shell,
             built_generation: None,
             render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
             render_stats: RenderStats::default(),
@@ -476,6 +483,7 @@ impl Renderer {
             self.text.invalidate_atlas_geometry();
         }
         self.padding = config.padding.scaled(self.scale_factor);
+        self.set_cursor_trail(config.cursor_trail.with_env_overrides());
         self.config = config;
         self.built_generation = None;
         // Padding and colors change every pane's instances, and a font change
@@ -582,6 +590,7 @@ impl Renderer {
         self.height = height;
         self.text.set_viewport(width, height);
         self.trail.set_viewport(width, height);
+        self.shell.set_viewport(width, height);
         self.built_generation = None;
         self.text.invalidate_geometry();
         Ok(())
@@ -606,22 +615,25 @@ impl Renderer {
         Ok(())
     }
 
-    /// Render multiple panes (and an optional tab bar) into one frame.
+    /// Render multiple panes (and an optional tab bar and shell frame) into
+    /// one frame.
     ///
     /// Each pane is built and drawn sequentially with a scissor matching its
     /// rectangle. The cursor trail runs only for the focused pane. Per-pane
     /// geometry is cached, so a frame where no pane's generation, rectangle,
     /// or focus changed reuses the previous instances and batches and only
-    /// redraws them; when one pane changes, only that pane is rebuilt.
+    /// redraws them; when one pane changes, only that pane is rebuilt. Shell
+    /// panels draw last, above all terminal content.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
+        shell: ShellFrame<'_>,
         clear_rgb: [u8; 3],
     ) -> Result<()> {
         self.built_generation = None;
         let opacity = self.frame_opacity();
-        self.present_panes(panes, tab_bar, clear_rgb, opacity)
+        self.present_panes(panes, tab_bar, shell, clear_rgb, opacity)
     }
 
     fn frame_opacity(&self) -> f32 {
@@ -662,6 +674,7 @@ impl Renderer {
                 margin_y,
             )?;
         }
+        self.text.prepare_cell_backgrounds()?;
 
         let now = Instant::now();
         let (cell_width, cell_height) = self.cell_size();
@@ -694,29 +707,14 @@ impl Renderer {
         self.frame_uploads = recorded?;
         closed?;
 
-        unsafe {
-            self.queue
-                .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
-            let present = self
-                .swap_chain()?
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .context("failed to present the swap chain");
-            if let Some(backdrop) = &self.backdrop {
-                backdrop.commit()?;
-            }
-            self.signal_frame()?;
-            present?;
-        }
-        self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
-
-        Ok(())
+        self.submit_frame(index)
     }
 
     fn present_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
+        shell: ShellFrame<'_>,
         clear_rgb: [u8; 3],
         opacity: f32,
     ) -> Result<()> {
@@ -740,6 +738,7 @@ impl Renderer {
             state_before,
             panes,
             tab_bar,
+            shell,
             FrameParams {
                 clear_rgb,
                 opacity,
@@ -751,22 +750,24 @@ impl Renderer {
         self.frame_uploads = recorded?;
         closed?;
 
+        self.submit_frame(index)
+    }
+
+    fn submit_frame(&mut self, index: usize) -> Result<()> {
+        let swap_chain = self.swap_chain()?.clone();
         unsafe {
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
-            let present = self
-                .swap_chain()?
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .context("failed to present the swap chain");
-            if let Some(backdrop) = &self.backdrop {
-                backdrop.commit()?;
-            }
-            self.signal_frame()?;
-            present?;
         }
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
-
+        let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+        // Even if Present or DirectComposition fails, the command list was
+        // submitted and still owns the allocator and upload resources.
+        self.signal_frame()?;
+        present.ok().context("failed to present the swap chain")?;
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.commit()?;
+        }
         Ok(())
     }
 
@@ -846,6 +847,7 @@ impl Renderer {
         state_before: D3D12_RESOURCE_STATES,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
+        shell: ShellFrame<'_>,
         params: FrameParams,
     ) -> Result<Vec<ID3D12Resource>> {
         let FrameParams {
@@ -909,6 +911,7 @@ impl Renderer {
             self.scale_factor,
         ))?;
         let build = build?;
+        self.text.prepare_cell_backgrounds()?;
 
         let mut atlas_keepalive = self
             .text
@@ -1000,6 +1003,10 @@ impl Renderer {
         // Restore full-surface scissor for any later draws.
         self.text.set_scissor(0, 0, self.width, self.height);
         self.text.set_draw_transform([0.0; 2], 1.0);
+
+        // Chrome and the command island draw above terminal content. The
+        // pipeline only allocates its PSO on the first non-empty frame.
+        self.shell.draw(&self.command_list, shell)?;
 
         self.transition(
             &self.back_buffers[index],

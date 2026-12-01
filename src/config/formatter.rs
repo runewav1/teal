@@ -526,6 +526,17 @@ fn write_all(config: &Config) -> String {
     .ok();
     writeln!(out, "maximize = {}", config.window.maximize).ok();
     writeln!(out, "fullscreen = {}", config.window.fullscreen).ok();
+    for (key, duration) in [
+        ("pane-swap-duration", config.window.pane_swap_duration),
+        ("pane-zoom-duration", config.window.pane_zoom_duration),
+        ("cursor-trail", config.cursor.trail.stationary),
+    ] {
+        if duration.duration == 0 {
+            writeln!(out, "{key} = 0").ok();
+        } else {
+            writeln!(out, "{key} = {duration}").ok();
+        }
+    }
 
     // ---- Terminal ---------------------------------------------------------
     writeln!(
@@ -1169,7 +1180,28 @@ fn write_all(config: &Config) -> String {
     )
     .ok();
 
+    let trail = config.cursor.trail;
+    writeln!(
+        out,
+        "cursor-trail-decay = {} {}",
+        trail.decay.0, trail.decay.1
+    )
+    .ok();
+    writeln!(
+        out,
+        "cursor-trail-start-threshold = {} {}",
+        trail.start_threshold.0, trail.start_threshold.1
+    )
+    .ok();
+    if let Some([r, g, b]) = trail.color {
+        writeln!(out, "cursor-trail-color = {r:02x}{g:02x}{b:02x}").ok();
+    } else {
+        writeln!(out, "cursor-trail-color = none").ok();
+    }
+
     // ---- Mouse ------------------------------------------------------------
+    writeln!(out, "scroll-to-zoom = {}", config.mouse.scroll_to_zoom).ok();
+    writeln!(out, "scroll-zoom-step = {}", config.mouse.scroll_zoom_step).ok();
     writeln!(
         out,
         "mouse-hide-while-typing = {}",

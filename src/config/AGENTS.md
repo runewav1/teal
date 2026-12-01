@@ -133,6 +133,11 @@ Modules:
 
 `link`, `link-url`, `link-osc8`, `link-previews`
 
+Mina also supports `pane-swap-duration`, `pane-zoom-duration`,
+`scroll-to-zoom`, `scroll-zoom-step`, `cursor-trail`, `cursor-trail-decay`,
+`cursor-trail-start-threshold`, and `cursor-trail-color`. These settings are
+printed by `+show-config` and take effect on config reload.
+
 Anything else produces an `unknown field` diagnostic.
 
 ## Compatibility handlers
@@ -258,6 +263,17 @@ Wired:
   `env`, `term` (Ghostty's default `xterm-ghostty` becomes `xterm-256color`
   because Mina ships no terminfo entry). `shell:` commands are split with
   Windows quoting rules instead of `/bin/sh -c` on Windows.
+- Working-directory inherit (`action.rs` / `session.rs`): OSC 7 / OSC 9;9 /
+  iTerm CurrentDir decode via `terminal::pwd`; `Session::cwd()` feeds
+  `split-inherit-working-directory`, `tab-inherit-working-directory`, and
+  (when multi-window lands) `window-inherit-working-directory`. Override
+  wins over config `working-directory` for that spawn only.
+- Shell integration (`shell_integration/`): Windows default shell is
+  **pwsh** (then Windows PowerShell), not cmd. `shell-integration` /
+  `shell-integration-features` set `GHOSTTY_SHELL_FEATURES` /
+  `MINA_SHELL_FEATURES`. Detect/inject wraps **pwsh** (OSC 7 via `mina.ps1`)
+  and **bash** (Ghostty `ENV` + `--posix`). Fish / zsh / elvish / nushell
+  get features env only until their script trees are vendored.
 - Terminal effects (`effects.rs`): `title-report`, `enquiry-response`,
   `clipboard-read`, `clipboard-write` (`ask` denies until a prompt exists),
   `clipboard-write-limit-bytes`, `vt-xt-checksum-report`,
@@ -269,12 +285,16 @@ Wired:
   yet).
 - Input: `mouse-scroll-multiplier`, `scroll-to-bottom`, `mouse-reporting`,
   `mouse-shift-capture`, `mouse-hide-while-typing`,
+  `focus-follows-mouse`, `scroll-to-zoom`, `scroll-zoom-step`,
   `clipboard-paste-protection` (refuses instead of prompting),
   `clipboard-paste-bracketed-safe`, `clipboard-trim-trailing-spaces`,
   `selection-clear-on-copy`, `keybind`.
 - Window: `title`, `window-width`/`window-height` (cells), `window-position-x`
   /`-y`, `maximize`, `fullscreen` (borderless on Windows),
-  `window-decoration = none`, `window-theme`, `window-padding-x`/`-y`.
+  `window-decoration` (`auto`/`client` are borderless with an invisible top
+  drag band on Windows, `server` keeps the native frame, `none` is borderless),
+  `window-theme`, `window-padding-x`/`-y`. `window-show-tab-bar` is parsed and
+  stored but no bar is drawn; the terminal fills the window.
 - Colors and cursor: `background`, `foreground`, `cursor-color` (including
   `cell-foreground`/`cell-background`), `cursor-text`, `cursor-opacity`,
   `selection-background`, `selection-foreground`, `bold-color`,
@@ -294,25 +314,26 @@ Not wired yet, roughly in priority order:
 3. Mouse and selection gestures (need selection input): `copy-on-select`,
    `right-click-action`, `middle-click-action`, `click-repeat-interval`,
    `selection-word-chars`, `selection-clear-on-typing`,
-   `cursor-click-to-move`, `focus-follows-mouse`.
+   `cursor-click-to-move`.
 4. Links: `link-url`, `link-osc8`, `link-previews`.
-5. Notifications and shell integration: `desktop-notifications`,
-   `notify-on-command-finish*`, `progress-style`, `shell-integration*`.
+5. Notifications: `desktop-notifications`, `notify-on-command-finish*`,
+   `progress-style`. Shell-integration inject covers pwsh/bash; remaining
+   shells and sudo/ssh feature consumers still open.
 6. Rendering extras: `background-image*`, `custom-shader*`, `scrollbar`,
    `window-vsync`, `resize-overlay*`, `window-step-resize`,
    `osc-color-report-format`, `vt-kam-allowed`, search colors.
 7. Multi-window extras still open: `confirm-close-surface`,
    `quit-after-last-window-closed*`, `key-remap`, `command-palette-entry`.
    Tabs, tiled splits, and floating/follow panes are wired through
-    `workspace` (`window-show-tab-bar`,
-   `split-divider-color`, and inherit-cwd options still need polish).
+    `workspace` (`window-show-tab-bar`, `split-divider-color`). Inherit-cwd
+   flags are wired; shell-integration injection is not.
 8. Not applicable on Windows: `macos-*`, `gtk-*`, `linux-cgroup*`,
    `quick-terminal-*` (no quick terminal yet), `x11-instance-name`, `class`.
 
 ## Next
 
-1. Polish split appearance (divider color) and
-   inherit-cwd for new splits/tabs.
+1. Vendor fish/zsh/elvish/nushell integration trees; polish split divider
+   color.
 2. Teach the formatter about any new fields.
 3. Add system appearance detection behind `conditional::State`.
 4. Add a `validate-config` CLI.
