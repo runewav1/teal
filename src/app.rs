@@ -1896,9 +1896,13 @@ impl ApplicationHandler<SessionEvent> for App {
                 let delta = winit_bridge::scroll_delta(delta, INVERT_SCROLL);
                 let cell = self.scroll_cell_px();
                 #[cfg(windows)]
-                if route == ScrollRoute::Viewport && delta.unit == scroll::Unit::Lines {
-                    let rows = self.native_wheel_rows();
-                    let steps = self.scroller.native_wheel(delta, rows, cell[1]);
+                if delta.unit == scroll::Unit::Lines {
+                    let steps = if route == ScrollRoute::Viewport {
+                        self.scroller
+                            .native_wheel(delta, self.native_wheel_rows(), cell[1])
+                    } else {
+                        self.scroller.native_wheel_reports(delta)
+                    };
                     self.apply_scroll(steps, route);
                     return;
                 }
@@ -2198,6 +2202,27 @@ fn native_wheel_uses_one_default_scale_for_full_and_fractional_packets() {
     assert_eq!(scroller.native_wheel(wheel(0.125), 5.0, 16.0).y, 1);
     assert_eq!(scroller.native_wheel(wheel(-0.125), 5.0, 16.0).y, -1);
     assert_eq!(scroller.native_wheel(wheel(1.0), 0.0, 16.0).y, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_wheel_reports_count_notches_instead_of_scrollback_rows() {
+    let mut scroller = scroll::Scroller::new(false);
+    let wheel = |x, y| scroll::Delta {
+        x: f64::from(x as f32 / 120.0),
+        y: f64::from(y as f32 / 120.0),
+        unit: scroll::Unit::Lines,
+    };
+    assert_eq!(scroller.native_wheel_reports(wheel(0, 120)).y, 1);
+    assert_eq!(scroller.native_wheel_reports(wheel(0, 240)).y, 2);
+    assert!(scroller.native_wheel_reports(wheel(-80, 80)).is_zero());
+    assert_eq!(
+        scroller.native_wheel_reports(wheel(-40, 40)),
+        scroll::Steps { x: -1, y: 1 }
+    );
+    assert!(scroller.native_wheel_reports(wheel(0, 100)).is_zero());
+    assert!(scroller.native_wheel_reports(wheel(0, -40)).is_zero());
+    assert_eq!(scroller.native_wheel_reports(wheel(0, -80)).y, -1);
 }
 
 #[cfg(test)]

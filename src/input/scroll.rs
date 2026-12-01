@@ -150,6 +150,8 @@ pub struct Scroller {
     discrete_multiplier: f64,
     /// Unconsumed distance per axis, in pixels.
     remainder: [f64; 2],
+    /// Unconsumed native wheel movement per axis, in Windows wheel units.
+    report_remainder: [f64; 2],
     samples: VecDeque<Sample>,
     glide: Option<Glide>,
 }
@@ -162,6 +164,7 @@ impl Scroller {
             precise_multiplier: 1.0,
             discrete_multiplier: DISCRETE_LINES,
             remainder: [0.0; 2],
+            report_remainder: [0.0; 2],
             samples: VecDeque::with_capacity(SAMPLES),
             glide: None,
         }
@@ -202,6 +205,28 @@ impl Scroller {
         self.glide = None;
         self.samples.clear();
         self.remainder = [0.0; 2];
+        self.report_remainder = [0.0; 2];
+    }
+
+    /// Convert Windows wheel notches into terminal mouse reports or arrow
+    /// presses. The default is one app event per notch on either axis,
+    /// independent of the number of scrollback rows per notch.
+    pub fn native_wheel_reports(&mut self, delta: Delta) -> Steps {
+        const WHEEL_DELTA: f64 = 120.0;
+        let sensitivity = if delta.is_precise() {
+            self.precise_multiplier
+        } else {
+            self.discrete_multiplier / DISCRETE_LINES
+        };
+        // Winit divides the original integer wheel delta by 120 as f32.
+        // Recover those units before accumulation so one exact notch does not
+        // get stuck just below the threshold due to f32 rounding.
+        let [x, y] =
+            [delta.x, delta.y].map(|notches| finite((notches * WHEEL_DELTA).round() * sensitivity));
+        Steps {
+            x: take_lines(&mut self.report_remainder[0], x, WHEEL_DELTA),
+            y: take_lines(&mut self.report_remainder[1], y, WHEEL_DELTA),
+        }
     }
 
     /// Scroll the viewport from native Windows wheel notches, including
