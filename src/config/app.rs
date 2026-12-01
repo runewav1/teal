@@ -325,7 +325,7 @@ impl RepeatableStringMap {
     }
 
     /// Number of entries.
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.entries.len()
     }
 

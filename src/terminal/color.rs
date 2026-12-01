@@ -69,7 +69,7 @@ impl RGB {
     /// Calculate the WCAG contrast ratio between two colors.
     ///
     /// The result is between 1 (lowest contrast) and 21 (highest).
-    pub fn contrast(self, other: RGB) -> f64 {
+    pub fn contrast(self, other: Self) -> f64 {
         let self_lum = self.luminance();
         let other_lum = other.luminance();
         let (lighter, darker) = if self_lum > other_lum {
@@ -116,7 +116,7 @@ impl RGB {
     /// 3. `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb`, and the same
     ///    without a leading `#`.
     /// 4. X11 color names.
-    pub fn parse(value: &str) -> Result<RGB, ParseError> {
+    pub fn parse(value: &str) -> Result<Self, ParseError> {
         let input = value.trim_matches([' ', '\t']);
         if input.is_empty() {
             return Err(ParseError::InvalidFormat);
@@ -126,22 +126,22 @@ impl RGB {
 
         if bytes[0] == b'#' {
             return match bytes.len() {
-                4 => Ok(RGB {
+                4 => Ok(Self {
                     r: from_hex(&bytes[1..2])?,
                     g: from_hex(&bytes[2..3])?,
                     b: from_hex(&bytes[3..4])?,
                 }),
-                7 => Ok(RGB {
+                7 => Ok(Self {
                     r: from_hex(&bytes[1..3])?,
                     g: from_hex(&bytes[3..5])?,
                     b: from_hex(&bytes[5..7])?,
                 }),
-                10 => Ok(RGB {
+                10 => Ok(Self {
                     r: from_hex(&bytes[1..4])?,
                     g: from_hex(&bytes[4..7])?,
                     b: from_hex(&bytes[7..10])?,
                 }),
-                13 => Ok(RGB {
+                13 => Ok(Self {
                     r: from_hex(&bytes[1..5])?,
                     g: from_hex(&bytes[5..9])?,
                     b: from_hex(&bytes[9..13])?,
@@ -158,14 +158,14 @@ impl RGB {
 
         match bytes.len() {
             3 => {
-                return Ok(RGB {
+                return Ok(Self {
                     r: from_hex(&bytes[0..1])?,
                     g: from_hex(&bytes[1..2])?,
                     b: from_hex(&bytes[2..3])?,
                 });
             }
             6 => {
-                return Ok(RGB {
+                return Ok(Self {
                     r: from_hex(&bytes[0..2])?,
                     g: from_hex(&bytes[2..4])?,
                     b: from_hex(&bytes[4..6])?,
@@ -223,7 +223,7 @@ impl RGB {
             from_hex(&bytes[i..])?
         };
 
-        Ok(RGB { r, g, b })
+        Ok(Self { r, g, b })
     }
 }
 
@@ -241,7 +241,7 @@ fn component_luminance(c: u8) -> f64 {
     ((normalized + 0.055) / 1.055).powf(2.4)
 }
 
-fn hex_digit(c: u8) -> Option<u8> {
+const fn hex_digit(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
@@ -480,19 +480,19 @@ impl PaletteMask {
     pub const EMPTY: Self = Self { bits: [0; 4] };
 
     /// Set the bit for the given palette index.
-    pub fn set(&mut self, idx: u8) {
+    pub const fn set(&mut self, idx: u8) {
         let idx = idx as usize;
         self.bits[idx / 64] |= 1u64 << (idx % 64);
     }
 
     /// Unset the bit for the given palette index.
-    pub fn unset(&mut self, idx: u8) {
+    pub const fn unset(&mut self, idx: u8) {
         let idx = idx as usize;
         self.bits[idx / 64] &= !(1u64 << (idx % 64));
     }
 
     /// Return true if the bit for the given palette index is set.
-    pub fn is_set(&self, idx: u8) -> bool {
+    pub const fn is_set(&self, idx: u8) -> bool {
         let idx = idx as usize;
         self.bits[idx / 64] & (1u64 << (idx % 64)) != 0
     }
@@ -608,7 +608,7 @@ struct Lab {
 
 impl Lab {
     /// Convert an sRGB color to CIELAB (D65 illuminant).
-    fn from_rgb(rgb: RGB) -> Lab {
+    fn from_rgb(rgb: RGB) -> Self {
         // Step 1: Normalize sRGB channels from [0, 255] to [0.0, 1.0].
         let mut r = f32::from(rgb.r) / 255.0;
         let mut g = f32::from(rgb.g) / 255.0;
@@ -660,7 +660,7 @@ impl Lab {
         };
 
         // Step 5: Compute the final CIELAB values from the transformed XYZ.
-        Lab {
+        Self {
             l: 116.0f32.mul_add(y, -16.0),
             a: 500.0 * (x - y),
             b: 200.0 * (y - z),
@@ -727,8 +727,8 @@ impl Lab {
     }
 
     /// Linearly interpolate between two LAB colors component-wise.
-    fn lerp(t: f32, a: Lab, b: Lab) -> Lab {
-        Lab {
+    fn lerp(t: f32, a: Self, b: Self) -> Self {
+        Self {
             l: t.mul_add(b.l - a.l, a.l),
             a: t.mul_add(b.a - a.a, a.a),
             b: t.mul_add(b.b - a.b, a.b),
@@ -736,7 +736,7 @@ impl Lab {
     }
 }
 
-fn to_channel(value: f32) -> u8 {
+const fn to_channel(value: f32) -> u8 {
     value.clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8
 }
 
@@ -791,7 +791,7 @@ pub enum Special {
 
 impl Special {
     /// Return the OSC 4 index for this special color.
-    pub fn osc4(self) -> u16 {
+    pub const fn osc4(self) -> u16 {
         // "The special colors can also be set by adding the maximum number
         // of colors (e.g., 88 or 256) to these codes in an OSC 4 control."
         self as u16 + 256
@@ -874,12 +874,12 @@ impl DynamicRGB {
     }
 
     /// Set an override color.
-    pub fn set(&mut self, color: RGB) {
+    pub const fn set(&mut self, color: RGB) {
         self.override_color = Some(color);
     }
 
     /// Clear the override color.
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.override_color = None;
     }
 }
@@ -909,7 +909,7 @@ impl Default for DynamicPalette {
 
 impl DynamicPalette {
     /// A dynamic palette using the built-in default palette.
-    pub fn new_builtin() -> Self {
+    pub const fn new_builtin() -> Self {
         Self {
             current: DEFAULT,
             original: Cow::Borrowed(&DEFAULT),
@@ -950,12 +950,12 @@ impl DynamicPalette {
     }
 
     /// Return true if the original palette is the shared built-in default.
-    pub fn shares_builtin_default(&self) -> bool {
+    pub const fn shares_builtin_default(&self) -> bool {
         matches!(self.original, Cow::Borrowed(_))
     }
 
     /// Return the set of modified palette indexes.
-    pub fn mask(&self) -> &PaletteMask {
+    pub const fn mask(&self) -> &PaletteMask {
         &self.mask
     }
 

@@ -67,7 +67,7 @@ impl PageListSearch {
     pub fn deinit_list_invalid(self) {}
 
     /// The tracked frontier pin id.
-    pub fn pin(&self) -> PinId {
+    pub const fn pin(&self) -> PinId {
         self.pin
     }
 

@@ -88,7 +88,7 @@ pub struct Sides {
 impl Sides {
     /// Integer value of the four side bits, in the same order as the packed
     /// struct in Ghostty.
-    pub fn int(self) -> u8 {
+    pub const fn int(self) -> u8 {
         (self.shift as u8)
             | ((self.ctrl as u8) << 1)
             | ((self.alt as u8) << 2)
@@ -96,7 +96,7 @@ impl Sides {
     }
 
     /// Build the sides from the low four bits of `value`.
-    pub fn from_int(value: u8) -> Self {
+    pub const fn from_int(value: u8) -> Self {
         Self {
             shift: side_from_bit(value, 0),
             ctrl: side_from_bit(value, 1),
@@ -127,7 +127,7 @@ impl Keys {
     }
 
     /// Build the keys from the low four bits of `value`.
-    pub fn from_int(value: u8) -> Self {
+    pub const fn from_int(value: u8) -> Self {
         Self {
             shift: value & 0b0001 != 0,
             ctrl: value & 0b0010 != 0,
@@ -161,7 +161,7 @@ pub struct Mods {
 
 impl Mods {
     /// A copy of `self` with every side set to `Right`.
-    pub const SIDE_MASK: Mods = Mods {
+    pub const SIDE_MASK: Self = Self {
         shift: false,
         ctrl: false,
         alt: false,
@@ -190,7 +190,7 @@ impl Mods {
     }
 
     /// Build mods from the same `u16` layout used by [`Mods::int`].
-    pub fn from_int(value: u16) -> Self {
+    pub const fn from_int(value: u16) -> Self {
         Self {
             shift: value & (1 << 0) != 0,
             ctrl: value & (1 << 1) != 0,
@@ -209,12 +209,12 @@ impl Mods {
     }
 
     /// Returns true if two mods are equal.
-    pub fn equal(self, other: Mods) -> bool {
+    pub fn equal(self, other: Self) -> bool {
         self.int() == other.int()
     }
 
     /// Returns only the standard modifier keys.
-    pub fn keys(self) -> Keys {
+    pub const fn keys(self) -> Keys {
         Keys {
             shift: self.shift,
             ctrl: self.ctrl,
@@ -224,23 +224,23 @@ impl Mods {
     }
 
     /// Return mods that are only relevant for bindings.
-    pub fn binding(self) -> Mods {
-        Mods {
+    pub fn binding(self) -> Self {
+        Self {
             shift: self.shift,
             ctrl: self.ctrl,
             alt: self.alt,
             super_key: self.super_key,
-            ..Mods::default()
+            ..Self::default()
         }
     }
 
     /// Perform `self & !other` to remove the other mods from self.
-    pub fn unset(self, other: Mods) -> Mods {
-        Mods::from_int(self.int() & !other.int())
+    pub fn unset(self, other: Self) -> Self {
+        Self::from_int(self.int() & !other.int())
     }
 
     /// Returns the mods without locks set.
-    pub fn without_locks(self) -> Mods {
+    pub const fn without_locks(self) -> Self {
         let mut copy = self;
         copy.caps_lock = false;
         copy.num_lock = false;
@@ -250,7 +250,7 @@ impl Mods {
     /// Return the mods to use for key translation. This handles settings like
     /// macos-option-as-alt. The translation mods should be used for
     /// translation but never sent back in for the key callback.
-    pub fn translation(self, option_as_alt: OptionAsAlt) -> Mods {
+    pub fn translation(self, option_as_alt: OptionAsAlt) -> Self {
         let mut result = self;
 
         // macos-option-as-alt for darwin.
@@ -272,7 +272,7 @@ impl Mods {
     }
 
     /// Checks to see if super is on (macOS) or ctrl.
-    pub fn ctrl_or_super(self) -> bool {
+    pub const fn ctrl_or_super(self) -> bool {
         if cfg!(target_vendor = "apple") {
             self.super_key
         } else {
@@ -310,9 +310,9 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseError::MissingAssignment => write!(f, "missing '=' in key remap"),
-            ParseError::InvalidMod => write!(f, "invalid modifier in key remap"),
-            ParseError::InvalidValue => write!(f, "invalid key remap value"),
+            Self::MissingAssignment => write!(f, "missing '=' in key remap"),
+            Self::InvalidMod => write!(f, "invalid modifier in key remap"),
+            Self::InvalidValue => write!(f, "invalid key remap value"),
         }
     }
 }
@@ -348,7 +348,7 @@ impl Mask {
     }
 
     /// Build a mask from the packed `u12` layout.
-    pub fn from_int(value: u16) -> Self {
+    pub const fn from_int(value: u16) -> Self {
         Self {
             keys: (value & 0x0F) as u8,
             left_sides: ((value >> 4) & 0x0F) as u8,
@@ -417,12 +417,12 @@ impl RemapSet {
     }
 
     /// Number of mappings in the set.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.map.len()
     }
 
     /// True if the set contains no mappings.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
@@ -505,7 +505,7 @@ impl RemapSet {
     }
 
     /// Compare if two remap sets are equal. Required by config.
-    pub fn equal(&self, other: &RemapSet) -> bool {
+    pub fn equal(&self, other: &Self) -> bool {
         self == other
     }
 
@@ -637,7 +637,7 @@ fn init_mods(modifier: Mod, side: ModSide) -> Mods {
     mods
 }
 
-fn side_from_bit(value: u8, bit: u8) -> ModSide {
+const fn side_from_bit(value: u8, bit: u8) -> ModSide {
     if value & (1 << bit) != 0 {
         ModSide::Right
     } else {

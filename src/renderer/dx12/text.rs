@@ -168,7 +168,7 @@ struct PaneKey {
 }
 
 impl PaneKey {
-    fn new(pane: &PaneFrame<'_>, font_px: f32) -> Self {
+    const fn new(pane: &PaneFrame<'_>, font_px: f32) -> Self {
         Self {
             id: pane.id,
             focused: pane.focused,
@@ -389,7 +389,7 @@ impl TextPipeline {
         };
     }
 
-    pub(super) fn set_draw_transform(&mut self, origin: [f32; 2], scale: f32) {
+    pub(super) const fn set_draw_transform(&mut self, origin: [f32; 2], scale: f32) {
         self.draw_origin = origin;
         self.draw_scale = scale;
     }
@@ -443,7 +443,7 @@ impl TextPipeline {
         self.invalidate_geometry();
     }
 
-    pub(super) fn atlas_near_capacity(&self) -> bool {
+    pub(super) const fn atlas_near_capacity(&self) -> bool {
         self.next_srv >= MAX_SRV_DESCRIPTORS * 3 / 4
     }
 
@@ -600,11 +600,11 @@ impl TextPipeline {
         &self.frame_draws[index]
     }
 
-    pub(super) fn pane_draw_count(&self) -> usize {
+    pub(super) const fn pane_draw_count(&self) -> usize {
         self.frame_draws.len()
     }
 
-    pub(super) fn scissor(&self) -> RECT {
+    pub(super) const fn scissor(&self) -> RECT {
         self.scissor
     }
 
@@ -943,12 +943,12 @@ impl TextPipeline {
     }
 
     /// Number of instances in the assembled frame, for debug metrics.
-    pub(super) fn instance_count(&self) -> usize {
+    pub(super) const fn instance_count(&self) -> usize {
         self.instances.len()
     }
 
     /// Size of the assembled instance data, for debug metrics.
-    pub(super) fn instance_bytes(&self) -> usize {
+    pub(super) const fn instance_bytes(&self) -> usize {
         self.instances.len() * size_of::<Instance>()
     }
 
@@ -1068,7 +1068,7 @@ impl TextPipeline {
     }
 
     /// The cursor drawn by the last [`Self::build`], if it was visible.
-    pub(super) fn cursor(&self) -> Option<DrawnCursor> {
+    pub(super) const fn cursor(&self) -> Option<DrawnCursor> {
         self.cursor
     }
 
@@ -1575,7 +1575,7 @@ impl TextPipeline {
 }
 
 /// Encode the background kind in A; shader mode 4 resolves the actual opacity.
-fn cell_background(color: RGB, explicit: bool, highlighted: bool) -> [u8; 4] {
+const fn cell_background(color: RGB, explicit: bool, highlighted: bool) -> [u8; 4] {
     if highlighted {
         rgba(color, 255)
     } else if explicit {
@@ -1606,12 +1606,12 @@ fn unit_alpha(opacity: f32) -> u8 {
     (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
+const fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
     [color.r, color.g, color.b, alpha]
 }
 
 impl PaneGeometry {
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             rows: Vec::new(),
             bg_cells: Vec::new(),
@@ -1675,7 +1675,7 @@ fn assemble_pane_geometry(
     }
 }
 
-fn solid_instance(position: [f32; 2], size: [f32; 2], color: [u8; 4]) -> Instance {
+const fn solid_instance(position: [f32; 2], size: [f32; 2], color: [u8; 4]) -> Instance {
     Instance {
         position,
         size,
@@ -1850,7 +1850,7 @@ impl CursorState {
         self.style == cursor::Style::Block
     }
 
-    fn covers(&self, x: u32, y: u32) -> bool {
+    const fn covers(&self, x: u32, y: u32) -> bool {
         y == self.y && x >= self.x && x < self.x + self.width_cells
     }
 
@@ -2232,7 +2232,7 @@ fn create_pipeline_state(
         .context("failed to create the text pipeline state")
 }
 
-fn input_element(
+const fn input_element(
     semantic: PCSTR,
     index: u32,
     format: DXGI_FORMAT,
@@ -2361,6 +2361,6 @@ fn transition_resource(
     }
 }
 
-fn align_to(value: usize, alignment: usize) -> usize {
+const fn align_to(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }

@@ -1435,7 +1435,7 @@ fn color_list(value: &ColorList) -> String {
     colors.join(",")
 }
 
-fn padding_balance(value: PaddingBalance) -> &'static str {
+const fn padding_balance(value: PaddingBalance) -> &'static str {
     match value {
         PaddingBalance::False => "false",
         PaddingBalance::True => "true",
@@ -1443,7 +1443,7 @@ fn padding_balance(value: PaddingBalance) -> &'static str {
     }
 }
 
-fn padding_color(value: PaddingColor) -> &'static str {
+const fn padding_color(value: PaddingColor) -> &'static str {
     match value {
         PaddingColor::Background => "background",
         PaddingColor::Extend => "extend",
@@ -1451,7 +1451,7 @@ fn padding_color(value: PaddingColor) -> &'static str {
     }
 }
 
-fn decoration(value: WindowDecoration) -> &'static str {
+const fn decoration(value: WindowDecoration) -> &'static str {
     match value {
         WindowDecoration::None => "none",
         WindowDecoration::Auto => "auto",
@@ -1460,7 +1460,7 @@ fn decoration(value: WindowDecoration) -> &'static str {
     }
 }
 
-fn window_theme(value: WindowTheme) -> &'static str {
+const fn window_theme(value: WindowTheme) -> &'static str {
     match value {
         WindowTheme::Auto => "auto",
         WindowTheme::System => "system",
@@ -1470,7 +1470,7 @@ fn window_theme(value: WindowTheme) -> &'static str {
     }
 }
 
-fn save_state(value: WindowSaveState) -> &'static str {
+const fn save_state(value: WindowSaveState) -> &'static str {
     match value {
         WindowSaveState::Default => "default",
         WindowSaveState::Never => "never",
@@ -1488,7 +1488,7 @@ fn background_blur(value: BackgroundBlur) -> String {
     }
 }
 
-fn cursor_style(value: CursorStyle) -> &'static str {
+const fn cursor_style(value: CursorStyle) -> &'static str {
     match value {
         CursorStyle::Block => "block",
         CursorStyle::Bar => "bar",

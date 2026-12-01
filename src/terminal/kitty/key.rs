@@ -37,13 +37,13 @@ impl Default for FlagStack {
 
 impl FlagStack {
     /// Return the current stack value
-    pub fn current(&self) -> Flags {
+    pub const fn current(&self) -> Flags {
         self.flags[self.idx]
     }
 
     /// Perform the "set" operation as described in the spec for
     /// the CSI = u sequence.
-    pub fn set(&mut self, mode: SetMode, value: Flags) {
+    pub const fn set(&mut self, mode: SetMode, value: Flags) {
         let current = &mut self.flags[self.idx];
         *current = match mode {
             SetMode::Set => value,
@@ -54,7 +54,7 @@ impl FlagStack {
 
     /// Push a new set of flags onto the stack. If the stack is full
     /// then the oldest entry is evicted.
-    pub fn push(&mut self, flags: Flags) {
+    pub const fn push(&mut self, flags: Flags) {
         // Wrap around if we're full, which evicts the oldest entry.
         self.idx = (self.idx + 1) % STACK_LEN;
         self.flags[self.idx] = flags;
@@ -91,7 +91,7 @@ pub struct Flags {
 
 impl Flags {
     /// Kitty keyboard protocol disabled (all flags off).
-    pub const DISABLED: Flags = Flags {
+    pub const DISABLED: Self = Self {
         disambiguate: false,
         report_events: false,
         report_alternates: false,
@@ -100,7 +100,7 @@ impl Flags {
     };
 
     /// Sets all modes on.
-    pub const TRUE: Flags = Flags {
+    pub const TRUE: Self = Self {
         disambiguate: true,
         report_events: true,
         report_alternates: true,

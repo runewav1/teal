@@ -76,18 +76,18 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Error::InsufficientData => "insufficient image data",
-            Error::InvalidData => "invalid image data",
-            Error::DecompressionFailed => "image decompression failed",
-            Error::DimensionsRequired => "image dimensions required",
-            Error::DimensionsTooLarge => "image dimensions too large",
-            Error::FilePathTooLong => "image file path too long",
-            Error::TemporaryFileNotInTempDir => "temporary file not in temporary directory",
-            Error::TemporaryFileNotNamedCorrectly => "temporary file not named correctly",
-            Error::UnsupportedFormat => "unsupported image format",
-            Error::UnsupportedMedium => "unsupported image transmission medium",
-            Error::UnsupportedDepth => "unsupported image bit depth",
-            Error::OutOfMemory => "out of memory",
+            Self::InsufficientData => "insufficient image data",
+            Self::InvalidData => "invalid image data",
+            Self::DecompressionFailed => "image decompression failed",
+            Self::DimensionsRequired => "image dimensions required",
+            Self::DimensionsTooLarge => "image dimensions too large",
+            Self::FilePathTooLong => "image file path too long",
+            Self::TemporaryFileNotInTempDir => "temporary file not in temporary directory",
+            Self::TemporaryFileNotNamedCorrectly => "temporary file not named correctly",
+            Self::UnsupportedFormat => "unsupported image format",
+            Self::UnsupportedMedium => "unsupported image transmission medium",
+            Self::UnsupportedDepth => "unsupported image bit depth",
+            Self::OutOfMemory => "out of memory",
         };
         f.write_str(message)
     }
@@ -116,7 +116,7 @@ pub struct LimitedAllocator {
 
 impl LimitedAllocator {
     /// Create a limiter with the given byte budget.
-    pub fn new(limit: usize) -> Self {
+    pub const fn new(limit: usize) -> Self {
         Self {
             limit,
             used: 0,
@@ -125,17 +125,17 @@ impl LimitedAllocator {
     }
 
     /// The byte budget.
-    pub fn limit(&self) -> usize {
+    pub const fn limit(&self) -> usize {
         self.limit
     }
 
     /// Bytes allocated through this limiter so far.
-    pub fn used(&self) -> usize {
+    pub const fn used(&self) -> usize {
         self.used
     }
 
     /// True if an allocation was rejected because it exceeded the limit.
-    pub fn limit_exceeded(&self) -> bool {
+    pub const fn limit_exceeded(&self) -> bool {
         self.limit_exceeded
     }
 
@@ -210,48 +210,48 @@ pub enum Data {
 
 impl Default for Data {
     fn default() -> Self {
-        Data::Complete(Vec::new())
+        Self::Complete(Vec::new())
     }
 }
 
 impl Data {
     /// Bytes held or reserved by this data.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
-            Data::Complete(data) => data.len(),
-            Data::Pending(expected) => *expected,
+            Self::Complete(data) => data.len(),
+            Self::Pending(expected) => *expected,
         }
     }
 
     /// True if this data holds or reserves no bytes.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Returns the decoded bytes when the payload is complete.
     pub fn bytes(&self) -> Option<&[u8]> {
         match self {
-            Data::Complete(data) => Some(data),
-            Data::Pending(_) => None,
+            Self::Complete(data) => Some(data),
+            Self::Pending(_) => None,
         }
     }
 
     /// True if the payload has not arrived yet.
-    pub fn is_pending(&self) -> bool {
-        matches!(self, Data::Pending(_))
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
     }
 
     /// A borrowed view of this data.
     pub fn as_ref(&self) -> DataRef<'_> {
         match self {
-            Data::Complete(data) => DataRef::Complete(data),
-            Data::Pending(expected) => DataRef::Pending(*expected),
+            Self::Complete(data) => DataRef::Complete(data),
+            Self::Pending(expected) => DataRef::Pending(*expected),
         }
     }
 
     /// Release the owned bytes and leave the data empty.
     pub fn deinit(&mut self) {
-        *self = Data::Complete(Vec::new());
+        *self = Self::Complete(Vec::new());
     }
 }
 
@@ -266,7 +266,7 @@ pub enum DataRef<'a> {
 
 impl DataRef<'_> {
     /// Bytes held or reserved by this view.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             DataRef::Complete(data) => data.len(),
             DataRef::Pending(expected) => *expected,
@@ -274,12 +274,12 @@ impl DataRef<'_> {
     }
 
     /// True if this view holds or reserves no bytes.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Returns the bytes when they are available.
-    pub fn bytes(&self) -> Option<&[u8]> {
+    pub const fn bytes(&self) -> Option<&[u8]> {
         match self {
             DataRef::Complete(data) => Some(data),
             DataRef::Pending(_) => None,
@@ -287,7 +287,7 @@ impl DataRef<'_> {
     }
 
     /// True if the payload has not arrived yet.
-    pub fn is_pending(&self) -> bool {
+    pub const fn is_pending(&self) -> bool {
         matches!(self, DataRef::Pending(_))
     }
 }
@@ -353,8 +353,8 @@ impl Image {
     ///
     /// Unlike upstream, the animation pointer is not copied (Rust would have
     /// to deep-clone it). This is only used for diagnostics.
-    pub fn without_data(&self) -> Image {
-        Image {
+    pub const fn without_data(&self) -> Self {
+        Self {
             id: self.id,
             number: self.number,
             width: self.width,
@@ -477,7 +477,7 @@ impl LoadingImage {
             TemporaryFile::Disabled => None,
         };
 
-        let mut result = LoadingImage {
+        let mut result = Self {
             image: Image {
                 id: t.image_id,
                 number: t.image_number,
@@ -861,7 +861,7 @@ impl Rect {
     }
 }
 
-fn png_decoding_supported() -> bool {
+const fn png_decoding_supported() -> bool {
     true
 }
 
@@ -926,7 +926,7 @@ fn valid_shared_memory_name(name: &[u8], name_max: usize) -> bool {
 
 /// Directories a temporary file is always accepted from, whatever the
 /// configured temporary directory is.
-fn builtin_temp_dirs() -> &'static [&'static [u8]] {
+const fn builtin_temp_dirs() -> &'static [&'static [u8]] {
     #[cfg(target_os = "macos")]
     {
         &[b"/tmp" as &[u8], b"/dev/shm", b"/private/tmp"]
@@ -938,7 +938,7 @@ fn builtin_temp_dirs() -> &'static [&'static [u8]] {
 }
 
 /// Returns true if `c` is a path separator on this platform.
-fn is_sep(c: u8) -> bool {
+const fn is_sep(c: u8) -> bool {
     c == b'/' || (cfg!(windows) && c == b'\\')
 }
 
@@ -1257,7 +1257,7 @@ mod inflate {
     }
 
     impl<'a> BitReader<'a> {
-        fn new(data: &'a [u8]) -> Self {
+        const fn new(data: &'a [u8]) -> Self {
             Self {
                 data,
                 pos: 0,
@@ -1809,7 +1809,7 @@ mod png {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn validate_format(color_type: u8, bit_depth: u8) -> Result<()> {
+    const fn validate_format(color_type: u8, bit_depth: u8) -> Result<()> {
         let valid = match color_type {
             0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
             2 => matches!(bit_depth, 8 | 16),
@@ -1825,7 +1825,7 @@ mod png {
         }
     }
 
-    fn channels(color_type: u8) -> u8 {
+    const fn channels(color_type: u8) -> u8 {
         match color_type {
             0 | 3 => 1,
             2 => 3,

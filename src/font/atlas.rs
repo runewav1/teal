@@ -26,7 +26,7 @@ pub enum AtlasKind {
 
 impl AtlasKind {
     /// Bytes per pixel in this atlas.
-    pub fn bytes_per_pixel(self) -> usize {
+    pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Alpha => 1,
             Self::Color => 4,
@@ -83,17 +83,17 @@ impl AtlasPage {
     }
 
     /// The page's pixel format.
-    pub fn kind(&self) -> AtlasKind {
+    pub const fn kind(&self) -> AtlasKind {
         self.kind
     }
 
     /// Page width in pixels.
-    pub fn width(&self) -> u32 {
+    pub const fn width(&self) -> u32 {
         PAGE_SIZE
     }
 
     /// Page height in pixels.
-    pub fn height(&self) -> u32 {
+    pub const fn height(&self) -> u32 {
         PAGE_SIZE
     }
 
@@ -103,7 +103,7 @@ impl AtlasPage {
     }
 
     /// Pending dirtiness, if anything has changed since the last upload.
-    pub fn dirty(&self) -> Option<DirtyRegion> {
+    pub const fn dirty(&self) -> Option<DirtyRegion> {
         self.dirty
     }
 
@@ -158,7 +158,7 @@ impl AtlasPage {
         });
     }
 
-    fn take_dirty(&mut self) -> Option<DirtyRegion> {
+    const fn take_dirty(&mut self) -> Option<DirtyRegion> {
         self.dirty.take()
     }
 }
@@ -228,7 +228,7 @@ impl Atlas {
     }
 
     /// The atlas format.
-    pub fn kind(&self) -> AtlasKind {
+    pub const fn kind(&self) -> AtlasKind {
         self.kind
     }
 
@@ -326,12 +326,12 @@ impl AtlasSet {
     }
 
     /// The alpha atlas.
-    pub fn alpha(&self) -> &Atlas {
+    pub const fn alpha(&self) -> &Atlas {
         &self.alpha
     }
 
     /// The color atlas.
-    pub fn color(&self) -> &Atlas {
+    pub const fn color(&self) -> &Atlas {
         &self.color
     }
 

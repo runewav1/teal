@@ -16,7 +16,7 @@ pub enum ScriptKind {
 }
 
 impl ScriptKind {
-    fn file_name(self) -> &'static str {
+    const fn file_name(self) -> &'static str {
         match self {
             Self::MinaPs1 => "mina.ps1",
             Self::GhosttyBash => "ghostty.bash",
@@ -24,7 +24,7 @@ impl ScriptKind {
         }
     }
 
-    fn contents(self) -> &'static str {
+    const fn contents(self) -> &'static str {
         match self {
             Self::MinaPs1 => MINA_PS1,
             Self::GhosttyBash => GHOSTTY_BASH,

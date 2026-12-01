@@ -82,7 +82,7 @@ pub enum BackdropKind {
 }
 
 impl BackdropKind {
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::SystemBackdrop => "acrylic (DWMWA_SYSTEMBACKDROP_TYPE)",
             Self::AcrylicAccent => "acrylic (SetWindowCompositionAttribute)",
@@ -177,7 +177,7 @@ impl Backdrop {
         }
     }
 
-    pub(crate) fn kind(&self) -> BackdropKind {
+    pub(crate) const fn kind(&self) -> BackdropKind {
         self.kind
     }
 

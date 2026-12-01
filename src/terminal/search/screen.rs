@@ -97,7 +97,7 @@ impl State {
     }
 
     /// True when a feed can make progress.
-    pub fn needs_feed(self) -> bool {
+    pub const fn needs_feed(self) -> bool {
         matches!(self, Self::HistoryFeed | Self::Complete)
     }
 }
@@ -209,12 +209,12 @@ impl ScreenSearch {
     }
 
     /// The current search state.
-    pub fn state(&self) -> State {
+    pub const fn state(&self) -> State {
         self.state
     }
 
     /// Total number of matches found so far.
-    pub fn matches_len(&self) -> usize {
+    pub const fn matches_len(&self) -> usize {
         self.active_results.len() + self.history_results.len()
     }
 

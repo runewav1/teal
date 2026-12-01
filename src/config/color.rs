@@ -44,7 +44,7 @@ impl TerminalColor {
     }
 
     /// Resolve to an RGB value, or `None` for a cell reference.
-    pub fn to_rgb(self) -> Option<Color> {
+    pub const fn to_rgb(self) -> Option<Color> {
         match self {
             Self::Rgb(color) => Some(color),
             Self::CellForeground | Self::CellBackground => None,

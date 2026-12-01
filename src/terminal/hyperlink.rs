@@ -59,7 +59,7 @@ impl Hyperlink {
     ///
     /// Zig allocates both strings with the given allocator and requires
     /// `deinit`; in Rust the clone owns its memory and is released on drop.
-    pub fn dupe(&self) -> Hyperlink {
+    pub fn dupe(&self) -> Self {
         self.clone()
     }
 }
@@ -127,7 +127,7 @@ impl PageEntry {
     ///
     /// `self_base` and `other_base` must be the base pointers of the pages
     /// that own the strings referenced by each entry.
-    pub unsafe fn eql(&self, self_base: *mut u8, other: &PageEntry, other_base: *mut u8) -> bool {
+    pub unsafe fn eql(&self, self_base: *mut u8, other: &Self, other_base: *mut u8) -> bool {
         match (&self.id, &other.id) {
             (PageEntryId::Implicit(a), PageEntryId::Implicit(b)) => {
                 if a != b {
@@ -186,7 +186,7 @@ impl PageEntry {
     ///
     /// The strings are copied into the destination page's string allocator.
     /// If the pages are the same, this is a shallow copy.
-    pub fn dupe(&self, self_page: &Page, dst_page: &mut Page) -> Result<PageEntry, AllocError> {
+    pub fn dupe(&self, self_page: &Page, dst_page: &mut Page) -> Result<Self, AllocError> {
         let mut copy = *self;
 
         if std::ptr::eq(self_page, dst_page as *const Page) {

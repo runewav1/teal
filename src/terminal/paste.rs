@@ -125,7 +125,7 @@ pub struct Reader<'a> {
 
 impl<'a> Contents<'a> {
     /// The number of representations.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             Self::Memory(value) => value.len(),
             Self::Reader(value) => value.mimes.len(),
@@ -133,12 +133,12 @@ impl<'a> Contents<'a> {
     }
 
     /// True if there are no representations.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// The MIME type of representation `index`.
-    pub fn mime(&self, index: usize) -> &'a str {
+    pub const fn mime(&self, index: usize) -> &'a str {
         match self {
             Self::Memory(value) => value[index].mime,
             Self::Reader(value) => value.mimes[index],
@@ -359,7 +359,7 @@ fn encode_writer(out: &mut Vec<u8>, data: &[u8], bracketed: bool) {
 
 /// Bytes that are always replaced by a space for any text insertion method,
 /// copied directly from xterm's source via `src/input/paste.zig`.
-fn is_stripped(byte: u8) -> bool {
+const fn is_stripped(byte: u8) -> bool {
     matches!(
         byte,
         0x00 // NUL

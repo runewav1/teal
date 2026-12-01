@@ -224,7 +224,7 @@ struct CodepointIterator<'a> {
 }
 
 impl<'a> CodepointIterator<'a> {
-    fn new(input: &'a str) -> Self {
+    const fn new(input: &'a str) -> Self {
         Self {
             bytes: input.as_bytes(),
             index: 0,

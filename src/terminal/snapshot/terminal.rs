@@ -200,7 +200,7 @@ impl Header {
     pub const LEN: usize = 103;
 
     /// Capture the terminal-wide native state represented by this header.
-    pub fn from_terminal(terminal: &Terminal) -> Self {
+    pub const fn from_terminal(terminal: &Terminal) -> Self {
         Self {
             columns: terminal.cols,
             rows: terminal.rows,
@@ -286,7 +286,7 @@ impl Header {
 
         io::write_int(out, self.max_scrollback_bytes.unwrap_or(u64::MAX));
         io::write_int(out, self.max_scrollback_rows.unwrap_or(u64::MAX));
-        debug_assert_eq!(Header::LEN, out.len());
+        debug_assert_eq!(Self::LEN, out.len());
         Ok(())
     }
 
@@ -479,7 +479,7 @@ impl Header {
     }
 }
 
-fn encode_optional_bool(value: Option<bool>) -> u8 {
+const fn encode_optional_bool(value: Option<bool>) -> u8 {
     match value {
         None => 0,
         Some(false) => 1,

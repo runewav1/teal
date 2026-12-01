@@ -44,15 +44,15 @@ pub enum Special {
 }
 
 impl Special {
-    const ALL: [Special; 8] = [
-        Special::Foreground,
-        Special::Background,
-        Special::SelectionForeground,
-        Special::SelectionBackground,
-        Special::Cursor,
-        Special::CursorText,
-        Special::VisualBell,
-        Special::SecondTransparentBackground,
+    const ALL: [Self; 8] = [
+        Self::Foreground,
+        Self::Background,
+        Self::SelectionForeground,
+        Self::SelectionBackground,
+        Self::Cursor,
+        Self::CursorText,
+        Self::VisualBell,
+        Self::SecondTransparentBackground,
     ];
 
     /// Parse a special color name.
@@ -101,7 +101,7 @@ impl Kind {
     ///
     /// Unsupported special colors may still be valid Kitty protocol keys, but
     /// libghostty-vt cannot report them because Terminal does not store them.
-    pub fn has_terminal_query_color(self) -> bool {
+    pub const fn has_terminal_query_color(self) -> bool {
         match self {
             Self::Palette(_) => true,
             Self::Special(special) => matches!(

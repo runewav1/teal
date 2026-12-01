@@ -88,7 +88,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in upstream declaration order.
-    pub const ALL: &[Action] = &[
+    pub const ALL: &[Self] = &[
         Self::Version,
         Self::Help,
         Self::ListFonts,

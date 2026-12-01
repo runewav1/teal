@@ -47,17 +47,17 @@ impl Errno {
     /// The wire name of the error.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Errno::Ok => "OK",
-            Errno::Eperm => "EPERM",
-            Errno::Enoent => "ENOENT",
-            Errno::Eio => "EIO",
-            Errno::Einval => "EINVAL",
-            Errno::Emfile => "EMFILE",
-            Errno::Enomem => "ENOMEM",
-            Errno::Efbig => "EFBIG",
-            Errno::Eisdir => "EISDIR",
-            Errno::Enospc => "ENOSPC",
-            Errno::Eunknown => "EUNKNOWN",
+            Self::Ok => "OK",
+            Self::Eperm => "EPERM",
+            Self::Enoent => "ENOENT",
+            Self::Eio => "EIO",
+            Self::Einval => "EINVAL",
+            Self::Emfile => "EMFILE",
+            Self::Enomem => "ENOMEM",
+            Self::Efbig => "EFBIG",
+            Self::Eisdir => "EISDIR",
+            Self::Enospc => "ENOSPC",
+            Self::Eunknown => "EUNKNOWN",
         }
     }
 }

@@ -64,14 +64,14 @@ pub enum SelectScroll {
     None,
 }
 
-fn key_index(key: Key) -> usize {
+const fn key_index(key: Key) -> usize {
     match key {
         Key::Primary => 0,
         Key::Alternate => 1,
     }
 }
 
-fn key_at(index: usize) -> Key {
+const fn key_at(index: usize) -> Key {
     match index {
         0 => Key::Primary,
         _ => Key::Alternate,
@@ -155,7 +155,7 @@ impl TerminalSearch {
     }
 
     /// The searcher for the screen active as of the last feed.
-    pub fn active_screen_search(&self) -> Option<&ScreenSearch> {
+    pub const fn active_screen_search(&self) -> Option<&ScreenSearch> {
         self.screens[key_index(self.active_key)].as_ref()
     }
 

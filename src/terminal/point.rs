@@ -121,7 +121,7 @@ impl Coordinate {
     }
 
     /// True if the coordinates are equal.
-    pub const fn eql(self, other: Coordinate) -> bool {
+    pub const fn eql(self, other: Self) -> bool {
         self.x == other.x && self.y == other.y
     }
 }

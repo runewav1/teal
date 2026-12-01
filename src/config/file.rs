@@ -40,7 +40,7 @@ pub struct Line<'a> {
 }
 
 /// Iterate over the meaningful lines of a configuration file.
-pub fn lines(source: &str) -> Lines<'_> {
+pub const fn lines(source: &str) -> Lines<'_> {
     Lines {
         source,
         offset: 0,

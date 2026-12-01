@@ -183,7 +183,7 @@ impl PlacementId {
     /// Deterministic preference order for operations that must pick one
     /// placement out of several: external IDs win over internal ones, and
     /// lower IDs win within a tag.
-    pub fn preferred_over(self, other: Self) -> bool {
+    pub const fn preferred_over(self, other: Self) -> bool {
         match (self.tag, other.tag) {
             (PlacementIdTag::External, PlacementIdTag::Internal) => true,
             (PlacementIdTag::Internal, PlacementIdTag::External) => false,
@@ -357,7 +357,7 @@ impl Placement {
     }
 
     /// Multiply two protocol-controlled values without wrapping.
-    fn saturating_mul(lhs: u32, rhs: u32) -> u32 {
+    const fn saturating_mul(lhs: u32, rhs: u32) -> u32 {
         lhs.saturating_mul(rhs)
     }
 
@@ -806,12 +806,12 @@ impl ScrollMargins {
     }
 
     /// The number of pins that will be restored.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.restores.len()
     }
 
     /// True if there is nothing to restore.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.restores.is_empty()
     }
 }
@@ -890,7 +890,7 @@ impl ImageStorage {
     }
 
     /// Kitty image protocol is enabled if the limit is non-zero.
-    pub fn enabled(&self) -> bool {
+    pub const fn enabled(&self) -> bool {
         self.total_limit != 0
     }
 
@@ -908,7 +908,7 @@ impl ImageStorage {
     /// Record that placements may have moved on screen even though the images
     /// and placements themselves did not change. This advances [`Self::dirty`]
     /// and leaves [`Self::generation`] alone.
-    pub fn mark_dirty(&mut self) {
+    pub const fn mark_dirty(&mut self) {
         self.dirty = self.dirty.wrapping_add(1);
     }
 
@@ -2426,19 +2426,19 @@ impl ImageStorage {
 
 impl DeleteAction {
     /// True if this action also frees unreferenced image data.
-    fn deletes_images(self) -> bool {
+    const fn deletes_images(self) -> bool {
         match self {
-            DeleteAction::All { delete }
-            | DeleteAction::Id { delete, .. }
-            | DeleteAction::Newest { delete, .. }
-            | DeleteAction::IntersectCursor { delete }
-            | DeleteAction::IntersectCell { delete, .. }
-            | DeleteAction::IntersectCellZ { delete, .. }
-            | DeleteAction::Range { delete, .. }
-            | DeleteAction::Column { delete, .. }
-            | DeleteAction::Row { delete, .. }
-            | DeleteAction::Z { delete, .. } => delete,
-            DeleteAction::AnimationFrames(v) => v.delete,
+            Self::All { delete }
+            | Self::Id { delete, .. }
+            | Self::Newest { delete, .. }
+            | Self::IntersectCursor { delete }
+            | Self::IntersectCell { delete, .. }
+            | Self::IntersectCellZ { delete, .. }
+            | Self::Range { delete, .. }
+            | Self::Column { delete, .. }
+            | Self::Row { delete, .. }
+            | Self::Z { delete, .. } => delete,
+            Self::AnimationFrames(v) => v.delete,
         }
     }
 }

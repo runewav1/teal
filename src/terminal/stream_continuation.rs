@@ -223,7 +223,7 @@ impl Tracker {
     }
 
     /// True if the retained suffix was lost and cannot be written.
-    pub fn is_broken(&self) -> bool {
+    pub const fn is_broken(&self) -> bool {
         self.broken
     }
 
@@ -385,7 +385,7 @@ pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
 /// UTF-8 decoder ended mid-codepoint. The returned value is the lead byte's
 /// index. A `None` result means the lead byte was in an earlier feed, so this
 /// entire input must be appended to the continuation bytes already retained.
-pub fn find_utf8_replay_start(input: &[u8]) -> Option<usize> {
+pub const fn find_utf8_replay_start(input: &[u8]) -> Option<usize> {
     const MAX_PENDING: usize = 3;
     let mut idx = input.len();
     while idx > 0 && input.len() - idx < MAX_PENDING {
@@ -558,7 +558,7 @@ impl BoundaryScanner {
 
     /// Apply the Stream.handleCodepoint behavior relevant to replay. Returns
     /// whether the accepted codepoint would commit handler-visible work.
-    fn codepoint(&mut self, cp: u32) -> bool {
+    const fn codepoint(&mut self, cp: u32) -> bool {
         if cp == 0x1B {
             self.parser.state = State::Escape;
             self.parser.clear();

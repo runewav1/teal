@@ -268,7 +268,7 @@ impl BackgroundBlur {
     }
 
     /// Whether the material implies any blur.
-    pub fn enabled(self) -> bool {
+    pub const fn enabled(self) -> bool {
         match self {
             Self::Disabled => false,
             Self::Enabled | Self::MacosGlassRegular | Self::MacosGlassClear => true,
@@ -551,7 +551,7 @@ pub(crate) fn parse_pane_motion_duration(value: &str) -> Result<Duration, ValueE
 
 /// Clamp `background-opacity` to `0.0..=1.0`, preserving non-finite values as
 /// `1.0`.
-pub fn clamp_opacity(opacity: f64) -> f64 {
+pub const fn clamp_opacity(opacity: f64) -> f64 {
     if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {

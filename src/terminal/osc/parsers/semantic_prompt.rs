@@ -26,7 +26,7 @@ pub struct Command {
 
 impl Command {
     /// Initialize a command with no options.
-    pub fn new(action: Action) -> Self {
+    pub const fn new(action: Action) -> Self {
         Self {
             action,
             options_unvalidated: Vec::new(),
@@ -157,7 +157,7 @@ pub enum PromptKind {
 }
 
 impl PromptKind {
-    fn init(c: u8) -> Option<Self> {
+    const fn init(c: u8) -> Option<Self> {
         match c {
             b'i' => Some(Self::Initial),
             b'r' => Some(Self::Right),

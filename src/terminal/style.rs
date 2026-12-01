@@ -95,7 +95,7 @@ impl Style {
     }
 
     /// True if the style is equal to another style.
-    pub const fn eql(self, other: Style) -> bool {
+    pub const fn eql(self, other: Self) -> bool {
         self.0 == other.0
     }
 
@@ -105,7 +105,7 @@ impl Style {
     }
 
     /// Set the foreground color.
-    pub fn set_fg_color(&mut self, color: Color) {
+    pub const fn set_fg_color(&mut self, color: Color) {
         self.0 = (self.0 & !(COLOR_MASK << FG_SHIFT)) | ((color.bits() as u128) << FG_SHIFT);
     }
 
@@ -115,7 +115,7 @@ impl Style {
     }
 
     /// Set the background color.
-    pub fn set_bg_color(&mut self, color: Color) {
+    pub const fn set_bg_color(&mut self, color: Color) {
         self.0 = (self.0 & !(COLOR_MASK << BG_SHIFT)) | ((color.bits() as u128) << BG_SHIFT);
     }
 
@@ -125,16 +125,16 @@ impl Style {
     }
 
     /// Set the underline color.
-    pub fn set_underline_color(&mut self, color: Color) {
+    pub const fn set_underline_color(&mut self, color: Color) {
         self.0 = (self.0 & !(COLOR_MASK << UNDERLINE_COLOR_SHIFT))
             | ((color.bits() as u128) << UNDERLINE_COLOR_SHIFT);
     }
 
-    fn flag(self, flag: u128) -> bool {
+    const fn flag(self, flag: u128) -> bool {
         self.0 & flag != 0
     }
 
-    fn set_flag(&mut self, flag: u128, value: bool) {
+    const fn set_flag(&mut self, flag: u128, value: bool) {
         if value {
             self.0 |= flag;
         } else {
@@ -142,71 +142,71 @@ impl Style {
         }
     }
 
-    pub fn bold(self) -> bool {
+    pub const fn bold(self) -> bool {
         self.flag(FLAG_BOLD)
     }
 
-    pub fn set_bold(&mut self, value: bool) {
+    pub const fn set_bold(&mut self, value: bool) {
         self.set_flag(FLAG_BOLD, value);
     }
 
-    pub fn italic(self) -> bool {
+    pub const fn italic(self) -> bool {
         self.flag(FLAG_ITALIC)
     }
 
-    pub fn set_italic(&mut self, value: bool) {
+    pub const fn set_italic(&mut self, value: bool) {
         self.set_flag(FLAG_ITALIC, value);
     }
 
-    pub fn faint(self) -> bool {
+    pub const fn faint(self) -> bool {
         self.flag(FLAG_FAINT)
     }
 
-    pub fn set_faint(&mut self, value: bool) {
+    pub const fn set_faint(&mut self, value: bool) {
         self.set_flag(FLAG_FAINT, value);
     }
 
-    pub fn blink(self) -> bool {
+    pub const fn blink(self) -> bool {
         self.flag(FLAG_BLINK)
     }
 
-    pub fn set_blink(&mut self, value: bool) {
+    pub const fn set_blink(&mut self, value: bool) {
         self.set_flag(FLAG_BLINK, value);
     }
 
-    pub fn inverse(self) -> bool {
+    pub const fn inverse(self) -> bool {
         self.flag(FLAG_INVERSE)
     }
 
-    pub fn set_inverse(&mut self, value: bool) {
+    pub const fn set_inverse(&mut self, value: bool) {
         self.set_flag(FLAG_INVERSE, value);
     }
 
-    pub fn invisible(self) -> bool {
+    pub const fn invisible(self) -> bool {
         self.flag(FLAG_INVISIBLE)
     }
 
-    pub fn set_invisible(&mut self, value: bool) {
+    pub const fn set_invisible(&mut self, value: bool) {
         self.set_flag(FLAG_INVISIBLE, value);
     }
 
-    pub fn strikethrough(self) -> bool {
+    pub const fn strikethrough(self) -> bool {
         self.flag(FLAG_STRIKETHROUGH)
     }
 
-    pub fn set_strikethrough(&mut self, value: bool) {
+    pub const fn set_strikethrough(&mut self, value: bool) {
         self.set_flag(FLAG_STRIKETHROUGH, value);
     }
 
-    pub fn overline(self) -> bool {
+    pub const fn overline(self) -> bool {
         self.flag(FLAG_OVERLINE)
     }
 
-    pub fn set_overline(&mut self, value: bool) {
+    pub const fn set_overline(&mut self, value: bool) {
         self.set_flag(FLAG_OVERLINE, value);
     }
 
-    pub fn underline(self) -> sgr::Underline {
+    pub const fn underline(self) -> sgr::Underline {
         match ((self.0 >> UNDERLINE_SHIFT) & 0b111) as u8 {
             0 => sgr::Underline::None,
             1 => sgr::Underline::Single,
@@ -218,19 +218,19 @@ impl Style {
         }
     }
 
-    pub fn set_underline(&mut self, value: sgr::Underline) {
+    pub const fn set_underline(&mut self, value: sgr::Underline) {
         self.0 = (self.0 & !FLAG_UNDERLINE_MASK) | ((value as u128) << UNDERLINE_SHIFT);
     }
 
     /// Return this style with an SGR attribute applied.
-    pub fn with_attribute(self, attr: sgr::Attribute<'_>) -> Style {
+    pub const fn with_attribute(self, attr: sgr::Attribute<'_>) -> Self {
         let mut s = self;
         match attr {
             // Unknown attributes are ignored. They are common enough in real
             // output (a bare `38`, font selection `10`) that logging each one
             // costs more than the sequence itself.
             sgr::Attribute::Unknown(_) => {}
-            sgr::Attribute::Unset => s = Style::DEFAULT,
+            sgr::Attribute::Unset => s = Self::DEFAULT,
 
             sgr::Attribute::Bold => s.set_bold(true),
             sgr::Attribute::Faint => s.set_faint(true),
@@ -461,7 +461,7 @@ impl Style {
     ///
     /// This always resets the style first (`\x1b[0m`) since a style is meant
     /// to be fully self-contained.
-    pub fn formatter_vt(&self) -> VTFormatter<'_> {
+    pub const fn formatter_vt(&self) -> VTFormatter<'_> {
         VTFormatter {
             style: self,
             palette: None,
@@ -469,7 +469,7 @@ impl Style {
     }
 
     /// Returns a formatter that renders this style as inline CSS properties.
-    pub fn formatter_html(&self) -> HtmlFormatter<'_> {
+    pub const fn formatter_html(&self) -> HtmlFormatter<'_> {
         HtmlFormatter {
             style: self,
             palette: None,
@@ -477,7 +477,7 @@ impl Style {
     }
 
     /// Hash the style for use in a style set.
-    pub fn hash(&self) -> u64 {
+    pub const fn hash(&self) -> u64 {
         // Multiply the upper half (underline color and flags) by an odd
         // constant to spread its bits before combining it with the lower half
         // (foreground and background colors). This makes the hash sensitive

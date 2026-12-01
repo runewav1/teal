@@ -478,7 +478,7 @@ fn validate_wide_row(row: &Row, cells: &[Cell]) -> Result<()> {
     Ok(())
 }
 
-fn select_width(word_or: u64) -> u8 {
+const fn select_width(word_or: u64) -> u8 {
     if word_or & !(0xFFu64 << 2) == 0 {
         0
     } else if word_or & !(0xFFFFu64 << 2) == 0 {
@@ -557,7 +557,7 @@ impl Remap {
     pub const CAPACITY: usize = StyleCountInt::MAX as usize + 1;
 
     /// An empty remap: every lookup returns zero and allocates nothing.
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             entries: Vec::new(),
             seen: Vec::new(),

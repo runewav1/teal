@@ -52,7 +52,7 @@ pub fn run_action(action: Action) -> Result<u8> {
 }
 
 /// The help text for one action.
-pub fn help_text(action: Action) -> &'static str {
+pub const fn help_text(action: Action) -> &'static str {
     match action {
         Action::Version => {
             "\

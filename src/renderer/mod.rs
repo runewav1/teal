@@ -133,7 +133,7 @@ impl BackdropOptions {
     }
 
     /// The configuration-only mapping, without environment overrides.
-    fn for_config(config: &Config) -> Self {
+    const fn for_config(config: &Config) -> Self {
         Self {
             enabled: config.background_blur.enabled(),
             opacity: config.background_opacity as f32,
@@ -195,7 +195,7 @@ impl BackdropOptions {
     /// Keeping `enabled` distinct from opacity makes `opacity = 1.0` valid
     /// (opaque content on a composition surface) while still allowing the
     /// caller to explicitly turn the backdrop off.
-    pub fn normalized(mut self) -> Self {
+    pub const fn normalized(mut self) -> Self {
         self.opacity = if self.opacity.is_finite() {
             self.opacity.clamp(0.0, 1.0)
         } else {
@@ -265,7 +265,7 @@ pub enum CellColor {
 }
 
 impl CellColor {
-    fn from_config(color: crate::config::color::TerminalColor) -> Self {
+    const fn from_config(color: crate::config::color::TerminalColor) -> Self {
         use crate::config::color::TerminalColor;
         match color {
             TerminalColor::Rgb(c) => Self::Rgb(RGB::new(c.r, c.g, c.b)),
@@ -276,7 +276,7 @@ impl CellColor {
 
     /// Resolve against a cell's style colors. `fg` and `bg` are the cell's
     /// own foreground and background before inversion.
-    pub fn resolve(self, fg: RGB, bg: RGB, inverse: bool) -> RGB {
+    pub const fn resolve(self, fg: RGB, bg: RGB, inverse: bool) -> RGB {
         match self {
             Self::Rgb(color) => color,
             Self::CellForeground if inverse => bg,

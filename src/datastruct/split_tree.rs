@@ -31,7 +31,7 @@ pub struct Handle(u16);
 
 impl Handle {
     /// The root node.
-    pub const ROOT: Handle = Handle(0);
+    pub const ROOT: Self = Self(0);
 
     /// The index into the node array.
     #[must_use]
@@ -192,7 +192,7 @@ impl<V> SplitTree<V> {
 
     /// True when the tree has no panes.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
@@ -204,13 +204,13 @@ impl<V> SplitTree<V> {
 
     /// Number of nodes, including split nodes.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.nodes.len()
     }
 
     /// The zoomed node, if any.
     #[must_use]
-    pub fn zoomed(&self) -> Option<Handle> {
+    pub const fn zoomed(&self) -> Option<Handle> {
         self.zoomed
     }
 

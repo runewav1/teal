@@ -140,7 +140,7 @@ pub struct Colors {
 
 impl Colors {
     /// Colors with no overrides and the built-in palette.
-    pub fn default_colors() -> Self {
+    pub const fn default_colors() -> Self {
         Self {
             background: color::DynamicRGB::UNSET,
             foreground: color::DynamicRGB::UNSET,
@@ -567,7 +567,7 @@ impl Terminal {
 
     /// Set the checksum variant restored by RIS and DECSTR. This also changes
     /// the current variant, like [`ModeState::set_default`].
-    pub fn set_default_xt_checksum(&mut self, flags: xt_checksum::Flags) {
+    pub const fn set_default_xt_checksum(&mut self, flags: xt_checksum::Flags) {
         self.default_xt_checksum = flags;
         self.flags.xt_checksum = flags;
     }
@@ -1086,7 +1086,7 @@ impl Terminal {
     // -----------------------------------------------------------------
 
     /// Set a charset into the given slot.
-    pub fn configure_charset(&mut self, slot: charsets::Slots, set: charsets::Charset) {
+    pub const fn configure_charset(&mut self, slot: charsets::Slots, set: charsets::Charset) {
         self.screens.active_mut().charset.charsets.set(slot, set);
     }
 
@@ -1279,7 +1279,7 @@ impl Terminal {
     }
 
     /// Save cursor position and related state for the active screen.
-    pub fn save_cursor(&mut self) {
+    pub const fn save_cursor(&mut self) {
         let origin = self.modes.get(Mode::Origin);
         self.screens.active_mut().save_cursor(origin);
     }
@@ -1320,7 +1320,7 @@ impl Terminal {
     }
 
     /// Set the character protection mode.
-    pub fn set_protected_mode(&mut self, mode: ansi::ProtectedMode) {
+    pub const fn set_protected_mode(&mut self, mode: ansi::ProtectedMode) {
         match mode {
             ansi::ProtectedMode::Off => {
                 self.screens.active_mut().cursor.protected = false;
@@ -1800,7 +1800,7 @@ impl Terminal {
     }
 
     /// Current compression activity token.
-    pub fn compression_activity(&self) -> u64 {
+    pub const fn compression_activity(&self) -> u64 {
         self.screens
             .get(Key::Primary)
             .expect("primary screen")
@@ -2225,7 +2225,7 @@ impl Terminal {
             && cursor.y <= self.scrolling_region.bottom
     }
 
-    fn cursor_x_in_scrolling_region(&self) -> bool {
+    const fn cursor_x_in_scrolling_region(&self) -> bool {
         let x = self.screens.active().cursor.x;
         x >= self.scrolling_region.left && x <= self.scrolling_region.right
     }

@@ -121,7 +121,7 @@ pub enum Variable {
 
 impl Variable {
     /// The tmux format variable name (the text inside `#{...}`).
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::AlternateOn => "alternate_on",
             Self::AlternateSavedX => "alternate_saved_x",

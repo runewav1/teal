@@ -96,7 +96,7 @@ impl Handler {
 
     /// Enable or disable APC protocol recognition for future APC sequences.
     /// This does not affect any APC command already being parsed.
-    pub fn enable(&mut self, protocol: Protocol, enabled: bool) {
+    pub const fn enable(&mut self, protocol: Protocol, enabled: bool) {
         self.enabled.set(protocol, enabled);
     }
 
@@ -368,7 +368,7 @@ impl State {
     /// In Rust the parser allocations are released when the old state is
     /// dropped; this method is retained for parity.
     pub fn deinit(&mut self) {
-        *self = State::Inactive;
+        *self = Self::Inactive;
     }
 }
 
@@ -392,7 +392,7 @@ pub struct UnknownBuilder {
 }
 
 impl UnknownBuilder {
-    fn new(max_bytes: usize) -> Self {
+    const fn new(max_bytes: usize) -> Self {
         Self {
             data: Vec::new(),
             max_bytes,
@@ -465,12 +465,12 @@ impl Protocol {
         match self {
             // Kitty graphics payloads can be very large (for example full
             // images encoded as base64), so the default is set to 65 MiB.
-            Protocol::Kitty => 65 * 1024 * 1024,
+            Self::Kitty => 65 * 1024 * 1024,
 
             // Glyph Protocol messages carry single glyf outlines which are
             // small, but base64 encoding inflates them. 1 MiB is generous for
             // any single simple-glyph record.
-            Protocol::Glyph => 1024 * 1024,
+            Self::Glyph => 1024 * 1024,
         }
     }
 
@@ -479,15 +479,15 @@ impl Protocol {
     /// Consumers that must retain any unfinished APC can derive their limit
     /// here instead of duplicating a particular protocol's current default.
     pub const fn max_default_bytes() -> usize {
-        let kitty = Protocol::Kitty.default_max_bytes();
-        let glyph = Protocol::Glyph.default_max_bytes();
+        let kitty = Self::Kitty.default_max_bytes();
+        let glyph = Self::Glyph.default_max_bytes();
         if glyph > kitty { glyph } else { kitty }
     }
 
     const fn bit(self) -> u8 {
         match self {
-            Protocol::Kitty => 1,
-            Protocol::Glyph => 1 << 1,
+            Self::Kitty => 1,
+            Self::Glyph => 1 << 1,
         }
     }
 }
@@ -523,7 +523,7 @@ impl MaxBytes {
     }
 
     /// Set the limit for one protocol.
-    pub fn set(&mut self, protocol: Protocol, max_bytes: usize) {
+    pub const fn set(&mut self, protocol: Protocol, max_bytes: usize) {
         match protocol {
             Protocol::Kitty => self.kitty = max_bytes,
             Protocol::Glyph => self.glyph = max_bytes,
@@ -561,17 +561,17 @@ impl ProtocolSet {
     }
 
     /// Enable a protocol.
-    pub fn insert(&mut self, protocol: Protocol) {
+    pub const fn insert(&mut self, protocol: Protocol) {
         self.bits |= protocol.bit();
     }
 
     /// Disable a protocol.
-    pub fn remove(&mut self, protocol: Protocol) {
+    pub const fn remove(&mut self, protocol: Protocol) {
         self.bits &= !protocol.bit();
     }
 
     /// Enable or disable a protocol.
-    pub fn set(&mut self, protocol: Protocol, enabled: bool) {
+    pub const fn set(&mut self, protocol: Protocol, enabled: bool) {
         if enabled {
             self.insert(protocol);
         } else {
@@ -605,7 +605,7 @@ impl Command {
     /// Rust releases these on drop; this method is retained for parity and
     /// clears retained unknown content.
     pub fn deinit(&mut self) {
-        if let Command::Unknown(unknown) = self {
+        if let Self::Unknown(unknown) = self {
             unknown.deinit();
         }
     }

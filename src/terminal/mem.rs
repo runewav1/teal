@@ -91,7 +91,7 @@ pub enum DecommitMode {
 /// Test builds always return true, because there `decommit` imitates a release
 /// by writing zeros. Zero mode works on every target even when this returns
 /// false, because `decommit` falls back to writing zeros itself.
-pub fn can_reclaim(mode: DecommitMode) -> bool {
+pub const fn can_reclaim(mode: DecommitMode) -> bool {
     // Both modes use the same retained-mapping primitives. Matching on the
     // mode keeps additions to DecommitMode forced to choose target support
     // explicitly rather than inheriting it accidentally.
@@ -234,7 +234,7 @@ fn decommit_impl(_mode: DecommitMode, memory: &mut [u8], dirty_len: usize) -> bo
 }
 
 #[cfg(test)]
-fn recommit_impl(_memory: &mut [u8]) {
+const fn recommit_impl(_memory: &mut [u8]) {
     // decommit only wrote zeros, so there is no OS state to restore.
 }
 
@@ -307,7 +307,7 @@ fn decommit_impl(mode: DecommitMode, memory: &mut [u8], dirty_len: usize) -> boo
 }
 
 #[cfg(all(not(test), windows))]
-fn recommit_impl(_memory: &mut [u8]) {
+const fn recommit_impl(_memory: &mut [u8]) {
     // DiscardVirtualMemory keeps the range committed, so nothing has to be
     // done before the caller writes into it again.
 }

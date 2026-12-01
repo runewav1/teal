@@ -168,118 +168,116 @@ pub enum Action {
 
 impl Action {
     /// The tag identifying this action's variant.
-    pub fn key(&self) -> ActionKey {
+    pub const fn key(&self) -> ActionKey {
         match self {
-            Action::Print(_) => ActionKey::Print,
-            Action::PrintSlice(_) => ActionKey::PrintSlice,
-            Action::PrintRepeat(_) => ActionKey::PrintRepeat,
-            Action::Bell => ActionKey::Bell,
-            Action::Backspace => ActionKey::Backspace,
-            Action::HorizontalTab(_) => ActionKey::HorizontalTab,
-            Action::HorizontalTabBack(_) => ActionKey::HorizontalTabBack,
-            Action::Linefeed => ActionKey::Linefeed,
-            Action::CarriageReturn => ActionKey::CarriageReturn,
-            Action::Enquiry => ActionKey::Enquiry,
-            Action::InvokeCharset(_) => ActionKey::InvokeCharset,
-            Action::CursorUp(_) => ActionKey::CursorUp,
-            Action::CursorDown(_) => ActionKey::CursorDown,
-            Action::CursorLeft(_) => ActionKey::CursorLeft,
-            Action::CursorRight(_) => ActionKey::CursorRight,
-            Action::CursorCol(_) => ActionKey::CursorCol,
-            Action::CursorRow(_) => ActionKey::CursorRow,
-            Action::CursorColRelative(_) => ActionKey::CursorColRelative,
-            Action::CursorRowRelative(_) => ActionKey::CursorRowRelative,
-            Action::CursorPos(_) => ActionKey::CursorPos,
-            Action::CursorStyle(_) => ActionKey::CursorStyle,
-            Action::EraseDisplayBelow(_) => ActionKey::EraseDisplayBelow,
-            Action::EraseDisplayAbove(_) => ActionKey::EraseDisplayAbove,
-            Action::EraseDisplayComplete(_) => ActionKey::EraseDisplayComplete,
-            Action::EraseDisplayScrollback(_) => ActionKey::EraseDisplayScrollback,
-            Action::EraseDisplayScrollComplete(_) => ActionKey::EraseDisplayScrollComplete,
-            Action::EraseLineRight(_) => ActionKey::EraseLineRight,
-            Action::EraseLineLeft(_) => ActionKey::EraseLineLeft,
-            Action::EraseLineComplete(_) => ActionKey::EraseLineComplete,
-            Action::EraseLineRightUnlessPendingWrap(_) => {
-                ActionKey::EraseLineRightUnlessPendingWrap
-            }
-            Action::DeleteChars(_) => ActionKey::DeleteChars,
-            Action::EraseChars(_) => ActionKey::EraseChars,
-            Action::InsertLines(_) => ActionKey::InsertLines,
-            Action::InsertBlanks(_) => ActionKey::InsertBlanks,
-            Action::DeleteLines(_) => ActionKey::DeleteLines,
-            Action::ScrollUp(_) => ActionKey::ScrollUp,
-            Action::ScrollDown(_) => ActionKey::ScrollDown,
-            Action::TabClearCurrent => ActionKey::TabClearCurrent,
-            Action::TabClearAll => ActionKey::TabClearAll,
-            Action::TabSet => ActionKey::TabSet,
-            Action::TabReset => ActionKey::TabReset,
-            Action::Index => ActionKey::Index,
-            Action::NextLine => ActionKey::NextLine,
-            Action::ReverseIndex => ActionKey::ReverseIndex,
-            Action::FullReset => ActionKey::FullReset,
-            Action::SetMode(_) => ActionKey::SetMode,
-            Action::ResetMode(_) => ActionKey::ResetMode,
-            Action::SaveMode(_) => ActionKey::SaveMode,
-            Action::RestoreMode(_) => ActionKey::RestoreMode,
-            Action::RequestMode(_) => ActionKey::RequestMode,
-            Action::RequestModeUnknown(_) => ActionKey::RequestModeUnknown,
-            Action::TopAndBottomMargin(_) => ActionKey::TopAndBottomMargin,
-            Action::LeftAndRightMargin(_) => ActionKey::LeftAndRightMargin,
-            Action::LeftAndRightMarginAmbiguous => ActionKey::LeftAndRightMarginAmbiguous,
-            Action::SaveCursor => ActionKey::SaveCursor,
-            Action::RestoreCursor => ActionKey::RestoreCursor,
-            Action::ModifyKeyFormat(_) => ActionKey::ModifyKeyFormat,
-            Action::MouseShiftCapture(_) => ActionKey::MouseShiftCapture,
-            Action::ProtectedModeOff => ActionKey::ProtectedModeOff,
-            Action::ProtectedModeIso => ActionKey::ProtectedModeIso,
-            Action::ProtectedModeDec => ActionKey::ProtectedModeDec,
-            Action::SizeReport(_) => ActionKey::SizeReport,
-            Action::TitlePush(_) => ActionKey::TitlePush,
-            Action::TitlePop(_) => ActionKey::TitlePop,
-            Action::Xtversion => ActionKey::Xtversion,
-            Action::DeviceAttributes(_) => ActionKey::DeviceAttributes,
-            Action::DeviceStatus(_) => ActionKey::DeviceStatus,
-            Action::KittyKeyboardQuery => ActionKey::KittyKeyboardQuery,
-            Action::KittyKeyboardPush(_) => ActionKey::KittyKeyboardPush,
-            Action::KittyKeyboardPop(_) => ActionKey::KittyKeyboardPop,
-            Action::KittyKeyboardSet(_) => ActionKey::KittyKeyboardSet,
-            Action::KittyKeyboardSetOr(_) => ActionKey::KittyKeyboardSetOr,
-            Action::KittyKeyboardSetNot(_) => ActionKey::KittyKeyboardSetNot,
-            Action::DcsHook(_) => ActionKey::DcsHook,
-            Action::DcsPut(_) => ActionKey::DcsPut,
-            Action::DcsUnhook => ActionKey::DcsUnhook,
-            Action::ApcStart => ActionKey::ApcStart,
-            Action::ApcEnd(_) => ActionKey::ApcEnd,
-            Action::ApcPut(_) => ActionKey::ApcPut,
-            Action::ApcPutSlice(_) => ActionKey::ApcPutSlice,
-            Action::EndHyperlink => ActionKey::EndHyperlink,
-            Action::ActiveStatusDisplay(_) => ActionKey::ActiveStatusDisplay,
-            Action::Decaln => ActionKey::Decaln,
-            Action::WindowTitle(_) => ActionKey::WindowTitle,
-            Action::ReportPwd(_) => ActionKey::ReportPwd,
-            Action::ShowDesktopNotification(_) => ActionKey::ShowDesktopNotification,
-            Action::ProgressReport(_) => ActionKey::ProgressReport,
-            Action::StartHyperlink(_) => ActionKey::StartHyperlink,
-            Action::ClipboardContents(_) => ActionKey::ClipboardContents,
-            Action::MouseShape(_) => ActionKey::MouseShape,
-            Action::ConfigureCharset(_) => ActionKey::ConfigureCharset,
-            Action::SetAttributes(_) => ActionKey::SetAttributes,
-            Action::KittyColorReport(_) => ActionKey::KittyColorReport,
-            Action::ColorOperation(_) => ActionKey::ColorOperation,
-            Action::SemanticPrompt(_) => ActionKey::SemanticPrompt,
-            Action::KittyClipboard(_) => ActionKey::KittyClipboard,
-            Action::KittyDnd(_) => ActionKey::KittyDnd,
-            Action::ResizeWindow(_) => ActionKey::ResizeWindow,
-            Action::OscUnknown(_) => ActionKey::OscUnknown,
-            Action::MouseShapeReset => ActionKey::MouseShapeReset,
-            Action::RequestXtChecksum(_) => ActionKey::RequestXtChecksum,
-            Action::XtChecksumExtension(_) => ActionKey::XtChecksumExtension,
-            Action::ProgramStatus(_) => ActionKey::ProgramStatus,
-            Action::SoftReset => ActionKey::SoftReset,
-            Action::BackIndex => ActionKey::BackIndex,
-            Action::ForwardIndex => ActionKey::ForwardIndex,
-            Action::InsertColumns(_) => ActionKey::InsertColumns,
-            Action::DeleteColumns(_) => ActionKey::DeleteColumns,
+            Self::Print(_) => ActionKey::Print,
+            Self::PrintSlice(_) => ActionKey::PrintSlice,
+            Self::PrintRepeat(_) => ActionKey::PrintRepeat,
+            Self::Bell => ActionKey::Bell,
+            Self::Backspace => ActionKey::Backspace,
+            Self::HorizontalTab(_) => ActionKey::HorizontalTab,
+            Self::HorizontalTabBack(_) => ActionKey::HorizontalTabBack,
+            Self::Linefeed => ActionKey::Linefeed,
+            Self::CarriageReturn => ActionKey::CarriageReturn,
+            Self::Enquiry => ActionKey::Enquiry,
+            Self::InvokeCharset(_) => ActionKey::InvokeCharset,
+            Self::CursorUp(_) => ActionKey::CursorUp,
+            Self::CursorDown(_) => ActionKey::CursorDown,
+            Self::CursorLeft(_) => ActionKey::CursorLeft,
+            Self::CursorRight(_) => ActionKey::CursorRight,
+            Self::CursorCol(_) => ActionKey::CursorCol,
+            Self::CursorRow(_) => ActionKey::CursorRow,
+            Self::CursorColRelative(_) => ActionKey::CursorColRelative,
+            Self::CursorRowRelative(_) => ActionKey::CursorRowRelative,
+            Self::CursorPos(_) => ActionKey::CursorPos,
+            Self::CursorStyle(_) => ActionKey::CursorStyle,
+            Self::EraseDisplayBelow(_) => ActionKey::EraseDisplayBelow,
+            Self::EraseDisplayAbove(_) => ActionKey::EraseDisplayAbove,
+            Self::EraseDisplayComplete(_) => ActionKey::EraseDisplayComplete,
+            Self::EraseDisplayScrollback(_) => ActionKey::EraseDisplayScrollback,
+            Self::EraseDisplayScrollComplete(_) => ActionKey::EraseDisplayScrollComplete,
+            Self::EraseLineRight(_) => ActionKey::EraseLineRight,
+            Self::EraseLineLeft(_) => ActionKey::EraseLineLeft,
+            Self::EraseLineComplete(_) => ActionKey::EraseLineComplete,
+            Self::EraseLineRightUnlessPendingWrap(_) => ActionKey::EraseLineRightUnlessPendingWrap,
+            Self::DeleteChars(_) => ActionKey::DeleteChars,
+            Self::EraseChars(_) => ActionKey::EraseChars,
+            Self::InsertLines(_) => ActionKey::InsertLines,
+            Self::InsertBlanks(_) => ActionKey::InsertBlanks,
+            Self::DeleteLines(_) => ActionKey::DeleteLines,
+            Self::ScrollUp(_) => ActionKey::ScrollUp,
+            Self::ScrollDown(_) => ActionKey::ScrollDown,
+            Self::TabClearCurrent => ActionKey::TabClearCurrent,
+            Self::TabClearAll => ActionKey::TabClearAll,
+            Self::TabSet => ActionKey::TabSet,
+            Self::TabReset => ActionKey::TabReset,
+            Self::Index => ActionKey::Index,
+            Self::NextLine => ActionKey::NextLine,
+            Self::ReverseIndex => ActionKey::ReverseIndex,
+            Self::FullReset => ActionKey::FullReset,
+            Self::SetMode(_) => ActionKey::SetMode,
+            Self::ResetMode(_) => ActionKey::ResetMode,
+            Self::SaveMode(_) => ActionKey::SaveMode,
+            Self::RestoreMode(_) => ActionKey::RestoreMode,
+            Self::RequestMode(_) => ActionKey::RequestMode,
+            Self::RequestModeUnknown(_) => ActionKey::RequestModeUnknown,
+            Self::TopAndBottomMargin(_) => ActionKey::TopAndBottomMargin,
+            Self::LeftAndRightMargin(_) => ActionKey::LeftAndRightMargin,
+            Self::LeftAndRightMarginAmbiguous => ActionKey::LeftAndRightMarginAmbiguous,
+            Self::SaveCursor => ActionKey::SaveCursor,
+            Self::RestoreCursor => ActionKey::RestoreCursor,
+            Self::ModifyKeyFormat(_) => ActionKey::ModifyKeyFormat,
+            Self::MouseShiftCapture(_) => ActionKey::MouseShiftCapture,
+            Self::ProtectedModeOff => ActionKey::ProtectedModeOff,
+            Self::ProtectedModeIso => ActionKey::ProtectedModeIso,
+            Self::ProtectedModeDec => ActionKey::ProtectedModeDec,
+            Self::SizeReport(_) => ActionKey::SizeReport,
+            Self::TitlePush(_) => ActionKey::TitlePush,
+            Self::TitlePop(_) => ActionKey::TitlePop,
+            Self::Xtversion => ActionKey::Xtversion,
+            Self::DeviceAttributes(_) => ActionKey::DeviceAttributes,
+            Self::DeviceStatus(_) => ActionKey::DeviceStatus,
+            Self::KittyKeyboardQuery => ActionKey::KittyKeyboardQuery,
+            Self::KittyKeyboardPush(_) => ActionKey::KittyKeyboardPush,
+            Self::KittyKeyboardPop(_) => ActionKey::KittyKeyboardPop,
+            Self::KittyKeyboardSet(_) => ActionKey::KittyKeyboardSet,
+            Self::KittyKeyboardSetOr(_) => ActionKey::KittyKeyboardSetOr,
+            Self::KittyKeyboardSetNot(_) => ActionKey::KittyKeyboardSetNot,
+            Self::DcsHook(_) => ActionKey::DcsHook,
+            Self::DcsPut(_) => ActionKey::DcsPut,
+            Self::DcsUnhook => ActionKey::DcsUnhook,
+            Self::ApcStart => ActionKey::ApcStart,
+            Self::ApcEnd(_) => ActionKey::ApcEnd,
+            Self::ApcPut(_) => ActionKey::ApcPut,
+            Self::ApcPutSlice(_) => ActionKey::ApcPutSlice,
+            Self::EndHyperlink => ActionKey::EndHyperlink,
+            Self::ActiveStatusDisplay(_) => ActionKey::ActiveStatusDisplay,
+            Self::Decaln => ActionKey::Decaln,
+            Self::WindowTitle(_) => ActionKey::WindowTitle,
+            Self::ReportPwd(_) => ActionKey::ReportPwd,
+            Self::ShowDesktopNotification(_) => ActionKey::ShowDesktopNotification,
+            Self::ProgressReport(_) => ActionKey::ProgressReport,
+            Self::StartHyperlink(_) => ActionKey::StartHyperlink,
+            Self::ClipboardContents(_) => ActionKey::ClipboardContents,
+            Self::MouseShape(_) => ActionKey::MouseShape,
+            Self::ConfigureCharset(_) => ActionKey::ConfigureCharset,
+            Self::SetAttributes(_) => ActionKey::SetAttributes,
+            Self::KittyColorReport(_) => ActionKey::KittyColorReport,
+            Self::ColorOperation(_) => ActionKey::ColorOperation,
+            Self::SemanticPrompt(_) => ActionKey::SemanticPrompt,
+            Self::KittyClipboard(_) => ActionKey::KittyClipboard,
+            Self::KittyDnd(_) => ActionKey::KittyDnd,
+            Self::ResizeWindow(_) => ActionKey::ResizeWindow,
+            Self::OscUnknown(_) => ActionKey::OscUnknown,
+            Self::MouseShapeReset => ActionKey::MouseShapeReset,
+            Self::RequestXtChecksum(_) => ActionKey::RequestXtChecksum,
+            Self::XtChecksumExtension(_) => ActionKey::XtChecksumExtension,
+            Self::ProgramStatus(_) => ActionKey::ProgramStatus,
+            Self::SoftReset => ActionKey::SoftReset,
+            Self::BackIndex => ActionKey::BackIndex,
+            Self::ForwardIndex => ActionKey::ForwardIndex,
+            Self::InsertColumns(_) => ActionKey::InsertColumns,
+            Self::DeleteColumns(_) => ActionKey::DeleteColumns,
         }
     }
 }
@@ -687,7 +685,7 @@ pub struct BoundarySet(u8);
 impl BoundarySet {
     pub const EMPTY: Self = Self(0);
 
-    pub fn single(boundary: Boundary) -> Self {
+    pub const fn single(boundary: Boundary) -> Self {
         Self(boundary.bit())
     }
 
@@ -699,19 +697,19 @@ impl BoundarySet {
         set
     }
 
-    pub fn insert(&mut self, boundary: Boundary) {
+    pub const fn insert(&mut self, boundary: Boundary) {
         self.0 |= boundary.bit();
     }
 
-    pub fn remove(&mut self, boundary: Boundary) {
+    pub const fn remove(&mut self, boundary: Boundary) {
         self.0 &= !boundary.bit();
     }
 
-    pub fn contains(self, boundary: Boundary) -> bool {
+    pub const fn contains(self, boundary: Boundary) -> bool {
         self.0 & boundary.bit() != 0
     }
 
-    pub fn is_empty(self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
@@ -719,7 +717,7 @@ impl BoundarySet {
         self == other
     }
 
-    pub fn union(self, other: Self) -> Self {
+    pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
@@ -807,7 +805,7 @@ pub struct Options<H> {
 
 impl<H> Options<H> {
     /// Options for a handler with allocation-free defaults.
-    pub fn new(handler: H) -> Self {
+    pub const fn new(handler: H) -> Self {
         Self {
             handler,
             allocator: false,
@@ -837,7 +835,7 @@ pub struct Stream<H: Handler> {
 
 impl<H: Handler> Stream<H> {
     /// A string family represented by a parser state.
-    fn family(state: State) -> Option<StringKind> {
+    const fn family(state: State) -> Option<StringKind> {
         match state {
             State::SosPmApcString => Some(StringKind::Apc),
             State::DcsEntry
@@ -895,7 +893,7 @@ impl<H: Handler> Stream<H> {
     }
 
     /// True when the UTF-8 decoder is in the middle of a codepoint.
-    pub fn utf8_pending(&self) -> bool {
+    pub const fn utf8_pending(&self) -> bool {
         self.utf8_pending
     }
 
@@ -1318,7 +1316,7 @@ fn record_string_end(stop: &mut Option<Stop>, kind: StringKind, c: u8, boundarie
     });
 }
 
-fn apc_payload_len(input: &[u8], offset: usize) -> usize {
+const fn apc_payload_len(input: &[u8], offset: usize) -> usize {
     let mut end = offset;
     while end < input.len() {
         match input[end] {
@@ -1329,7 +1327,7 @@ fn apc_payload_len(input: &[u8], offset: usize) -> usize {
     end
 }
 
-fn osc_payload_len(input: &[u8], offset: usize) -> usize {
+const fn osc_payload_len(input: &[u8], offset: usize) -> usize {
     let mut end = offset;
     while end < input.len() {
         if input[end] < 0x20 {
@@ -1340,7 +1338,7 @@ fn osc_payload_len(input: &[u8], offset: usize) -> usize {
     end
 }
 
-fn erase_display_from_int(value: u16) -> Option<csi::EraseDisplay> {
+const fn erase_display_from_int(value: u16) -> Option<csi::EraseDisplay> {
     Some(match value {
         0 => csi::EraseDisplay::Below,
         1 => csi::EraseDisplay::Above,
@@ -1351,7 +1349,7 @@ fn erase_display_from_int(value: u16) -> Option<csi::EraseDisplay> {
     })
 }
 
-fn tab_clear_from_int(value: u16) -> csi::TabClear {
+const fn tab_clear_from_int(value: u16) -> csi::TabClear {
     match value {
         0 => csi::TabClear::Current,
         3 => csi::TabClear::All,
@@ -1359,7 +1357,7 @@ fn tab_clear_from_int(value: u16) -> csi::TabClear {
     }
 }
 
-fn kitty_flags(bits: u16) -> Option<kitty::key::Flags> {
+const fn kitty_flags(bits: u16) -> Option<kitty::key::Flags> {
     if bits > 0x1F {
         return None;
     }

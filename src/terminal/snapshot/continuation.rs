@@ -36,7 +36,7 @@ impl Value {
     }
 }
 
-fn map_validate_error(err: stream_continuation::ValidateError) -> Error {
+const fn map_validate_error(err: stream_continuation::ValidateError) -> Error {
     match err {
         stream_continuation::ValidateError::NoPendingState => Error::NoPendingState,
         stream_continuation::ValidateError::ReplayWouldCommit => Error::ReplayWouldCommit,

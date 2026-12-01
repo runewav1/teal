@@ -67,7 +67,7 @@ pub(crate) fn parse(parser: &mut Parser, terminator_ch: Option<u8>) -> Option<()
 }
 
 /// Trim only spaces, matching the upstream `std.mem.trim(u8, value, " ")`.
-fn trim_spaces(mut value: &[u8]) -> &[u8] {
+const fn trim_spaces(mut value: &[u8]) -> &[u8] {
     while let [b' ', rest @ ..] = value {
         value = rest;
     }

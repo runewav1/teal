@@ -154,14 +154,14 @@ macro_rules! define_keys {
             pub const ALL: &'static [Key] = &[$(Key::$variant),*];
 
             /// The upstream Zig tag name for this key.
-            fn zig_name(self) -> &'static str {
+            const fn zig_name(self) -> &'static str {
                 match self {
                     $(Key::$variant => $zig_name,)*
                 }
             }
 
             /// Converts a Ghostty key enum value to a W3C key code.
-            pub fn w3c(self) -> &'static str {
+            pub const fn w3c(self) -> &'static str {
                 match self {
                     $(Key::$variant => $w3c,)*
                 }
@@ -400,7 +400,7 @@ impl Key {
     ///
     /// This is what we want, we want people to create keybindings that are
     /// independent of the physical key.
-    pub fn from_ascii(ch: u8) -> Option<Key> {
+    pub fn from_ascii(ch: u8) -> Option<Self> {
         let ch = char::from(ch);
         CODEPOINT_MAP
             .iter()
@@ -413,7 +413,7 @@ impl Key {
     /// All required W3C key codes are supported, but there are a number of
     /// non-standard key codes that are not supported. In the case the value is
     /// invalid or unsupported, this function will return `None`.
-    pub fn from_w3c(code: &str) -> Option<Key> {
+    pub fn from_w3c(code: &str) -> Option<Self> {
         // If the code is bigger than our buffer it can't possibly match.
         if code.len() > 128 {
             return None;
@@ -423,7 +423,7 @@ impl Key {
         // This also accepts the upstream snake_case tag names (e.g. "key_a")
         // and short names with digits such as "F1".
         let lower = code.to_ascii_lowercase();
-        if let Some(key) = Key::ALL
+        if let Some(key) = Self::ALL
             .iter()
             .copied()
             .find(|key| key.zig_name() == lower.as_str())
@@ -450,7 +450,7 @@ impl Key {
             }
         }
 
-        Key::ALL
+        Self::ALL
             .iter()
             .copied()
             .find(|key| key.zig_name() == normalized.as_str())
@@ -462,17 +462,17 @@ impl Key {
     }
 
     /// True if this key is a modifier.
-    pub fn modifier(self) -> bool {
+    pub const fn modifier(self) -> bool {
         matches!(
             self,
-            Key::ShiftLeft
-                | Key::ControlLeft
-                | Key::AltLeft
-                | Key::MetaLeft
-                | Key::ShiftRight
-                | Key::ControlRight
-                | Key::AltRight
-                | Key::MetaRight
+            Self::ShiftLeft
+                | Self::ControlLeft
+                | Self::AltLeft
+                | Self::MetaLeft
+                | Self::ShiftRight
+                | Self::ControlRight
+                | Self::AltRight
+                | Self::MetaRight
         )
     }
 
@@ -495,60 +495,60 @@ impl Key {
     /// and keyboard layout", we allow all other keys to be remapped by default
     /// since they should be fairly harmless. We might consider making this
     /// configurable, but for now this should at least placate most people.
-    pub fn should_be_remappable(self) -> bool {
+    pub const fn should_be_remappable(self) -> bool {
         !matches!(
             self,
             // "Writing System Keys" § 3.1.1
-            Key::Backquote
-                | Key::Backslash
-                | Key::BracketLeft
-                | Key::BracketRight
-                | Key::Comma
-                | Key::Digit0
-                | Key::Digit1
-                | Key::Digit2
-                | Key::Digit3
-                | Key::Digit4
-                | Key::Digit5
-                | Key::Digit6
-                | Key::Digit7
-                | Key::Digit8
-                | Key::Digit9
-                | Key::Equal
-                | Key::IntlBackslash
-                | Key::IntlRo
-                | Key::IntlYen
-                | Key::KeyA
-                | Key::KeyB
-                | Key::KeyC
-                | Key::KeyD
-                | Key::KeyE
-                | Key::KeyF
-                | Key::KeyG
-                | Key::KeyH
-                | Key::KeyI
-                | Key::KeyJ
-                | Key::KeyK
-                | Key::KeyL
-                | Key::KeyM
-                | Key::KeyN
-                | Key::KeyO
-                | Key::KeyP
-                | Key::KeyQ
-                | Key::KeyR
-                | Key::KeyS
-                | Key::KeyT
-                | Key::KeyU
-                | Key::KeyV
-                | Key::KeyW
-                | Key::KeyX
-                | Key::KeyY
-                | Key::KeyZ
-                | Key::Minus
-                | Key::Period
-                | Key::Quote
-                | Key::Semicolon
-                | Key::Slash
+            Self::Backquote
+                | Self::Backslash
+                | Self::BracketLeft
+                | Self::BracketRight
+                | Self::Comma
+                | Self::Digit0
+                | Self::Digit1
+                | Self::Digit2
+                | Self::Digit3
+                | Self::Digit4
+                | Self::Digit5
+                | Self::Digit6
+                | Self::Digit7
+                | Self::Digit8
+                | Self::Digit9
+                | Self::Equal
+                | Self::IntlBackslash
+                | Self::IntlRo
+                | Self::IntlYen
+                | Self::KeyA
+                | Self::KeyB
+                | Self::KeyC
+                | Self::KeyD
+                | Self::KeyE
+                | Self::KeyF
+                | Self::KeyG
+                | Self::KeyH
+                | Self::KeyI
+                | Self::KeyJ
+                | Self::KeyK
+                | Self::KeyL
+                | Self::KeyM
+                | Self::KeyN
+                | Self::KeyO
+                | Self::KeyP
+                | Self::KeyQ
+                | Self::KeyR
+                | Self::KeyS
+                | Self::KeyT
+                | Self::KeyU
+                | Self::KeyV
+                | Self::KeyW
+                | Self::KeyX
+                | Self::KeyY
+                | Self::KeyZ
+                | Self::Minus
+                | Self::Period
+                | Self::Quote
+                | Self::Semicolon
+                | Self::Slash
         )
     }
 
@@ -568,29 +568,29 @@ impl Key {
 
     /// True if this key is one of the left or right versions of super (macOS)
     /// or ctrl.
-    pub fn ctrl_or_super(self) -> bool {
+    pub const fn ctrl_or_super(self) -> bool {
         if cfg!(target_vendor = "apple") {
-            matches!(self, Key::MetaLeft | Key::MetaRight)
+            matches!(self, Self::MetaLeft | Self::MetaRight)
         } else {
-            matches!(self, Key::ControlLeft | Key::ControlRight)
+            matches!(self, Self::ControlLeft | Self::ControlRight)
         }
     }
 
     /// True if this key is either left or right shift.
-    pub fn left_or_right_shift(self) -> bool {
-        matches!(self, Key::ShiftLeft | Key::ShiftRight)
+    pub const fn left_or_right_shift(self) -> bool {
+        matches!(self, Self::ShiftLeft | Self::ShiftRight)
     }
 
     /// True if this key is either left or right alt.
-    pub fn left_or_right_alt(self) -> bool {
-        matches!(self, Key::AltLeft | Key::AltRight)
+    pub const fn left_or_right_alt(self) -> bool {
+        matches!(self, Self::AltLeft | Self::AltRight)
     }
 }
 
 /// This sets either "ctrl" or "super" to true (but not both) on mods depending
 /// on if the build target is Mac or not. On Mac, we default to super (i.e.
 /// super+c for copy) and on non-Mac we default to ctrl (i.e. ctrl+c for copy).
-pub fn ctrl_or_super(mods: Mods) -> Mods {
+pub const fn ctrl_or_super(mods: Mods) -> Mods {
     let mut copy = mods;
     if cfg!(target_vendor = "apple") {
         copy.super_key = true;

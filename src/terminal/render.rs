@@ -248,7 +248,7 @@ impl Default for RenderRow {
 impl RenderRow {
     /// The identity of this row, stable across updates while it remains the
     /// same terminal row.
-    pub fn id(&self) -> RowId {
+    pub const fn id(&self) -> RowId {
         RowId {
             serial: self.serial,
             y: self.pin.y,
@@ -387,7 +387,7 @@ pub enum ImageLayer {
 }
 
 /// Returns the layer an image with the given Kitty z-index is drawn in.
-pub fn image_layer_from_z(z: i32) -> ImageLayer {
+pub const fn image_layer_from_z(z: i32) -> ImageLayer {
     if z < i32::MIN / 2 {
         ImageLayer::BelowBackground
     } else if z < 0 {
@@ -1059,7 +1059,7 @@ impl RenderState {
     /// Only compare the value for equality; it wraps around. The port has no
     /// compile-time Kitty graphics switch, so the value is simply zero until
     /// the first update that captures an image placement.
-    pub fn image_placements_generation(&self) -> u64 {
+    pub const fn image_placements_generation(&self) -> u64 {
         self.kitty.placements_generation
     }
 

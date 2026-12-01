@@ -311,14 +311,14 @@ pub type ScreenKey = super::screen_set::Key;
 /// Identity of one page in a page list, used by Kitty placement pins.
 pub type PageNode = NodeId;
 
-pub(crate) fn screen_key_code(key: ScreenKey) -> u16 {
+pub(crate) const fn screen_key_code(key: ScreenKey) -> u16 {
     match key {
         ScreenKey::Primary => 0,
         ScreenKey::Alternate => 1,
     }
 }
 
-pub(crate) fn screen_key_from_code(raw: u16) -> Option<ScreenKey> {
+pub(crate) const fn screen_key_from_code(raw: u16) -> Option<ScreenKey> {
     match raw {
         0 => Some(ScreenKey::Primary),
         1 => Some(ScreenKey::Alternate),

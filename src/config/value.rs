@@ -205,7 +205,7 @@ macro_rules! config_enum {
             }
 
             /// The upstream spelling of this value.
-            pub fn as_str(self) -> &'static str {
+            pub const fn as_str(self) -> &'static str {
                 match self {
                     $( Self::$variant => $text, )+
                 }
@@ -317,7 +317,7 @@ impl Duration {
     }
 
     /// The duration truncated to milliseconds.
-    pub fn as_millis(self) -> u64 {
+    pub const fn as_millis(self) -> u64 {
         self.duration / 1_000_000
     }
 

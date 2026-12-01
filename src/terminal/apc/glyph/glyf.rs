@@ -272,7 +272,7 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn check_allocation(size: usize, limit: usize) -> Result<(), DecodeError> {
+const fn check_allocation(size: usize, limit: usize) -> Result<(), DecodeError> {
     if size > limit {
         return Err(DecodeError::AllocationLimitExceeded);
     }
@@ -286,7 +286,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 

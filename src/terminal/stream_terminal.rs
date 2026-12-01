@@ -217,7 +217,7 @@ pub struct Effects {
 
 impl Effects {
     /// No effects: terminal state only.
-    pub const READONLY: Effects = Effects {
+    pub const READONLY: Self = Self {
         write_pty: None,
         bell: None,
         desktop_notification: None,
@@ -409,11 +409,11 @@ impl Handler {
         unsafe { &mut *self.terminal }
     }
 
-    fn terminal_ptr(&self) -> *mut Terminal {
+    const fn terminal_ptr(&self) -> *mut Terminal {
         self.terminal
     }
 
-    fn fail(&mut self) {
+    const fn fail(&mut self) {
         self.semantic_failure = true;
     }
 
@@ -2163,7 +2163,7 @@ impl Handler {
 
 impl stream::Handler for Handler {
     fn deinit(&mut self) {
-        Handler::deinit(self);
+        Self::deinit(self);
     }
 
     fn vt(&mut self, action: stream::Action) {
@@ -2193,11 +2193,11 @@ impl stream::Handler for Handler {
     }
 }
 
-fn mouse_default() -> mouse::Shape {
+const fn mouse_default() -> mouse::Shape {
     mouse::Shape::Text
 }
 
-fn hex_upper(value: u8) -> u8 {
+const fn hex_upper(value: u8) -> u8 {
     match value {
         0..=9 => b'0' + value,
         _ => b'A' + (value - 10),
@@ -2233,7 +2233,7 @@ fn write_xterm_color_report(
     }
 }
 
-fn write_status(result: clipboard::WriteResult) -> kitty_clipboard::Status {
+const fn write_status(result: clipboard::WriteResult) -> kitty_clipboard::Status {
     use clipboard::WriteResult;
 
     match result {

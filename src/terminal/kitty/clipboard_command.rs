@@ -103,7 +103,7 @@ impl Metadata {
     /// `Ok(None)` means the packet should be silently dropped.
     /// [`MetadataError::InvalidValue`] means a decoded textual value was not
     /// valid UTF-8 or exceeded a local safety limit.
-    pub fn parse(raw: &[u8]) -> Result<Option<Metadata>, MetadataError> {
+    pub fn parse(raw: &[u8]) -> Result<Option<Self>, MetadataError> {
         let Some(fields) = Raw::parse(raw) else {
             return Ok(None);
         };
@@ -148,7 +148,7 @@ impl Metadata {
             }
         };
 
-        Ok(Some(Metadata {
+        Ok(Some(Self {
             op,
             loc,
             id,
@@ -167,7 +167,7 @@ impl Metadata {
 }
 
 /// Parse an operation name.
-fn parse_operation(value: &[u8]) -> Option<Operation> {
+const fn parse_operation(value: &[u8]) -> Option<Operation> {
     match value {
         b"read" => Some(Operation::Read),
         b"walias" => Some(Operation::Walias),
@@ -267,7 +267,7 @@ fn decode_value(value: &[u8], max_len: usize) -> Result<String, DecodeValueError
 }
 
 /// The encoded size of `len` raw bytes, matching `std.base64.standard.Encoder.calcSize`.
-fn encoded_size(len: usize) -> usize {
+const fn encoded_size(len: usize) -> usize {
     len.div_ceil(3) * 4
 }
 
@@ -312,7 +312,7 @@ impl Payload {
 
 /// Whether a read request with this many data MIME types (the targets
 /// type '.' excluded) is exempt from the user permission prompt.
-pub fn read_prompt_exempt(data_mimes: usize) -> bool {
+pub const fn read_prompt_exempt(data_mimes: usize) -> bool {
     data_mimes == 0
 }
 
@@ -408,7 +408,7 @@ pub(crate) mod base64 {
     /// Whether `c` is valid at the given position of a partial group still
     /// waiting for its remaining characters: the first two positions must be
     /// alphabet characters and only the last two may open the padding suffix.
-    fn valid_partial_char(pos: usize, c: u8) -> bool {
+    const fn valid_partial_char(pos: usize, c: u8) -> bool {
         value(c).is_some() || (pos >= 2 && c == b'=')
     }
 

@@ -1452,13 +1452,13 @@ fn load_and_add_image(
 }
 
 /// Map a storage error onto the image error surface.
-fn storage_error(_err: StorageError) -> ImageError {
+const fn storage_error(_err: StorageError) -> ImageError {
     // Storage only fails on allocation, matching upstream's allocator errors.
     ImageError::OutOfMemory
 }
 
 /// Encode an error code into a message for a response.
-fn encode_error(r: &mut Response, err: ImageError) {
+const fn encode_error(r: &mut Response, err: ImageError) {
     r.message = match err {
         ImageError::OutOfMemory => "ENOMEM: out of memory",
         ImageError::InsufficientData => "ENODATA: insufficient data",

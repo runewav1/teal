@@ -52,7 +52,7 @@ fn encode_key(out: &mut Vec<u8>, key: ScreenKey) {
     io::write_int(out, screen_key_code(key));
 }
 
-fn format_code(format: Format) -> u8 {
+const fn format_code(format: Format) -> u8 {
     match format {
         Format::Rgb => 0,
         Format::Rgba => 1,
@@ -62,7 +62,7 @@ fn format_code(format: Format) -> u8 {
     }
 }
 
-fn format_from_code(raw: u8) -> Option<Format> {
+const fn format_from_code(raw: u8) -> Option<Format> {
     match raw {
         0 => Some(Format::Rgb),
         1 => Some(Format::Rgba),
@@ -73,14 +73,14 @@ fn format_from_code(raw: u8) -> Option<Format> {
     }
 }
 
-fn compression_code(value: Compression) -> u8 {
+const fn compression_code(value: Compression) -> u8 {
     match value {
         Compression::None => 0,
         Compression::ZlibDeflate => 1,
     }
 }
 
-fn compression_from_code(raw: u8) -> Option<Compression> {
+const fn compression_from_code(raw: u8) -> Option<Compression> {
     match raw {
         0 => Some(Compression::None),
         1 => Some(Compression::ZlibDeflate),
@@ -99,7 +99,7 @@ impl ImageFlags {
         (self.transient as u8) | ((self.implicit_id as u8) << 1)
     }
 
-    fn decode(raw: u8) -> Self {
+    const fn decode(raw: u8) -> Self {
         Self {
             transient: raw & 1 != 0,
             implicit_id: raw & 2 != 0,

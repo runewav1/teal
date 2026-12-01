@@ -308,7 +308,7 @@ struct Grid {
     columns: CellCountInt,
 }
 
-fn round_u32(value: f64) -> u32 {
+const fn round_u32(value: f64) -> u32 {
     value.round() as u32
 }
 

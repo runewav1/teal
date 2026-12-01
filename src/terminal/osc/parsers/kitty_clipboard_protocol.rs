@@ -78,7 +78,7 @@ pub enum Location {
 }
 
 impl Location {
-    fn init(str: &[u8]) -> Option<Self> {
+    const fn init(str: &[u8]) -> Option<Self> {
         match str {
             b"primary" => Some(Self::Primary),
             _ => None,
@@ -96,7 +96,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn init(str: &[u8]) -> Option<Self> {
+    const fn init(str: &[u8]) -> Option<Self> {
         match str {
             b"read" => Some(Self::Read),
             b"walias" => Some(Self::Walias),
@@ -122,7 +122,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn init(str: &[u8]) -> Option<Self> {
+    const fn init(str: &[u8]) -> Option<Self> {
         match str {
             b"DATA" => Some(Self::Data),
             b"DONE" => Some(Self::Done),

@@ -117,7 +117,7 @@ pub type ScrollSteps = (Option<ScrollStep>, Option<ScrollStep>);
 /// The mapping is layout-independent, matching Ghostty's physical-key model.
 /// Keys without an exact Ghostty counterpart (and unknown future winit keys)
 /// map to [`Key::Unidentified`]; see the module documentation for the list.
-pub fn key_from_winit(code: KeyCode) -> Key {
+pub const fn key_from_winit(code: KeyCode) -> Key {
     use KeyCode as C;
 
     match code {
@@ -328,7 +328,7 @@ pub fn mods_from_winit(state: ModifiersState) -> Mods {
 ///
 /// winit only reports repeats while pressed, but a release is always treated
 /// as [`Action::Release`] even if a repeat flag were somehow set.
-pub fn action_from_winit(state: ElementState, repeat: bool) -> Action {
+pub const fn action_from_winit(state: ElementState, repeat: bool) -> Action {
     match state {
         ElementState::Pressed if repeat => Action::Repeat,
         ElementState::Pressed => Action::Press,
@@ -393,7 +393,7 @@ fn unshifted_codepoint(event: &WinitKeyEvent) -> u32 {
 }
 
 /// US-QWERTY unshifted codepoint for a physical key, or `0` when unknown.
-fn physical_unshifted_codepoint(key: PhysicalKey) -> u32 {
+const fn physical_unshifted_codepoint(key: PhysicalKey) -> u32 {
     let PhysicalKey::Code(code) = key else {
         return 0;
     };
@@ -512,7 +512,7 @@ pub fn paste_shortcut_key(event: &WinitKeyEvent, mods: ModifiersState) -> Option
 /// Returns `None` for buttons the terminal mouse protocols cannot represent.
 /// winit's `Other(n)` is platform-native; only the X11 extra-button numbers
 /// 8 through 11 are mapped. See the module documentation.
-pub fn mouse_button_from_winit(button: WinitMouseButton) -> Option<mouse::Button> {
+pub const fn mouse_button_from_winit(button: WinitMouseButton) -> Option<mouse::Button> {
     match button {
         WinitMouseButton::Left => Some(mouse::Button::Left),
         WinitMouseButton::Right => Some(mouse::Button::Right),
@@ -531,7 +531,7 @@ pub fn mouse_button_from_winit(button: WinitMouseButton) -> Option<mouse::Button
 ///
 /// winit has no motion element state, so this never returns
 /// [`mouse::Action::Motion`].
-pub fn mouse_action_from_winit(state: ElementState) -> mouse::Action {
+pub const fn mouse_action_from_winit(state: ElementState) -> mouse::Action {
     match state {
         ElementState::Pressed => mouse::Action::Press,
         ElementState::Released => mouse::Action::Release,

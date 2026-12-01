@@ -176,7 +176,7 @@ pub enum Action {
 impl Action {
     /// The action tag, useful for tests and callers that only care about the
     /// action kind.
-    pub fn tag(&self) -> ActionTag {
+    pub const fn tag(&self) -> ActionTag {
         match self {
             Self::Exit => ActionTag::Exit,
             Self::Command(_) => ActionTag::Command,
@@ -941,7 +941,7 @@ impl Command {
     }
 }
 
-fn alternate_prefix(key: Key) -> &'static str {
+const fn alternate_prefix(key: Key) -> &'static str {
     match key {
         Key::Alternate => "-a ",
         Key::Primary => "",

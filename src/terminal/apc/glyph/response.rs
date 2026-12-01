@@ -16,15 +16,15 @@ pub struct Coverage {
 
 impl Coverage {
     /// No system font or registered glyph covers the codepoint.
-    pub const FREE: Coverage = Coverage {
+    pub const FREE: Self = Self {
         system: false,
         glossary: false,
     };
 
     /// Parse the query response coverage list from its comma-separated form.
     /// Unknown coverage names are ignored for forward compatibility.
-    pub fn parse(value: &[u8]) -> Coverage {
-        let mut result = Coverage::FREE;
+    pub fn parse(value: &[u8]) -> Self {
+        let mut result = Self::FREE;
         for name in value.split(|&byte| byte == b',') {
             if name == b"system" {
                 result.system = true;
@@ -79,7 +79,7 @@ impl Response {
     pub fn write_wire<W: fmt::Write>(&self, writer: &mut W) -> fmt::Result {
         writer.write_str("\x1b_25a1;")?;
         match self {
-            Response::Support { fmt } => {
+            Self::Support { fmt } => {
                 // From the spec:
                 // Order is not significant; clients MUST treat the value as a
                 // set. An empty fmt= value means the terminal recognises
@@ -107,7 +107,7 @@ impl Response {
                     writer.write_str("colrv1")?;
                 }
             }
-            Response::Query { cp, status } => {
+            Self::Query { cp, status } => {
                 // status is a comma-separated list of coverage names — the
                 // set of sources that can render cp in this session. Order is
                 // not significant; clients MUST treat the value as a set.
@@ -124,14 +124,14 @@ impl Response {
                     writer.write_str("glossary")?;
                 }
             }
-            Response::Register { cp, status, reason } => {
+            Self::Register { cp, status, reason } => {
                 write!(writer, "r;cp={cp:x};status={}", status.0)?;
                 if let Some(reason) = reason {
                     writer.write_str(";reason=")?;
                     writer.write_str(reason.name())?;
                 }
             }
-            Response::Clear { status, reason } => {
+            Self::Clear { status, reason } => {
                 write!(writer, "c;status={}", status.0)?;
                 if let Some(reason) = reason {
                     writer.write_str(";reason=")?;
@@ -173,10 +173,10 @@ pub struct Status(pub u8);
 
 impl Status {
     /// The operation completed successfully.
-    pub const OK: Status = Status(0);
+    pub const OK: Self = Self(0);
 
     /// A generic or unspecified error occurred.
-    pub const ERR: Status = Status(1);
+    pub const ERR: Self = Self(1);
 }
 
 /// Register error reason codes defined by Glyph Protocol §6.2.
@@ -205,12 +205,12 @@ impl Reason {
     /// Return the wire-format reason name.
     pub fn name(&self) -> &str {
         match self {
-            Reason::OutOfNamespace => "out_of_namespace",
-            Reason::CompositeUnsupported => "composite_unsupported",
-            Reason::HintingUnsupported => "hinting_unsupported",
-            Reason::MalformedPayload => "malformed_payload",
-            Reason::PayloadTooLarge => "payload_too_large",
-            Reason::Other(value) => value,
+            Self::OutOfNamespace => "out_of_namespace",
+            Self::CompositeUnsupported => "composite_unsupported",
+            Self::HintingUnsupported => "hinting_unsupported",
+            Self::MalformedPayload => "malformed_payload",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::Other(value) => value,
         }
     }
 }

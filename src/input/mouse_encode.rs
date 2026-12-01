@@ -138,8 +138,8 @@ pub struct ScreenSize {
 
 impl ScreenSize {
     /// Subtract padding from the screen size, saturating at zero.
-    pub fn sub_padding(self, padding: Padding) -> ScreenSize {
-        ScreenSize {
+    pub const fn sub_padding(self, padding: Padding) -> Self {
+        Self {
             width: self
                 .width
                 .saturating_sub(padding.left.saturating_add(padding.right)),
@@ -175,14 +175,14 @@ struct GridSize {
 
 impl GridSize {
     /// Initialize a grid size based on a screen and cell size.
-    fn new(screen: ScreenSize, cell: CellSize) -> GridSize {
+    fn new(screen: ScreenSize, cell: CellSize) -> Self {
         let cell_width = cell.width as f32;
         let cell_height = cell.height as f32;
         let screen_width = screen.width as f32;
         let screen_height = screen.height as f32;
         let columns = (screen_width / cell_width) as u32;
         let rows = (screen_height / cell_height) as u32;
-        GridSize {
+        Self {
             columns: columns.max(1),
             rows: rows.max(1),
         }
@@ -191,7 +191,7 @@ impl GridSize {
 
 impl Size {
     /// The size of the terminal: the screen without padding.
-    pub fn terminal(self) -> ScreenSize {
+    pub const fn terminal(self) -> ScreenSize {
         self.screen.sub_padding(self.padding)
     }
 

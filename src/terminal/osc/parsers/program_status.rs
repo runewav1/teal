@@ -72,13 +72,13 @@ pub enum State {
 }
 
 impl State {
-    const ALL: [(&[u8], State); 6] = [
-        (b"idle", State::Idle),
-        (b"working", State::Working),
-        (b"done", State::Done),
-        (b"blocked", State::Blocked),
-        (b"error", State::Error),
-        (b"clear", State::Clear),
+    const ALL: [(&[u8], Self); 6] = [
+        (b"idle", Self::Idle),
+        (b"working", Self::Working),
+        (b"done", Self::Done),
+        (b"blocked", Self::Blocked),
+        (b"error", Self::Error),
+        (b"clear", Self::Clear),
     ];
 
     fn parse(value: &[u8]) -> Option<Self> {
@@ -101,10 +101,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [(&[u8], Kind); 3] = [
-        (b"permission", Kind::Permission),
-        (b"question", Kind::Question),
-        (b"auth", Kind::Auth),
+    const ALL: [(&[u8], Self); 3] = [
+        (b"permission", Self::Permission),
+        (b"question", Self::Question),
+        (b"auth", Self::Auth),
     ];
 
     fn parse(value: &[u8]) -> Option<Self> {
@@ -245,26 +245,26 @@ pub enum ReportValue {
 impl std::fmt::Display for ReportOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ReportOption::Id => "id",
-            ReportOption::Kind => "kind",
-            ReportOption::Progress => "progress",
-            ReportOption::App => "app",
-            ReportOption::Title => "title",
-            ReportOption::Msg => "msg",
+            Self::Id => "id",
+            Self::Kind => "kind",
+            Self::Progress => "progress",
+            Self::App => "app",
+            Self::Title => "title",
+            Self::Msg => "msg",
         })
     }
 }
 
 impl ReportOption {
     /// The protocol name of this option.
-    pub fn key(self) -> &'static [u8] {
+    pub const fn key(self) -> &'static [u8] {
         match self {
-            ReportOption::Id => b"id",
-            ReportOption::Kind => b"kind",
-            ReportOption::Progress => b"progress",
-            ReportOption::App => b"app",
-            ReportOption::Title => b"title",
-            ReportOption::Msg => b"msg",
+            Self::Id => b"id",
+            Self::Kind => b"kind",
+            Self::Progress => b"progress",
+            Self::App => b"app",
+            Self::Title => b"title",
+            Self::Msg => b"msg",
         }
     }
 }

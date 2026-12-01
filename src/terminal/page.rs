@@ -198,7 +198,7 @@ impl Cell {
         ContentTag::from_u8((self.0 & TAG_MASK) >> CONTENT_TAG_SHIFT)
     }
 
-    pub fn set_content_tag(&mut self, tag: ContentTag) {
+    pub const fn set_content_tag(&mut self, tag: ContentTag) {
         self.0 = (self.0 & !TAG_MASK) | ((tag as u64) << CONTENT_TAG_SHIFT);
     }
 
@@ -261,7 +261,7 @@ impl Cell {
         Wide::from_u8((self.0 & WIDE_MASK) >> WIDE_SHIFT)
     }
 
-    pub fn set_wide(&mut self, wide: Wide) {
+    pub const fn set_wide(&mut self, wide: Wide) {
         self.0 = (self.0 & !WIDE_MASK) | ((wide as u64) << WIDE_SHIFT);
     }
 
@@ -269,7 +269,7 @@ impl Cell {
         self.0 & PROTECTED_BIT != 0
     }
 
-    pub fn set_protected(&mut self, value: bool) {
+    pub const fn set_protected(&mut self, value: bool) {
         if value {
             self.0 |= PROTECTED_BIT;
         } else {
@@ -281,7 +281,7 @@ impl Cell {
         self.0 & HYPERLINK_BIT != 0
     }
 
-    pub fn set_hyperlink(&mut self, value: bool) {
+    pub const fn set_hyperlink(&mut self, value: bool) {
         if value {
             self.0 |= HYPERLINK_BIT;
         } else {
@@ -293,7 +293,7 @@ impl Cell {
         SemanticContent::from_u8((self.0 & SEMANTIC_MASK) >> SEMANTIC_SHIFT)
     }
 
-    pub fn set_semantic_content(&mut self, value: SemanticContent) {
+    pub const fn set_semantic_content(&mut self, value: SemanticContent) {
         self.0 = (self.0 & !SEMANTIC_MASK) | ((value as u64) << SEMANTIC_SHIFT);
     }
 
@@ -340,12 +340,12 @@ impl Cell {
     }
 
     /// Returns true if the set of cells has text in it.
-    pub fn has_text_any(cells: &[Cell]) -> bool {
+    pub fn has_text_any(cells: &[Self]) -> bool {
         cells.iter().any(|cell| cell.has_text())
     }
 
     /// Returns true if every cell in the set is empty.
-    pub fn is_empty_all(cells: &[Cell]) -> bool {
+    pub fn is_empty_all(cells: &[Self]) -> bool {
         cells.iter().all(|cell| cell.is_empty())
     }
 }
@@ -430,11 +430,11 @@ impl Row {
         self.0 = bits;
     }
 
-    fn flag(&self, shift: u32) -> bool {
+    const fn flag(&self, shift: u32) -> bool {
         self.0 & (1 << shift) != 0
     }
 
-    fn set_flag(&mut self, shift: u32, value: bool) {
+    const fn set_flag(&mut self, shift: u32, value: bool) {
         if value {
             self.0 |= 1 << shift;
         } else {
@@ -442,92 +442,92 @@ impl Row {
         }
     }
 
-    pub fn wrap(self) -> bool {
+    pub const fn wrap(self) -> bool {
         self.flag(ROW_WRAP_SHIFT)
     }
 
-    pub fn set_wrap(&mut self, value: bool) {
+    pub const fn set_wrap(&mut self, value: bool) {
         self.set_flag(ROW_WRAP_SHIFT, value);
     }
 
-    pub fn wrap_continuation(self) -> bool {
+    pub const fn wrap_continuation(self) -> bool {
         self.flag(ROW_WRAP_CONTINUATION_SHIFT)
     }
 
-    pub fn set_wrap_continuation(&mut self, value: bool) {
+    pub const fn set_wrap_continuation(&mut self, value: bool) {
         self.set_flag(ROW_WRAP_CONTINUATION_SHIFT, value);
     }
 
-    pub fn grapheme(self) -> bool {
+    pub const fn grapheme(self) -> bool {
         self.flag(ROW_GRAPHEME_SHIFT)
     }
 
-    pub fn set_grapheme(&mut self, value: bool) {
+    pub const fn set_grapheme(&mut self, value: bool) {
         self.set_flag(ROW_GRAPHEME_SHIFT, value);
     }
 
-    pub fn styled(self) -> bool {
+    pub const fn styled(self) -> bool {
         self.flag(ROW_STYLED_SHIFT)
     }
 
-    pub fn set_styled(&mut self, value: bool) {
+    pub const fn set_styled(&mut self, value: bool) {
         self.set_flag(ROW_STYLED_SHIFT, value);
     }
 
-    pub fn hyperlink(self) -> bool {
+    pub const fn hyperlink(self) -> bool {
         self.flag(ROW_HYPERLINK_SHIFT)
     }
 
-    pub fn set_hyperlink(&mut self, value: bool) {
+    pub const fn set_hyperlink(&mut self, value: bool) {
         self.set_flag(ROW_HYPERLINK_SHIFT, value);
     }
 
-    pub fn semantic_prompt(self) -> SemanticPrompt {
+    pub const fn semantic_prompt(self) -> SemanticPrompt {
         SemanticPrompt::from_u8((self.0 & ROW_SEMANTIC_PROMPT_MASK) >> ROW_SEMANTIC_PROMPT_SHIFT)
     }
 
-    pub fn set_semantic_prompt(&mut self, value: SemanticPrompt) {
+    pub const fn set_semantic_prompt(&mut self, value: SemanticPrompt) {
         self.0 =
             (self.0 & !ROW_SEMANTIC_PROMPT_MASK) | ((value as u64) << ROW_SEMANTIC_PROMPT_SHIFT);
     }
 
-    pub fn kitty_virtual_placeholder(self) -> bool {
+    pub const fn kitty_virtual_placeholder(self) -> bool {
         self.flag(ROW_KITTY_PLACEHOLDER_SHIFT)
     }
 
-    pub fn set_kitty_virtual_placeholder(&mut self, value: bool) {
+    pub const fn set_kitty_virtual_placeholder(&mut self, value: bool) {
         self.set_flag(ROW_KITTY_PLACEHOLDER_SHIFT, value);
     }
 
-    pub fn dirty(self) -> bool {
+    pub const fn dirty(self) -> bool {
         self.flag(ROW_DIRTY_SHIFT)
     }
 
-    pub fn set_dirty(&mut self, value: bool) {
+    pub const fn set_dirty(&mut self, value: bool) {
         self.set_flag(ROW_DIRTY_SHIFT, value);
     }
 
-    pub fn blank(self) -> bool {
+    pub const fn blank(self) -> bool {
         self.flag(ROW_BLANK_SHIFT)
     }
 
-    pub fn set_blank(&mut self, value: bool) {
+    pub const fn set_blank(&mut self, value: bool) {
         self.set_flag(ROW_BLANK_SHIFT, value);
     }
 
     /// Mark the row dirty and not blank. Call this after writing cells.
-    pub fn mark_written(&mut self) {
+    pub const fn mark_written(&mut self) {
         self.0 = (self.0 | 1 << ROW_DIRTY_SHIFT) & !(1 << ROW_BLANK_SHIFT);
     }
 
     /// Mark a cleared row dirty and blank in one write.
-    pub fn mark_cleared(&mut self) {
+    pub const fn mark_cleared(&mut self) {
         self.0 |= (1 << ROW_DIRTY_SHIFT) | (1 << ROW_BLANK_SHIFT);
     }
 
     /// Returns true if this row has any managed memory outside of the row
     /// structure (graphemes, styles, hyperlinks).
-    pub fn managed_memory(self) -> bool {
+    pub const fn managed_memory(self) -> bool {
         self.styled() || self.hyperlink() || self.grapheme()
     }
 
@@ -870,7 +870,7 @@ impl Capacity {
     ///
     /// Returns [`CapacityError::OutOfMemory`] if not even one row of the
     /// requested width fits.
-    pub fn adjust(self, req: Adjustment) -> Result<Capacity, CapacityError> {
+    pub fn adjust(self, req: Adjustment) -> Result<Self, CapacityError> {
         let mut adjusted = self;
         if let Some(cols) = req.cols {
             adjusted.cols = cols;
@@ -887,7 +887,7 @@ impl Capacity {
     ///
     /// All other fields are unchanged. It never has more than
     /// `u16::MAX` rows.
-    pub fn fit_rows(self, total_size: usize) -> Option<Capacity> {
+    pub fn fit_rows(self, total_size: usize) -> Option<Self> {
         let meta_size = Page::meta_layout(self).total_size;
         if meta_size >= total_size {
             return None;
@@ -998,21 +998,17 @@ pub enum CloneFromError {
 }
 
 impl CloneFromError {
-    fn from_add(err: super::ref_counted_set::AddError) -> Self {
+    const fn from_add(err: super::ref_counted_set::AddError) -> Self {
         match err {
-            super::ref_counted_set::AddError::OutOfMemory => CloneFromError::StyleSetOutOfMemory,
-            super::ref_counted_set::AddError::NeedsRehash => CloneFromError::StyleSetNeedsRehash,
+            super::ref_counted_set::AddError::OutOfMemory => Self::StyleSetOutOfMemory,
+            super::ref_counted_set::AddError::NeedsRehash => Self::StyleSetNeedsRehash,
         }
     }
 
-    fn from_hyperlink_add(err: super::ref_counted_set::AddError) -> Self {
+    const fn from_hyperlink_add(err: super::ref_counted_set::AddError) -> Self {
         match err {
-            super::ref_counted_set::AddError::OutOfMemory => {
-                CloneFromError::HyperlinkSetOutOfMemory
-            }
-            super::ref_counted_set::AddError::NeedsRehash => {
-                CloneFromError::HyperlinkSetNeedsRehash
-            }
+            super::ref_counted_set::AddError::OutOfMemory => Self::HyperlinkSetOutOfMemory,
+            super::ref_counted_set::AddError::NeedsRehash => Self::HyperlinkSetNeedsRehash,
         }
     }
 }
@@ -1020,8 +1016,8 @@ impl CloneFromError {
 impl From<GraphemeError> for CloneFromError {
     fn from(err: GraphemeError) -> Self {
         match err {
-            GraphemeError::GraphemeAllocOutOfMemory => CloneFromError::GraphemeAllocOutOfMemory,
-            GraphemeError::GraphemeMapOutOfMemory => CloneFromError::GraphemeMapOutOfMemory,
+            GraphemeError::GraphemeAllocOutOfMemory => Self::GraphemeAllocOutOfMemory,
+            GraphemeError::GraphemeMapOutOfMemory => Self::GraphemeMapOutOfMemory,
         }
     }
 }
@@ -1033,16 +1029,16 @@ struct IdBitSet {
 }
 
 impl IdBitSet {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { words: [0; 1024] }
     }
 
-    fn set(&mut self, id: u16) {
+    const fn set(&mut self, id: u16) {
         let id = id as usize;
         self.words[id / 64] |= 1 << (id % 64);
     }
 
-    fn is_set(&self, id: u16) -> bool {
+    const fn is_set(&self, id: u16) -> bool {
         let id = id as usize;
         self.words[id / 64] & (1 << (id % 64)) != 0
     }
@@ -1161,17 +1157,17 @@ impl Page {
     ///
     /// The backing memory comes from [`PageAlloc`] and is zero-filled, which
     /// is the empty state for every member of the page.
-    pub fn init(cap: Capacity) -> Result<Page, PageError> {
+    pub fn init(cap: Capacity) -> Result<Self, PageError> {
         assert!(cap.rows > 0, "a page must have at least one row");
 
-        let l = Page::layout(cap);
+        let l = Self::layout(cap);
         assert!(l.total_size.is_multiple_of(PAGE_SIZE_MIN));
 
         let memory = PageAlloc::alloc(l.total_size, PAGE_SIZE_MIN).ok_or(PageError::OutOfMemory)?;
 
         // SAFETY: `memory` is a live, page-aligned, zero-filled allocation of
         // `l.total_size` bytes and is owned by the returned page.
-        Ok(unsafe { Page::init_buf(OffsetBuf::init(memory.as_ptr()), l) })
+        Ok(unsafe { Self::init_buf(OffsetBuf::init(memory.as_ptr()), l) })
     }
 
     /// Initialize a page over caller-provided backing memory.
@@ -1188,7 +1184,7 @@ impl Page {
     /// `buf` must point to a live, zero-filled allocation that is at least
     /// `l.total_size` bytes and aligned to [`PAGE_SIZE_MIN`]. It must stay
     /// valid for the lifetime of the returned page and outlive it.
-    pub unsafe fn init_buf(buf: OffsetBuf, l: Layout) -> Page {
+    pub unsafe fn init_buf(buf: OffsetBuf, l: Layout) -> Self {
         let cap = l.capacity;
         assert!(cap.rows > 0);
 
@@ -1210,7 +1206,7 @@ impl Page {
             unsafe { rows_ptr.add(y).write(row) };
         }
 
-        Page {
+        Self {
             memory: buf.start(),
             rows,
             cells,
@@ -1260,7 +1256,7 @@ impl Page {
     /// Do not call this for a page created with [`Page::init_buf`]; that
     /// memory belongs to the caller.
     pub fn deinit(&mut self) {
-        let size = Page::layout(self.capacity).total_size;
+        let size = Self::layout(self.capacity).total_size;
         let ptr = std::ptr::NonNull::new(self.memory).expect("page has no backing memory");
         // SAFETY: a page from `init` owns exactly one `PageAlloc` block of
         // this size at this alignment. `init_buf` pages must not be deinit'd.
@@ -1270,7 +1266,7 @@ impl Page {
 
     /// Reinitialize the page with the same capacity, zeroing all contents.
     pub fn reinit(&mut self) {
-        let l = Page::layout(self.capacity);
+        let l = Self::layout(self.capacity);
         assert!((self.memory as usize).is_multiple_of(PAGE_SIZE_MIN));
 
         // Zero the whole page; this is the empty state for every member.
@@ -1278,14 +1274,14 @@ impl Page {
         unsafe { std::ptr::write_bytes(self.memory, 0, l.total_size) };
 
         // SAFETY: memory is zero-filled and owned by this page.
-        *self = unsafe { Page::init_buf(OffsetBuf::init(self.memory), l) };
+        *self = unsafe { Self::init_buf(OffsetBuf::init(self.memory), l) };
     }
 
     /// Clone the page into newly allocated backing memory.
     ///
     /// The result owns its memory and must be freed with [`Page::deinit`].
-    pub fn duplicate(&self) -> Result<Page, PageError> {
-        let size = Page::layout(self.capacity).total_size;
+    pub fn duplicate(&self) -> Result<Self, PageError> {
+        let size = Self::layout(self.capacity).total_size;
         let memory = PageAlloc::alloc(size, PAGE_SIZE_MIN).ok_or(PageError::OutOfMemory)?;
 
         // SAFETY: the allocation is large enough and page-aligned.
@@ -1302,13 +1298,13 @@ impl Page {
     ///
     /// `buf` must point to at least `Page::layout(self.capacity).total_size`
     /// writable bytes aligned to [`PAGE_SIZE_MIN`].
-    pub unsafe fn clone_buf(&self, buf: *mut u8) -> Page {
-        let size = Page::layout(self.capacity).total_size;
+    pub unsafe fn clone_buf(&self, buf: *mut u8) -> Self {
+        let size = Self::layout(self.capacity).total_size;
         // SAFETY: guaranteed by the caller; source and destination are
         // distinct pages.
         unsafe { std::ptr::copy_nonoverlapping(self.memory, buf, size) };
 
-        Page {
+        Self {
             memory: buf,
             rows: self.rows,
             cells: self.cells,
@@ -1393,7 +1389,7 @@ impl Page {
             }
         }
 
-        let hyperlink_bytes = Page::hyperlink_bytes_for_count(ids.count());
+        let hyperlink_bytes = Self::hyperlink_bytes_for_count(ids.count());
 
         // Every cast is safe because the result cannot exceed this page's
         // capacity. The linked cell count is clamped because the map rounds
@@ -1421,7 +1417,7 @@ impl Page {
     /// `other` must be a live page. It may be this same page.
     pub unsafe fn clone_from(
         &mut self,
-        other: *const Page,
+        other: *const Self,
         y_start: usize,
         y_end: usize,
     ) -> Result<(), CloneFromError> {
@@ -1446,7 +1442,7 @@ impl Page {
     /// `dst_row` must belong to this page and `src_row` to `other`.
     pub unsafe fn clone_row_from(
         &mut self,
-        other: *const Page,
+        other: *const Self,
         dst_row: *mut Row,
         src_row: *const Row,
     ) -> Result<(), CloneFromError> {
@@ -1467,7 +1463,7 @@ impl Page {
     /// `dst_row` must belong to this page and `src_row` to `other`.
     pub unsafe fn clone_partial_row_from(
         &mut self,
-        other: *const Page,
+        other: *const Self,
         dst_row: *mut Row,
         src_row: *const Row,
         x_start: usize,
@@ -1478,7 +1474,7 @@ impl Page {
         assert!(x_start <= x_end);
 
         let len = x_end - x_start;
-        let same_page = std::ptr::eq(self as *const Page, other);
+        let same_page = std::ptr::eq(self as *const Self, other);
 
         // SAFETY: the rows belong to their pages and the range is in bounds.
         let src_cells = unsafe { (*src_row).cells().ptr((*other).memory).add(x_start) };
@@ -2807,7 +2803,7 @@ impl MetaLayout {
     );
 
     /// Compute the layout of the metadata block for the given capacity.
-    pub fn init(cap: Capacity) -> MetaLayout {
+    pub fn init(cap: Capacity) -> Self {
         let styles_layout = style::Set::layout(usize::from(cap.styles));
         let styles_start = 0;
         let styles_end = styles_start + styles_layout.total_size;
@@ -2840,7 +2836,7 @@ impl MetaLayout {
         let hyperlink_map_start = align_forward(hyperlink_set_end, hyperlink::Map::BASE_ALIGN);
         let hyperlink_map_end = hyperlink_map_start + hyperlink_map_layout.total_size;
 
-        MetaLayout {
+        Self {
             total_size: hyperlink_map_end,
             styles_start,
             styles_layout,

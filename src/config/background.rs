@@ -115,7 +115,7 @@ impl Default for BackgroundConfig {
 
 impl BackgroundConfig {
     /// Clamp values that Ghostty clamps during `Config.finalize`.
-    pub fn finalize(&mut self) {
+    pub const fn finalize(&mut self) {
         self.unfocused_split_opacity = self.unfocused_split_opacity.clamp(0.15, 1.0);
     }
 }

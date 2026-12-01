@@ -94,7 +94,9 @@ impl Default for CursorTrailOptions {
 }
 
 impl CursorTrailOptions {
-    pub(crate) fn from_config(config: crate::config::cursor_trail::CursorTrailConfig) -> Self {
+    pub(crate) const fn from_config(
+        config: crate::config::cursor_trail::CursorTrailConfig,
+    ) -> Self {
         Self {
             stationary: Duration::from_nanos(config.stationary.duration),
             decay: config.decay,
@@ -113,7 +115,7 @@ impl CursorTrailOptions {
     }
 
     /// Whether the trail can produce any output.
-    pub fn enabled(&self) -> bool {
+    pub const fn enabled(&self) -> bool {
         !self.stationary.is_zero()
     }
 
@@ -275,7 +277,7 @@ impl CursorTrail {
         }
     }
 
-    pub fn options(&self) -> &CursorTrailOptions {
+    pub const fn options(&self) -> &CursorTrailOptions {
         &self.options
     }
 
@@ -289,7 +291,7 @@ impl CursorTrail {
     }
 
     /// Disable the trail while the OS asks for reduced motion.
-    pub fn set_reduced_motion(&mut self, reduced: bool) {
+    pub const fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if !self.is_enabled() {
             self.reset();
@@ -297,13 +299,13 @@ impl CursorTrail {
     }
 
     /// Whether the trail can produce output with the current options.
-    pub fn is_enabled(&self) -> bool {
+    pub const fn is_enabled(&self) -> bool {
         self.options.enabled() && !self.reduced_motion
     }
 
     /// Drop any in-flight trail and forget the cursor. Hosts call this on
     /// viewport scrolls; resizes are detected from [`TrailFrame::surface`].
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.cursor = None;
         self.has_geometry = false;
         self.needs_render = false;
@@ -381,7 +383,7 @@ impl CursorTrail {
         self.debounce_deadline().is_none_or(|at| at <= now)
     }
 
-    fn edges(&self) -> [f32; 4] {
+    const fn edges(&self) -> [f32; 4] {
         [
             self.edge_x[0],
             self.edge_y[0],

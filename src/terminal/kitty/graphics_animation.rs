@@ -170,14 +170,14 @@ pub struct Frame {
 
 impl Frame {
     /// Returns true if this frame's pixels have not arrived yet.
-    pub fn is_pending(&self) -> bool {
+    pub const fn is_pending(&self) -> bool {
         self.pending_len > 0
     }
 
     /// Bytes of pixel data this frame holds, or will hold once its
     /// pixels arrive. This is what the frame counts against the
     /// storage limit.
-    pub fn storage_size(&self) -> usize {
+    pub const fn storage_size(&self) -> usize {
         if self.is_pending() {
             self.pending_len
         } else {

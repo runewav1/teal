@@ -160,7 +160,7 @@ fn parse(encoded: &[u8]) -> Result<Style> {
     Ok(result)
 }
 
-fn parse_color(encoded: &[u8]) -> Result<Color> {
+const fn parse_color(encoded: &[u8]) -> Result<Color> {
     match encoded[0] {
         KIND_NONE => {
             if encoded[1] == 0 && encoded[2] == 0 && encoded[3] == 0 {

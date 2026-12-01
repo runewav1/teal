@@ -81,9 +81,9 @@ const GENERATORS: [Generator; 7] = [
 impl Generator {
     fn fill(self, rng: &mut TestRng, buf: &mut [u8]) {
         match self {
-            Generator::RandomBytes => rng.bytes(buf),
+            Self::RandomBytes => rng.bytes(buf),
 
-            Generator::Runs => {
+            Self::Runs => {
                 let mut i = 0;
                 while i < buf.len() {
                     let run = rng.range(1, 300).min(buf.len() - i);
@@ -93,12 +93,12 @@ impl Generator {
                 }
             }
 
-            Generator::Periodic => {
+            Self::Periodic => {
                 let period = rng.range(1, 40);
                 fill_periodic(rng, buf, period);
             }
 
-            Generator::Cells => {
+            Self::Cells => {
                 let mut i = 0;
                 while i + 8 <= buf.len() {
                     let cell = &mut buf[i..i + 8];
@@ -116,7 +116,7 @@ impl Generator {
                 rng.bytes(&mut buf[i..]);
             }
 
-            Generator::Words => {
+            Self::Words => {
                 const WORDS: [&[u8]; 24] = [
                     b"the",
                     b"terminal",
@@ -156,7 +156,7 @@ impl Generator {
                 }
             }
 
-            Generator::Sparse => {
+            Self::Sparse => {
                 buf.fill(0);
                 if buf.is_empty() {
                     return;
@@ -167,12 +167,12 @@ impl Generator {
                 }
             }
 
-            Generator::Mixed => {
+            Self::Mixed => {
                 let mut i = 0;
                 while i < buf.len() {
                     let segment = rng.range(1, 2048).min(buf.len() - i);
                     let sub = GENERATORS[rng.below(GENERATORS.len())];
-                    if sub != Generator::Mixed {
+                    if sub != Self::Mixed {
                         sub.fill(rng, &mut buf[i..i + segment]);
                     }
                     i += segment;

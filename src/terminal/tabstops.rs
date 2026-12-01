@@ -73,11 +73,11 @@ impl Default for Tabstops {
 }
 
 /// Returns the entry in the stops array that would contain this column.
-fn entry(col: usize) -> usize {
+const fn entry(col: usize) -> usize {
     col / UNIT_BITS
 }
 
-fn index(col: usize) -> usize {
+const fn index(col: usize) -> usize {
     col % UNIT_BITS
 }
 
@@ -161,7 +161,7 @@ impl Tabstops {
     }
 
     /// Return the maximum number of columns this can support currently.
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         (PREALLOC_COUNT + self.dynamic_stops.len()) * UNIT_BITS
     }
 

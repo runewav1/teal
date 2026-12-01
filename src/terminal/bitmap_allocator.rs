@@ -216,7 +216,7 @@ impl<const CHUNK_SIZE: usize> BitmapAllocator<CHUNK_SIZE> {
     }
 
     /// Return the total capacity in bytes.
-    pub fn capacity_bytes(&self) -> usize {
+    pub const fn capacity_bytes(&self) -> usize {
         self.bitmap_count * Self::BITMAP_BIT_SIZE * CHUNK_SIZE
     }
 

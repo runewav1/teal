@@ -85,8 +85,8 @@ pub struct Selection {
 impl Selection {
     /// Initialize a new selection with the given start and end pins on the
     /// screen.
-    pub fn init(start: Pin, end: Pin, rectangle: bool) -> Selection {
-        Selection {
+    pub const fn init(start: Pin, end: Pin, rectangle: bool) -> Self {
+        Self {
             bounds: Bounds::Untracked { start, end },
             rectangle,
         }
@@ -101,7 +101,7 @@ impl Selection {
     }
 
     /// Returns true if this selection is equal to another selection.
-    pub fn eql(self, other: Selection, pages: &PageList) -> bool {
+    pub fn eql(self, other: Self, pages: &PageList) -> bool {
         self.start(pages).eql(other.start(pages))
             && self.end(pages).eql(other.end(pages))
             && self.rectangle == other.rectangle
@@ -146,13 +146,13 @@ impl Selection {
     }
 
     /// Returns true if this is a tracked selection.
-    pub fn tracked(self) -> bool {
+    pub const fn tracked(self) -> bool {
         matches!(self.bounds, Bounds::Tracked { .. })
     }
 
     /// Convert this selection to a tracked selection. It is asserted this is an
     /// untracked selection.
-    pub fn track(self, pages: &mut PageList) -> Selection {
+    pub fn track(self, pages: &mut PageList) -> Self {
         let Bounds::Untracked { start, end } = self.bounds else {
             panic!("cannot track an already tracked selection");
         };
@@ -160,7 +160,7 @@ impl Selection {
         let start = pages.track_pin(start);
         let end = pages.track_pin(end);
 
-        Selection {
+        Self {
             bounds: Bounds::Tracked { start, end },
             rectangle: self.rectangle,
         }
@@ -278,19 +278,17 @@ impl Selection {
     ///
     /// Note that only forward and reverse are useful desired orders for this
     /// function. All other orders act as if forward order was desired.
-    pub fn ordered(self, pages: &PageList, desired: Order) -> Selection {
+    pub fn ordered(self, pages: &PageList, desired: Order) -> Self {
         if self.order(pages) == desired {
-            return Selection::init(self.start(pages), self.end(pages), self.rectangle);
+            return Self::init(self.start(pages), self.end(pages), self.rectangle);
         }
 
         let tl = self.top_left(pages);
         let br = self.bottom_right(pages);
         match desired {
-            Order::Forward => Selection::init(tl, br, self.rectangle),
-            Order::Reverse => Selection::init(br, tl, self.rectangle),
-            Order::MirroredForward | Order::MirroredReverse => {
-                Selection::init(tl, br, self.rectangle)
-            }
+            Order::Forward => Self::init(tl, br, self.rectangle),
+            Order::Reverse => Self::init(br, tl, self.rectangle),
+            Order::MirroredForward | Order::MirroredReverse => Self::init(tl, br, self.rectangle),
         }
     }
 
@@ -350,7 +348,7 @@ impl Selection {
     /// of pages for the top-left, bottom-right, and the given pin to find the
     /// coordinates. If you are calling this repeatedly, prefer
     /// [`Selection::contained_row_cached`].
-    pub fn contained_row(self, pages: &PageList, pin: Pin) -> Option<Selection> {
+    pub fn contained_row(self, pages: &PageList, pin: Pin) -> Option<Self> {
         let tl_pin = self.top_left(pages);
         let br_pin = self.bottom_right(pages);
 
@@ -387,7 +385,7 @@ impl Selection {
         tl: Coordinate,
         br: Coordinate,
         p: Coordinate,
-    ) -> Option<Selection> {
+    ) -> Option<Self> {
         if p.y < tl.y || p.y > br.y {
             return None;
         }
@@ -400,19 +398,19 @@ impl Selection {
             start.x = tl.x.min(max_x);
             let mut end = pin;
             end.x = br.x.min(max_x);
-            return Some(Selection::init(start, end, true));
+            return Some(Self::init(start, end, true));
         }
 
         if p.y == tl.y {
             // If the selection is JUST this line, return it as-is.
             if p.y == br.y {
-                return Some(Selection::init(tl_pin, br_pin, false));
+                return Some(Self::init(tl_pin, br_pin, false));
             }
 
             // Selection top-left line matches only.
             let mut end = pin;
             end.x = (pages.node_cols(pin.node) - 1) as CellCountInt;
-            return Some(Selection::init(tl_pin, end, false));
+            return Some(Self::init(tl_pin, end, false));
         }
 
         // Row is our bottom selection, so we return the selection from the
@@ -422,7 +420,7 @@ impl Selection {
             debug_assert!(p.y != tl.y);
             let mut start = pin;
             start.x = 0;
-            return Some(Selection::init(start, br_pin, false));
+            return Some(Self::init(start, br_pin, false));
         }
 
         // Row is somewhere between our selection lines so we return the full
@@ -431,7 +429,7 @@ impl Selection {
         start.x = 0;
         let mut end = pin;
         end.x = (pages.node_cols(pin.node) - 1) as CellCountInt;
-        Some(Selection::init(start, end, false))
+        Some(Self::init(start, end, false))
     }
 
     /// Possible adjustments to the selection.

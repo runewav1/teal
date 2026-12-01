@@ -323,26 +323,26 @@ impl Renderer {
     }
 
     /// The current cursor trail configuration.
-    pub fn cursor_trail(&self) -> &CursorTrailOptions {
+    pub const fn cursor_trail(&self) -> &CursorTrailOptions {
         self.cursor_trail.options()
     }
 
     /// Drop any in-flight cursor trail, for example after a viewport scroll
     /// so the trail does not animate across the scroll.
-    pub fn reset_cursor_trail(&mut self) {
+    pub const fn reset_cursor_trail(&mut self) {
         self.cursor_trail.reset();
     }
 
     /// Set the animation frame interval, normally from the display refresh
     /// rate.
-    pub fn set_frame_interval(&mut self, interval: Duration) {
+    pub const fn set_frame_interval(&mut self, interval: Duration) {
         if !interval.is_zero() {
             self.frame_interval = interval;
         }
     }
 
     /// Display refresh interval used to pace content and animation frames.
-    pub fn frame_interval(&self) -> Duration {
+    pub const fn frame_interval(&self) -> Duration {
         self.frame_interval
     }
 
@@ -375,7 +375,7 @@ impl Renderer {
 
     /// Padding between the surface edge and the grid, in whole physical
     /// pixels so glyphs stay pixel-aligned.
-    pub fn padding_insets(&self) -> Insets {
+    pub const fn padding_insets(&self) -> Insets {
         self.padding
     }
 
@@ -383,7 +383,7 @@ impl Renderer {
     ///
     /// New callers should use [`Self::padding_insets`] so asymmetric
     /// `window-padding-x`/`window-padding-y` values are honored.
-    pub fn padding(&self) -> u32 {
+    pub const fn padding(&self) -> u32 {
         self.padding.left
     }
 
@@ -440,7 +440,7 @@ impl Renderer {
     }
 
     /// The configured font size in points.
-    pub fn font_size(&self) -> f32 {
+    pub const fn font_size(&self) -> f32 {
         self.config.font_size
     }
 
@@ -641,7 +641,7 @@ impl Renderer {
         self.present_panes(panes, tab_bar, shell, clear_rgb, opacity)
     }
 
-    fn cell_background_opacity(&self, frame_opacity: f32) -> f32 {
+    const fn cell_background_opacity(&self, frame_opacity: f32) -> f32 {
         if self.config.background_opacity_cells {
             frame_opacity
         } else {
@@ -649,7 +649,7 @@ impl Renderer {
         }
     }
 
-    fn frame_opacity(&self) -> f32 {
+    const fn frame_opacity(&self) -> f32 {
         if self.backdrop.is_some() {
             self.options.opacity
         } else {

@@ -82,7 +82,7 @@ pub enum Request {
 
 /// Return the request for a numeric parameter and whether it had a `?`
 /// prefix.
-pub fn req_from_int(value: u16, question: bool) -> Option<Request> {
+pub const fn req_from_int(value: u16, question: bool) -> Option<Request> {
     Some(match (value, question) {
         (5, false) => Request::OperatingStatus,
         (6, false) => Request::CursorPosition,

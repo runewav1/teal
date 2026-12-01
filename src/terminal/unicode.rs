@@ -52,12 +52,12 @@
 /// ASCII and are left unchanged by [`to_upper`] and [`to_lower`].
 pub mod ascii {
     /// Whether the code point is alphanumeric: `A-Z`, `a-z`, or `0-9`.
-    pub fn is_alphanumeric(c: u32) -> bool {
+    pub const fn is_alphanumeric(c: u32) -> bool {
         matches!(c, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A)
     }
 
     /// Whether the code point is alphabetic: `A-Z` or `a-z`.
-    pub fn is_alphabetic(c: u32) -> bool {
+    pub const fn is_alphabetic(c: u32) -> bool {
         matches!(c, 0x41..=0x5A | 0x61..=0x7A)
     }
 
@@ -65,42 +65,42 @@ pub mod ascii {
     ///
     /// This matches `uucode`'s `isControl`, which tests `c <= 0x1F` or
     /// `c == 0x7F` rather than restricting the input to ASCII first.
-    pub fn is_control(c: u32) -> bool {
+    pub const fn is_control(c: u32) -> bool {
         c <= 0x1F || c == 0x7F
     }
 
     /// Whether the code point is a digit: `0-9`.
-    pub fn is_digit(c: u32) -> bool {
+    pub const fn is_digit(c: u32) -> bool {
         matches!(c, 0x30..=0x39)
     }
 
     /// Whether the code point is a lowercase letter: `a-z`.
-    pub fn is_lower(c: u32) -> bool {
+    pub const fn is_lower(c: u32) -> bool {
         matches!(c, 0x61..=0x7A)
     }
 
     /// Whether the code point is printable ASCII, including space.
-    pub fn is_print(c: u32) -> bool {
+    pub const fn is_print(c: u32) -> bool {
         is_ascii(c) && !is_control(c)
     }
 
     /// Whether the code point is ASCII whitespace: space, tab, or `LF`-`CR`.
-    pub fn is_whitespace(c: u32) -> bool {
+    pub const fn is_whitespace(c: u32) -> bool {
         matches!(c, 0x20 | 0x09..=0x0D)
     }
 
     /// Whether the code point is an uppercase letter: `A-Z`.
-    pub fn is_upper(c: u32) -> bool {
+    pub const fn is_upper(c: u32) -> bool {
         matches!(c, 0x41..=0x5A)
     }
 
     /// Whether the code point is a hexadecimal digit: `A-F`, `a-f`, or `0-9`.
-    pub fn is_hex(c: u32) -> bool {
+    pub const fn is_hex(c: u32) -> bool {
         matches!(c, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66)
     }
 
     /// Whether the code point is a 7-bit ASCII character.
-    pub fn is_ascii(c: u32) -> bool {
+    pub const fn is_ascii(c: u32) -> bool {
         c < 128
     }
 
@@ -319,7 +319,7 @@ fn is_extended_pictographic(gb: GraphemeBreak) -> bool {
     gb == GraphemeBreak::extended_pictographic || gb == GraphemeBreak::emoji_modifier_base
 }
 
-fn is_sequence_continuation(gb: GraphemeBreak) -> bool {
+const fn is_sequence_continuation(gb: GraphemeBreak) -> bool {
     matches!(
         gb,
         GraphemeBreak::indic_conjunct_break_extend
@@ -495,12 +495,12 @@ pub fn grapheme_break_no_control(
 }
 
 /// Look up a code point's merged grapheme break property.
-pub fn grapheme_break_property(cp: u32) -> GraphemeBreak {
+pub const fn grapheme_break_property(cp: u32) -> GraphemeBreak {
     range_value(GRAPHEME_BREAK, cp, GraphemeBreak::other)
 }
 
 /// Look up a code point's no-control grapheme break property.
-pub fn grapheme_break_property_no_control(cp: u32) -> GraphemeBreakNoControl {
+pub const fn grapheme_break_property_no_control(cp: u32) -> GraphemeBreakNoControl {
     GraphemeBreakNoControl::from_merged(grapheme_break_property(cp))
 }
 
@@ -547,28 +547,28 @@ pub fn is_emoji_modifier(cp: u32) -> bool {
 /// cluster.
 ///
 /// This mirrors `wcwidth_zero_in_grapheme` from `Wcwidth::build`.
-pub fn zero_in_grapheme(cp: u32) -> bool {
+pub const fn zero_in_grapheme(cp: u32) -> bool {
     range_contains(WCWIDTH_ZERO_IN_GRAPHEME, cp)
 }
 
 /// Whether a code point is the base of an emoji variation sequence.
 ///
 /// This mirrors `is_emoji_vs_base` from `EmojiVs`.
-pub fn is_emoji_vs_base(cp: u32) -> bool {
+pub const fn is_emoji_vs_base(cp: u32) -> bool {
     range_contains(EMOJI_VS_BASE, cp)
 }
 
 /// Whether a code point is an emoji modifier base.
 ///
 /// This mirrors `is_emoji_modifier_base` from `EmojiData`.
-pub fn is_emoji_modifier_base(cp: u32) -> bool {
+pub const fn is_emoji_modifier_base(cp: u32) -> bool {
     range_contains(EMOJI_MODIFIER_BASE, cp)
 }
 
 /// Whether a code point has the `Emoji_Presentation` property.
 ///
 /// This mirrors `is_emoji_presentation` from `EmojiData`.
-pub fn is_emoji_presentation(cp: u32) -> bool {
+pub const fn is_emoji_presentation(cp: u32) -> bool {
     range_contains(EMOJI_PRESENTATION, cp)
 }
 
@@ -734,7 +734,7 @@ impl CaseFolding {
     ///
     /// Full case folding always yields at least one code point, so this is
     /// always `false`; it exists for symmetry with [`CaseFolding::len`].
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -778,7 +778,7 @@ pub fn case_folding_full(cp: u32) -> CaseFolding {
 }
 
 /// Look up the pool offset and length of a full case folding entry.
-fn case_folding_full_entry(cp: u32) -> Option<(u32, u8)> {
+const fn case_folding_full_entry(cp: u32) -> Option<(u32, u8)> {
     let mut lo = 0;
     let mut hi = CASE_FOLDING_FULL.len();
     while lo < hi {
@@ -858,7 +858,7 @@ pub enum GraphemeWidthEffect {
 /// Returns the width effect of appending `cp` after `prev` inside a cluster.
 ///
 /// The caller must already know there is no grapheme break between the two.
-pub fn grapheme_width_effect(prev: u32, cp: u32) -> GraphemeWidthEffect {
+pub const fn grapheme_width_effect(prev: u32, cp: u32) -> GraphemeWidthEffect {
     if cp == 0xFE0F || cp == 0xFE0E {
         if !is_emoji_vs_base(prev) {
             return GraphemeWidthEffect::Ignore;
@@ -939,7 +939,7 @@ pub fn grapheme_width(cps: &[u32]) -> GraphemeWidth {
 }
 
 /// Look up a value in a sorted, non-overlapping range table.
-fn range_value<T: Copy>(table: &[(u32, u32, T)], cp: u32, default: T) -> T {
+const fn range_value<T: Copy>(table: &[(u32, u32, T)], cp: u32, default: T) -> T {
     let mut lo = 0;
     let mut hi = table.len();
     while lo < hi {
@@ -957,7 +957,7 @@ fn range_value<T: Copy>(table: &[(u32, u32, T)], cp: u32, default: T) -> T {
 }
 
 /// Look up whether `cp` is in a sorted, non-overlapping range table.
-fn range_contains(table: &[(u32, u32)], cp: u32) -> bool {
+const fn range_contains(table: &[(u32, u32)], cp: u32) -> bool {
     let mut lo = 0;
     let mut hi = table.len();
     while lo < hi {

@@ -111,7 +111,7 @@ pub enum DecompressError {
 /// bytes can require one extension byte. The additional 16-byte margin covers
 /// the token and the format's fixed overhead. Callers can allocate this amount
 /// once and reuse it for any block no larger than `input_len`.
-pub fn compress_bound(input_len: usize) -> Result<usize, CompressError> {
+pub const fn compress_bound(input_len: usize) -> Result<usize, CompressError> {
     if input_len > MAX_INPUT_SIZE {
         return Err(CompressError::InputTooLarge);
     }
@@ -441,7 +441,7 @@ fn emit_last_literals(
 /// Return the number of extension bytes needed when a length is represented by
 /// a token nibble plus zero or more bytes. An extended length always ends with
 /// a byte below 255, so an exact multiple of 255 requires a final zero byte.
-fn encoded_length_bytes(encoded_len: usize) -> usize {
+const fn encoded_length_bytes(encoded_len: usize) -> usize {
     if encoded_len < 15 {
         return 0;
     }
@@ -452,7 +452,7 @@ fn encoded_length_bytes(encoded_len: usize) -> usize {
 ///
 /// Each 255 byte means "add 255 and continue". The final byte is always less
 /// than 255 and may be zero.
-fn write_length(output: &mut [u8], op: &mut usize, mut length: usize) {
+const fn write_length(output: &mut [u8], op: &mut usize, mut length: usize) {
     while length >= 255 {
         output[*op] = 255;
         *op += 1;
@@ -549,7 +549,7 @@ fn candidate_position(ip: usize, stored: u16) -> Option<usize> {
 /// maintaining a counter, which keeps ordinary terminal-page searches cheap.
 /// Longer runs enable gradually increasing steps for incompressible data.
 #[inline]
-fn advance_search(ip: &mut usize, anchor: usize, attempts: &mut usize) {
+const fn advance_search(ip: &mut usize, anchor: usize, attempts: &mut usize) {
     if *attempts == 0 {
         *ip += 1;
         if *ip - anchor == 1024 {
@@ -701,7 +701,7 @@ fn copy_match(output: &mut [u8], mut op: usize, offset: usize, match_len: usize)
 
 /// Map a four-byte input sequence to its scratch-table slot.
 #[inline]
-fn hash_sequence(sequence: u32) -> usize {
+const fn hash_sequence(sequence: u32) -> usize {
     (sequence.wrapping_mul(HASH_MULTIPLIER) >> (32 - HASH_LOG)) as usize
 }
 

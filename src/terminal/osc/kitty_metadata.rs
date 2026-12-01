@@ -53,7 +53,7 @@ pub struct ValueIterator<'a> {
 
 impl<'a> ValueIterator<'a> {
     /// Initialize an iterator borrowing `metadata`.
-    pub fn new(
+    pub const fn new(
         metadata: &'a [u8],
         key: &'a [u8],
         valid_value_characters: Option<&'a [u8]>,

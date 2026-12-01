@@ -60,7 +60,7 @@ impl State {
     }
 
     /// True while the platform input method has been enabled.
-    pub fn enabled(&self) -> bool {
+    pub const fn enabled(&self) -> bool {
         self.enabled
     }
 
@@ -70,7 +70,7 @@ impl State {
     /// and uses to suppress text from `KeyboardInput`. It is false when an IME
     /// is enabled but not currently composing, so ordinary typing is not
     /// affected.
-    pub fn composing(&self) -> bool {
+    pub const fn composing(&self) -> bool {
         !self.preedit.is_empty()
     }
 
@@ -83,7 +83,7 @@ impl State {
     ///
     /// `None` means the preedit cursor should be hidden. The range is only
     /// meaningful together with [`State::preedit`].
-    pub fn preedit_cursor(&self) -> Option<(usize, usize)> {
+    pub const fn preedit_cursor(&self) -> Option<(usize, usize)> {
         self.preedit_cursor
     }
 

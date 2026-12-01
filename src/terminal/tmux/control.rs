@@ -83,7 +83,7 @@ pub enum ControlError {
 
 impl ControlParser {
     /// Create a parser with the default one MiB limit.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: State::Idle,
             buffer: Vec::new(),

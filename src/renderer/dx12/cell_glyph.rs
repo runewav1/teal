@@ -85,7 +85,7 @@ pub(super) fn rectangles(
 
 /// Solid, uniform-weight orthogonal lines. Dashed, mixed, double, rounded,
 /// and diagonal characters still use the configured font.
-fn box_arms(codepoint: u32) -> Option<(u8, u32)> {
+const fn box_arms(codepoint: u32) -> Option<(u8, u32)> {
     let (arms, heavy) = match codepoint {
         0x2500 | 0x2501 => (LEFT | RIGHT, 0x2501),
         0x2502 | 0x2503 => (UP | DOWN, 0x2503),

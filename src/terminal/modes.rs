@@ -60,23 +60,23 @@ impl ModeState {
     }
 
     /// Set a mode to a value.
-    pub fn set(&mut self, mode: Mode, value: bool) {
+    pub const fn set(&mut self, mode: Mode, value: bool) {
         self.values.set(mode, value);
     }
 
     /// Set the reset default and current value for a mode.
-    pub fn set_default(&mut self, mode: Mode, value: bool) {
+    pub const fn set_default(&mut self, mode: Mode, value: bool) {
         self.values.set(mode, value);
         self.default.set(mode, value);
     }
 
     /// Get the value of a mode.
-    pub fn get(&self, mode: Mode) -> bool {
+    pub const fn get(&self, mode: Mode) -> bool {
         self.values.get(mode)
     }
 
     /// Get the value a mode is reset to.
-    pub fn get_default(&self, mode: Mode) -> bool {
+    pub const fn get_default(&self, mode: Mode) -> bool {
         self.default.get(mode)
     }
 
@@ -84,13 +84,13 @@ impl ModeState {
     /// [`ModeState::restore`]. This will only be accurate if the previous mode
     /// was saved exactly once and not restored. Otherwise this will just keep
     /// restoring the last stored value in memory.
-    pub fn save(&mut self, mode: Mode) {
+    pub const fn save(&mut self, mode: Mode) {
         let value = self.values.get(mode);
         self.saved.set(mode, value);
     }
 
     /// See [`ModeState::save`]. This returns the restored value.
-    pub fn restore(&mut self, mode: Mode) -> bool {
+    pub const fn restore(&mut self, mode: Mode) -> bool {
         let value = self.saved.get(mode);
         self.values.set(mode, value);
         value
@@ -168,7 +168,7 @@ pub struct ModePacked {
 
 impl ModePacked {
     /// Set a mode to a value.
-    pub fn set(&mut self, mode: Mode, value: bool) {
+    pub const fn set(&mut self, mode: Mode, value: bool) {
         let bit = 1u64 << mode.entry_index();
         if value {
             self.bits |= bit;
@@ -268,12 +268,12 @@ impl Mode {
     }
 
     /// The table entry for this mode.
-    fn entry(self) -> &'static ModeEntry {
+    const fn entry(self) -> &'static ModeEntry {
         &MODE_ENTRIES[self.entry_index()]
     }
 
     /// The upstream Ghostty name of this mode.
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         self.entry().name
     }
 
@@ -398,7 +398,7 @@ pub fn mode_from_int(v: u16, ansi: bool) -> Option<Mode> {
 ///
 /// This excludes modes whose set/reset operations have side effects beyond
 /// changing the mode bit; those must use their semantic configuration API.
-pub fn default_configurable(mode: Mode) -> bool {
+pub const fn default_configurable(mode: Mode) -> bool {
     mode.entry().default_configurable
 }
 
@@ -642,9 +642,9 @@ pub struct ReportTag {
 
 impl ReportTag {
     /// Build a report tag from a mode.
-    pub fn from_mode(mode: Mode) -> ReportTag {
+    pub const fn from_mode(mode: Mode) -> Self {
         let tag = ModeTag::from_mode(mode);
-        ReportTag {
+        Self {
             value: tag.value,
             ansi: tag.ansi,
         }

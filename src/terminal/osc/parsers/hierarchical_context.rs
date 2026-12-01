@@ -231,19 +231,19 @@ pub enum ContextType {
 }
 
 impl ContextType {
-    const ALL: [(&[u8], ContextType); 12] = [
-        (b"boot", ContextType::Boot),
-        (b"container", ContextType::Container),
-        (b"vm", ContextType::Vm),
-        (b"elevate", ContextType::Elevate),
-        (b"chpriv", ContextType::Chpriv),
-        (b"subcontext", ContextType::Subcontext),
-        (b"remote", ContextType::Remote),
-        (b"shell", ContextType::Shell),
-        (b"command", ContextType::Command),
-        (b"app", ContextType::App),
-        (b"service", ContextType::Service),
-        (b"session", ContextType::Session),
+    const ALL: [(&[u8], Self); 12] = [
+        (b"boot", Self::Boot),
+        (b"container", Self::Container),
+        (b"vm", Self::Vm),
+        (b"elevate", Self::Elevate),
+        (b"chpriv", Self::Chpriv),
+        (b"subcontext", Self::Subcontext),
+        (b"remote", Self::Remote),
+        (b"shell", Self::Shell),
+        (b"command", Self::Command),
+        (b"app", Self::App),
+        (b"service", Self::Service),
+        (b"session", Self::Session),
     ];
 
     /// Parse a context type.
@@ -265,7 +265,7 @@ pub enum ExitStatus {
 
 impl ExitStatus {
     /// Parse an exit status.
-    pub fn parse(value: &[u8]) -> Option<Self> {
+    pub const fn parse(value: &[u8]) -> Option<Self> {
         match value {
             b"success" => Some(Self::Success),
             b"failure" => Some(Self::Failure),

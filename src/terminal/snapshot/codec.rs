@@ -64,12 +64,12 @@ pub struct Decoded {
 
 impl Decoded {
     /// The advisory history extent for a screen key.
-    pub fn history_rows(&self, key: ScreenKey) -> Option<u64> {
+    pub const fn history_rows(&self, key: ScreenKey) -> Option<u64> {
         self.history_rows[key_index(key)]
     }
 
     /// The Kitty image counts for a screen key.
-    pub fn kitty(&self, key: ScreenKey) -> kitty::Counts {
+    pub const fn kitty(&self, key: ScreenKey) -> kitty::Counts {
         self.kitty[key_index(key)]
     }
 
@@ -78,7 +78,7 @@ impl Decoded {
     /// # Panics
     ///
     /// Panics if called more than once.
-    pub fn to_owned(&mut self) -> Terminal {
+    pub const fn to_owned(&mut self) -> Terminal {
         self.terminal.take().expect("terminal already transferred")
     }
 
@@ -86,7 +86,7 @@ impl Decoded {
     pub fn deinit(self) {}
 }
 
-fn key_index(key: ScreenKey) -> usize {
+const fn key_index(key: ScreenKey) -> usize {
     match key {
         ScreenKey::Primary => 0,
         ScreenKey::Alternate => 1,
@@ -216,7 +216,7 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     /// Create a decoder over one snapshot.
-    pub fn init(source: &'a [u8]) -> Self {
+    pub const fn init(source: &'a [u8]) -> Self {
         Self {
             reader: record::Reader::new(source),
             base: 0,
@@ -225,7 +225,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// The current byte offset in the source.
-    pub fn position(&self) -> usize {
+    pub const fn position(&self) -> usize {
         self.base + self.reader.position()
     }
 

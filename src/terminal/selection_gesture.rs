@@ -705,7 +705,7 @@ pub struct Release {
 struct PressRequiresReset;
 
 /// Return the elapsed time in milliseconds, or `None` if time went backwards.
-fn time_since(time: Timestamp, prev_time: Timestamp) -> Option<u64> {
+const fn time_since(time: Timestamp, prev_time: Timestamp) -> Option<u64> {
     time.0.checked_sub(prev_time.0)
 }
 
@@ -727,7 +727,7 @@ fn pixel_from_float(value: f64) -> u32 {
 }
 
 /// Build a line selection that keeps the untrimmed range.
-fn select_line_untrimmed(pin: Pin) -> SelectLine<'static> {
+const fn select_line_untrimmed(pin: Pin) -> SelectLine<'static> {
     SelectLine {
         pin,
         whitespace: None,

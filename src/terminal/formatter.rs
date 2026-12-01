@@ -50,7 +50,7 @@ impl Format {
 }
 
 /// Returns true if the format emits styled output (not plain text).
-pub fn format_styled(fmt: Format) -> bool {
+pub const fn format_styled(fmt: Format) -> bool {
     !matches!(fmt, Format::Plain)
 }
 
@@ -167,7 +167,7 @@ impl PinMap {
     }
 
     /// The total number of bytes mapped.
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.points.len()
     }
 
@@ -272,7 +272,7 @@ pub enum Content {
 
 impl<'a> ScreenFormatter<'a> {
     /// Initialize a formatter for the given screen.
-    pub fn new(screen: &'a mut PageList, opts: Options) -> Self {
+    pub const fn new(screen: &'a mut PageList, opts: Options) -> Self {
         Self {
             screen,
             opts,
@@ -332,7 +332,7 @@ pub struct PageListFormatter<'a> {
 
 impl<'a> PageListFormatter<'a> {
     /// Initialize a formatter over a page list.
-    pub fn new(list: &'a mut PageList, opts: Options) -> Self {
+    pub const fn new(list: &'a mut PageList, opts: Options) -> Self {
         Self {
             list,
             opts,
@@ -461,7 +461,7 @@ impl TrailingState {
 
 impl<'a> PageFormatter<'a> {
     /// Initialize a page formatter.
-    pub fn new(page: &'a Page, opts: Options) -> Self {
+    pub const fn new(page: &'a Page, opts: Options) -> Self {
         Self {
             page,
             opts,

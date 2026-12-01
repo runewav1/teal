@@ -45,7 +45,7 @@ pub struct CursorFlags {
 }
 
 impl CursorFlags {
-    fn from_cursor(cursor: &Cursor) -> Self {
+    const fn from_cursor(cursor: &Cursor) -> Self {
         Self {
             pending_wrap: cursor.pending_wrap,
             protected: cursor.protected,
@@ -54,7 +54,7 @@ impl CursorFlags {
         }
     }
 
-    fn encode(self) -> u8 {
+    const fn encode(self) -> u8 {
         let mut raw = 0u8;
         if self.pending_wrap {
             raw |= 1 << 0;
@@ -70,7 +70,7 @@ impl CursorFlags {
     }
 
     /// Decode the cursor flag registry, normalizing unknown semantic state.
-    pub fn decode(raw: u8) -> Self {
+    pub const fn decode(raw: u8) -> Self {
         Self {
             pending_wrap: raw & 1 != 0,
             protected: raw & 2 != 0,
@@ -84,7 +84,7 @@ impl CursorFlags {
     }
 }
 
-fn charset_code(value: charsets::Charset) -> u16 {
+const fn charset_code(value: charsets::Charset) -> u16 {
     match value {
         charsets::Charset::Utf8 => 0,
         charsets::Charset::Ascii => 1,
@@ -93,7 +93,7 @@ fn charset_code(value: charsets::Charset) -> u16 {
     }
 }
 
-fn charset_from_code(raw: u16) -> charsets::Charset {
+const fn charset_from_code(raw: u16) -> charsets::Charset {
     match raw {
         1 => charsets::Charset::Ascii,
         2 => charsets::Charset::British,
@@ -102,7 +102,7 @@ fn charset_from_code(raw: u16) -> charsets::Charset {
     }
 }
 
-fn slot_code(value: charsets::Slots) -> u16 {
+const fn slot_code(value: charsets::Slots) -> u16 {
     match value {
         charsets::Slots::G0 => 0,
         charsets::Slots::G1 => 1,
@@ -111,7 +111,7 @@ fn slot_code(value: charsets::Slots) -> u16 {
     }
 }
 
-fn slot_from_code(raw: u16) -> Option<charsets::Slots> {
+const fn slot_from_code(raw: u16) -> Option<charsets::Slots> {
     match raw {
         0 => Some(charsets::Slots::G0),
         1 => Some(charsets::Slots::G1),
@@ -121,7 +121,7 @@ fn slot_from_code(raw: u16) -> Option<charsets::Slots> {
     }
 }
 
-fn encode_charset_state(value: CharsetState) -> u16 {
+const fn encode_charset_state(value: CharsetState) -> u16 {
     let mut raw = 0u16;
     raw |= charset_code(value.charsets.get(charsets::Slots::G0));
     raw |= charset_code(value.charsets.get(charsets::Slots::G1)) << 2;
@@ -173,7 +173,7 @@ pub struct KittyFlags {
 }
 
 impl KittyFlags {
-    fn from_native(value: NativeFlags) -> Self {
+    const fn from_native(value: NativeFlags) -> Self {
         Self {
             disambiguate: value.disambiguate,
             report_events: value.report_events,
@@ -183,7 +183,7 @@ impl KittyFlags {
         }
     }
 
-    fn native(self) -> NativeFlags {
+    const fn native(self) -> NativeFlags {
         NativeFlags {
             disambiguate: self.disambiguate,
             report_events: self.report_events,
@@ -201,7 +201,7 @@ impl KittyFlags {
             | ((self.report_associated as u8) << 4)
     }
 
-    fn decode(raw: u8) -> Self {
+    const fn decode(raw: u8) -> Self {
         Self {
             disambiguate: raw & 1 != 0,
             report_events: raw & 2 != 0,
@@ -258,11 +258,11 @@ pub struct SavedCursorFlags {
 }
 
 impl SavedCursorFlags {
-    fn encode(self) -> u8 {
+    const fn encode(self) -> u8 {
         (self.protected as u8) | ((self.pending_wrap as u8) << 1) | ((self.origin as u8) << 2)
     }
 
-    fn decode(raw: u8) -> Self {
+    const fn decode(raw: u8) -> Self {
         Self {
             protected: raw & 1 != 0,
             pending_wrap: raw & 2 != 0,
@@ -275,7 +275,7 @@ impl SavedCursorSnapshot {
     /// Number of bytes in the fixed saved cursor.
     pub const LEN: usize = 23;
 
-    fn from_native(value: &SavedCursor) -> Self {
+    const fn from_native(value: &SavedCursor) -> Self {
         Self {
             x: value.x,
             y: value.y,
@@ -408,7 +408,7 @@ impl Header {
         out.push(kind);
         out.push(value);
         out.push(u8::from(self.saved_cursor_present));
-        debug_assert_eq!(Header::LEN, out.len());
+        debug_assert_eq!(Self::LEN, out.len());
     }
 
     /// Decode the fixed SCREEN payload header.
@@ -476,7 +476,9 @@ impl Header {
     }
 }
 
-fn click_events_from_code(raw: u8) -> Option<crate::terminal::osc::semantic_prompt::ClickEvents> {
+const fn click_events_from_code(
+    raw: u8,
+) -> Option<crate::terminal::osc::semantic_prompt::ClickEvents> {
     match raw {
         0 => Some(crate::terminal::osc::semantic_prompt::ClickEvents::Absolute),
         1 => Some(crate::terminal::osc::semantic_prompt::ClickEvents::Relative),
@@ -484,7 +486,7 @@ fn click_events_from_code(raw: u8) -> Option<crate::terminal::osc::semantic_prom
     }
 }
 
-fn click_from_code(raw: u8) -> Option<crate::terminal::osc::semantic_prompt::Click> {
+const fn click_from_code(raw: u8) -> Option<crate::terminal::osc::semantic_prompt::Click> {
     match raw {
         0 => Some(crate::terminal::osc::semantic_prompt::Click::Line),
         1 => Some(crate::terminal::osc::semantic_prompt::Click::Multiple),

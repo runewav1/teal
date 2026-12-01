@@ -225,7 +225,7 @@ config_enum! {
 
 impl AlphaBlending {
     /// Whether blending happens in linear space.
-    pub fn is_linear(self) -> bool {
+    pub const fn is_linear(self) -> bool {
         match self {
             Self::Native => false,
             Self::Linear | Self::LinearCorrected => true,

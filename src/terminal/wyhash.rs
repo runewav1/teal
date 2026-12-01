@@ -141,7 +141,7 @@ impl Wyhash {
         }
     }
 
-    fn final0(&mut self) {
+    const fn final0(&mut self) {
         self.state[0] ^= self.state[1] ^ self.state[2];
     }
 

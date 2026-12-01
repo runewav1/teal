@@ -293,11 +293,11 @@ pub enum Event {
 
 impl Event {
     /// The conclusion event for a performed operation.
-    pub fn concluded(op: Operation) -> Event {
+    pub const fn concluded(op: Operation) -> Self {
         match op {
-            Operation::None => Event::ConcludedNone,
-            Operation::Copy => Event::ConcludedCopy,
-            Operation::Move => Event::ConcludedMove,
+            Operation::None => Self::ConcludedNone,
+            Operation::Copy => Self::ConcludedCopy,
+            Operation::Move => Self::ConcludedMove,
         }
     }
 }
@@ -419,13 +419,13 @@ struct Offered {
 }
 
 impl Offered {
-    fn new(mimes: &[&[u8]]) -> Offered {
+    fn new(mimes: &[&[u8]]) -> Self {
         let mut payload = Vec::new();
         for mime in mimes {
             payload.extend_from_slice(mime);
             payload.push(b' ');
         }
-        Offered {
+        Self {
             mimes: mimes.iter().map(|mime| mime.to_vec()).collect(),
             payload,
         }
@@ -487,7 +487,7 @@ impl State {
     /// responded yet (embedders should fall back to their default,
     /// typically copy) or `Some(Operation::None)` when the client
     /// rejected the drag.
-    pub fn client_accepted(&self) -> Option<Operation> {
+    pub const fn client_accepted(&self) -> Option<Operation> {
         if self.drop.accept_in_progress {
             return None;
         }
@@ -564,7 +564,7 @@ impl State {
         // Copy the items so they can be served after this call returns.
         // Items beyond the cap are dropped so the held list always
         // matches the advertised MIME list.
-        let accepted_items = &items[..items.len().min(State::MAX_ITEMS)];
+        let accepted_items = &items[..items.len().min(Self::MAX_ITEMS)];
         let copies: Vec<OwnedItem> = accepted_items
             .iter()
             .map(|item| OwnedItem {

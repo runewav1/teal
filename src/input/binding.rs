@@ -138,7 +138,7 @@ impl Flags {
     }
 
     /// Build flags from [`Flags::cval`]'s bit layout.
-    pub fn from_cval(value: u8) -> Self {
+    pub const fn from_cval(value: u8) -> Self {
         Self {
             consumed: value & 0b0001 != 0,
             all: value & 0b0010 != 0,
@@ -1173,7 +1173,7 @@ impl Action {
     }
 
     /// The scope in which this action must be executed.
-    pub fn scope(&self) -> Scope {
+    pub const fn scope(&self) -> Scope {
         match self {
             // Doesn't really matter, so use app.
             Self::Ignore | Self::Unbind => Scope::App,
@@ -1282,7 +1282,7 @@ impl Action {
 
 impl Action {
     /// The configuration name of this action.
-    pub fn name(&self) -> &'static str {
+    pub const fn name(&self) -> &'static str {
         match self {
             Self::Ignore => "ignore",
             Self::Unbind => "unbind",
@@ -1774,7 +1774,7 @@ impl Trigger {
     }
 
     /// True if this trigger has no key set.
-    pub fn is_key_unset(&self) -> bool {
+    pub const fn is_key_unset(&self) -> bool {
         matches!(self.key, TriggerKey::Physical(Key::Unidentified))
     }
 
@@ -1860,7 +1860,7 @@ impl fmt::Display for Trigger {
 ///
 /// Used when the platform does not report an unshifted codepoint, so bindings
 /// written as `ctrl+shift+o` (unicode) still match a `KeyO` press.
-fn unicode_from_physical_key(key: Key) -> Option<u32> {
+const fn unicode_from_physical_key(key: Key) -> Option<u32> {
     let cp = match key {
         Key::KeyA => 'a',
         Key::KeyB => 'b',
@@ -2098,7 +2098,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Reset the parser to the beginning of the sequence.
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.trigger_it.i = 0;
     }
 }
@@ -2168,7 +2168,7 @@ impl SequenceIterator<'_> {
     }
 
     /// True if there are no more triggers to parse.
-    fn done(&self) -> bool {
+    const fn done(&self) -> bool {
         self.i > self.input.len()
     }
 }
@@ -2255,7 +2255,7 @@ pub struct GenericLeaf<'a> {
 
 impl GenericLeaf<'_> {
     /// The actions in this leaf.
-    pub fn actions_slice(&self) -> &[Action] {
+    pub const fn actions_slice(&self) -> &[Action] {
         match &self.actions {
             GenericLeafActions::Single(actions) => actions,
             GenericLeafActions::Many(actions) => actions,
@@ -2286,7 +2286,7 @@ impl Value {
     }
 
     /// The leaf if this is a single-action binding.
-    pub fn as_leaf(&self) -> Option<&Leaf> {
+    pub const fn as_leaf(&self) -> Option<&Leaf> {
         match self {
             Self::Leaf(leaf) => Some(leaf),
             _ => None,
@@ -2294,7 +2294,7 @@ impl Value {
     }
 
     /// The chained leaf if this is a multi-action binding.
-    pub fn as_leaf_chained(&self) -> Option<&LeafChained> {
+    pub const fn as_leaf_chained(&self) -> Option<&LeafChained> {
         match self {
             Self::LeafChained(leaf) => Some(leaf),
             _ => None,
@@ -2302,17 +2302,17 @@ impl Value {
     }
 
     /// True if this value is a single-action binding.
-    pub fn is_leaf(&self) -> bool {
+    pub const fn is_leaf(&self) -> bool {
         matches!(self, Self::Leaf(_))
     }
 
     /// True if this value is a chained binding.
-    pub fn is_leaf_chained(&self) -> bool {
+    pub const fn is_leaf_chained(&self) -> bool {
         matches!(self, Self::LeafChained(_))
     }
 
     /// True if this value is a leader.
-    pub fn is_leader(&self) -> bool {
+    pub const fn is_leader(&self) -> bool {
         matches!(self, Self::Leader(_))
     }
 }
@@ -2670,7 +2670,7 @@ impl Set {
         set.put_flags_local(trigger, action, flags);
     }
 
-    fn ensure_path(&mut self, path: &[Trigger]) -> &mut Set {
+    fn ensure_path(&mut self, path: &[Trigger]) -> &mut Self {
         let mut set = self;
         for trigger in path {
             set = set.ensure_leader(*trigger);
@@ -2678,7 +2678,7 @@ impl Set {
         set
     }
 
-    fn ensure_leader(&mut self, trigger: Trigger) -> &mut Set {
+    fn ensure_leader(&mut self, trigger: Trigger) -> &mut Self {
         let replace = matches!(
             self.bindings.get(&trigger),
             Some(value) if !value.is_leader()
@@ -2700,7 +2700,7 @@ impl Set {
         }
     }
 
-    fn get_set_mut(&mut self, path: &[Trigger]) -> Option<&mut Set> {
+    fn get_set_mut(&mut self, path: &[Trigger]) -> Option<&mut Self> {
         let mut set = self;
         for trigger in path {
             set = match set.bindings.get_mut(trigger) {

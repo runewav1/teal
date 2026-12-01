@@ -91,7 +91,7 @@ pub struct Steps {
 }
 
 impl Steps {
-    pub fn is_zero(self) -> bool {
+    pub const fn is_zero(self) -> bool {
         self.x == 0 && self.y == 0
     }
 }
@@ -187,7 +187,7 @@ impl Scroller {
     }
 
     /// Whether a glide is in progress.
-    pub fn is_gliding(&self) -> bool {
+    pub const fn is_gliding(&self) -> bool {
         self.glide.is_some()
     }
 
@@ -385,6 +385,6 @@ fn take_lines(remainder: &mut f64, px: f64, line_px: f64) -> i32 {
     lines.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
-fn finite(value: f64) -> f64 {
+const fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }

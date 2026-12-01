@@ -200,7 +200,7 @@ impl FontStack {
     }
 
     /// The primary face.
-    pub fn primary(&self) -> FaceId {
+    pub const fn primary(&self) -> FaceId {
         self.primary
     }
 
@@ -210,7 +210,7 @@ impl FontStack {
     }
 
     /// The primary family's bold face, if one was loaded.
-    pub fn bold_face(&self) -> Option<FaceId> {
+    pub const fn bold_face(&self) -> Option<FaceId> {
         self.bold
     }
 
@@ -225,12 +225,12 @@ impl FontStack {
     }
 
     /// The current requested pixel size.
-    pub fn size_px(&self) -> f32 {
+    pub const fn size_px(&self) -> f32 {
         self.size_px
     }
 
     /// Cell, underline, and cursor metrics for the primary face.
-    pub fn metrics(&self) -> &Metrics {
+    pub const fn metrics(&self) -> &Metrics {
         &self.metrics
     }
 
@@ -439,7 +439,7 @@ fn query_family(db: &Database, family: &str) -> Option<fontdb::ID> {
     db.query(&query(&[Family::Name(family)]))
 }
 
-fn query<'a>(families: &'a [Family<'a>]) -> Query<'a> {
+const fn query<'a>(families: &'a [Family<'a>]) -> Query<'a> {
     Query {
         families,
         weight: Weight::NORMAL,

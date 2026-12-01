@@ -404,11 +404,11 @@ impl<'a> Parser<'a> {
     /// Return true if the present position has a colon separator.
     ///
     /// This is always false for the last value since it has no separator.
-    fn is_colon(&self) -> bool {
+    const fn is_colon(&self) -> bool {
         self.params_sep.is_set(self.idx)
     }
 
-    fn count_colon(&self) -> usize {
+    const fn count_colon(&self) -> usize {
         let mut count = 0;
         let mut idx = self.idx;
         while idx + 1 < self.params.len() && self.params_sep.is_set(idx) {
@@ -419,7 +419,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Consume all the remaining parameters separated by a colon.
-    fn consume_unknown_colon(&mut self) {
+    const fn consume_unknown_colon(&mut self) {
         let count = self.count_colon();
         self.idx += count + 1;
     }

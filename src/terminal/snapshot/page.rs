@@ -332,7 +332,7 @@ fn decode_payload_body(reader: &mut io::Reader<'_>, page: &mut Page, header: Hea
     Ok(())
 }
 
-fn map_page_error(err: PageError) -> Error {
+const fn map_page_error(err: PageError) -> Error {
     match err {
         PageError::OutOfMemory => Error::OutOfMemory,
     }

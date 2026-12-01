@@ -39,22 +39,22 @@ impl GlyphCache {
     }
 
     /// The font stack.
-    pub fn stack(&self) -> &FontStack {
+    pub const fn stack(&self) -> &FontStack {
         &self.stack
     }
 
     /// The mutable font stack, for size changes or face queries.
-    pub fn stack_mut(&mut self) -> &mut FontStack {
+    pub const fn stack_mut(&mut self) -> &mut FontStack {
         &mut self.stack
     }
 
     /// The current primary metrics.
-    pub fn metrics(&self) -> &Metrics {
+    pub const fn metrics(&self) -> &Metrics {
         self.stack.metrics()
     }
 
     /// The atlases.
-    pub fn atlas(&self) -> &AtlasSet {
+    pub const fn atlas(&self) -> &AtlasSet {
         &self.atlas
     }
 

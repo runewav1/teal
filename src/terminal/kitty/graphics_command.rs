@@ -310,7 +310,7 @@ impl Parser {
         Ok(decoded)
     }
 
-    fn accumulate_value(&mut self, c: u8, overflow_state: State) {
+    const fn accumulate_value(&mut self, c: u8, overflow_state: State) {
         let idx = self.kv_temp_len;
         self.kv_temp_len += 1;
         if self.kv_temp_len > self.kv_temp.len() {
@@ -455,7 +455,7 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, ParseError> {
     Ok(output)
 }
 
-fn base64_value(c: u8) -> Option<u8> {
+const fn base64_value(c: u8) -> Option<u8> {
     match c {
         b'A'..=b'Z' => Some(c - b'A'),
         b'a'..=b'z' => Some(c - b'a' + 26),
@@ -545,7 +545,7 @@ impl Response {
     }
 
     /// Empty response.
-    pub fn empty(&self) -> bool {
+    pub const fn empty(&self) -> bool {
         self.id == 0 && self.image_number == 0
     }
 }
@@ -570,7 +570,7 @@ impl Command {
     }
 
     /// Returns the transmission data if it has any.
-    pub fn transmission(&self) -> Option<Transmission> {
+    pub const fn transmission(&self) -> Option<Transmission> {
         match &self.control {
             Control::Query(t) | Control::Transmit(t) => Some(*t),
             Control::TransmitAndDisplay { transmission, .. } => Some(*transmission),
@@ -580,7 +580,7 @@ impl Command {
     }
 
     /// Returns the display data if it has any.
-    pub fn display(&self) -> Option<Display> {
+    pub const fn display(&self) -> Option<Display> {
         match &self.control {
             Control::Display(d) => Some(*d),
             Control::TransmitAndDisplay { display, .. } => Some(*display),
@@ -589,7 +589,7 @@ impl Command {
     }
 
     /// The action tag of this command.
-    pub fn action(&self) -> Action {
+    pub const fn action(&self) -> Action {
         match &self.control {
             Control::Query(_) => Action::Query,
             Control::Transmit(_) => Action::Transmit,
@@ -646,39 +646,39 @@ pub enum Control {
 
 impl Control {
     /// Returns the image and placement identifiers for any action.
-    pub fn identifiers(&self) -> Identifiers {
+    pub const fn identifiers(&self) -> Identifiers {
         match self {
-            Control::Query(t) | Control::Transmit(t) => Identifiers {
+            Self::Query(t) | Self::Transmit(t) => Identifiers {
                 image_id: t.image_id,
                 image_number: t.image_number,
                 placement_id: t.placement_id,
             },
-            Control::TransmitAndDisplay { transmission, .. } => Identifiers {
+            Self::TransmitAndDisplay { transmission, .. } => Identifiers {
                 image_id: transmission.image_id,
                 image_number: transmission.image_number,
                 placement_id: transmission.placement_id,
             },
-            Control::Display(d) => Identifiers {
+            Self::Display(d) => Identifiers {
                 image_id: d.image_id,
                 image_number: d.image_number,
                 placement_id: d.placement_id,
             },
-            Control::Delete(d) => Identifiers {
+            Self::Delete(d) => Identifiers {
                 image_id: d.image_id,
                 image_number: d.image_number,
                 placement_id: d.placement_id,
             },
-            Control::TransmitAnimationFrame(f) => Identifiers {
+            Self::TransmitAnimationFrame(f) => Identifiers {
                 image_id: f.transmission.image_id,
                 image_number: f.transmission.image_number,
                 placement_id: f.transmission.placement_id,
             },
-            Control::ControlAnimation(a) => Identifiers {
+            Self::ControlAnimation(a) => Identifiers {
                 image_id: a.image_id,
                 image_number: a.image_number,
                 placement_id: a.placement_id,
             },
-            Control::ComposeAnimation(c) => Identifiers {
+            Self::ComposeAnimation(c) => Identifiers {
                 image_id: c.image_id,
                 image_number: c.image_number,
                 placement_id: c.placement_id,
@@ -876,7 +876,7 @@ pub struct Usage {
 
 impl Usage {
     /// The default usage hints.
-    pub const DEFAULT: Usage = Usage { bits: 0 };
+    pub const DEFAULT: Self = Self { bits: 0 };
 
     /// Build usage hints from their raw 32-bit value.
     pub const fn from_bits(bits: u32) -> Self {

@@ -154,37 +154,37 @@ pub enum Command {
 
 impl Command {
     /// The key identifying this command's variant.
-    pub fn key(&self) -> Key {
+    pub const fn key(&self) -> Key {
         match self {
-            Command::Invalid => Key::Invalid,
-            Command::ChangeWindowTitle { .. } => Key::ChangeWindowTitle,
-            Command::ChangeWindowIcon { .. } => Key::ChangeWindowIcon,
-            Command::SemanticPrompt(_) => Key::SemanticPrompt,
-            Command::ClipboardContents { .. } => Key::ClipboardContents,
-            Command::ReportPwd { .. } => Key::ReportPwd,
-            Command::MouseShape { .. } => Key::MouseShape,
-            Command::ColorOperation { .. } => Key::ColorOperation,
-            Command::KittyColorProtocol(_) => Key::KittyColorProtocol,
-            Command::ShowDesktopNotification { .. } => Key::ShowDesktopNotification,
-            Command::HyperlinkStart { .. } => Key::HyperlinkStart,
-            Command::HyperlinkEnd => Key::HyperlinkEnd,
-            Command::ConemuSleep { .. } => Key::ConemuSleep,
-            Command::ConemuShowMessageBox(_) => Key::ConemuShowMessageBox,
-            Command::ConemuChangeTabTitle(_) => Key::ConemuChangeTabTitle,
-            Command::ConemuProgressReport(_) => Key::ConemuProgressReport,
-            Command::ConemuWaitInput => Key::ConemuWaitInput,
-            Command::ConemuGuimacro(_) => Key::ConemuGuimacro,
-            Command::ConemuRunProcess(_) => Key::ConemuRunProcess,
-            Command::ConemuOutputEnvironmentVariable(_) => Key::ConemuOutputEnvironmentVariable,
-            Command::ConemuXtermEmulation { .. } => Key::ConemuXtermEmulation,
-            Command::ConemuComment(_) => Key::ConemuComment,
-            Command::KittyTextSizing(_) => Key::KittyTextSizing,
-            Command::KittyClipboardProtocol(_) => Key::KittyClipboardProtocol,
-            Command::KittyDndProtocol(_) => Key::KittyDndProtocol,
-            Command::HierarchicalContext(_) => Key::HierarchicalContext,
-            Command::KittyDesktopNotification(_) => Key::KittyDesktopNotification,
-            Command::Unknown(_) => Key::Unknown,
-            Command::ProgramStatus(_) => Key::ProgramStatus,
+            Self::Invalid => Key::Invalid,
+            Self::ChangeWindowTitle { .. } => Key::ChangeWindowTitle,
+            Self::ChangeWindowIcon { .. } => Key::ChangeWindowIcon,
+            Self::SemanticPrompt(_) => Key::SemanticPrompt,
+            Self::ClipboardContents { .. } => Key::ClipboardContents,
+            Self::ReportPwd { .. } => Key::ReportPwd,
+            Self::MouseShape { .. } => Key::MouseShape,
+            Self::ColorOperation { .. } => Key::ColorOperation,
+            Self::KittyColorProtocol(_) => Key::KittyColorProtocol,
+            Self::ShowDesktopNotification { .. } => Key::ShowDesktopNotification,
+            Self::HyperlinkStart { .. } => Key::HyperlinkStart,
+            Self::HyperlinkEnd => Key::HyperlinkEnd,
+            Self::ConemuSleep { .. } => Key::ConemuSleep,
+            Self::ConemuShowMessageBox(_) => Key::ConemuShowMessageBox,
+            Self::ConemuChangeTabTitle(_) => Key::ConemuChangeTabTitle,
+            Self::ConemuProgressReport(_) => Key::ConemuProgressReport,
+            Self::ConemuWaitInput => Key::ConemuWaitInput,
+            Self::ConemuGuimacro(_) => Key::ConemuGuimacro,
+            Self::ConemuRunProcess(_) => Key::ConemuRunProcess,
+            Self::ConemuOutputEnvironmentVariable(_) => Key::ConemuOutputEnvironmentVariable,
+            Self::ConemuXtermEmulation { .. } => Key::ConemuXtermEmulation,
+            Self::ConemuComment(_) => Key::ConemuComment,
+            Self::KittyTextSizing(_) => Key::KittyTextSizing,
+            Self::KittyClipboardProtocol(_) => Key::KittyClipboardProtocol,
+            Self::KittyDndProtocol(_) => Key::KittyDndProtocol,
+            Self::HierarchicalContext(_) => Key::HierarchicalContext,
+            Self::KittyDesktopNotification(_) => Key::KittyDesktopNotification,
+            Self::Unknown(_) => Key::Unknown,
+            Self::ProgramStatus(_) => Key::ProgramStatus,
         }
     }
 }
@@ -279,18 +279,18 @@ pub enum Terminator {
 impl Terminator {
     /// Initialize the terminator based on the last byte seen. If the last byte
     /// is a BEL then we use BEL, otherwise we assume ST.
-    pub const fn from_char(ch: Option<u8>) -> Terminator {
+    pub const fn from_char(ch: Option<u8>) -> Self {
         match ch {
-            Some(0x07) => Terminator::Bel,
-            _ => Terminator::St,
+            Some(0x07) => Self::Bel,
+            _ => Self::St,
         }
     }
 
     /// The terminator as a string.
     pub const fn as_bytes(self) -> &'static [u8] {
         match self {
-            Terminator::St => b"\x1b\\",
-            Terminator::Bel => b"\x07",
+            Self::St => b"\x1b\\",
+            Self::Bel => b"\x07",
         }
     }
 }
@@ -325,7 +325,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    fn new(backing: CaptureBacking, max_bytes: usize) -> Self {
+    const fn new(backing: CaptureBacking, max_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
             max_bytes,
@@ -339,12 +339,12 @@ impl Capture {
     }
 
     /// Return the number of retained bytes.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.buf.len()
     }
 
     /// Return true if nothing has been captured.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
@@ -439,121 +439,121 @@ pub enum State {
 
 impl State {
     /// Every state, used by tests that verify prefix recovery.
-    pub const ALL: &'static [State] = &[
-        State::Start,
-        State::Invalid,
-        State::Unknown,
-        State::UnknownTruncated,
-        State::S0,
-        State::S1,
-        State::S2,
-        State::S3,
-        State::S4,
-        State::S5,
-        State::S6,
-        State::S7,
-        State::S8,
-        State::S9,
-        State::S30,
-        State::S300,
-        State::S3008,
-        State::S10,
-        State::S11,
-        State::S12,
-        State::S13,
-        State::S14,
-        State::S15,
-        State::S16,
-        State::S17,
-        State::S18,
-        State::S19,
-        State::S21,
-        State::S22,
-        State::S52,
-        State::S55,
-        State::S66,
-        State::S72,
-        State::S75,
-        State::S750,
-        State::S7501,
-        State::S77,
-        State::S99,
-        State::S104,
-        State::S105,
-        State::S110,
-        State::S111,
-        State::S112,
-        State::S113,
-        State::S114,
-        State::S115,
-        State::S116,
-        State::S117,
-        State::S118,
-        State::S119,
-        State::S133,
-        State::S552,
-        State::S777,
-        State::S1337,
-        State::S5522,
+    pub const ALL: &'static [Self] = &[
+        Self::Start,
+        Self::Invalid,
+        Self::Unknown,
+        Self::UnknownTruncated,
+        Self::S0,
+        Self::S1,
+        Self::S2,
+        Self::S3,
+        Self::S4,
+        Self::S5,
+        Self::S6,
+        Self::S7,
+        Self::S8,
+        Self::S9,
+        Self::S30,
+        Self::S300,
+        Self::S3008,
+        Self::S10,
+        Self::S11,
+        Self::S12,
+        Self::S13,
+        Self::S14,
+        Self::S15,
+        Self::S16,
+        Self::S17,
+        Self::S18,
+        Self::S19,
+        Self::S21,
+        Self::S22,
+        Self::S52,
+        Self::S55,
+        Self::S66,
+        Self::S72,
+        Self::S75,
+        Self::S750,
+        Self::S7501,
+        Self::S77,
+        Self::S99,
+        Self::S104,
+        Self::S105,
+        Self::S110,
+        Self::S111,
+        Self::S112,
+        Self::S113,
+        Self::S114,
+        Self::S115,
+        Self::S116,
+        Self::S117,
+        Self::S118,
+        Self::S119,
+        Self::S133,
+        Self::S552,
+        Self::S777,
+        Self::S1337,
+        Self::S5522,
     ];
 
     /// The bytes consumed to reach this state, used to recover the identifier
     /// of an unknown sequence. This must match the Zig state names exactly.
     pub const fn prefix_bytes(self) -> &'static [u8] {
         match self {
-            State::Start => b"",
-            State::Invalid | State::Unknown | State::UnknownTruncated => b"",
-            State::S0 => b"0",
-            State::S1 => b"1",
-            State::S2 => b"2",
-            State::S3 => b"3",
-            State::S4 => b"4",
-            State::S5 => b"5",
-            State::S6 => b"6",
-            State::S7 => b"7",
-            State::S8 => b"8",
-            State::S9 => b"9",
-            State::S30 => b"30",
-            State::S300 => b"300",
-            State::S3008 => b"3008",
-            State::S10 => b"10",
-            State::S11 => b"11",
-            State::S12 => b"12",
-            State::S13 => b"13",
-            State::S14 => b"14",
-            State::S15 => b"15",
-            State::S16 => b"16",
-            State::S17 => b"17",
-            State::S18 => b"18",
-            State::S19 => b"19",
-            State::S21 => b"21",
-            State::S22 => b"22",
-            State::S52 => b"52",
-            State::S55 => b"55",
-            State::S66 => b"66",
-            State::S72 => b"72",
-            State::S75 => b"75",
-            State::S750 => b"750",
-            State::S7501 => b"7501",
-            State::S77 => b"77",
-            State::S99 => b"99",
-            State::S104 => b"104",
-            State::S105 => b"105",
-            State::S110 => b"110",
-            State::S111 => b"111",
-            State::S112 => b"112",
-            State::S113 => b"113",
-            State::S114 => b"114",
-            State::S115 => b"115",
-            State::S116 => b"116",
-            State::S117 => b"117",
-            State::S118 => b"118",
-            State::S119 => b"119",
-            State::S133 => b"133",
-            State::S552 => b"552",
-            State::S777 => b"777",
-            State::S1337 => b"1337",
-            State::S5522 => b"5522",
+            Self::Start => b"",
+            Self::Invalid | Self::Unknown | Self::UnknownTruncated => b"",
+            Self::S0 => b"0",
+            Self::S1 => b"1",
+            Self::S2 => b"2",
+            Self::S3 => b"3",
+            Self::S4 => b"4",
+            Self::S5 => b"5",
+            Self::S6 => b"6",
+            Self::S7 => b"7",
+            Self::S8 => b"8",
+            Self::S9 => b"9",
+            Self::S30 => b"30",
+            Self::S300 => b"300",
+            Self::S3008 => b"3008",
+            Self::S10 => b"10",
+            Self::S11 => b"11",
+            Self::S12 => b"12",
+            Self::S13 => b"13",
+            Self::S14 => b"14",
+            Self::S15 => b"15",
+            Self::S16 => b"16",
+            Self::S17 => b"17",
+            Self::S18 => b"18",
+            Self::S19 => b"19",
+            Self::S21 => b"21",
+            Self::S22 => b"22",
+            Self::S52 => b"52",
+            Self::S55 => b"55",
+            Self::S66 => b"66",
+            Self::S72 => b"72",
+            Self::S75 => b"75",
+            Self::S750 => b"750",
+            Self::S7501 => b"7501",
+            Self::S77 => b"77",
+            Self::S99 => b"99",
+            Self::S104 => b"104",
+            Self::S105 => b"105",
+            Self::S110 => b"110",
+            Self::S111 => b"111",
+            Self::S112 => b"112",
+            Self::S113 => b"113",
+            Self::S114 => b"114",
+            Self::S115 => b"115",
+            Self::S116 => b"116",
+            Self::S117 => b"117",
+            Self::S118 => b"118",
+            Self::S119 => b"119",
+            Self::S133 => b"133",
+            Self::S552 => b"552",
+            Self::S777 => b"777",
+            Self::S1337 => b"1337",
+            Self::S5522 => b"5522",
         }
     }
 }
@@ -596,7 +596,7 @@ impl Parser {
     pub const MAX_ALLOCATING_BUF: usize = MAX_ALLOCATING_BUF;
 
     /// Create a parser without an allocator, equivalent to Zig's `.init(null)`.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             has_allocator: false,
             max_allocating_bytes: MAX_ALLOCATING_BUF,
@@ -632,7 +632,7 @@ impl Parser {
 
     /// Make sure that we have an allocator. If we don't, set the state to
     /// invalid so that any additional OSC data is discarded.
-    fn ensure_allocator(&mut self) -> bool {
+    const fn ensure_allocator(&mut self) -> bool {
         if self.has_allocator {
             return true;
         }
@@ -694,7 +694,7 @@ impl Parser {
 
     /// Handle a failed capture write, either from reaching the capture's limit
     /// or from an allocation failure.
-    fn capture_failed(&mut self) {
+    const fn capture_failed(&mut self) {
         match self.state {
             State::Unknown => {
                 // Pin the limit to what was retained so every later write

@@ -61,7 +61,7 @@ impl Untracked {
     /// True if both highlights cover the same pins.
     ///
     /// The pin's `garbage` flag is ignored, matching [`Pin::eql`].
-    pub fn eql(self, other: Untracked) -> bool {
+    pub fn eql(self, other: Self) -> bool {
         self.start.eql(other.start) && self.end.eql(other.end)
     }
 }
@@ -97,10 +97,10 @@ impl Tracked {
     ///
     /// Both pins are registered with the page list and will be kept valid
     /// until [`Tracked::deinit`] is called.
-    pub fn init(pages: &mut PageList, start: Pin, end: Pin) -> Tracked {
+    pub fn init(pages: &mut PageList, start: Pin, end: Pin) -> Self {
         let start = pages.track_pin(start);
         let end = pages.track_pin(end);
-        Tracked { start, end }
+        Self { start, end }
     }
 
     /// Initialize a tracked highlight from pins that are already tracked.
@@ -111,8 +111,8 @@ impl Tracked {
     ///
     /// Do not call [`Tracked::deinit`] on highlights created with this
     /// function.
-    pub fn init_assume(start: PinId, end: PinId) -> Tracked {
-        Tracked { start, end }
+    pub const fn init_assume(start: PinId, end: PinId) -> Self {
+        Self { start, end }
     }
 
     /// Release the tracked pins back to the page list.
@@ -175,7 +175,7 @@ impl Flattened {
     };
 
     /// Flatten the range between two pins into page chunks.
-    pub fn init(pages: &PageList, start: Pin, end: Pin) -> Flattened {
+    pub fn init(pages: &PageList, start: Pin, end: Pin) -> Self {
         let mut chunks = Vec::new();
         let mut it = pages.pin_page_iterator(start, Direction::RightDown, Some(end));
         while let Some(chunk) = it.next(pages) {
@@ -186,7 +186,7 @@ impl Flattened {
                 end: chunk.end,
             });
         }
-        Flattened {
+        Self {
             chunks,
             top_x: start.x,
             bot_x: end.x,

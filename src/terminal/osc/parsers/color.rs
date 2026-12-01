@@ -129,7 +129,7 @@ fn tokens(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
     buf.split(|&b| b == b';').filter(|s| !s.is_empty())
 }
 
-fn special_from_int(value: u64) -> Option<SpecialColor> {
+const fn special_from_int(value: u64) -> Option<SpecialColor> {
     match value {
         0 => Some(SpecialColor::Bold),
         1 => Some(SpecialColor::Underline),

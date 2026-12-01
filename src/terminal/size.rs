@@ -203,24 +203,24 @@ pub struct OffsetBuf {
 
 impl OffsetBuf {
     /// Initialize a zero-offset buffer from a base.
-    pub fn init(base: *mut u8) -> Self {
+    pub const fn init(base: *mut u8) -> Self {
         Self::init_offset(base, 0)
     }
 
     /// Initialize from a base pointer and offset.
-    pub fn init_offset(base: *mut u8, offset: usize) -> Self {
+    pub const fn init_offset(base: *mut u8, offset: usize) -> Self {
         Self { base, offset }
     }
 
     /// The base address for the start of the data for the user of this buffer.
     ///
     /// Anything before this is not owned by the structure being initialized.
-    pub fn start(self) -> *mut u8 {
+    pub const fn start(self) -> *mut u8 {
         self.base.wrapping_add(self.offset)
     }
 
     /// Return the true base pointer.
-    pub fn base(self) -> *mut u8 {
+    pub const fn base(self) -> *mut u8 {
         self.base
     }
 
@@ -228,13 +228,13 @@ impl OffsetBuf {
     ///
     /// The offset is against the true base pointer so future callers can pass
     /// that in as the base.
-    pub fn member<T>(self, offset: usize) -> Offset<T> {
+    pub const fn member<T>(self, offset: usize) -> Offset<T> {
         Offset::new((self.offset + offset) as OffsetInt)
     }
 
     /// Add an offset to the current offset.
     #[allow(clippy::should_implement_trait)]
-    pub fn add(self, offset: usize) -> Self {
+    pub const fn add(self, offset: usize) -> Self {
         Self {
             base: self.base,
             offset: self.offset + offset,
@@ -245,7 +245,7 @@ impl OffsetBuf {
     ///
     /// This is similar to [`OffsetBuf::add`], but all offsets are merged into
     /// the base pointer.
-    pub fn rebase(self, offset: usize) -> Self {
+    pub const fn rebase(self, offset: usize) -> Self {
         Self {
             base: self.start().wrapping_add(offset),
             offset: 0,

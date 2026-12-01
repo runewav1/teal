@@ -26,8 +26,8 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Harness {
-        Harness {
+    fn new() -> Self {
+        Self {
             state: None,
             output: Vec::new(),
         }

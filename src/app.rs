@@ -197,7 +197,7 @@ fn resize_edges(size: PhysicalSize<u32>, cursor: PhysicalPosition<f64>, border: 
     ]
 }
 
-fn resize_cursor(edges: [i32; 2]) -> Option<CursorIcon> {
+const fn resize_cursor(edges: [i32; 2]) -> Option<CursorIcon> {
     match edges {
         [0, 0] => None,
         [0, _] => Some(CursorIcon::NsResize),
@@ -1202,7 +1202,7 @@ impl App {
         self.motion_frame_at = Some(now);
     }
 
-    fn pane_motion_active(&self) -> bool {
+    const fn pane_motion_active(&self) -> bool {
         self.layout_motion.is_some() || self.font_motion.is_some()
     }
 
@@ -2285,7 +2285,7 @@ fn rejected_mouse_report_does_not_suppress_motion_after_format_change() {
     assert_eq!(bytes, b"\x1b[<35;301;21M");
 }
 
-fn surface_rect(rect: RectPx) -> SurfaceRect {
+const fn surface_rect(rect: RectPx) -> SurfaceRect {
     SurfaceRect {
         x: rect.x,
         y: rect.y,

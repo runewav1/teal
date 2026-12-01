@@ -209,7 +209,7 @@ impl Metadata {
     pub const FREE: Self = Self(0);
 
     /// Return true if the slot holds an entry.
-    pub fn is_used(self) -> bool {
+    pub const fn is_used(self) -> bool {
         self.0 & Self::USED != 0
     }
 
@@ -217,22 +217,22 @@ impl Metadata {
     ///
     /// A free slot is always the all-zero byte, so this compares the whole
     /// byte rather than just testing the used bit.
-    pub fn is_free(self) -> bool {
+    pub const fn is_free(self) -> bool {
         self.0 == 0
     }
 
     /// Return the 7-bit fingerprint for this slot.
-    pub fn fingerprint(self) -> u8 {
+    pub const fn fingerprint(self) -> u8 {
         self.0 & Self::FINGERPRINT
     }
 
     /// Take the 7 highest bits of a 64-bit hash as the fingerprint.
-    pub fn take_fingerprint(hash: u64) -> u8 {
+    pub const fn take_fingerprint(hash: u64) -> u8 {
         (hash >> (u64::BITS as u64 - 7)) as u8
     }
 
     /// Mark the slot used with the given fingerprint.
-    pub fn fill(&mut self, fingerprint: u8) {
+    pub const fn fill(&mut self, fingerprint: u8) {
         self.0 = (fingerprint & Self::FINGERPRINT) | Self::USED;
     }
 }
@@ -454,7 +454,7 @@ where
     }
 
     /// Return a mutable reference to this map's hashing context.
-    pub fn context(&self) -> &C {
+    pub const fn context(&self) -> &C {
         &self.context
     }
 }
@@ -466,7 +466,7 @@ impl<K, V, C, const MAX_LOAD: u8> HashMapUnmanaged<K, V, C, MAX_LOAD> {
     }
 
     /// Return the number of raw slots in the map.
-    pub fn capacity(&self) -> u32 {
+    pub const fn capacity(&self) -> u32 {
         self.cap
     }
 
@@ -483,13 +483,13 @@ impl<K, V, C, const MAX_LOAD: u8> HashMapUnmanaged<K, V, C, MAX_LOAD> {
         }
     }
 
-    fn header(&self) -> *mut Header {
+    const fn header(&self) -> *mut Header {
         // The header lives immediately before the metadata.
         unsafe { (self.metadata as *mut u8).sub(size_of::<Header>()) as *mut Header }
     }
 
     /// Return an iterator over the map's entries.
-    pub fn iterator(&mut self) -> MapIterator<'_, K, V, C, MAX_LOAD> {
+    pub const fn iterator(&mut self) -> MapIterator<'_, K, V, C, MAX_LOAD> {
         MapIterator {
             map: self,
             index: 0,
@@ -497,7 +497,7 @@ impl<K, V, C, const MAX_LOAD: u8> HashMapUnmanaged<K, V, C, MAX_LOAD> {
     }
 
     /// Return an iterator over the map's keys.
-    pub fn key_iterator(&mut self) -> FieldIterator<K> {
+    pub const fn key_iterator(&mut self) -> FieldIterator<K> {
         FieldIterator {
             len: self.cap as usize,
             metadata: self.metadata.cast_const(),
@@ -506,7 +506,7 @@ impl<K, V, C, const MAX_LOAD: u8> HashMapUnmanaged<K, V, C, MAX_LOAD> {
     }
 
     /// Return an iterator over the map's values.
-    pub fn value_iterator(&mut self) -> FieldIterator<V> {
+    pub const fn value_iterator(&mut self) -> FieldIterator<V> {
         FieldIterator {
             len: self.cap as usize,
             metadata: self.metadata.cast_const(),

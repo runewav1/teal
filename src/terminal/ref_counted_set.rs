@@ -119,7 +119,7 @@ pub struct Item<T, Id, Ref> {
 }
 
 impl<T, Id: SetInt, Ref: SetInt> Item<T, Id, Ref> {
-    fn new_uninit() -> Self {
+    const fn new_uninit() -> Self {
         Self {
             value: MaybeUninit::uninit(),
             meta: Metadata {
@@ -130,7 +130,7 @@ impl<T, Id: SetInt, Ref: SetInt> Item<T, Id, Ref> {
         }
     }
 
-    fn new(value: T) -> Self {
+    const fn new(value: T) -> Self {
         Self {
             value: MaybeUninit::new(value),
             meta: Metadata {
@@ -146,7 +146,7 @@ impl<T, Id: SetInt, Ref: SetInt> Item<T, Id, Ref> {
     /// # Safety
     ///
     /// The item must contain a live value.
-    unsafe fn value_ref(&self) -> &T {
+    const unsafe fn value_ref(&self) -> &T {
         unsafe { self.value.assume_init_ref() }
     }
 
@@ -157,7 +157,7 @@ impl<T, Id: SetInt, Ref: SetInt> Item<T, Id, Ref> {
     /// The item must contain a live value and the caller must have exclusive
     /// access.
     #[allow(dead_code)]
-    unsafe fn value_mut(&mut self) -> &mut T {
+    const unsafe fn value_mut(&mut self) -> &mut T {
         unsafe { self.value.assume_init_mut() }
     }
 }
@@ -300,7 +300,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
     }
 
     /// The number of items this set can hold.
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.layout.cap
     }
 
@@ -350,7 +350,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
         )
     }
 
-    fn from_parts(
+    const fn from_parts(
         table: Offset<Id>,
         items: Offset<Item<T, Id, Ref>>,
         layout: RefCountedSetLayout<T, Id, Ref>,
@@ -635,7 +635,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
     }
 
     /// Get the current number of non-dead items in the set.
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.living
     }
 

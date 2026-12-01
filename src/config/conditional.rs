@@ -38,7 +38,7 @@ impl Theme {
     }
 
     /// The upstream spelling.
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
@@ -93,7 +93,7 @@ pub enum Os {
 
 impl Os {
     /// The current build target.
-    pub fn current() -> Self {
+    pub const fn current() -> Self {
         if cfg!(target_os = "linux") {
             Self::Linux
         } else if cfg!(target_os = "macos") {
@@ -120,7 +120,7 @@ impl Os {
     }
 
     /// The upstream spelling.
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Linux => "linux",
             Self::Macos => "macos",

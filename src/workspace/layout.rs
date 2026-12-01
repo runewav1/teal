@@ -20,7 +20,7 @@ pub struct RectPx {
 impl RectPx {
     /// True when `(px, py)` lies inside this rectangle.
     #[must_use]
-    pub fn contains(self, px: u32, py: u32) -> bool {
+    pub const fn contains(self, px: u32, py: u32) -> bool {
         px >= self.x
             && py >= self.y
             && px < self.x.saturating_add(self.width)
@@ -29,12 +29,12 @@ impl RectPx {
 
     /// Scale a normalized slot into this rectangle.
     #[must_use]
-    pub fn slot(self, slot: Slot) -> RectPx {
+    pub fn slot(self, slot: Slot) -> Self {
         let x = self.x + (slot.x * self.width as f32).round().max(0.0) as u32;
         let y = self.y + (slot.y * self.height as f32).round().max(0.0) as u32;
         let right = self.x + (slot.max_x() * self.width as f32).round().max(0.0) as u32;
         let bottom = self.y + (slot.max_y() * self.height as f32).round().max(0.0) as u32;
-        RectPx {
+        Self {
             x,
             y,
             width: right.saturating_sub(x).max(1),
@@ -82,7 +82,7 @@ pub struct ContentLayout {
 
 /// Whether the tab bar should be shown for `tab_count`.
 #[must_use]
-pub fn show_tab_bar(mode: WindowShowTabBar, tab_count: usize) -> bool {
+pub const fn show_tab_bar(mode: WindowShowTabBar, tab_count: usize) -> bool {
     match mode {
         WindowShowTabBar::Always => true,
         WindowShowTabBar::Never => false,

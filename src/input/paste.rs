@@ -77,8 +77,8 @@ pub struct Options {
 
 impl Options {
     /// Return the encoding options based on the current terminal state.
-    pub fn from_terminal(terminal: &Terminal) -> Options {
-        Options {
+    pub const fn from_terminal(terminal: &Terminal) -> Self {
+        Self {
             bracketed: terminal.modes.get(Mode::BracketedPaste),
         }
     }
@@ -177,7 +177,7 @@ pub type Error = PasteError;
 impl std::fmt::Display for PasteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PasteError::MutableRequired => {
+            Self::MutableRequired => {
                 f.write_str("paste encoding requires a mutable copy of the data")
             }
         }

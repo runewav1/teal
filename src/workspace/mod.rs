@@ -26,7 +26,7 @@ pub struct PaneId(u64);
 impl PaneId {
     /// Numeric value for logging and debugging.
     #[must_use]
-    pub fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
@@ -38,7 +38,7 @@ pub struct TabId(u64);
 impl TabId {
     /// Numeric value for logging and debugging.
     #[must_use]
-    pub fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
@@ -166,13 +166,13 @@ impl Workspace {
 
     /// Number of tabs.
     #[must_use]
-    pub fn tab_count(&self) -> usize {
+    pub const fn tab_count(&self) -> usize {
         self.tabs.len()
     }
 
     /// Index of the active tab.
     #[must_use]
-    pub fn active_tab_index(&self) -> usize {
+    pub const fn active_tab_index(&self) -> usize {
         self.active_tab
     }
 
@@ -184,7 +184,7 @@ impl Workspace {
 
     /// The globally focused pane id.
     #[must_use]
-    pub fn focused_id(&self) -> PaneId {
+    pub const fn focused_id(&self) -> PaneId {
         self.focused
     }
 
@@ -811,7 +811,7 @@ impl Workspace {
         id
     }
 
-    fn alloc_z(&mut self) -> u32 {
+    const fn alloc_z(&mut self) -> u32 {
         let z = self.floating_z;
         self.floating_z = self.floating_z.saturating_add(1);
         z

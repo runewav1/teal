@@ -135,14 +135,14 @@ pub struct Action {
 }
 
 impl Action {
-    pub const DEFAULT: Action = Action {
+    pub const DEFAULT: Self = Self {
         focus: true,
         report: false,
     };
 
     /// Parse the packed action list.
-    pub fn init(str: &[u8]) -> Action {
-        let mut result = Action::DEFAULT;
+    pub fn init(str: &[u8]) -> Self {
+        let mut result = Self::DEFAULT;
 
         for raw in str.split(|&b| b == b',') {
             let trimmed = trim_ascii(raw);
@@ -154,7 +154,7 @@ impl Action {
             match part {
                 b"focus" => result.focus = value,
                 b"report" => result.report = value,
-                _ => return Action::DEFAULT,
+                _ => return Self::DEFAULT,
             }
         }
 
@@ -171,15 +171,15 @@ pub enum Occasion {
 }
 
 impl Occasion {
-    pub const DEFAULT: Occasion = Occasion::Always;
+    pub const DEFAULT: Self = Self::Always;
 
     /// Parse an occasion, falling back to the default.
-    pub fn init(str: &[u8]) -> Occasion {
+    pub const fn init(str: &[u8]) -> Self {
         match str {
-            b"always" => Occasion::Always,
-            b"invisible" => Occasion::Invisible,
-            b"unfocused" => Occasion::Unfocused,
-            _ => Occasion::DEFAULT,
+            b"always" => Self::Always,
+            b"invisible" => Self::Invisible,
+            b"unfocused" => Self::Unfocused,
+            _ => Self::DEFAULT,
         }
     }
 }
@@ -200,26 +200,26 @@ pub enum Payload {
 }
 
 impl Payload {
-    pub const DEFAULT: Payload = Payload::Title;
+    pub const DEFAULT: Self = Self::Title;
 
     /// Parse a payload type.
-    pub fn init(str: &[u8]) -> Payload {
+    pub fn init(str: &[u8]) -> Self {
         if str == b"?" {
-            return Payload::Query;
+            return Self::Query;
         }
         // The string `query` is not allowed, it should be a single question
         // mark if you want a query.
         if str == b"query" {
-            return Payload::Unknown;
+            return Self::Unknown;
         }
         match str {
-            b"alive" => Payload::Alive,
-            b"body" => Payload::Body,
-            b"buttons" => Payload::Buttons,
-            b"close" => Payload::Close,
-            b"icon" => Payload::Icon,
-            b"title" => Payload::Title,
-            _ => Payload::Unknown,
+            b"alive" => Self::Alive,
+            b"body" => Self::Body,
+            b"buttons" => Self::Buttons,
+            b"close" => Self::Close,
+            b"icon" => Self::Icon,
+            b"title" => Self::Title,
+            _ => Self::Unknown,
         }
     }
 }
@@ -233,24 +233,24 @@ pub enum Urgency {
 }
 
 impl Urgency {
-    pub const DEFAULT: Urgency = Urgency::Normal;
+    pub const DEFAULT: Self = Self::Normal;
 
     /// Parse an urgency.
-    pub fn init(str: &[u8]) -> Urgency {
+    pub const fn init(str: &[u8]) -> Self {
         if str.len() != 1 {
-            return Urgency::DEFAULT;
+            return Self::DEFAULT;
         }
         match str[0] {
-            b'0' => Urgency::Low,
-            b'1' => Urgency::Normal,
-            b'2' => Urgency::High,
-            _ => Urgency::DEFAULT,
+            b'0' => Self::Low,
+            b'1' => Self::Normal,
+            b'2' => Self::High,
+            _ => Self::DEFAULT,
         }
     }
 }
 
 /// Parse the protocol's booleans.
-fn parse_bool(str: &[u8]) -> Option<bool> {
+const fn parse_bool(str: &[u8]) -> Option<bool> {
     if str.len() != 1 {
         return None;
     }

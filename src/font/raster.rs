@@ -29,7 +29,7 @@ impl PixelSize {
     }
 
     /// The underlying quarter-pixel value.
-    pub fn raw(self) -> u32 {
+    pub const fn raw(self) -> u32 {
         self.0
     }
 }
@@ -62,7 +62,7 @@ pub enum GlyphContent {
 
 impl GlyphContent {
     /// Bytes per pixel in the atlas.
-    pub fn bytes_per_pixel(self) -> usize {
+    pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Alpha => 1,
             Self::Color => 4,
@@ -94,12 +94,12 @@ pub struct RasterizedGlyph {
 
 impl RasterizedGlyph {
     /// Whether this is an empty glyph, such as a space.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
 
     /// Bytes per row.
-    pub fn stride(&self) -> usize {
+    pub const fn stride(&self) -> usize {
         self.width as usize * self.content.bytes_per_pixel()
     }
 }
@@ -197,7 +197,7 @@ fn render(
     convert_image(image)
 }
 
-fn swash_bytes_per_pixel(content: Content) -> usize {
+const fn swash_bytes_per_pixel(content: Content) -> usize {
     match content {
         Content::Mask => 1,
         Content::SubpixelMask | Content::Color => 4,

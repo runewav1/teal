@@ -66,7 +66,7 @@ impl ShellPanel {
 
     /// Replace the per-corner radii.
     #[must_use]
-    pub fn with_radii(mut self, radii: [f32; 4]) -> Self {
+    pub const fn with_radii(mut self, radii: [f32; 4]) -> Self {
         self.radii = radii;
         self
     }
@@ -81,7 +81,7 @@ impl ShellPanel {
 
     /// True when this panel covers no pixels.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.rect.width == 0 || self.rect.height == 0
     }
 }
@@ -107,7 +107,7 @@ impl<'a> ShellFrame<'a> {
 
     /// True when the frame has no panels.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.panels.is_empty()
     }
 }

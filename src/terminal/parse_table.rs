@@ -37,7 +37,7 @@ pub fn table() -> &'static Table {
     &TABLE
 }
 
-fn transition(state: State, action: TransitionAction) -> Transition {
+const fn transition(state: State, action: TransitionAction) -> Transition {
     Transition { state, action }
 }
 

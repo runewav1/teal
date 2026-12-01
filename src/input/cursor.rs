@@ -17,7 +17,7 @@ use crate::terminal::mouse::Shape;
 /// future [`Shape`] variants cannot occur because the enum is exhaustive, but
 /// keeping [`Shape::Default`] as the fallback documents the desired behavior
 /// for a platform that cannot honor an individual icon.
-pub fn cursor_icon(shape: Shape) -> CursorIcon {
+pub const fn cursor_icon(shape: Shape) -> CursorIcon {
     use Shape as S;
 
     match shape {

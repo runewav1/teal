@@ -60,7 +60,7 @@ impl PathValue {
     }
 
     /// Whether a missing path is allowed.
-    pub fn is_optional(&self) -> bool {
+    pub const fn is_optional(&self) -> bool {
         matches!(self, Self::Optional(_))
     }
 

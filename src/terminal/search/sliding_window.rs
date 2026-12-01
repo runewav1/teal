@@ -46,7 +46,7 @@ impl<T> Default for CircBuf<T> {
 
 impl<T> CircBuf<T> {
     /// Create an empty buffer.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             buf: VecDeque::new(),
         }
@@ -207,7 +207,7 @@ impl SlidingWindow {
     }
 
     /// The search direction.
-    pub fn direction(&self) -> SearchDirection {
+    pub const fn direction(&self) -> SearchDirection {
         self.direction
     }
 

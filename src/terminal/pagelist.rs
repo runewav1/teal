@@ -154,7 +154,7 @@ pub struct Node {
 }
 
 impl Node {
-    fn new(data: Data, serial: u64, owned: Owned) -> Self {
+    const fn new(data: Data, serial: u64, owned: Owned) -> Self {
         Self {
             prev: None,
             next: None,
@@ -165,17 +165,17 @@ impl Node {
     }
 
     /// The previous node in the list, if any.
-    pub fn prev(&self) -> Option<NodeId> {
+    pub const fn prev(&self) -> Option<NodeId> {
         self.prev
     }
 
     /// The next node in the list, if any.
-    pub fn next(&self) -> Option<NodeId> {
+    pub const fn next(&self) -> Option<NodeId> {
         self.next
     }
 
     /// The current storage representation.
-    pub fn storage(&self) -> Storage {
+    pub const fn storage(&self) -> Storage {
         match self.data.as_ref().expect("node has no data") {
             Data::Resident(_) => Storage::Resident,
             Data::Compressed(_) => Storage::Compressed,
@@ -204,7 +204,7 @@ impl Node {
     }
 
     /// The capacity of this node's page, without restoring it.
-    pub fn capacity(&self) -> Capacity {
+    pub const fn capacity(&self) -> Capacity {
         match self.data.as_ref().expect("node has no data") {
             Data::Resident(page) => page.capacity,
             Data::Compressed(compressed) => compressed.page.capacity,
@@ -246,7 +246,7 @@ impl Node {
     }
 
     /// Return the terminal page only when its raw memory is resident.
-    pub fn page_if_resident(&mut self) -> Option<&mut Page> {
+    pub const fn page_if_resident(&mut self) -> Option<&mut Page> {
         match self.data.as_mut().expect("node has no data") {
             Data::Resident(page) => Some(page),
             Data::Compressed(_) => None,
@@ -254,7 +254,7 @@ impl Node {
     }
 
     /// Return page metadata without restoring a compressed page.
-    pub fn metadata(&self) -> Metadata<'_> {
+    pub const fn metadata(&self) -> Metadata<'_> {
         match self.data.as_ref().expect("node has no data") {
             Data::Resident(page) => Metadata { page },
             Data::Compressed(compressed) => Metadata {
@@ -311,7 +311,7 @@ impl PreservedPage {
     }
 
     /// The borrowed node id, if this page is borrowed.
-    pub fn node_id(&self) -> Option<NodeId> {
+    pub const fn node_id(&self) -> Option<NodeId> {
         match self {
             Self::Borrowed(node) => Some(*node),
             Self::Owned(_) => None,
@@ -319,7 +319,7 @@ impl PreservedPage {
     }
 
     /// True if this preserved page owns decoded storage.
-    pub fn is_owned(&self) -> bool {
+    pub const fn is_owned(&self) -> bool {
         matches!(self, Self::Owned(_))
     }
 
@@ -356,7 +356,7 @@ impl Metadata<'_> {
     }
 
     /// The page capacity.
-    pub fn capacity(&self) -> Capacity {
+    pub const fn capacity(&self) -> Capacity {
         self.page.capacity
     }
 }
@@ -401,12 +401,12 @@ impl Pin {
     }
 
     /// True if the pins have the same node, row, and column.
-    pub fn eql(self, other: Pin) -> bool {
+    pub fn eql(self, other: Self) -> bool {
         self.node == other.node && self.y == other.y && self.x == other.x
     }
 
     /// Move left `n` columns. `n` must fit within the row.
-    pub fn left(self, n: usize) -> Pin {
+    pub fn left(self, n: usize) -> Self {
         assert!(n <= usize::from(self.x));
         let mut result = self;
         result.x -= n as CellCountInt;
@@ -414,14 +414,14 @@ impl Pin {
     }
 
     /// Move right `n` columns. `n` must fit within the row.
-    pub fn right(self, n: usize) -> Pin {
+    pub const fn right(self, n: usize) -> Self {
         let mut result = self;
         result.x = result.x.saturating_add(n as CellCountInt);
         result
     }
 
     /// Move left `n` columns, clamping at the start of the row.
-    pub fn left_clamp(self, n: CellCountInt) -> Pin {
+    pub const fn left_clamp(self, n: CellCountInt) -> Self {
         let mut result = self;
         result.x = result.x.saturating_sub(n);
         result
@@ -431,7 +431,7 @@ impl Pin {
     ///
     /// A bare pin has no page width, so use [`PageList::pin_right_clamp`] when
     /// clamping at the row's final cell is required.
-    pub fn right_clamp(self, n: CellCountInt) -> Pin {
+    pub const fn right_clamp(self, n: CellCountInt) -> Self {
         let mut result = self;
         result.x = result.x.saturating_add(n);
         result
@@ -489,7 +489,7 @@ impl MemoryPool {
     }
 
     /// Create an empty pool without preheated pages.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
             free_nodes: Vec::new(),
@@ -536,7 +536,7 @@ impl MemoryPool {
     }
 
     /// The number of idle standard page items.
-    pub fn free_page_count(&self) -> usize {
+    pub const fn free_page_count(&self) -> usize {
         self.pages.len()
     }
 
@@ -833,12 +833,12 @@ impl PageList {
     }
 
     /// The first node in the list.
-    pub fn first(&self) -> Option<NodeId> {
+    pub const fn first(&self) -> Option<NodeId> {
         self.first
     }
 
     /// The last node in the list.
-    pub fn last(&self) -> Option<NodeId> {
+    pub const fn last(&self) -> Option<NodeId> {
         self.last
     }
 
@@ -888,27 +888,27 @@ impl PageList {
     }
 
     /// The current viewport location.
-    pub fn viewport(&self) -> Viewport {
+    pub const fn viewport(&self) -> Viewport {
         self.viewport
     }
 
     /// Logical bytes of raw backing mappings owned by active nodes.
-    pub fn page_size(&self) -> usize {
+    pub const fn page_size(&self) -> usize {
         self.page_size
     }
 
     /// The next page generation that will be assigned.
-    pub fn page_serial(&self) -> u64 {
+    pub const fn page_serial(&self) -> u64 {
         self.page_serial
     }
 
     /// The first serial in the current whole-list validity epoch.
-    pub fn page_serial_epoch(&self) -> u64 {
+    pub const fn page_serial_epoch(&self) -> u64 {
         self.page_serial_epoch
     }
 
     /// The number of idle standard-size pages retained by the pool.
-    pub fn free_pool_pages(&self) -> usize {
+    pub const fn free_pool_pages(&self) -> usize {
         self.pool.free_page_count()
     }
 
@@ -965,7 +965,7 @@ impl PageList {
     }
 
     /// Pause or resume integrity checks.
-    pub fn pause_integrity_checks(&mut self, pause: bool) {
+    pub const fn pause_integrity_checks(&mut self, pause: bool) {
         if pause {
             self.pause_integrity_checks += 1;
         } else {
@@ -1485,7 +1485,7 @@ impl GrowHintUsed {
         hyperlink_cells: true,
     };
 
-    fn from_usage(usage: page::Usage) -> Self {
+    const fn from_usage(usage: page::Usage) -> Self {
         Self {
             styles: usage.styles.used > 0,
             grapheme_bytes: usage.grapheme_bytes.used > 0,
@@ -1507,7 +1507,7 @@ struct IncrementalCompressionState {
 }
 
 impl IncrementalCompressionState {
-    fn mark_activity(&mut self) {
+    const fn mark_activity(&mut self) {
         self.activity_serial = self.activity_serial.wrapping_add(1);
     }
 
@@ -1555,7 +1555,7 @@ impl PageList {
     }
 
     /// The internal viewport pin id.
-    pub fn viewport_pin(&self) -> PinId {
+    pub const fn viewport_pin(&self) -> PinId {
         self.viewport_pin
     }
 
@@ -1983,7 +1983,7 @@ impl PageList {
     }
 
     /// The number of tracked pins, including the viewport pin.
-    pub fn count_tracked_pins(&self) -> usize {
+    pub const fn count_tracked_pins(&self) -> usize {
         self.tracked_pins.len()
     }
 
@@ -2210,7 +2210,7 @@ impl PageList {
     }
 
     /// Move a pin left `n` columns, clamping at the row's first cell.
-    pub fn pin_left_clamp(&self, pin: Pin, n: CellCountInt) -> Pin {
+    pub const fn pin_left_clamp(&self, pin: Pin, n: CellCountInt) -> Pin {
         Pin {
             x: pin.x.saturating_sub(n),
             ..pin
@@ -2604,7 +2604,7 @@ impl Chunk {
     }
 
     /// True if this chunk overlaps another.
-    pub fn overlaps(&self, other: &Chunk) -> bool {
+    pub fn overlaps(&self, other: &Self) -> bool {
         self.node == other.node && self.end > other.start && self.start < other.end
     }
 
@@ -2614,7 +2614,7 @@ impl Chunk {
     }
 
     /// True if the chunk is empty.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.end <= self.start
     }
 }
@@ -3028,7 +3028,7 @@ impl PageList {
     }
 
     /// Create a page iterator starting at a pin.
-    pub fn pin_page_iterator(
+    pub const fn pin_page_iterator(
         &self,
         pin: Pin,
         direction: Direction,
@@ -3045,7 +3045,7 @@ impl PageList {
     }
 
     /// Create a page iterator limited to a row count.
-    pub fn pin_page_iterator_count(
+    pub const fn pin_page_iterator_count(
         &self,
         pin: Pin,
         direction: Direction,
@@ -3173,7 +3173,7 @@ impl PageList {
     }
 
     /// Create a prompt iterator starting at a pin.
-    pub fn pin_prompt_iterator(
+    pub const fn pin_prompt_iterator(
         &self,
         pin: Pin,
         direction: Direction,
@@ -3334,7 +3334,7 @@ impl PageList {
         Ok(())
     }
 
-    fn push_grow_hint(&mut self, need: Capacity, used: GrowHintUsed) {
+    const fn push_grow_hint(&mut self, need: Capacity, used: GrowHintUsed) {
         self.grow_hints[self.grow_hint_next] = Some(GrowHint { need, used });
         self.grow_hint_next = (self.grow_hint_next + 1) % GROW_HINT_PAGES;
     }
@@ -3706,7 +3706,7 @@ pub enum IncreaseCapacity {
 
 impl IncreaseCapacity {
     /// The dimension needed for a row-clone error, or null for a rehash.
-    pub fn for_clone_error(err: page::CloneFromError) -> Option<Self> {
+    pub const fn for_clone_error(err: page::CloneFromError) -> Option<Self> {
         match err {
             page::CloneFromError::StyleSetNeedsRehash
             | page::CloneFromError::HyperlinkSetNeedsRehash => None,
@@ -3740,7 +3740,7 @@ impl From<PageError> for IncreaseCapacityError {
 
 const HYPERLINK_SET_CARRY_MIN: usize = 32;
 
-fn headroom(used: usize) -> usize {
+const fn headroom(used: usize) -> usize {
     used + used / 2
 }
 
@@ -5528,7 +5528,7 @@ impl PageList {
     }
 
     /// Clone a region of the page list into a new page list.
-    pub fn clone_region(&mut self, mut opts: CloneOptions<'_>) -> Result<PageList, PageError> {
+    pub fn clone_region(&mut self, mut opts: CloneOptions<'_>) -> Result<Self, PageError> {
         let mut it = self.page_iterator(Direction::RightDown, opts.top, opts.bot);
         let mut count = 0usize;
         let mut counter = it;
@@ -5596,7 +5596,7 @@ impl PageList {
             (self.limits.lines.explicit != usize::MAX).then_some(self.limits.lines.explicit),
         );
 
-        let mut result = PageList {
+        let mut result = Self {
             pool,
             first: Some(first_node),
             last,
@@ -5652,7 +5652,7 @@ pub struct CloneOptions<'a> {
 
 impl<'a> CloneOptions<'a> {
     /// Clone from `top` to the bottom of its region.
-    pub fn new(top: Point) -> Self {
+    pub const fn new(top: Point) -> Self {
         Self {
             top,
             bot: None,
@@ -5670,7 +5670,7 @@ pub type Clone<'a> = CloneOptions<'a>;
 impl PageList {
     /// Clone a region of the page list.
     #[allow(clippy::should_implement_trait)]
-    pub fn clone(&mut self, opts: Clone<'_>) -> Result<PageList, PageError> {
+    pub fn clone(&mut self, opts: Clone<'_>) -> Result<Self, PageError> {
         self.clone_region(opts)
     }
 }
@@ -5861,12 +5861,12 @@ impl CompressionIterator {
 }
 
 /// The raw representation overhead of a compressed page.
-fn compression_overhead() -> usize {
+const fn compression_overhead() -> usize {
     (std::mem::size_of::<CompressedPage>() - std::mem::size_of::<Page>())
         + 2 * std::mem::size_of::<usize>()
 }
 
-fn compression_required_scratch(raw_len: usize) -> Option<usize> {
+const fn compression_required_scratch(raw_len: usize) -> Option<usize> {
     let overhead = compression_overhead();
     if raw_len <= overhead {
         return Some(0);
@@ -5898,7 +5898,7 @@ impl PageList {
     }
 
     /// The compression activity generation.
-    pub fn compression_activity(&self) -> u64 {
+    pub const fn compression_activity(&self) -> u64 {
         self.page_compression.activity_serial
     }
 
@@ -6175,12 +6175,12 @@ pub struct MemoryStats {
 
 impl MemoryStats {
     /// Estimated resident bytes after compression.
-    pub fn estimated_resident_bytes(self) -> usize {
+    pub const fn estimated_resident_bytes(self) -> usize {
         self.resident_backing_bytes + self.encoded_bytes
     }
 
     /// Estimated physical bytes avoided by compression.
-    pub fn estimated_savings(self) -> usize {
+    pub const fn estimated_savings(self) -> usize {
         self.decommitted_raw_bytes
             .saturating_sub(self.encoded_bytes)
     }

@@ -124,7 +124,7 @@ pub struct UnicodeRangeParser<'a> {
 
 impl<'a> UnicodeRangeParser<'a> {
     /// Create a parser for `input`.
-    pub fn new(input: &'a str) -> Self {
+    pub const fn new(input: &'a str) -> Self {
         Self { input, index: 0 }
     }
 
@@ -216,7 +216,7 @@ impl<'a> UnicodeRangeParser<'a> {
         }
     }
 
-    fn eof(&self) -> bool {
+    const fn eof(&self) -> bool {
         self.index >= self.input.len()
     }
 }

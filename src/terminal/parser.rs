@@ -65,26 +65,26 @@ pub enum State {
 
 impl State {
     /// Every state, in table order.
-    pub const ALL: [State; 14] = [
-        State::Ground,
-        State::Escape,
-        State::EscapeIntermediate,
-        State::CsiEntry,
-        State::CsiIntermediate,
-        State::CsiParam,
-        State::CsiIgnore,
-        State::DcsEntry,
-        State::DcsParam,
-        State::DcsIntermediate,
-        State::DcsPassthrough,
-        State::DcsIgnore,
-        State::OscString,
-        State::SosPmApcString,
+    pub const ALL: [Self; 14] = [
+        Self::Ground,
+        Self::Escape,
+        Self::EscapeIntermediate,
+        Self::CsiEntry,
+        Self::CsiIntermediate,
+        Self::CsiParam,
+        Self::CsiIgnore,
+        Self::DcsEntry,
+        Self::DcsParam,
+        Self::DcsIntermediate,
+        Self::DcsPassthrough,
+        Self::DcsIgnore,
+        Self::OscString,
+        Self::SosPmApcString,
     ];
 
     /// Convert a table index to a state.
-    pub const fn from_index(index: usize) -> State {
-        State::ALL[index]
+    pub const fn from_index(index: usize) -> Self {
+        Self::ALL[index]
     }
 }
 
@@ -143,17 +143,17 @@ impl SepList {
     /// Return true if the separator after parameter `idx` is a colon.
     ///
     /// Indexes outside the valid range have no separator.
-    pub fn is_set(&self, idx: usize) -> bool {
+    pub const fn is_set(&self, idx: usize) -> bool {
         idx < MAX_PARAMS && self.bits & (1 << idx) != 0
     }
 
     /// Return the number of colon separators.
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.bits.count_ones() as usize
     }
 
     /// Remove all separators.
-    pub fn clear(&mut self) {
+    pub const fn clear(&mut self) {
         self.bits = 0;
     }
 }
@@ -190,19 +190,19 @@ pub enum Action {
 
 impl Action {
     /// The tag identifying this action's variant.
-    pub fn tag(&self) -> Tag {
+    pub const fn tag(&self) -> Tag {
         match self {
-            Action::Print(_) => Tag::Print,
-            Action::Execute(_) => Tag::Execute,
-            Action::CsiDispatch(_) => Tag::CsiDispatch,
-            Action::EscDispatch(_) => Tag::EscDispatch,
-            Action::OscDispatch(_) => Tag::OscDispatch,
-            Action::DcsHook(_) => Tag::DcsHook,
-            Action::DcsPut(_) => Tag::DcsPut,
-            Action::DcsUnhook => Tag::DcsUnhook,
-            Action::ApcStart => Tag::ApcStart,
-            Action::ApcPut(_) => Tag::ApcPut,
-            Action::ApcEnd => Tag::ApcEnd,
+            Self::Print(_) => Tag::Print,
+            Self::Execute(_) => Tag::Execute,
+            Self::CsiDispatch(_) => Tag::CsiDispatch,
+            Self::EscDispatch(_) => Tag::EscDispatch,
+            Self::OscDispatch(_) => Tag::OscDispatch,
+            Self::DcsHook(_) => Tag::DcsHook,
+            Self::DcsPut(_) => Tag::DcsPut,
+            Self::DcsUnhook => Tag::DcsUnhook,
+            Self::ApcStart => Tag::ApcStart,
+            Self::ApcPut(_) => Tag::ApcPut,
+            Self::ApcEnd => Tag::ApcEnd,
         }
     }
 }
@@ -276,7 +276,7 @@ impl Default for Parser {
 
 impl Parser {
     /// Create a new parser.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: State::Ground,
             intermediates: [0; MAX_INTERMEDIATE],
@@ -291,7 +291,7 @@ impl Parser {
     }
 
     /// Create a new parser, mirroring Zig's `Parser.init`.
-    pub fn init() -> Self {
+    pub const fn init() -> Self {
         Self::new()
     }
 
@@ -474,7 +474,7 @@ impl Parser {
     }
 
     /// Clear the current sequence state.
-    pub fn clear(&mut self) {
+    pub const fn clear(&mut self) {
         self.intermediates_idx = 0;
         self.params_idx = 0;
         self.params_sep = SepList::EMPTY;
@@ -484,7 +484,7 @@ impl Parser {
 }
 
 /// Create a new parser. This mirrors Zig's free-standing `Parser.init`.
-pub fn init() -> Parser {
+pub const fn init() -> Parser {
     Parser::new()
 }
 

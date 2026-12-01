@@ -159,7 +159,7 @@ pub struct Cursor {
 
 impl Cursor {
     /// Create a cursor at the given tracked pin with default state.
-    pub fn new(page_pin: PinId) -> Self {
+    pub const fn new(page_pin: PinId) -> Self {
         Self {
             x: 0,
             y: 0,
@@ -236,7 +236,7 @@ impl Default for CharsetArray {
 
 impl CharsetArray {
     /// Get the charset for a slot.
-    pub fn get(&self, slot: charsets::Slots) -> charsets::Charset {
+    pub const fn get(&self, slot: charsets::Slots) -> charsets::Charset {
         match slot {
             charsets::Slots::G0 => self.g0,
             charsets::Slots::G1 => self.g1,
@@ -246,7 +246,7 @@ impl CharsetArray {
     }
 
     /// Set the charset for a slot.
-    pub fn set(&mut self, slot: charsets::Slots, set: charsets::Charset) {
+    pub const fn set(&mut self, slot: charsets::Slots, set: charsets::Charset) {
         match slot {
             charsets::Slots::G0 => self.g0 = set,
             charsets::Slots::G1 => self.g1 = set,
@@ -508,7 +508,7 @@ impl Screen {
         &mut self,
         top: Point,
         bot: Option<Point>,
-    ) -> Result<Screen, pagelist::PageError> {
+    ) -> Result<Self, pagelist::PageError> {
         let mut remap = pagelist::TrackedPinsRemap::default();
         let mut pages = self.pages.clone(pagelist::CloneOptions {
             top,
@@ -570,7 +570,7 @@ impl Screen {
                         // selection; decide which by comparing rows.
                         if !remap.contains_key(&br_id) {
                             let Some(clone_top) = self.pages.pin(top) else {
-                                return Ok(Screen::from_clone(
+                                return Ok(Self::from_clone(
                                     pages,
                                     self.no_scrollback,
                                     cursor_pin,
@@ -594,7 +594,7 @@ impl Screen {
                                 .coord()
                                 .y;
                             if br_y < clone_top_y {
-                                return Ok(Screen::from_clone(
+                                return Ok(Self::from_clone(
                                     pages,
                                     self.no_scrollback,
                                     cursor_pin,
@@ -612,7 +612,7 @@ impl Screen {
                                 .coord()
                                 .y;
                             if tl_y > clone_top_y {
-                                return Ok(Screen::from_clone(
+                                return Ok(Self::from_clone(
                                     pages,
                                     self.no_scrollback,
                                     cursor_pin,
@@ -663,7 +663,7 @@ impl Screen {
             }
         };
 
-        let mut result = Screen {
+        let mut result = Self {
             pages,
             no_scrollback: self.no_scrollback,
             cursor: Cursor::new(cursor_pin),
@@ -693,8 +693,8 @@ impl Screen {
         semantic_prompt: SemanticPrompt,
         dirty: Dirty,
         selection: Option<Selection>,
-    ) -> Screen {
-        let mut result = Screen {
+    ) -> Self {
+        let mut result = Self {
             pages,
             no_scrollback,
             cursor: Cursor::new(cursor_pin),
@@ -2782,7 +2782,7 @@ impl Screen {
     // ---------------------------------------------------------------------
 
     /// Save the cursor state into `saved_cursor`.
-    pub fn save_cursor(&mut self, origin: bool) {
+    pub const fn save_cursor(&mut self, origin: bool) {
         self.saved_cursor = Some(SavedCursor {
             x: self.cursor.x,
             y: self.cursor.y,
@@ -6613,7 +6613,7 @@ pub struct SelectLine<'a> {
 
 impl<'a> SelectLine<'a> {
     /// Select the line under `pin` with the default boundary behavior.
-    pub fn new(pin: Pin) -> Self {
+    pub const fn new(pin: Pin) -> Self {
         Self {
             pin,
             whitespace: Some(&crate::terminal::selection_codepoints::DEFAULT_LINE_WHITESPACE),
@@ -6798,7 +6798,7 @@ impl Screen {
     }
 
     /// Iterate over logical lines starting at `start`.
-    pub fn line_iterator(&mut self, start: Pin) -> LineIterator<'_> {
+    pub const fn line_iterator(&mut self, start: Pin) -> LineIterator<'_> {
         LineIterator {
             screen: self,
             current: Some(start),

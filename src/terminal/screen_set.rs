@@ -50,17 +50,17 @@ impl ScreenSet {
     pub fn deinit(self) {}
 
     /// Get the screen for the given key, if initialized.
-    pub fn get(&self, key: Key) -> Option<&Screen> {
+    pub const fn get(&self, key: Key) -> Option<&Screen> {
         self.screens[key.index()].as_ref()
     }
 
     /// Get the mutable screen for the given key, if initialized.
-    pub fn get_mut(&mut self, key: Key) -> Option<&mut Screen> {
+    pub const fn get_mut(&mut self, key: Key) -> Option<&mut Screen> {
         self.screens[key.index()].as_mut()
     }
 
     /// Get the current generation for the given screen key.
-    pub fn generation(&self, key: Key) -> usize {
+    pub const fn generation(&self, key: Key) -> usize {
         self.generations[key.index()]
     }
 
@@ -100,19 +100,19 @@ impl ScreenSet {
     }
 
     /// The key of the currently active screen.
-    pub fn active_key(&self) -> Key {
+    pub const fn active_key(&self) -> Key {
         self.active_key
     }
 
     /// The currently active screen.
-    pub fn active(&self) -> &Screen {
+    pub const fn active(&self) -> &Screen {
         self.screens[self.active_key.index()]
             .as_ref()
             .expect("active screen initialized")
     }
 
     /// The currently active screen, mutably.
-    pub fn active_mut(&mut self) -> &mut Screen {
+    pub const fn active_mut(&mut self) -> &mut Screen {
         self.screens[self.active_key.index()]
             .as_mut()
             .expect("active screen initialized")

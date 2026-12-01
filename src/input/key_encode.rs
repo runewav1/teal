@@ -105,8 +105,8 @@ impl Options {
     ///
     /// Note that `macos_option_as_alt` cannot be determined from
     /// terminal state so it must be set manually after this call.
-    pub fn from_terminal(t: &Terminal) -> Options {
-        Options {
+    pub const fn from_terminal(t: &Terminal) -> Self {
+        Self {
             alt_esc_prefix: t.modes.get(Mode::AltEscPrefix),
             cursor_key_application: t.modes.get(Mode::CursorKeys),
             keypad_key_application: t.modes.get(Mode::KeypadKeys),
@@ -855,7 +855,7 @@ fn ctrl_seq_byte(char: u8, unset_mods: Mods, ctrl_only: u16) -> Option<u8> {
 }
 
 /// Returns true if this is an ASCII control character, matches libc implementation.
-fn is_control(cp: u32) -> bool {
+const fn is_control(cp: u32) -> bool {
     cp < 0x20 || cp == 0x7F
 }
 
@@ -875,8 +875,8 @@ struct CsiUMods {
 
 impl CsiUMods {
     /// Convert an input mods value into the CSI u mods value.
-    fn from_input(mods: Mods) -> CsiUMods {
-        CsiUMods {
+    const fn from_input(mods: Mods) -> Self {
+        Self {
             shift: mods.shift,
             alt: mods.alt,
             ctrl: mods.ctrl,
@@ -884,13 +884,13 @@ impl CsiUMods {
     }
 
     /// Returns the raw int value of this packed struct.
-    fn int(self) -> u8 {
+    const fn int(self) -> u8 {
         (self.shift as u8) | ((self.alt as u8) << 1) | ((self.ctrl as u8) << 2)
     }
 
     /// Returns the integer value sent as part of the CSI u sequence.
     /// This adds 1 to the bitmask value as described in the spec.
-    fn seq_int(self) -> u8 {
+    const fn seq_int(self) -> u8 {
         self.int() + 1
     }
 }
@@ -910,15 +910,15 @@ struct KittyMods {
 
 impl KittyMods {
     /// Convert an input mods value into the Kitty mods value.
-    fn from_input(_action: Action, _key: Key, mods: Mods) -> KittyMods {
-        KittyMods {
+    fn from_input(_action: Action, _key: Key, mods: Mods) -> Self {
+        Self {
             shift: mods.shift,
             alt: mods.alt,
             ctrl: mods.ctrl,
             super_key: mods.super_key,
             caps_lock: mods.caps_lock,
             num_lock: mods.num_lock,
-            ..KittyMods::default()
+            ..Self::default()
         }
     }
 
@@ -927,12 +927,12 @@ impl KittyMods {
     /// The `alt_prevents_text` parameter determines whether or not the Alt
     /// modifier prevents printable text. On Linux, this is always true. On
     /// macOS, this is only true if macos-option-as-alt is set.
-    fn prevents_text(self, alt_prevents_text: bool) -> bool {
+    const fn prevents_text(self, alt_prevents_text: bool) -> bool {
         (self.alt && alt_prevents_text) || self.ctrl || self.super_key || self.hyper || self.meta
     }
 
     /// Returns the raw int value of this packed struct.
-    fn int(self) -> u8 {
+    const fn int(self) -> u8 {
         (self.shift as u8)
             | ((self.alt as u8) << 1)
             | ((self.ctrl as u8) << 2)

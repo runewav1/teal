@@ -431,7 +431,7 @@ impl From<ValueError> for ApplyError {
 }
 
 impl ApplyError {
-    fn message(self) -> &'static str {
+    const fn message(self) -> &'static str {
         match self {
             Self::Value(err) => match err {
                 ValueError::ValueRequired => "value required",
@@ -630,17 +630,17 @@ impl Config {
     /// light/dark theme file for the new state is re-read so switching
     /// appearance loads the other theme.
     #[must_use]
-    pub fn change_conditional_state(&self, new: State) -> Option<Config> {
+    pub fn change_conditional_state(&self, new: State) -> Option<Self> {
         let relevant = self.conditional_theme && self.conditional_state.theme != new.theme;
         if !relevant {
             return None;
         }
 
-        let mut config = Config {
+        let mut config = Self {
             conditional_state: new,
             theme: self.theme.clone(),
             pending_replay: true,
-            ..Config::default()
+            ..Self::default()
         };
 
         // Non-theme entries are the user's configuration. Conditional theme
@@ -658,7 +658,7 @@ impl Config {
 
     /// The conditional state this configuration was built with.
     #[must_use]
-    pub fn conditional_state(&self) -> State {
+    pub const fn conditional_state(&self) -> State {
         self.conditional_state
     }
 

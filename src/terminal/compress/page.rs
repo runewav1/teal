@@ -88,7 +88,7 @@ pub struct Page<P: PageBuffer> {
 const ALLOCATOR_CONTEXT_SIZE: usize = 2 * size_of::<usize>();
 
 /// Return the number of bytes [`Page<P>`] adds beyond the embedded page value.
-fn representation_overhead<P: PageBuffer>() -> usize {
+const fn representation_overhead<P: PageBuffer>() -> usize {
     (size_of::<Page<P>>() - size_of::<P>()) + ALLOCATOR_CONTEXT_SIZE
 }
 
@@ -169,7 +169,7 @@ impl<P: PageBuffer> Page<P> {
         // `required_scratch` already accounts for the representation structs.
         // The retained virtual range contributes no resident bytes after the
         // page list decommits it.
-        assert!(size_of::<Page<P>>() + encoded_len < size_of::<P>() + raw_len);
+        assert!(size_of::<Self>() + encoded_len < size_of::<P>() + raw_len);
 
         Ok(Some(Self {
             page: source.shallow_clone(),
@@ -186,7 +186,7 @@ impl<P: PageBuffer> Page<P> {
     ///
     /// The page memory contents are not valid until [`restore`](Self::restore)
     /// succeeds.
-    pub fn page(&self) -> &P {
+    pub const fn page(&self) -> &P {
         &self.page
     }
 

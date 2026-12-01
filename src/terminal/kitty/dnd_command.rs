@@ -42,8 +42,8 @@ impl Metadata {
     /// Parse raw OSC 72 metadata (the part before the first `;`).
     /// Returns `None` when malformed; callers should ignore the command,
     /// matching kitty which rejects the entire command on any error.
-    pub fn parse(raw: &[u8]) -> Option<Metadata> {
-        let mut result = Metadata::default();
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        let mut result = Self::default();
         let mut pos: usize = 0;
         // The end of the loop body consumes the ':' separating a field
         // from the next; the body advances past the field itself.
@@ -214,21 +214,21 @@ pub enum EventType {
 
 impl EventType {
     /// Decode a protocol `t` value, mirroring `std.enums.fromInt`.
-    const fn from_byte(value: u8) -> Option<EventType> {
+    const fn from_byte(value: u8) -> Option<Self> {
         match value {
-            b'a' => Some(EventType::Register),
-            b'A' => Some(EventType::Unregister),
-            b'm' => Some(EventType::Status),
-            b'M' => Some(EventType::Drop),
-            b'r' => Some(EventType::Request),
-            b'R' => Some(EventType::RequestError),
-            b'o' => Some(EventType::Offer),
-            b'p' => Some(EventType::Present),
-            b'P' => Some(EventType::StartDrag),
-            b'e' => Some(EventType::DragEvent),
-            b'E' => Some(EventType::DragError),
-            b'k' => Some(EventType::RemoteData),
-            b'q' => Some(EventType::Query),
+            b'a' => Some(Self::Register),
+            b'A' => Some(Self::Unregister),
+            b'm' => Some(Self::Status),
+            b'M' => Some(Self::Drop),
+            b'r' => Some(Self::Request),
+            b'R' => Some(Self::RequestError),
+            b'o' => Some(Self::Offer),
+            b'p' => Some(Self::Present),
+            b'P' => Some(Self::StartDrag),
+            b'e' => Some(Self::DragEvent),
+            b'E' => Some(Self::DragError),
+            b'k' => Some(Self::RemoteData),
+            b'q' => Some(Self::Query),
             _ => None,
         }
     }
@@ -246,11 +246,11 @@ pub enum Operation {
 impl Operation {
     /// Convert a protocol `o` value the way kitty does: anything other
     /// than copy or move means none.
-    pub fn from_protocol(v: u32) -> Operation {
+    pub const fn from_protocol(v: u32) -> Self {
         match v {
-            1 => Operation::Copy,
-            2 => Operation::Move,
-            _ => Operation::None,
+            1 => Self::Copy,
+            2 => Self::Move,
+            _ => Self::None,
         }
     }
 }
@@ -290,23 +290,23 @@ pub enum Request {
 }
 
 impl Request {
-    pub fn init(meta: Metadata) -> Request {
+    pub const fn init(meta: Metadata) -> Self {
         if meta.pixel_y != 0 {
-            return Request::Dir {
+            return Self::Dir {
                 handle: meta.pixel_y,
                 entry: meta.cell_x,
             };
         }
         if meta.cell_y != 0 {
-            return Request::Uri {
+            return Self::Uri {
                 mime_idx: meta.cell_x,
                 uri_idx: meta.cell_y,
             };
         }
         if meta.cell_x != 0 {
-            return Request::Mime(meta.cell_x);
+            return Self::Mime(meta.cell_x);
         }
-        Request::Conclude(Operation::from_protocol(meta.operation))
+        Self::Conclude(Operation::from_protocol(meta.operation))
     }
 }
 
@@ -324,7 +324,7 @@ pub struct Chunking {
 impl Chunking {
     /// Returns the effective metadata for a received chunk and updates
     /// the reassembly state.
-    pub fn apply(&mut self, meta: Metadata) -> Metadata {
+    pub const fn apply(&mut self, meta: Metadata) -> Metadata {
         if self.active {
             let mut copy = self.metadata;
             copy.more = meta.more;

@@ -44,10 +44,10 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Error::UncPath => "UNC path",
-            Error::DevicePath => "device path",
-            Error::ReservedDeviceName => "reserved device name",
-            Error::NotDriveAbsolute => "not a drive-absolute path",
+            Self::UncPath => "UNC path",
+            Self::DevicePath => "device path",
+            Self::ReservedDeviceName => "reserved device name",
+            Self::NotDriveAbsolute => "not a drive-absolute path",
         };
         f.write_str(message)
     }
@@ -96,12 +96,12 @@ pub fn check_canonical_path(path: &[u8]) -> Result<(), Error> {
 /// Returns true if `path` is a drive-absolute path (`C:\...`), the
 /// only shape the canonical path of a file on a local volume with a
 /// drive letter takes.
-pub fn is_drive_absolute(path: &[u8]) -> bool {
+pub const fn is_drive_absolute(path: &[u8]) -> bool {
     path.len() >= 3 && path[0].is_ascii_alphabetic() && path[1] == b':' && path[2] == b'\\'
 }
 
 /// Returns true if `c` is a Windows path separator.
-fn is_sep(c: u8) -> bool {
+const fn is_sep(c: u8) -> bool {
     c == b'\\' || c == b'/'
 }
 
@@ -140,7 +140,7 @@ fn is_reserved_device_name(component: &[u8]) -> bool {
 }
 
 /// Trim trailing ASCII spaces, like `std.mem.trimEnd(u8, slice, " ")`.
-fn trim_end_spaces(mut s: &[u8]) -> &[u8] {
+const fn trim_end_spaces(mut s: &[u8]) -> &[u8] {
     while let [rest @ .., b' '] = s {
         s = rest;
     }

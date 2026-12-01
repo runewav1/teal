@@ -37,7 +37,7 @@ fn channel() -> &'static str {
     option_env!("MINA_CHANNEL").unwrap_or("local")
 }
 
-fn build_mode() -> &'static str {
+const fn build_mode() -> &'static str {
     if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -45,7 +45,7 @@ fn build_mode() -> &'static str {
     }
 }
 
-fn renderer() -> &'static str {
+const fn renderer() -> &'static str {
     if cfg!(windows) {
         "direct3d 12"
     } else {

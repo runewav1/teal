@@ -325,7 +325,7 @@ impl Session {
     }
 
     /// When the child process was started.
-    pub fn spawned_at(&self) -> Instant {
+    pub const fn spawned_at(&self) -> Instant {
         self.spawned_at
     }
 
@@ -370,14 +370,14 @@ impl Session {
     /// A value that changes whenever the viewport scrolls into, within, or
     /// out of scrollback. Hosts reset viewport-anchored animations, such as
     /// the cursor trail, when it changes. Compare for equality only.
-    pub fn viewport_generation(&self) -> u64 {
+    pub const fn viewport_generation(&self) -> u64 {
         self.viewport_generation
     }
 
     /// A value that changes whenever [`Self::render_state`] changes. Renderers
     /// compare it to skip rebuilding cell geometry on animation-only frames.
     /// Compare for equality only; it wraps.
-    pub fn render_generation(&self) -> u64 {
+    pub const fn render_generation(&self) -> u64 {
         self.render_generation
     }
 
@@ -469,7 +469,7 @@ impl Session {
     }
 
     /// True while synchronized output (mode 2026) is holding the frame.
-    pub fn render_held(&self) -> bool {
+    pub const fn render_held(&self) -> bool {
         self.render_held
     }
 
@@ -479,7 +479,7 @@ impl Session {
     }
 
     /// Take the latest selection auto-scroll tick, if the IO thread sent one.
-    pub fn take_selection_scroll_tick(&mut self) -> Option<bool> {
+    pub const fn take_selection_scroll_tick(&mut self) -> Option<bool> {
         self.selection_scroll_tick.take()
     }
 
@@ -562,11 +562,11 @@ impl Session {
         self.resize_with_cell_size(self.cols, self.rows, cell_width, cell_height)
     }
 
-    pub(crate) fn font_size_override(&self) -> Option<f32> {
+    pub(crate) const fn font_size_override(&self) -> Option<f32> {
         self.font_size_override
     }
 
-    pub(crate) fn set_font_size_override(&mut self, size: Option<f32>) {
+    pub(crate) const fn set_font_size_override(&mut self, size: Option<f32>) {
         self.font_size_override = size;
     }
 
@@ -685,12 +685,12 @@ impl Session {
     }
 
     /// The latest render handoff.
-    pub fn render_state(&self) -> &RenderState {
+    pub const fn render_state(&self) -> &RenderState {
         &self.render_state
     }
 
     /// Mutable render handoff, for clearing dirty flags after Present.
-    pub fn render_state_mut(&mut self) -> &mut RenderState {
+    pub const fn render_state_mut(&mut self) -> &mut RenderState {
         &mut self.render_state
     }
 
@@ -700,12 +700,12 @@ impl Session {
     }
 
     /// The PTY's cell size.
-    pub fn cell_size(&self) -> (u32, u32) {
+    pub const fn cell_size(&self) -> (u32, u32) {
         (self.cell_width, self.cell_height)
     }
 
     /// The current grid size.
-    pub fn grid_size(&self) -> (u16, u16) {
+    pub const fn grid_size(&self) -> (u16, u16) {
         (self.cols, self.rows)
     }
 
@@ -749,7 +749,7 @@ fn terminal_options(config: &Config) -> TerminalOptions {
 /// Map `vt-xt-checksum-extension` to the checksum flags restored by resets.
 /// The config names the features that are on; the flags name the
 /// departures from the DEC default.
-fn xt_checksum_flags(extension: XtChecksumExtension) -> xt_checksum::Flags {
+const fn xt_checksum_flags(extension: XtChecksumExtension) -> xt_checksum::Flags {
     xt_checksum::Flags {
         positive: !extension.negate,
         no_attributes: !extension.attributes,
@@ -921,7 +921,7 @@ fn scrollback_limit(limit: crate::config::value::Limit) -> Option<usize> {
 }
 
 /// Map a configuration cursor style to the terminal's cursor shape.
-fn cursor_style(style: CursorStyle) -> cursor::Style {
+const fn cursor_style(style: CursorStyle) -> cursor::Style {
     match style {
         CursorStyle::Block => cursor::Style::Block,
         CursorStyle::Bar => cursor::Style::Bar,

@@ -46,7 +46,7 @@ pub struct Constraint {
 
 impl Constraint {
     /// Don't constrain the glyph in any way.
-    pub const NONE: Constraint = Constraint {
+    pub const NONE: Self = Self {
         size: Size::None,
         align_vertical: Align::None,
         align_horizontal: Align::None,

@@ -265,7 +265,7 @@ impl PasteEvent<'_> {
 }
 
 /// The wire name of an operation.
-fn operation_name(op: Operation) -> &'static str {
+const fn operation_name(op: Operation) -> &'static str {
     match op {
         Operation::Read => "read",
         Operation::Walias => "walias",
@@ -275,7 +275,7 @@ fn operation_name(op: Operation) -> &'static str {
 }
 
 /// The wire name of a status.
-fn status_name(status: Status) -> &'static str {
+const fn status_name(status: Status) -> &'static str {
     match status {
         Status::Data => "DATA",
         Status::Done => "DONE",

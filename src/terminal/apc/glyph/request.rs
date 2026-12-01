@@ -37,7 +37,7 @@ pub enum CommandParserError {
 
 impl CommandParser {
     /// Create a glyph APC parser that buffers the raw command bytes.
-    pub fn new(max_bytes: usize) -> Self {
+    pub const fn new(max_bytes: usize) -> Self {
         Self {
             data: Vec::new(),
             max_bytes,
@@ -115,10 +115,10 @@ impl Request {
         }
 
         match raw[0] {
-            b's' => Ok(Request::Support),
-            b'q' => Ok(Request::Query(Query::new(raw))),
-            b'r' => Ok(Request::Register(Register::new(raw).ok_or(InvalidFormat)?)),
-            b'c' => Ok(Request::Clear(Clear::new(raw))),
+            b's' => Ok(Self::Support),
+            b'q' => Ok(Self::Query(Query::new(raw))),
+            b'r' => Ok(Self::Register(Register::new(raw).ok_or(InvalidFormat)?)),
+            b'c' => Ok(Self::Clear(Clear::new(raw))),
             _ => Err(InvalidFormat),
         }
     }
@@ -397,7 +397,7 @@ pub enum Format {
 
 impl Format {
     /// Parse a glyph payload format name.
-    pub fn from_wire(value: &[u8]) -> Option<Self> {
+    pub const fn from_wire(value: &[u8]) -> Option<Self> {
         match value {
             b"glyf" => Some(Self::Glyf),
             b"colrv0" => Some(Self::Colrv0),
@@ -423,7 +423,7 @@ pub enum Reply {
 
 impl Reply {
     /// Parse the register command reply mode from its single-digit encoding.
-    pub fn from_wire(value: &[u8]) -> Option<Self> {
+    pub const fn from_wire(value: &[u8]) -> Option<Self> {
         if value.len() != 1 {
             return None;
         }
@@ -450,7 +450,7 @@ pub enum Width {
 
 impl Width {
     /// Parse the register command width from its single-digit encoding.
-    pub fn from_wire(value: &[u8]) -> Option<Self> {
+    pub const fn from_wire(value: &[u8]) -> Option<Self> {
         if value.len() != 1 {
             return None;
         }
@@ -475,7 +475,7 @@ pub enum Size {
 
 impl Size {
     /// Parse a glyph scale policy name.
-    pub fn from_wire(value: &[u8]) -> Option<Self> {
+    pub const fn from_wire(value: &[u8]) -> Option<Self> {
         match value {
             b"height" => Some(Self::Height),
             b"advance" => Some(Self::Advance),
@@ -512,7 +512,7 @@ pub enum Horizontal {
 }
 
 impl Horizontal {
-    fn from_wire(value: &[u8]) -> Option<Self> {
+    const fn from_wire(value: &[u8]) -> Option<Self> {
         match value {
             b"start" => Some(Self::Start),
             b"center" => Some(Self::Center),
@@ -532,7 +532,7 @@ pub enum Vertical {
 }
 
 impl Vertical {
-    fn from_wire(value: &[u8]) -> Option<Self> {
+    const fn from_wire(value: &[u8]) -> Option<Self> {
         match value {
             b"start" => Some(Self::Start),
             b"center" => Some(Self::Center),
@@ -753,7 +753,7 @@ fn decode_base64(src: &[u8], size: usize) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-fn base64_value(byte: u8) -> Result<u8, ()> {
+const fn base64_value(byte: u8) -> Result<u8, ()> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),
         b'a'..=b'z' => Ok(byte - b'a' + 26),
