@@ -1693,12 +1693,17 @@ impl ApplicationHandler<SessionEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
             SessionEvent::Wakeup => {
+                let drain_start = Instant::now();
                 let mut changed = false;
                 if let Some(workspace) = self.workspace.as_mut() {
                     changed = workspace.drain_all();
                     if changed && self.config.terminal.scroll_to_bottom.output {
                         workspace.focused_mut().scroll_to_bottom();
                     }
+                }
+                let drain_time = drain_start.elapsed();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.record_drain(drain_time);
                 }
                 self.handle_session_events();
                 self.sync_cursor();

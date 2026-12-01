@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::ops::Range;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
@@ -61,7 +62,7 @@ use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE, ShapedRun};
 use crate::renderer::{ColorConfig, PaneFrame};
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
-use crate::terminal::page::{Cell as PageCell, Wide};
+use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
 use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
 
@@ -212,6 +213,12 @@ pub(super) struct FrameBuild {
     pub rows_rebuilt: usize,
     /// True when the previous frame was reused without reassembly or upload.
     pub reused: bool,
+    /// Time spent in the per-cell walk.
+    pub geometry_ns: u64,
+    /// Time spent copying cached/new pane instances into the frame.
+    pub assemble_ns: u64,
+    /// Time spent uploading the assembled instance buffer.
+    pub upload_ns: u64,
 }
 
 struct BatchBuilder {
@@ -265,6 +272,15 @@ pub(super) struct TextPipeline {
     bg_srv_index: u32,
     bg_capacity: (u32, u32),
     bg_state: D3D12_RESOURCE_STATES,
+    /// Persistent staging buffer for the cell-color bitmap.
+    ///
+    /// Reused across frames; recreated only when the grid outgrows it. The
+    /// renderer waits for the previous frame before rewriting it, so the GPU
+    /// is not still reading the old contents.
+    bg_upload: Option<ID3D12Resource>,
+    bg_upload_capacity: u64,
+    /// Persistent one-instance buffer for the cell-color quad.
+    bg_quad_upload: ID3D12Resource,
     position_scale: [f32; 2],
     draw_origin: [f32; 2],
     draw_scale: f32,
@@ -322,6 +338,7 @@ impl TextPipeline {
 
         let (instance_buffer, instance_capacity) =
             create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY)?;
+        let bg_quad_upload = create_upload_buffer(device, size_of::<Instance>() as u64)?;
         // Slot 0 is the null SRV; slot 1 is reserved for the cell-color bitmap.
         let bg_srv_index = 1u32;
 
@@ -353,6 +370,9 @@ impl TextPipeline {
             bg_srv_index,
             bg_capacity: (0, 0),
             bg_state: D3D12_RESOURCE_STATE_COPY_DEST,
+            bg_upload: None,
+            bg_upload_capacity: 0,
+            bg_quad_upload,
             position_scale: [1.0, 1.0],
             draw_origin: [0.0; 2],
             draw_scale: 1.0,
@@ -490,6 +510,9 @@ impl TextPipeline {
                 panes_rebuilt: 0,
                 rows_rebuilt: 0,
                 reused: true,
+                geometry_ns: 0,
+                assemble_ns: 0,
+                upload_ns: 0,
             });
         }
 
@@ -500,6 +523,8 @@ impl TextPipeline {
         self.frame_bgs.clear();
         let mut panes_rebuilt = 0;
         let mut rows_rebuilt = 0;
+        let mut geometry_ns = 0u64;
+        let mut assemble_ns = 0u64;
 
         for pane in panes {
             let key = key(pane);
@@ -519,7 +544,9 @@ impl TextPipeline {
                 let dirty = pane.state.dirty;
                 if same_generation || dirty == Dirty::False {
                     self.panes[index].generation = pane.generation;
+                    let assemble_start = Instant::now();
                     let draw = self.append_cached(index);
+                    assemble_ns += assemble_start.elapsed().as_nanos() as u64;
                     self.frame_draws.push(draw);
                     continue;
                 }
@@ -527,6 +554,7 @@ impl TextPipeline {
                     cache.select_size(f32::from_bits(key.font_px_bits))?;
                     let mut geometry =
                         std::mem::replace(&mut self.panes[index].geometry, PaneGeometry::empty());
+                    let geometry_start = Instant::now();
                     let rebuilt = Self::patch_pane_geometry(
                         cache,
                         pane.state,
@@ -535,17 +563,21 @@ impl TextPipeline {
                         &mut geometry,
                         &mut self.pending_uploads,
                     )?;
+                    geometry_ns += geometry_start.elapsed().as_nanos() as u64;
                     self.panes[index].geometry = geometry;
                     rows_rebuilt += rebuilt;
                     panes_rebuilt += 1;
                     self.panes[index].generation = pane.generation;
+                    let assemble_start = Instant::now();
                     let draw = self.append_cached(index);
+                    assemble_ns += assemble_start.elapsed().as_nanos() as u64;
                     self.frame_draws.push(draw);
                     continue;
                 }
             }
 
             cache.select_size(f32::from_bits(key.font_px_bits))?;
+            let geometry_start = Instant::now();
             let (geometry, rebuilt) = Self::build_pane_geometry(
                 cache,
                 pane.state,
@@ -553,9 +585,11 @@ impl TextPipeline {
                 pane.focused,
                 &mut self.pending_uploads,
             )?;
+            geometry_ns += geometry_start.elapsed().as_nanos() as u64;
             rows_rebuilt += rebuilt;
             panes_rebuilt += 1;
 
+            let assemble_start = Instant::now();
             let draw = if self.cache_enabled {
                 let index = match cached {
                     Some(index) => {
@@ -579,6 +613,7 @@ impl TextPipeline {
             } else {
                 self.append_geometry(geometry)
             };
+            assemble_ns += assemble_start.elapsed().as_nanos() as u64;
             self.frame_draws.push(draw);
         }
 
@@ -586,13 +621,18 @@ impl TextPipeline {
         self.panes
             .retain(|entry| self.frame_keys.iter().any(|key| key.id == entry.key.id));
 
+        let upload_start = Instant::now();
         self.finish_frame()?;
+        let upload_ns = upload_start.elapsed().as_nanos() as u64;
         self.frame_valid = true;
 
         Ok(FrameBuild {
             panes_rebuilt,
             rows_rebuilt,
             reused: false,
+            geometry_ns,
+            assemble_ns,
+            upload_ns,
         })
     }
 
@@ -734,8 +774,14 @@ impl TextPipeline {
             rows_rebuilt += 1;
             let row_top = y as f32 * cell_height;
             let baseline = row_top + baseline_in_cell;
-            let mut items = Vec::new();
+            // One glyph instance per cell is the common case; reserve that
+            // plus a few decoration slots so a row does not grow its vector
+            // several times per repaint.
+            let mut items = Vec::with_capacity(cols.saturating_add(8));
             let bg_row = &mut geometry.bg_cells[y as usize * cols..][..cols];
+            // Default cells keep the pane clear. Memset once and only write
+            // the cells that actually carry an explicit background.
+            bg_row.fill([0; 4]);
 
             for (x, cell) in row.cells.iter().enumerate().take(cols) {
                 let x_u = x as u32;
@@ -753,7 +799,18 @@ impl TextPipeline {
                     })
                     .unwrap_or(false);
 
-                let (style_fg, explicit_bg) = style_colors(state, colors, cell.style, &cell.raw);
+                // Plain cells dominate real screens. Their default fg/bg skip
+                // two style color resolutions per cell, which shows up on
+                // full repaints.
+                let (style_fg, explicit_bg) = if cell.style == Style::DEFAULT
+                    && !matches!(
+                        cell.raw.content_tag(),
+                        ContentTag::BgColorPalette | ContentTag::BgColorRgb
+                    ) {
+                    (state.colors.foreground, None)
+                } else {
+                    style_colors(state, colors, cell.style, &cell.raw)
+                };
                 let style_bg = explicit_bg.unwrap_or(state.colors.background);
                 let inverse = cell.style.inverse();
                 let (mut bg, mut fg) = if inverse {
@@ -786,9 +843,11 @@ impl TextPipeline {
                 let alpha = if cell.style.faint() { faint_alpha } else { 255 };
                 let fg = rgba(fg, alpha);
                 let cell_bg = cell_background(bg, explicit_bg.is_some(), selected || inverse);
-                bg_row[x] = cell_bg;
-                if width_cells == 2 && x + 1 < cols {
-                    bg_row[x + 1] = cell_bg;
+                if cell_bg != [0; 4] {
+                    bg_row[x] = cell_bg;
+                    if width_cells == 2 && x + 1 < cols {
+                        bg_row[x + 1] = cell_bg;
+                    }
                 }
 
                 if wide == Wide::SpacerHead || cell.style.invisible() {
@@ -1129,16 +1188,14 @@ impl TextPipeline {
     /// pixels so each texel lines up with the glyph grid. Stretching to the
     /// content scissor left leftover pixels and shifted highlights.
     ///
-    /// Returned upload buffers must stay alive until the frame fence completes.
     pub(super) fn draw_cell_backgrounds(
         &mut self,
         command_list: &ID3D12GraphicsCommandList,
         draw: &PaneDraw,
         opacity: f32,
-    ) -> Result<Vec<ID3D12Resource>> {
-        let mut keepalive = Vec::new();
+    ) -> Result<()> {
         if draw.bg_cols == 0 || draw.bg_rows == 0 {
-            return Ok(keepalive);
+            return Ok(());
         }
         let cols = u32::from(draw.bg_cols);
         let rows = u32::from(draw.bg_rows);
@@ -1148,12 +1205,12 @@ impl TextPipeline {
             .cloned()
             .unwrap_or_default();
         if cells.is_empty() {
-            return Ok(keepalive);
+            return Ok(());
         }
         if self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1 {
             bail!("cell-color bitmap was not prepared for the pane's {cols}x{rows} grid");
         }
-        keepalive.push(self.upload_bg_cells(command_list, &cells, cols, rows)?);
+        self.upload_bg_cells(command_list, &cells, cols, rows)?;
 
         let uv_max = [
             cols as f32 / self.bg_capacity.0.max(1) as f32,
@@ -1168,7 +1225,7 @@ impl TextPipeline {
             uv: [0.0, 0.0, uv_max[0], uv_max[1]],
             color: [255, 255, 255, 255],
         };
-        let instance_upload = create_upload_buffer(&self.device, size_of::<Instance>() as u64)?;
+        let instance_upload = self.bg_quad_upload.clone();
         let mut mapped = std::ptr::null_mut();
         unsafe {
             instance_upload.Map(
@@ -1216,8 +1273,7 @@ impl TextPipeline {
         }
         self.set_draw_constants(command_list, 4, opacity.to_bits());
         unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
-        keepalive.push(instance_upload);
-        Ok(keepalive)
+        Ok(())
     }
 
     fn ensure_bg_texture(&mut self, cols: u32, rows: u32) -> Result<()> {
@@ -1284,14 +1340,23 @@ impl TextPipeline {
         cells: &[[u8; 4]],
         cols: u32,
         rows: u32,
-    ) -> Result<ID3D12Resource> {
+    ) -> Result<()> {
         let texture = self
             .bg_texture
             .as_ref()
             .context("cell-color bitmap is missing")?
             .clone();
         let row_pitch = align_to(cols as usize * 4, 256) as u32;
-        let upload = create_upload_buffer(&self.device, u64::from(row_pitch) * u64::from(rows))?;
+        let needed = u64::from(row_pitch) * u64::from(rows);
+        if self.bg_upload.is_none() || self.bg_upload_capacity < needed {
+            self.bg_upload = Some(create_upload_buffer(&self.device, needed)?);
+            self.bg_upload_capacity = needed;
+        }
+        let upload = self
+            .bg_upload
+            .as_ref()
+            .context("cell-color upload buffer is missing")?
+            .clone();
         let mut mapped = std::ptr::null_mut();
         unsafe {
             upload.Map(
@@ -1359,7 +1424,7 @@ impl TextPipeline {
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         );
         self.bg_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        Ok(upload)
+        Ok(())
     }
 
     fn draw_layers(
@@ -1692,6 +1757,36 @@ fn push_cell_glyphs(
     fg: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
+    let bold = cell.style.bold();
+
+    // Fast path: one codepoint and no combining marks. The generic path below
+    // builds a `Vec<ShapedRun>` and a `Vec<ShapedGlyph>` per cell; at 60 rows
+    // by 200 columns that dominates a full repaint.
+    if cell.grapheme.is_empty()
+        && let Some(ch) = char::from_u32(cell.raw.codepoint())
+        && ch != '\0'
+        && ch != ' '
+        && let Some(region) = cache.simple_glyph_region(ch, bold)
+    {
+        items.push((
+            Layer::Text,
+            BatchKind::Atlas {
+                kind: region.kind,
+                page: region.page,
+            },
+            Instance {
+                position: [
+                    cell_origin_x.round() + region.left as f32,
+                    baseline.round() - region.top as f32,
+                ],
+                size: [region.width as f32, region.height as f32],
+                uv: region.uv(),
+                color: fg,
+            },
+        ));
+        return;
+    }
+
     let runs = cell_shaped_runs(cache, cell);
     let mut pen_x = cell_origin_x;
     for run in runs {

@@ -15,6 +15,18 @@ pub struct GlyphCache {
     stack: FontStack,
     rasterizer: Rasterizer,
     atlas: AtlasSet,
+    /// Resolved `(face, glyph id)` for single-codepoint ASCII cells.
+    ///
+    /// Indexed by `[bold][codepoint]`. Face selection and the cmap lookup are
+    /// stable for a loaded stack, so the cell walk can skip the emoji/fallback
+    /// checks and the charmap query on every full repaint.
+    simple_ascii: [[Option<(FaceId, u16)>; 128]; 2],
+    /// Atlas region for the same ASCII cells at [`Self::ascii_region_px`].
+    ///
+    /// Saves the per-cell glyph-key hash during full repaints. Cleared when
+    /// the shaping size changes or the atlas is reset.
+    ascii_region: [[Option<AtlasRegion>; 128]; 2],
+    ascii_region_px: f32,
 }
 
 impl GlyphCache {
@@ -28,6 +40,9 @@ impl GlyphCache {
             stack,
             rasterizer: Rasterizer::with_hinting(hinting),
             atlas: AtlasSet::new(),
+            simple_ascii: [[None; 128]; 2],
+            ascii_region: [[None; 128]; 2],
+            ascii_region_px: 0.0,
         }
     }
 
@@ -36,6 +51,9 @@ impl GlyphCache {
     pub(crate) fn set_hinting(&mut self, hinting: bool) {
         self.rasterizer = Rasterizer::with_hinting(hinting);
         self.atlas = AtlasSet::new();
+        self.simple_ascii = [[None; 128]; 2];
+        self.ascii_region = [[None; 128]; 2];
+        self.ascii_region_px = 0.0;
     }
 
     /// The font stack.
@@ -78,16 +96,10 @@ impl GlyphCache {
 
     /// Like [`Self::shape_simple`], preferring the bold face when `bold`.
     pub fn shape_simple_style(&mut self, ch: char, bold: bool) -> Option<ShapedRun> {
-        if ch == '\0' || ch == ' ' {
-            return None;
-        }
-        let mut tmp = [0u8; 4];
-        let cluster = ch.encode_utf8(&mut tmp);
-        let face = self.stack.face_for_cluster_style(cluster, bold);
-        let glyph_id = self.stack.glyph_id(face, ch)?;
+        let (face, glyph_id) = self.simple_glyph(ch, bold)?;
         Some(ShapedRun {
             face,
-            byte_range: 0..cluster.len(),
+            byte_range: 0..ch.len_utf8(),
             glyphs: vec![ShapedGlyph {
                 glyph_id,
                 cluster: 0,
@@ -96,6 +108,50 @@ impl GlyphCache {
                 y_offset: 0.0,
             }],
         })
+    }
+
+    /// Resolve one codepoint to a face and glyph id without shaping.
+    ///
+    /// This is the allocation-free half of [`Self::shape_simple_style`]; the
+    /// renderer uses it for the common single-codepoint cell path so a
+    /// full-screen repaint does not allocate two `Vec`s per cell.
+    pub fn simple_glyph(&mut self, ch: char, bold: bool) -> Option<(FaceId, u16)> {
+        if ch == '\0' || ch == ' ' {
+            return None;
+        }
+        let bold_index = usize::from(bold);
+        if ch.is_ascii()
+            && let Some((face, glyph_id)) = self.simple_ascii[bold_index][ch as usize]
+        {
+            return Some((face, glyph_id));
+        }
+
+        let mut tmp = [0u8; 4];
+        let cluster = ch.encode_utf8(&mut tmp);
+        let face = self.stack.face_for_cluster_style(cluster, bold);
+        let glyph_id = self.stack.glyph_id(face, ch)?;
+        if ch.is_ascii() {
+            self.simple_ascii[bold_index][ch as usize] = Some((face, glyph_id));
+        }
+        Some((face, glyph_id))
+    }
+
+    /// Atlas region for one ASCII codepoint, cached at the current size.
+    ///
+    /// Returns `None` for non-ASCII characters or glyphs that need the normal
+    /// fallback path.
+    pub fn simple_glyph_region(&mut self, ch: char, bold: bool) -> Option<AtlasRegion> {
+        if !ch.is_ascii() || ch == '\0' || ch == ' ' {
+            return None;
+        }
+        let bold_index = usize::from(bold);
+        if let Some(region) = self.ascii_region[bold_index][ch as usize] {
+            return Some(region);
+        }
+        let (face, glyph_id) = self.simple_glyph(ch, bold)?;
+        let region = self.glyph(face, glyph_id, bold)?;
+        self.ascii_region[bold_index][ch as usize] = Some(region);
+        Some(region)
     }
 
     /// Get or rasterize a glyph and place it in the atlas.
@@ -139,6 +195,10 @@ impl GlyphCache {
 
     /// Switch shaping size without discarding size-keyed atlas entries.
     pub fn select_size(&mut self, size_px: f32) -> anyhow::Result<()> {
+        if (size_px - self.ascii_region_px).abs() > f32::EPSILON {
+            self.ascii_region = [[None; 128]; 2];
+            self.ascii_region_px = size_px;
+        }
         self.stack.set_size(size_px)
     }
 
@@ -146,6 +206,9 @@ impl GlyphCache {
     pub fn clear_glyphs(&mut self) {
         self.rasterizer.clear();
         self.atlas = AtlasSet::new();
+        self.simple_ascii = [[None; 128]; 2];
+        self.ascii_region = [[None; 128]; 2];
+        self.ascii_region_px = 0.0;
     }
 
     /// Change the font size, dropping every dependent cache entry.

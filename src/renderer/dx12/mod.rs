@@ -93,6 +93,26 @@ struct RenderStats {
     rows_rebuilt: u64,
     instances_uploaded: u64,
     bytes_uploaded: u64,
+    /// Time spent waiting for the frame whose resources are being reused.
+    wait_ns: u64,
+    /// Cell geometry build plus instance upload.
+    build_ns: u64,
+    /// Per-cell walk inside the build.
+    geom_ns: u64,
+    /// Copying pane instances into the frame.
+    assemble_ns: u64,
+    /// Uploading the instance buffer.
+    upload_ns: u64,
+    /// Cell-color bitmap preparation.
+    bg_ns: u64,
+    /// Command-list recording for draws, barriers, and atlas uploads.
+    draw_ns: u64,
+    /// Command-list submission and `Present`.
+    submit_ns: u64,
+    /// Whole `present_panes` call, including the wait.
+    total_ns: u64,
+    /// Time the host spent draining PTY output and rebuilding `RenderState`.
+    drain_ns: u64,
 }
 
 pub struct Renderer {
@@ -344,6 +364,12 @@ impl Renderer {
     /// Display refresh interval used to pace content and animation frames.
     pub const fn frame_interval(&self) -> Duration {
         self.frame_interval
+    }
+
+    /// Record the host's PTY drain and `RenderState` update time for
+    /// `MINA_RENDER_DEBUG`.
+    pub fn record_drain(&mut self, duration: Duration) {
+        self.render_stats.drain_ns += duration.as_nanos() as u64;
     }
 
     /// Earliest time a content frame should present after the last Present.
@@ -731,7 +757,10 @@ impl Renderer {
         clear_rgb: [u8; 3],
         opacity: f32,
     ) -> Result<()> {
+        let total_start = Instant::now();
+        let wait_start = Instant::now();
         self.wait_for_previous_frame()?;
+        self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
         let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
         let now = Instant::now();
@@ -763,7 +792,11 @@ impl Renderer {
         self.frame_uploads = recorded?;
         closed?;
 
-        self.submit_frame(index)
+        let submit_start = Instant::now();
+        let submitted = self.submit_frame(index);
+        self.render_stats.submit_ns += submit_start.elapsed().as_nanos() as u64;
+        self.render_stats.total_ns += total_start.elapsed().as_nanos() as u64;
+        submitted
     }
 
     fn submit_frame(&mut self, index: usize) -> Result<()> {
@@ -834,15 +867,12 @@ impl Renderer {
 
         // Kitty's order: the trail goes over cell backgrounds and under glyphs
         // and the live cursor (its shader masks the cursor rectangle).
-        let mut atlas_keepalive = atlas_keepalive;
+        let atlas_keepalive = atlas_keepalive;
         if self.text.pane_draw_count() > 0 {
             let draw = self.text.pane_draw(0).clone();
             let cell_opacity = self.cell_background_opacity(opacity);
-            atlas_keepalive.extend(self.text.draw_cell_backgrounds(
-                &self.command_list,
-                &draw,
-                cell_opacity,
-            )?);
+            self.text
+                .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity)?;
         }
         self.text.draw_background(&self.command_list);
         if let Some(quad) = trail_quad {
@@ -918,6 +948,7 @@ impl Renderer {
         // recording, so rebuilding/uploading per pane would make every draw
         // read the last pane's instances. Unchanged panes are copied from the
         // per-pane cache instead of walking every cell again.
+        let build_start = Instant::now();
         let build = self.text.build_frame(
             &mut self.glyph_cache,
             panes,
@@ -930,9 +961,12 @@ impl Renderer {
             self.scale_factor,
         ))?;
         let build = build?;
+        self.render_stats.build_ns += build_start.elapsed().as_nanos() as u64;
+        let bg_start = Instant::now();
         self.text.prepare_cell_backgrounds()?;
+        self.render_stats.bg_ns += bg_start.elapsed().as_nanos() as u64;
 
-        let mut atlas_keepalive = self
+        let atlas_keepalive = self
             .text
             .upload_atlases(&self.command_list, &self.glyph_cache)?;
 
@@ -946,6 +980,7 @@ impl Renderer {
             self.reset_cursor_trail();
             self.trail_pane = trail_pane;
         }
+        let draw_start = Instant::now();
         for (index, pane) in panes.iter().enumerate() {
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
@@ -999,11 +1034,8 @@ impl Renderer {
                 None
             };
 
-            atlas_keepalive.extend(self.text.draw_cell_backgrounds(
-                &self.command_list,
-                &draw,
-                cell_opacity,
-            )?);
+            self.text
+                .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity)?;
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
             if let Some(quad) = focused_trail.as_ref() {
@@ -1037,6 +1069,7 @@ impl Renderer {
             D3D12_RESOURCE_STATE_PRESENT,
         );
 
+        self.render_stats.draw_ns += draw_start.elapsed().as_nanos() as u64;
         Ok(atlas_keepalive)
     }
 
@@ -1048,6 +1081,9 @@ impl Renderer {
         }
         self.render_stats.panes_rebuilt += build.panes_rebuilt as u64;
         self.render_stats.rows_rebuilt += build.rows_rebuilt as u64;
+        self.render_stats.geom_ns += build.geometry_ns;
+        self.render_stats.assemble_ns += build.assemble_ns;
+        self.render_stats.upload_ns += build.upload_ns;
         if !build.reused {
             self.render_stats.instances_uploaded += self.text.instance_count() as u64;
             self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
@@ -1060,15 +1096,30 @@ impl Renderer {
         if now.saturating_duration_since(since) < RENDER_STATS_INTERVAL {
             return;
         }
+        let frames = self.render_stats.frames as f64;
+        let ms = |ns: u64| ns as f64 / frames / 1.0e6;
         eprintln!(
             "mina: render stats: {} frames, {} rebuilt, {} panes rebuilt, \
-             {} rows rebuilt, {} instances uploaded ({:.1} KiB)",
+             {} rows rebuilt, {} instances uploaded ({:.1} KiB); \
+             wait {:.2} ms, build {:.2} ms (geom {:.2}, assemble {:.2}, \
+             upload {:.2}), bg {:.2} ms, draw {:.2} ms, submit {:.2} ms, \
+             total {:.2} ms, drain {:.2} ms",
             self.render_stats.frames,
             self.render_stats.rebuilt_frames,
             self.render_stats.panes_rebuilt,
             self.render_stats.rows_rebuilt,
             self.render_stats.instances_uploaded,
             self.render_stats.bytes_uploaded as f64 / 1024.0,
+            ms(self.render_stats.wait_ns),
+            ms(self.render_stats.build_ns),
+            ms(self.render_stats.geom_ns),
+            ms(self.render_stats.assemble_ns),
+            ms(self.render_stats.upload_ns),
+            ms(self.render_stats.bg_ns),
+            ms(self.render_stats.draw_ns),
+            ms(self.render_stats.submit_ns),
+            ms(self.render_stats.total_ns),
+            ms(self.render_stats.drain_ns),
         );
         self.render_stats = RenderStats::default();
         self.render_stats_at = Some(now);

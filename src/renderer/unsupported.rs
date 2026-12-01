@@ -138,6 +138,9 @@ impl Renderer {
 
     pub fn set_frame_interval(&mut self, _interval: Duration) {}
 
+    /// API parity: the unsupported backend has no frame loop to instrument.
+    pub fn record_drain(&mut self, _duration: Duration) {}
+
     pub fn frame_interval(&self) -> Duration {
         Duration::from_micros(16_667)
     }

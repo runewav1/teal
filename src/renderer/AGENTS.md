@@ -39,7 +39,14 @@ D2D code.
    decorations, and the cursor become instances.
    The shared bitmap is sized once for the largest visible grid on each axis
    before the first background draw. Its texture and SRV stay fixed while
-   recording; pane uploads and draws reuse them in GPU command order.
+   recording; pane uploads and draws reuse them in GPU command order. The
+   bitmap's staging buffer and the one-instance quad buffer are persistent and
+   reused across frames; only their contents are rewritten.
+   Single-codepoint ASCII cells take a zero-allocation path:
+   `GlyphCache` caches the resolved face/glyph and atlas region in fixed
+   arrays, and plain `Style::DEFAULT` cells skip fg/bg resolution. Each row
+   reserves its instance vector for one instance per column, and the background
+   row is memset once so only explicit fills are written.
 5. Instances are grouped by layer (background/text/overlay) and atlas page.
 6. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
 7. One `DrawInstanced(6, count, 0, start)` per batch.
@@ -114,7 +121,8 @@ pane's instances and batches. This is the practical form of Windows Terminal's
 - Partial rebuild: `Dirty::Partial` rebuilds only rows with `row.dirty`;
   `Dirty::Full` or a cold cache rebuilds the pane. Unchanged panes are copied
   from their cache. The whole instance buffer is uploaded once when any pane
-  changes.
+  changes; at a 200×60 grid that copy is ~0.05 ms, so the cell walk, not the
+  upload, is the current per-frame cost.
 - Invalidation: `TextPipeline::invalidate_geometry` clears the cache on font
   size, configuration (font, padding, colors) and surface resize changes. These
   affect every pane and the atlas, so per-pane keys are not enough.
@@ -124,10 +132,32 @@ pane's instances and batches. This is the practical form of Windows Terminal's
   instance UVs stay valid while a pane's key is unchanged.
 
 `MINA_RENDER_DEBUG=1` prints a summary every two seconds while frames are being
-drawn: frames, frames that rebuilt a pane, panes rebuilt, and instances/KiB
-uploaded. It prints nothing while idle because no frames are drawn.
+drawn: frames, frames that rebuilt a pane, panes rebuilt, instances/KiB
+uploaded, and average milliseconds for the GPU wait, build (with cell walk,
+assembly, and upload), background bitmap, draw recording, submit, total frame,
+and host drain. It prints nothing while idle because no frames are drawn.
 `MINA_RENDER_CACHE=0` disables the cache so an uncached frame can be measured
 against a cached one on the same binary.
+
+## Renderer performance
+
+Measured on the development machine (Intel Iris Xe, 48 Hz panel) with a
+200×60 grid, 600 full repaints at a 10 ms cadence, release build:
+
+| Phase | Before | After |
+|---|---:|---:|
+| Cell walk | 5.16 ms | 0.70–0.80 ms |
+| Build (walk + assemble + upload) | 5.26 ms | 0.80–0.90 ms |
+| Draw recording | 0.46 ms | 0.08–0.12 ms |
+| Renderer frame total | 6.23 ms | 1.40–1.70 ms |
+
+The same 600-repaint workload used 0.70–0.97 s of total process CPU for Mina
+versus 0.55–2.75 s for Alacritty 0.17 across five runs (median 0.77 s vs
+1.27 s). Most of the gain came from removing two `Vec` allocations per shaped
+cell and the per-cell charmap/atlas hashes, reserving row instance storage, and
+reusing the background upload buffers instead of creating GPU resources every
+frame. Re-measure with a temporary harness outside the repository; the debug
+phase timings are the in-tree source of truth.
 
 ## Ghostty bridge decisions
 
