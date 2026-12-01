@@ -7,6 +7,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -49,6 +50,10 @@ pub struct Session {
     render_state: RenderState,
     /// Parser and terminal state, shared with the IO thread.
     termio: Arc<Mutex<Termio>>,
+    /// Set while a [`SessionEvent::Wakeup`] is queued but not yet drained.
+    /// The IO thread uses it to coalesce a burst of parsed output into one
+    /// application wakeup.
+    wakeup_pending: Arc<AtomicBool>,
     // `pty` is declared before `io` so dropping the session kills the child
     // and closes the pipe before the IO thread is joined. A write blocked in
     // the platform pipe then returns instead of stalling shutdown.
@@ -245,10 +250,16 @@ impl Session {
         let pty_writer = pty.take_writer().context("failed to take the PTY writer")?;
 
         // The IO thread owns every PTY write and the platform resize calls.
-        // Timer events wake the winit loop so `Session::drain` can poll them.
+        // Timer events and parsed batches wake the winit loop; the pending
+        // flag coalesces a burst into a single wakeup until the application
+        // drains the batch.
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let wake_pending = Arc::clone(&wakeup_pending);
         let wake_proxy = proxy.clone();
         let io = IoThread::spawn(pty_writer, pty.resize_handle(), move || {
-            let _ = wake_proxy.send_event(SessionEvent::Wakeup);
+            if !wake_pending.swap(true, Ordering::SeqCst) {
+                let _ = wake_proxy.send_event(SessionEvent::Wakeup);
+            }
         })
         .context("failed to start the terminal IO thread")?;
 
@@ -283,6 +294,7 @@ impl Session {
         Ok(Self {
             render_state,
             termio,
+            wakeup_pending,
             pty,
             io,
             cell_width,
@@ -387,6 +399,10 @@ impl Session {
     /// terminal: handler effects queued by the parser, and the dirty flag that
     /// says the render state is behind.
     pub fn drain(&mut self) -> bool {
+        // Clear the coalescing flag before reading shared state. A parse that
+        // lands after this point publishes a new wakeup; one that landed
+        // before it is visible in `dirty`/`events` below.
+        self.wakeup_pending.store(false, Ordering::SeqCst);
         let mut changed = self.poll_io();
         let (events, dirty) = {
             let handle = Arc::clone(&self.termio);
