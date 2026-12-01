@@ -233,6 +233,7 @@ pub(super) struct TextPipeline {
     device: ID3D12Device,
     root_signature: ID3D12RootSignature,
     pipeline_state: ID3D12PipelineState,
+    background_pipeline_state: ID3D12PipelineState,
     srv_heap: ID3D12DescriptorHeap,
     srv_cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
     srv_gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -277,7 +278,14 @@ impl TextPipeline {
         let pixel_shader = compile_shader(include_str!("../shaders/text_ps.hlsl"), s!("ps_5_1"))?;
         let root_signature = create_root_signature(device)?;
         let pipeline_state =
-            create_pipeline_state(device, &root_signature, &vertex_shader, &pixel_shader)?;
+            create_pipeline_state(device, &root_signature, &vertex_shader, &pixel_shader, true)?;
+        let background_pipeline_state = create_pipeline_state(
+            device,
+            &root_signature,
+            &vertex_shader,
+            &pixel_shader,
+            false,
+        )?;
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -321,6 +329,7 @@ impl TextPipeline {
             device: device.clone(),
             root_signature,
             pipeline_state,
+            background_pipeline_state,
             srv_heap,
             srv_cpu_start,
             srv_gpu_start,
@@ -745,7 +754,8 @@ impl TextPipeline {
                     })
                     .unwrap_or(false);
 
-                let (style_fg, style_bg) = cell_colors(state, colors, cell);
+                let (style_fg, explicit_bg) = style_colors(state, colors, cell.style, &cell.raw);
+                let style_bg = explicit_bg.unwrap_or(state.colors.background);
                 let inverse = cell.style.inverse();
                 let (mut bg, mut fg) = if inverse {
                     (style_fg, style_bg)
@@ -776,14 +786,7 @@ impl TextPipeline {
 
                 let alpha = if cell.style.faint() { faint_alpha } else { 255 };
                 let fg = rgba(fg, alpha);
-                // Leave default-background cells transparent so the acrylic /
-                // opacity clear remains visible (Ghostty/WT still tint via the
-                // surface clear; only differing cell colors cover it).
-                let cell_bg = if bg == state.colors.background {
-                    [0, 0, 0, 0]
-                } else {
-                    rgba(bg, 255)
-                };
+                let cell_bg = cell_background(bg, explicit_bg.is_some(), selected || inverse);
                 bg_row[x] = cell_bg;
                 if width_cells == 2 && x + 1 < cols {
                     bg_row[x + 1] = cell_bg;
@@ -1132,6 +1135,7 @@ impl TextPipeline {
         &mut self,
         command_list: &ID3D12GraphicsCommandList,
         draw: &PaneDraw,
+        opacity: f32,
     ) -> Result<Vec<ID3D12Resource>> {
         let mut keepalive = Vec::new();
         if draw.bg_cols == 0 || draw.bg_rows == 0 {
@@ -1203,7 +1207,7 @@ impl TextPipeline {
         };
         unsafe {
             command_list.SetGraphicsRootSignature(&self.root_signature);
-            command_list.SetPipelineState(&self.pipeline_state);
+            command_list.SetPipelineState(&self.background_pipeline_state);
             command_list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
             command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             command_list.IASetVertexBuffers(0, Some(&[view]));
@@ -1211,7 +1215,7 @@ impl TextPipeline {
             command_list.RSSetScissorRects(&[self.scissor]);
             command_list.SetGraphicsRootDescriptorTable(0, gpu_handle);
         }
-        self.set_draw_constants(command_list, 4, 0);
+        self.set_draw_constants(command_list, 4, opacity.to_bits());
         unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
         keepalive.push(instance_upload);
         Ok(keepalive)
@@ -1571,21 +1575,25 @@ impl TextPipeline {
     }
 }
 
-/// A cell's style colors `(fg, bg)` before inversion and selection, with
-/// `bold-color` applied.
-fn cell_colors(state: &RenderState, colors: &ColorConfig, cell: &RenderCell) -> (RGB, RGB) {
-    style_colors(state, colors, cell.style, &cell.raw)
+/// Encode the background kind in A; shader mode 4 resolves the actual opacity.
+fn cell_background(color: RGB, explicit: bool, highlighted: bool) -> [u8; 4] {
+    if highlighted {
+        rgba(color, 255)
+    } else if explicit {
+        rgba(color, 1)
+    } else {
+        [0; 4]
+    }
 }
 
+/// Style colors before inversion and selection, retaining an explicit background.
 fn style_colors(
     state: &RenderState,
     colors: &ColorConfig,
     style: Style,
     raw: &PageCell,
-) -> (RGB, RGB) {
-    let bg = style
-        .bg(raw, &state.colors.palette)
-        .unwrap_or(state.colors.background);
+) -> (RGB, Option<RGB>) {
+    let bg = style.bg(raw, &state.colors.palette);
     let fg = style.fg(Fg {
         default: state.colors.foreground,
         palette: &state.colors.palette,
@@ -1822,6 +1830,7 @@ impl CursorState {
                 .map_or(state.colors.foreground, |color| {
                     let style = state.cursor.style;
                     let (fg, bg) = style_colors(state, colors, style, &state.cursor.cell);
+                    let bg = bg.unwrap_or(state.colors.background);
                     color.resolve(fg, bg, style.inverse())
                 })
         });
@@ -2077,6 +2086,7 @@ fn create_pipeline_state(
     root_signature: &ID3D12RootSignature,
     vertex_shader: &[u8],
     pixel_shader: &[u8],
+    blend_enabled: bool,
 ) -> Result<ID3D12PipelineState> {
     let input_layout = [
         input_element(s!("POSITION"), 0, DXGI_FORMAT_R32G32_FLOAT, 0),
@@ -2102,7 +2112,7 @@ fn create_pipeline_state(
 
     let mut blend = D3D12_BLEND_DESC::default();
     blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: true.into(),
+        BlendEnable: blend_enabled.into(),
         LogicOpEnable: false.into(),
         SrcBlend: D3D12_BLEND_SRC_ALPHA,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,

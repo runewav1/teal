@@ -134,9 +134,9 @@ against a cached one on the same binary.
 - Cell backgrounds come from `RenderState` cell styles, selection, and inverse
   flags, uploaded as a cols×rows bitmap with one grid-sized quad
   (`cols×cell_width` by `rows×cell_height`) so texels stay aligned with glyphs.
-  Cells that match the terminal default background stay transparent (alpha 0)
-  so the swap-chain clear — which carries `background-opacity` / acrylic —
-  shows through; only non-default colors are opaque.
+  Unstyled cells keep the pane clear. Explicit fills replace it with
+  premultiplied color at `background-opacity` when `background-opacity-cells`
+  is enabled; otherwise they are opaque. Selection and inverse stay opaque.
 - Single-codepoint cells use a cmap fast path (`GlyphCache::shape_simple`) and
   skip HarfBuzz. Multi-codepoint graphemes shape per cell with script inference
   and the same bold-face selection. Cross-cell runs and ligatures are a follow-up.
@@ -190,6 +190,7 @@ Configuration mapping:
 |---|---|
 | `background-blur` | Enables the backdrop (Windows acrylic). `false`/`0` disables it |
 | `background-opacity` | Tint/clear opacity, `0.0..=1.0`. `1.0` is opaque, so the material is only visible below `1.0` |
+| `background-opacity-cells` | Applies the same opacity to explicit terminal cell backgrounds; defaults to `false` |
 | `background` | Tint color, unless `MINA_ACRYLIC_TINT` overrides it |
 
 `MINA_ACRYLIC`, `MINA_BACKGROUND_OPACITY`, and `MINA_ACRYLIC_TINT` remain as
@@ -210,7 +211,8 @@ development overrides and take precedence over the file.
   while the window is unfocused. This is the platform behavior, not a bug.
 - Tint: the terminal background is written into the swap chain, not the accent
   policy. The clear color is `tint * opacity` with alpha `opacity`, which is
-  already premultiplied; cell backgrounds and glyphs draw on top at full alpha.
+  already premultiplied. The cell background pass replaces explicit fills
+  before glyphs blend over the result.
 - Window style: the host must create the winit window with
   `with_no_redirection_bitmap(true)` when the backdrop is enabled
   (`src/app.rs`). Without `WS_EX_NOREDIRECTIONBITMAP`, DWM keeps a redirection

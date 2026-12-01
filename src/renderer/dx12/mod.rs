@@ -641,6 +641,14 @@ impl Renderer {
         self.present_panes(panes, tab_bar, shell, clear_rgb, opacity)
     }
 
+    fn cell_background_opacity(&self, frame_opacity: f32) -> f32 {
+        if self.config.background_opacity_cells {
+            frame_opacity
+        } else {
+            1.0
+        }
+    }
+
     fn frame_opacity(&self) -> f32 {
         if self.backdrop.is_some() {
             self.options.opacity
@@ -829,7 +837,12 @@ impl Renderer {
         let mut atlas_keepalive = atlas_keepalive;
         if self.text.pane_draw_count() > 0 {
             let draw = self.text.pane_draw(0).clone();
-            atlas_keepalive.extend(self.text.draw_cell_backgrounds(&self.command_list, &draw)?);
+            let cell_opacity = self.cell_background_opacity(opacity);
+            atlas_keepalive.extend(self.text.draw_cell_backgrounds(
+                &self.command_list,
+                &draw,
+                cell_opacity,
+            )?);
         }
         self.text.draw_background(&self.command_list);
         if let Some(quad) = trail_quad {
@@ -860,6 +873,7 @@ impl Renderer {
             opacity,
             now,
         } = params;
+        let cell_opacity = self.cell_background_opacity(opacity);
         self.transition(
             &self.back_buffers[index],
             state_before,
@@ -985,7 +999,11 @@ impl Renderer {
                 None
             };
 
-            atlas_keepalive.extend(self.text.draw_cell_backgrounds(&self.command_list, &draw)?);
+            atlas_keepalive.extend(self.text.draw_cell_backgrounds(
+                &self.command_list,
+                &draw,
+                cell_opacity,
+            )?);
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
             if let Some(quad) = focused_trail.as_ref() {

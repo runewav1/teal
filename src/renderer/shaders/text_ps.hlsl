@@ -34,8 +34,13 @@ float4 main(PSInput input) : SV_Target
     }
     if (atlasMode == 4)
     {
-        // Cell-color bitmap: t0 is rebound to the cols×rows bg texture.
-        return glyphAtlas.Sample(glyphSampler, input.uv);
+        // Mode 4 replaces pixels in the premultiplied surface. Blending an
+        // explicit fill over the pane clear would compound their opacity.
+        float4 cell = glyphAtlas.Sample(glyphSampler, input.uv);
+        if (cell.a == 0.0)
+            discard; // Default background: leave the pane's tint in place.
+        float opacity = cell.a == 1.0 ? 1.0 : asfloat(overlayRgba);
+        return float4(cell.rgb * opacity, opacity);
     }
 
     float4 sample = glyphAtlas.Sample(glyphSampler, input.uv);

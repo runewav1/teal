@@ -299,14 +299,14 @@ Wired:
   `cell-foreground`/`cell-background`), `cursor-text`, `cursor-opacity`,
   `selection-background`, `selection-foreground`, `bold-color`,
   `faint-opacity`, `palette`, `cursor-style`, `cursor-style-blink`; backdrop
-  `background-opacity`,
+  `background-opacity`, `background-opacity-cells`,
    `background-blur`, `unfocused-split-opacity`, `unfocused-split-fill`;
    `font-family` (first entry), `font-size`;
   `scrollback-limit-bytes`/`-lines`.
 
 Not wired yet, roughly in priority order:
 
-1. Renderer colors: `minimum-contrast`, `background-opacity-cells`,
+1. Renderer colors: `minimum-contrast`,
    `window-padding-balance`, `window-padding-color`,
    `palette-generate`/`-harmonious`.
 2. Fonts: styled families, `font-style*`, `font-feature`, `font-variation*`,
