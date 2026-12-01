@@ -271,7 +271,7 @@ static NO_ENTROPY: NoEntropy = NoEntropy;
 /// capture the PTY writer. The application installs this hook and points
 /// `effects.write_pty` at [`Handler::dispatch_write_pty`] so DSR/DA and
 /// clipboard replies reach the actual child process.
-pub type WritePtyHook = Box<dyn FnMut(&[u8])>;
+pub type WritePtyHook = Box<dyn FnMut(&[u8]) + Send>;
 
 /// A stream handler that applies actions to a terminal.
 pub struct Handler {
@@ -292,7 +292,7 @@ pub struct Handler {
     /// Host-owned state for [`Effects`] callbacks, which are bare function
     /// pointers and cannot capture it. The host downcasts it in its callbacks.
     /// Not part of upstream Ghostty, where effects carry a userdata pointer.
-    pub host: Option<Box<dyn std::any::Any>>,
+    pub host: Option<Box<dyn std::any::Any + Send>>,
 
     /// Whether CSI 21 t may report the terminal title.
     pub title_report: bool,
@@ -326,7 +326,7 @@ pub struct Handler {
     ///
     /// This port has no built-in CSPRNG. When this is `None`, a paste event
     /// that needs a one-time password fails with [`PasteError::EntropyUnavailable`].
-    pub random_io: Option<&'static dyn sys::RandomIo>,
+    pub random_io: Option<&'static (dyn sys::RandomIo + Sync)>,
 }
 
 /// The maximum accepted length of [`Handler::terminfo_name`].
@@ -384,7 +384,7 @@ impl Handler {
     }
 
     /// Install a PTY sink and route the `write_pty` effect through it.
-    pub fn set_write_pty_hook(&mut self, hook: impl FnMut(&[u8]) + 'static) {
+    pub fn set_write_pty_hook(&mut self, hook: impl FnMut(&[u8]) + Send + 'static) {
         self.write_pty_hook = Some(Box::new(hook));
         self.effects.write_pty = Some(Self::dispatch_write_pty);
     }

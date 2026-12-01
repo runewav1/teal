@@ -18,4 +18,5 @@ pub mod session;
 pub mod shell_integration;
 pub mod simd;
 pub mod terminal;
+pub(crate) mod termio;
 pub mod workspace;

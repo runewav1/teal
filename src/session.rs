@@ -1,14 +1,13 @@
-//! One terminal surface: terminal state, VT stream, render state, and PTY.
+//! One terminal surface: terminal state, render state, and PTY.
 //!
-//! The PTY reader runs on a dedicated thread and forwards byte chunks to the
-//! event loop. The terminal, stream, and render state stay on the event-loop
-//! thread, which keeps the raw-pointer handler invariant contained here.
+//! The PTY reader runs on a dedicated thread and feeds byte chunks to the IO
+//! thread, which owns the VT parser and terminal state. The application thread
+//! shares that state through `Termio`'s mutex: it takes the lock to build
+//! the render state, answer input queries, and apply user actions.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -17,8 +16,8 @@ use winit::event_loop::EventLoopProxy;
 use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
 use crate::config::terminal::XtChecksumExtension;
 use crate::config::{Config, CursorStyle};
-use crate::effects::{self, HostEvent};
-use crate::io_thread::{IoEvent, IoThread};
+use crate::effects::HostEvent;
+use crate::io_thread::{IoEvent, IoThread, IoWriter};
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
@@ -27,13 +26,12 @@ use crate::terminal::modes::Mode;
 use crate::terminal::point::Tag;
 use crate::terminal::render::RenderState;
 use crate::terminal::screen::SelectionString;
-use crate::terminal::stream;
-use crate::terminal::stream_terminal;
 use crate::terminal::terminal::{
     CellSizePx, Colors as TerminalColors, Options as TerminalOptions, Resize as TerminalResize,
     ScrollViewport, Terminal,
 };
 use crate::terminal::xt_checksum;
+use crate::termio::{self, Termio};
 
 /// Event sent from the PTY reader thread to the application event loop.
 #[derive(Debug, Clone)]
@@ -48,20 +46,14 @@ pub enum SessionEvent {
 
 /// A terminal session and its child process.
 pub struct Session {
-    // The stream's handler holds a raw pointer to the terminal, so the stream
-    // must be dropped first. Rust drops fields in declaration order.
-    stream: stream_terminal::Stream,
     render_state: RenderState,
-    terminal: Box<Terminal>,
+    /// Parser and terminal state, shared with the IO thread.
+    termio: Arc<Mutex<Termio>>,
     // `pty` is declared before `io` so dropping the session kills the child
     // and closes the pipe before the IO thread is joined. A write blocked in
     // the platform pipe then returns instead of stalling shutdown.
     pty: Pty,
     io: IoThread,
-    output: Receiver<Vec<u8>>,
-    /// Set while a [`SessionEvent::Wakeup`] is queued but not yet drained.
-    /// The reader uses it to coalesce a burst of output into one wakeup.
-    wakeup_pending: Arc<AtomicBool>,
     cell_width: u32,
     cell_height: u32,
     font_size_override: Option<f32>,
@@ -260,26 +252,15 @@ impl Session {
         })
         .context("failed to start the terminal IO thread")?;
 
-        let mut handler = terminal.vt_handler();
-        let effect_writer = io.writer();
-        handler.set_write_pty_hook(move |data| {
-            // Effect replies (DSR, DA, clipboard) are never linefeed
-            // translated, matching Ghostty's queueWrite(..., false).
-            let _ = effect_writer.write_raw(data);
-        });
-        handler.terminfo_name = terminfo_name;
-        match config {
-            Some(config) => effects::install(&mut handler, config),
-            // Even a bare session must report synchronized-output holds so
-            // rendering can pause and the watchdog can run.
-            None => effects::install_render_hold(&mut handler),
-        }
-        let mut options = stream::Options::new(handler);
-        options.allocator = true;
-        let stream = stream_terminal::Stream::new(options);
-
         let mut render_state = RenderState::new();
         render_state.update(&mut terminal);
+
+        // The IO thread parses PTY output; the application thread shares the
+        // same terminal through this lock.
+        let termio = Termio::new(terminal, io.writer(), terminfo_name, config);
+        let termio = Arc::new(Mutex::new(termio));
+        io.install_termio(Arc::clone(&termio))
+            .context("failed to attach the terminal to the IO thread")?;
 
         // ConPTY keeps the output pipe open after the child exits (until the
         // pseudoconsole is closed), so the reader never sees EOF there; watch
@@ -293,22 +274,17 @@ impl Session {
                 .context("failed to start the child exit watcher")?;
         }
 
-        let (tx, output) = mpsc::channel();
-        let wakeup_pending = Arc::new(AtomicBool::new(false));
-        let reader_pending = Arc::clone(&wakeup_pending);
+        let feeder = io.writer();
         std::thread::Builder::new()
             .name("mina-pty-reader".into())
-            .spawn(move || read_pty(reader, tx, proxy, reader_pending))
+            .spawn(move || read_pty(reader, feeder, proxy))
             .context("failed to start the PTY reader thread")?;
 
         Ok(Self {
-            stream,
             render_state,
-            terminal,
+            termio,
             pty,
             io,
-            output,
-            wakeup_pending,
             cell_width,
             cell_height,
             font_size_override: None,
@@ -335,10 +311,26 @@ impl Session {
         std::mem::take(&mut self.events)
     }
 
+    /// Lock the shared terminal state.
+    ///
+    /// A panic while the parser held the lock leaves the terminal usable in
+    /// the common case, so recover the guard rather than taking down the
+    /// window.
+    fn lock_termio(&self) -> MutexGuard<'_, Termio> {
+        termio::lock(&self.termio)
+    }
+
+    /// Run `f` against the terminal state while holding the lock.
+    pub fn with_terminal<R>(&self, f: impl FnOnce(&Terminal) -> R) -> R {
+        f(self.lock_termio().terminal())
+    }
+
     /// The terminal title set by the program (OSC 0/2), if any.
     pub fn title(&self) -> Option<String> {
-        let title = &self.terminal.title;
-        (!title.is_empty()).then(|| String::from_utf8_lossy(title).into_owned())
+        self.with_terminal(|terminal| {
+            let title = &terminal.title;
+            (!title.is_empty()).then(|| String::from_utf8_lossy(title).into_owned())
+        })
     }
 
     /// The shell working directory from OSC 7 / OSC 9;9 / iTerm CurrentDir.
@@ -347,18 +339,26 @@ impl Session {
     /// cannot be decoded. Used for `*-inherit-working-directory` on new
     /// splits, tabs, and windows.
     pub fn cwd(&self) -> Option<PathBuf> {
-        crate::terminal::pwd::path_from_report(self.terminal.get_pwd()?)
+        self.with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?))
     }
 
     /// Refresh the render state from the terminal.
     fn update_render_state(&mut self) {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
+    }
+
+    /// Refresh the render state while the caller already holds the lock.
+    fn update_render_state_locked(&mut self, termio: &mut Termio) {
         let previous_viewport = self.render_state.viewport_pin;
-        self.render_state.update(&mut self.terminal);
+        self.render_state.update(termio.terminal_mut());
         self.render_generation = self.render_generation.wrapping_add(1);
 
         // Output scrolling the live screen also moves the viewport; only
         // movement into, within, or out of scrollback is a user scroll.
-        let scrolled = !self.terminal.screens.active().viewport_is_bottom();
+        let scrolled = !termio.terminal().screens.active().viewport_is_bottom();
         if (scrolled || self.viewport_scrolled)
             && previous_viewport != self.render_state.viewport_pin
         {
@@ -381,38 +381,55 @@ impl Session {
         self.render_generation
     }
 
-    /// Drain all available PTY bytes and IO-thread events, then update the
-    /// terminal/render state.
+    /// Take parsed output and IO-thread events, then update the render state.
+    ///
+    /// Parsing itself happens on the IO thread. This only observes the shared
+    /// terminal: handler effects queued by the parser, and the dirty flag that
+    /// says the render state is behind.
     pub fn drain(&mut self) -> bool {
         let mut changed = self.poll_io();
-        let mut carry = None;
-        loop {
-            let mut parsed = false;
-            while let Some(bytes) = carry.take().or_else(|| self.output.try_recv().ok()) {
-                self.stream.next_slice(&bytes);
-                parsed = true;
-            }
-            if parsed {
-                changed = true;
-            }
+        let (events, dirty) = {
+            let handle = Arc::clone(&self.termio);
+            let mut termio = termio::lock(&handle);
+            (termio.take_events(), termio.dirty())
+        };
 
-            // Clear the coalescing flag only after the channel is empty. A
-            // producer that publishes while it is still set skips its own
-            // wakeup, so re-check the channel once the store is visible.
-            self.wakeup_pending.store(false, Ordering::SeqCst);
-            if !parsed {
-                break;
-            }
-            match self.output.try_recv() {
-                Ok(bytes) => carry = Some(bytes),
-                Err(_) => break,
+        let mut host_changed = false;
+        for event in events {
+            match event {
+                HostEvent::RenderHold(held) => {
+                    self.render_held = held;
+                    if held {
+                        // Upstream arms the watchdog from the surface when the
+                        // mode is set; here the parser reports the transition.
+                        let _ = self.io.writer().start_synchronized_output();
+                    }
+                    host_changed = true;
+                }
+                other => {
+                    self.events.push(other);
+                    host_changed = true;
+                }
             }
         }
-        if changed {
-            self.collect_events();
-            // Freeze the render snapshot while synchronized output holds the
-            // frame. Dirty flags accumulate in the terminal and are consumed
-            // in one update when the hold is released.
+        if host_changed {
+            changed = true;
+        }
+
+        // A hold event can be queued before the watchdog clears the mode but
+        // processed after it. Trust the terminal's current mode so the frame
+        // is not held for another watchdog interval.
+        if self.render_held
+            && !self.with_terminal(|terminal| terminal.modes.get(Mode::SynchronizedOutput))
+        {
+            self.render_held = false;
+        }
+
+        // Freeze the render snapshot while synchronized output holds the
+        // frame. The dirty flag stays set, so the update happens in one pass
+        // when the hold is released.
+        if dirty {
+            changed = true;
             if !self.render_held {
                 self.update_render_state();
             }
@@ -423,29 +440,8 @@ impl Session {
     /// Process `bytes` as if the child had written them, for host messages
     /// such as "Process exited".
     pub fn feed_output(&mut self, bytes: &[u8]) {
-        self.stream.next_slice(bytes);
-        self.collect_events();
-        if !self.render_held {
-            self.update_render_state();
-        }
-    }
-
-    /// Move handler effects into the host queue, consuming render holds here
-    /// because they gate the session's own redraws.
-    fn collect_events(&mut self) {
-        for event in effects::take_events(&mut self.stream.handler) {
-            match event {
-                HostEvent::RenderHold(held) => {
-                    self.render_held = held;
-                    if held {
-                        // Upstream arms the watchdog from the surface when the
-                        // mode is set; here the parser reports the transition.
-                        let _ = self.io.writer().start_synchronized_output();
-                    }
-                }
-                other => self.events.push(other),
-            }
-        }
+        self.lock_termio().feed(bytes);
+        let _ = self.drain();
     }
 
     /// Consume IO-thread events. Returns whether terminal state changed.
@@ -454,9 +450,10 @@ impl Session {
         while let Some(event) = self.io.try_recv() {
             match event {
                 IoEvent::ResetSynchronizedOutput => {
-                    if self.stream.handler.reset_synchronized_output() {
-                        changed = true;
-                    }
+                    // The IO thread already cleared mode 2026; release the
+                    // frame hold so the next drain can render.
+                    self.render_held = false;
+                    changed = true;
                 }
                 IoEvent::SelectionScrollTick(active) => {
                     self.selection_scroll_tick = Some(active);
@@ -505,20 +502,27 @@ impl Session {
         {
             return Ok(());
         }
-        self.terminal
-            .resize(TerminalResize {
-                cols,
-                rows,
-                cell_size_px: Some(CellSizePx {
-                    width: cell_width,
-                    height: cell_height,
-                }),
-            })
-            .map_err(|err| anyhow!("failed to resize the terminal: {err:?}"))?;
-        // A resize invalidates the held frame; Ghostty releases the render
-        // hold on resize. The terminal's resize may have cleared the mode, but
-        // the stream handler was not involved, so clear our copy as well.
-        self.render_held = false;
+        {
+            let handle = Arc::clone(&self.termio);
+            let mut termio = termio::lock(&handle);
+            termio
+                .terminal_mut()
+                .resize(TerminalResize {
+                    cols,
+                    rows,
+                    cell_size_px: Some(CellSizePx {
+                        width: cell_width,
+                        height: cell_height,
+                    }),
+                })
+                .map_err(|err| anyhow!("failed to resize the terminal: {err:?}"))?;
+            // A resize invalidates the held frame; Ghostty releases the render
+            // hold on resize. The terminal's resize may have cleared the mode,
+            // so clear our copy as well.
+            self.render_held = false;
+            self.update_render_state_locked(&mut termio);
+            termio.clear_dirty();
+        }
         // Resize the child through the IO thread, which coalesces bursts. The
         // terminal grid above is already resized so rendering stays in step.
         self.io
@@ -536,22 +540,22 @@ impl Session {
         self.rows = rows;
         self.cell_width = cell_width;
         self.cell_height = cell_height;
-        self.update_render_state();
         Ok(())
     }
 
     /// Re-apply colors and cursor appearance from a reloaded configuration.
     pub fn apply_config(&mut self, config: &Config) {
-        effects::apply_config(&mut self.stream.handler, config);
-        self.terminal.colors = terminal_colors(config);
-        self.terminal
-            .set_default_cursor_style(cursor_style(config.cursor.style));
-        self.terminal.set_default_cursor_blink(cursor_blink(config));
-        self.terminal
-            .set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
-        self.terminal
-            .set_scrollback_max_lines(scrollback_limit(config.terminal.scrollback_limit_lines));
-        self.update_render_state();
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        termio.apply_config(config);
+        let terminal = termio.terminal_mut();
+        terminal.colors = terminal_colors(config);
+        terminal.set_default_cursor_style(cursor_style(config.cursor.style));
+        terminal.set_default_cursor_blink(cursor_blink(config));
+        terminal.set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
+        terminal.set_scrollback_max_lines(scrollback_limit(config.terminal.scrollback_limit_lines));
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Update the cell geometry after a font-size or DPI change.
@@ -572,54 +576,80 @@ impl Session {
 
     /// Full terminal reset (RIS).
     pub fn reset(&mut self) {
-        self.terminal.full_reset();
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        termio.terminal_mut().full_reset();
         // RIS clears every mode, including synchronized output; drop the hold
         // so the reset is actually shown.
         self.render_held = false;
-        self.update_render_state();
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Clear the viewport and the primary screen's scrollback.
     pub fn clear_screen(&mut self) {
-        self.terminal
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        termio
+            .terminal_mut()
             .erase_display(csi::EraseDisplay::Scrollback, false);
-        self.terminal
+        termio
+            .terminal_mut()
             .erase_display(csi::EraseDisplay::Complete, false);
-        self.update_render_state();
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Scroll the viewport to the oldest row.
     pub fn scroll_to_top(&mut self) {
-        self.terminal.scroll_viewport(ScrollViewport::Top);
-        self.update_render_state();
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        termio.terminal_mut().scroll_viewport(ScrollViewport::Top);
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Scroll to an absolute row; the top row is zero.
     pub fn scroll_to_row(&mut self, row: usize) {
-        self.terminal.scroll_viewport(ScrollViewport::Row(row));
-        self.update_render_state();
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        termio
+            .terminal_mut()
+            .scroll_viewport(ScrollViewport::Row(row));
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Select all written text on the active screen.
     pub fn select_all(&mut self) -> bool {
-        let Some(selection) = self.terminal.screens.active_mut().select_all() else {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let Some(selection) = termio.terminal_mut().screens.active_mut().select_all() else {
             return false;
         };
-        self.terminal.screens.active_mut().select(Some(selection));
-        self.update_render_state();
+        termio
+            .terminal_mut()
+            .screens
+            .active_mut()
+            .select(Some(selection));
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
         true
     }
 
     /// Whether the active screen has a selection.
     pub fn has_selection(&self) -> bool {
-        self.terminal.screens.active().selection.is_some()
+        self.with_terminal(|terminal| terminal.screens.active().selection.is_some())
     }
 
     /// The active screen's selected text, or `None` without a selection.
     pub fn selection_text(&mut self, trim: bool) -> Option<String> {
-        let selection = self.terminal.screens.active().selection?;
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let selection = termio.terminal().screens.active().selection?;
         Some(
-            self.terminal
+            termio
+                .terminal_mut()
                 .screens
                 .active_mut()
                 .selection_string(SelectionString {
@@ -631,20 +661,23 @@ impl Session {
 
     /// Clear the active screen's selection, if any.
     pub fn clear_selection(&mut self) {
-        if self.terminal.screens.active().selection.is_none() {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        if termio.terminal().screens.active().selection.is_none() {
             return;
         }
-        self.terminal.screens.active_mut().clear_selection();
-        self.update_render_state();
+        termio.terminal_mut().screens.active_mut().clear_selection();
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
     }
 
     /// Queue user input or paste bytes for the child process.
     ///
     /// The write happens on the IO thread, so the application thread never
-    /// blocks on the PTY. DEC linefeed mode is read here, where the parser
-    /// state is owned, and travels with the message.
+    /// blocks on the PTY. DEC linefeed mode is read under the terminal lock
+    /// and travels with the message.
     pub fn write_input(&mut self, data: &[u8]) -> io::Result<()> {
-        let linefeed = self.terminal.modes.get(Mode::Linefeed);
+        let linefeed = self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
         self.io.writer().write(data, linefeed)
     }
 
@@ -654,15 +687,19 @@ impl Session {
         if rows == 0 {
             return false;
         }
-        let before = self
-            .terminal
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let before = termio
+            .terminal()
             .screens
             .active()
             .pages
             .get_top_left(Tag::Viewport);
-        self.terminal.scroll_viewport(ScrollViewport::Delta(rows));
-        let after = self
-            .terminal
+        termio
+            .terminal_mut()
+            .scroll_viewport(ScrollViewport::Delta(rows));
+        let after = termio
+            .terminal()
             .screens
             .active()
             .pages
@@ -670,17 +707,23 @@ impl Session {
         if before.eql(after) {
             return false;
         }
-        self.update_render_state();
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
         true
     }
 
     /// Return the viewport to the active area. Returns whether it moved.
     pub fn scroll_to_bottom(&mut self) -> bool {
-        if self.terminal.screens.active().viewport_is_bottom() {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        if termio.terminal().screens.active().viewport_is_bottom() {
             return false;
         }
-        self.terminal.scroll_viewport(ScrollViewport::Bottom);
-        self.update_render_state();
+        termio
+            .terminal_mut()
+            .scroll_viewport(ScrollViewport::Bottom);
+        self.update_render_state_locked(&mut termio);
+        termio.clear_dirty();
         true
     }
 
@@ -692,11 +735,6 @@ impl Session {
     /// Mutable render handoff, for clearing dirty flags after Present.
     pub const fn render_state_mut(&mut self) -> &mut RenderState {
         &mut self.render_state
-    }
-
-    /// The terminal state, for input option queries and titles.
-    pub fn terminal(&self) -> &Terminal {
-        &self.terminal
     }
 
     /// The PTY's cell size.
@@ -958,23 +996,16 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
 
 fn read_pty(
     mut reader: Box<dyn Read + Send>,
-    output: mpsc::Sender<Vec<u8>>,
+    feeder: IoWriter,
     proxy: EventLoopProxy<SessionEvent>,
-    pending: Arc<AtomicBool>,
 ) {
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                // Publish the bytes first: a drain that observes an empty
-                // channel after clearing the flag must be able to see them.
-                if output.send(buffer[..count].to_vec()).is_err() {
-                    break;
-                }
-                if !pending.swap(true, Ordering::SeqCst)
-                    && proxy.send_event(SessionEvent::Wakeup).is_err()
-                {
+                // The IO thread parses the chunk and wakes the application.
+                if feeder.feed(&buffer[..count]).is_err() {
                     break;
                 }
             }

@@ -212,7 +212,9 @@ impl Context<'_> {
             Action::Text(value) => self.write_input(value.as_bytes()),
             Action::CursorKey(value) => {
                 let application = self.workspace.as_ref().is_some_and(|workspace| {
-                    workspace.focused().terminal().modes.get(Mode::CursorKeys)
+                    workspace
+                        .focused()
+                        .with_terminal(|terminal| terminal.modes.get(Mode::CursorKeys))
                 });
                 let sequence = if application {
                     &value.application
@@ -760,7 +762,9 @@ impl Context<'_> {
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
-        let title = String::from_utf8_lossy(&workspace.focused().terminal().title).into_owned();
+        let title = workspace
+            .focused()
+            .with_terminal(|terminal| String::from_utf8_lossy(&terminal.title).into_owned());
         if title.is_empty() {
             eprintln!("mina: copy_title_to_clipboard: the terminal has no title");
             return;
@@ -849,7 +853,7 @@ pub(crate) fn paste_from_clipboard(
         }
     };
 
-    let opts = paste::Options::from_terminal(session.terminal());
+    let opts = session.with_terminal(paste::Options::from_terminal);
     let mut data = text.into_bytes();
     let safe = if config.clipboard_paste_bracketed_safe {
         paste::is_safe_with(&data, opts)

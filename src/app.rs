@@ -469,8 +469,8 @@ impl App {
         let Some(session) = self.workspace.as_ref().map(Workspace::focused) else {
             return false;
         };
-        let terminal = session.terminal();
-        if !self.config.terminal.mouse_reporting || terminal.flags.mouse_event == MouseEvent::None {
+        let mouse_event = session.with_terminal(|terminal| terminal.flags.mouse_event);
+        if !self.config.terminal.mouse_reporting || mouse_event == MouseEvent::None {
             return false;
         }
         !self.modifiers.shift_key() || self.mouse_shift_capture()
@@ -483,11 +483,10 @@ impl App {
         match self.config.terminal.mouse_shift_capture {
             Config::Never => false,
             Config::Always => true,
-            configured => match self
-                .workspace
-                .as_ref()
-                .map(|w| w.focused().terminal().flags.mouse_shift_capture)
-            {
+            configured => match self.workspace.as_ref().map(|w| {
+                w.focused()
+                    .with_terminal(|terminal| terminal.flags.mouse_shift_capture)
+            }) {
                 Some(Program::False) => false,
                 Some(Program::True) => true,
                 _ => configured == Config::True,
@@ -519,7 +518,7 @@ impl App {
         let Some(session) = self.workspace.as_mut().and_then(|ws| ws.session_mut(id)) else {
             return;
         };
-        if session.terminal().modes.get(Mode::FocusEvent) {
+        if session.with_terminal(|terminal| terminal.modes.get(Mode::FocusEvent)) {
             let mut bytes = Vec::with_capacity(3);
             focus::encode(event, &mut bytes);
             if let Err(err) = session.write_input(&bytes) {
@@ -734,9 +733,10 @@ impl App {
             ScrollRoute::Mouse
         } else if !self.modifiers.shift_key()
             && self.workspace.as_ref().is_some_and(|workspace| {
-                let terminal = workspace.focused().terminal();
-                terminal.screens.active_key() == ScreenKey::Alternate
-                    && terminal.modes.get(Mode::MouseAlternateScroll)
+                workspace.focused().with_terminal(|terminal| {
+                    terminal.screens.active_key() == ScreenKey::Alternate
+                        && terminal.modes.get(Mode::MouseAlternateScroll)
+                })
             })
         {
             ScrollRoute::Alternate
@@ -788,7 +788,7 @@ impl App {
             return;
         };
         if route == ScrollRoute::Alternate {
-            let prefix = if session.terminal().modes.get(Mode::CursorKeys) {
+            let prefix = if session.with_terminal(|terminal| terminal.modes.get(Mode::CursorKeys)) {
                 b'O'
             } else {
                 b'['
@@ -849,7 +849,11 @@ impl App {
         else {
             return;
         };
-        let icon = cursor::cursor_icon(workspace.focused().terminal().mouse_shape);
+        let icon = cursor::cursor_icon(
+            workspace
+                .focused()
+                .with_terminal(|terminal| terminal.mouse_shape),
+        );
         if icon == self.cursor_icon {
             return;
         }
@@ -910,7 +914,7 @@ impl App {
             y: (self.mouse_position.y - f64::from(pane_rect.y)) as f32,
         };
         let mods = winit_bridge::mods_from_winit(self.modifiers);
-        let flags = &session.terminal().flags;
+        let flags = session.with_terminal(|terminal| terminal.flags);
         let bytes = &mut self.mouse_report_bytes;
         bytes.clear();
         for &(button, count) in reports.iter().filter(|(_, count)| *count != 0) {
@@ -1979,7 +1983,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
-                let options = key_encode::Options::from_terminal(session.terminal());
+                let options = session.with_terminal(key_encode::Options::from_terminal);
                 let bytes =
                     winit_bridge::encode_key_composing(&event, self.modifiers, options, composing);
                 if bytes.is_empty() {

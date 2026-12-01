@@ -1,10 +1,11 @@
-//! Terminal IO writer thread.
+//! Terminal IO thread.
 //!
-//! A port of Ghostty's `src/termio/Thread.zig`. The reader side (the VT parser
-//! and terminal state) stays on the application thread for now; this module
-//! covers what upstream's `Thread` adds around it:
+//! A port of Ghostty's `src/termio/Thread.zig` plus the IO half of
+//! `Termio.zig`: the VT parser and terminal state are owned here, and PTY
+//! output read by the reader thread is parsed before the application thread
+//! wakes. This module provides:
 //!
-//! - a typed mailbox for PTY writes and mode changes,
+//! - a typed mailbox for PTY writes, output chunks, and the terminal handle,
 //! - resize coalescing so a drag-resize does not thrash the child's
 //!   `SIGWINCH` / ConPTY size updates,
 //! - a watchdog that clears synchronized output (mode 2026) after a second so
@@ -20,27 +21,28 @@
 //!   small and bounded by user actions, so the extra synchronization is not
 //!   measurable.
 //! - Upstream caches DEC linefeed mode in the thread and sends a separate
-//!   message when it changes. Because the parser lives on another thread here,
-//!   each write carries its resolved mode so effects emitted mid-parse cannot
-//!   race the cache.
-//! - Upstream notifies the renderer after every drain because its parser runs
-//!   on this thread. Mina's parser still runs on the application thread, which
-//!   already requests its own redraw, so only timer events wake the host.
-//! - Mailbox messages that mutate terminal state upstream (`clear_screen`,
-//!   `scroll_viewport`, `change_config`, `focused`, `size_report`,
-//!   `jump_to_prompt`, clipboard grants) are applied directly on the
-//!   application thread here, because the terminal still lives there. They
-//!   move onto this thread when `Termio.zig` is ported.
+//!   message when it changes. Here the application resolves the mode when it
+//!   queues a write and sends it with the bytes, so a parse that changes the
+//!   mode cannot race a write already in flight.
+//! - The PTY reader stays on its own thread and feeds chunks into this
+//!   mailbox; upstream polls the PTY directly. The parser only ever runs on
+//!   this thread.
+//! - Terminal mutations that are not part of parsing (resize, scroll,
+//!   selection, config reload) still run on the application thread under the
+//!   shared `Termio` mutex; they do not need a round trip through this
+//!   mailbox.
 //! - After a write error the thread stops writing and reports
 //!   [`IoEvent::WriteFailed`], mirroring upstream's `exited` flag and its
 //!   drain-and-ignore mailbox mode. It still accepts `Shutdown`.
 
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::pty::PtySize;
+use crate::termio::{self, Termio};
 
 /// Bytes that fit in a mailbox message without allocating.
 ///
@@ -82,8 +84,8 @@ impl Default for Timings {
 /// Something the IO thread reports back to the application thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoEvent {
-    /// The synchronized-output watchdog expired. The host must clear mode 2026
-    /// and release the render hold.
+    /// The synchronized-output watchdog expired and mode 2026 was cleared on
+    /// the IO thread. The host only needs to release its render hold.
     ResetSynchronizedOutput,
     /// One selection auto-scroll tick; `true` while the drag is still active.
     SelectionScrollTick(bool),
@@ -134,7 +136,6 @@ impl WriteRequest {
 }
 
 /// One mailbox message.
-#[derive(Debug)]
 enum Message {
     /// Write bytes to the child.
     Write {
@@ -142,6 +143,10 @@ enum Message {
         /// Whether CR bytes are expanded to CRLF (DEC linefeed mode).
         linefeed: bool,
     },
+    /// Parse bytes read from the PTY.
+    Feed(Vec<u8>),
+    /// Attach the terminal state shared with the application thread.
+    InstallTermio(Arc<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
     Resize(PtySize),
     /// (Re)arm the synchronized-output watchdog.
@@ -174,6 +179,11 @@ impl IoWriter {
     /// call sites.
     pub fn write_raw(&self, data: &[u8]) -> io::Result<()> {
         self.write(data, false)
+    }
+
+    /// Queue PTY output for parsing on the IO thread.
+    pub(crate) fn feed(&self, data: &[u8]) -> io::Result<()> {
+        self.send(Message::Feed(data.to_vec()))
     }
 
     /// Queue a coalesced resize.
@@ -243,7 +253,7 @@ impl IoThread {
         let (event_tx, events) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("mina-io".into())
-            .spawn(move || run(writer, resize, wake, event_tx, rx, timings))?;
+            .spawn(move || run(writer, resize, wake, event_tx, rx, timings, None))?;
         Ok(Self {
             writer: IoWriter { tx },
             events,
@@ -254,6 +264,14 @@ impl IoThread {
     /// A cloneable handle for producers.
     pub fn writer(&self) -> IoWriter {
         self.writer.clone()
+    }
+
+    /// Attach the terminal state that the reader's chunks are parsed into.
+    ///
+    /// Sent before the reader starts, so the IO thread installs it before the
+    /// first [`Message::Feed`].
+    pub(crate) fn install_termio(&self, termio: Arc<Mutex<Termio>>) -> io::Result<()> {
+        self.writer.send(Message::InstallTermio(termio))
     }
 
     /// Take the next event without blocking.
@@ -279,6 +297,7 @@ fn run(
     events: Sender<IoEvent>,
     rx: Receiver<Message>,
     timings: Timings,
+    mut termio: Option<Arc<Mutex<Termio>>>,
 ) {
     let mut exited = false;
     let mut pending_resize: Option<PtySize> = None;
@@ -301,7 +320,14 @@ fn run(
         }
         if sync_at.is_some_and(|at| at <= now) {
             sync_at = None;
-            emit(&events, &wake, IoEvent::ResetSynchronizedOutput);
+            // Clear the mode on the same thread that parsed it, then tell the
+            // application to release its render hold.
+            let reset = termio
+                .as_ref()
+                .is_none_or(|termio| termio::lock(termio).reset_synchronized_output());
+            if reset {
+                emit(&events, &wake, IoEvent::ResetSynchronizedOutput);
+            }
         }
         if scroll_at.is_some_and(|at| at <= now) {
             emit(&events, &wake, IoEvent::SelectionScrollTick(scroll_active));
@@ -327,8 +353,16 @@ fn run(
         // every message.
         let mut next = Some(message);
         let mut wrote = false;
+        let mut parsed = false;
         while let Some(message) = next.take() {
             match message {
+                Message::Feed(bytes) => {
+                    if let Some(termio) = &termio {
+                        termio::lock(termio).feed(&bytes);
+                        parsed = true;
+                    }
+                }
+                Message::InstallTermio(installed) => termio = Some(installed),
                 Message::Write { request, linefeed } => {
                     if !exited {
                         match write_request(&mut writer, request.as_slice(), linefeed) {
@@ -363,6 +397,12 @@ fn run(
                 }
             }
             next = rx.try_recv().ok();
+        }
+
+        // One wakeup per parsed batch; the application then takes the mutex
+        // and rebuilds the render state if `Termio` is dirty.
+        if parsed {
+            wake();
         }
 
         if wrote && let Err(err) = writer.flush() {
