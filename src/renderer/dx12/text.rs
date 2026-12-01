@@ -249,7 +249,13 @@ pub(super) struct TextPipeline {
     pages: Vec<AtlasPageTexture>,
     pending_uploads: Vec<(AtlasKind, u32)>,
     instance_buffer: ID3D12Resource,
+    /// Per-frame instance capacity; the buffer holds `FRAME_COUNT` slots.
     instance_capacity: usize,
+    /// Slot currently being recorded.
+    frame_index: usize,
+    /// Replaced instance buffers kept alive while earlier frames still read
+    /// them; dropped once every frame has completed.
+    retired_instance_buffers: Vec<ID3D12Resource>,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
     cursor: Option<DrawnCursor>,
@@ -272,15 +278,14 @@ pub(super) struct TextPipeline {
     bg_srv_index: u32,
     bg_capacity: (u32, u32),
     bg_state: D3D12_RESOURCE_STATES,
-    /// Persistent staging buffer for the cell-color bitmap.
+    /// Per-frame staging buffers for the cell-color bitmap.
     ///
-    /// Reused across frames; recreated only when the grid outgrows it. The
-    /// renderer waits for the previous frame before rewriting it, so the GPU
-    /// is not still reading the old contents.
-    bg_upload: Option<ID3D12Resource>,
-    bg_upload_capacity: u64,
-    /// Persistent one-instance buffer for the cell-color quad.
-    bg_quad_upload: ID3D12Resource,
+    /// Each frame writes its own slot so a pending copy from an earlier frame
+    /// cannot observe the new contents.
+    bg_upload: Vec<Option<ID3D12Resource>>,
+    bg_upload_capacity: Vec<u64>,
+    /// Per-frame one-instance buffers for the cell-color quad.
+    bg_quad_upload: Vec<ID3D12Resource>,
     position_scale: [f32; 2],
     draw_origin: [f32; 2],
     draw_scale: f32,
@@ -338,7 +343,9 @@ impl TextPipeline {
 
         let (instance_buffer, instance_capacity) =
             create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY)?;
-        let bg_quad_upload = create_upload_buffer(device, size_of::<Instance>() as u64)?;
+        let bg_quad_upload = (0..super::FRAME_COUNT)
+            .map(|_| create_upload_buffer(device, size_of::<Instance>() as u64))
+            .collect::<Result<Vec<_>>>()?;
         // Slot 0 is the null SRV; slot 1 is reserved for the cell-color bitmap.
         let bg_srv_index = 1u32;
 
@@ -356,6 +363,8 @@ impl TextPipeline {
             pending_uploads: Vec::new(),
             instance_buffer,
             instance_capacity,
+            frame_index: 0,
+            retired_instance_buffers: Vec::new(),
             instances: Vec::new(),
             batches: Vec::new(),
             cursor: None,
@@ -370,8 +379,8 @@ impl TextPipeline {
             bg_srv_index,
             bg_capacity: (0, 0),
             bg_state: D3D12_RESOURCE_STATE_COPY_DEST,
-            bg_upload: None,
-            bg_upload_capacity: 0,
+            bg_upload: (0..super::FRAME_COUNT).map(|_| None).collect(),
+            bg_upload_capacity: vec![0; super::FRAME_COUNT],
             bg_quad_upload,
             position_scale: [1.0, 1.0],
             draw_origin: [0.0; 2],
@@ -506,13 +515,19 @@ impl TextPipeline {
                 .map(|pane| pane.generation)
                 .eq(self.frame_generations.iter().copied())
         {
+            // The instance buffer is per back buffer, so a reused frame must
+            // still copy the cached instances into this frame's slot. Without
+            // this, redraws that do not change content draw whatever snapshot
+            // an earlier frame left in the slot.
+            let upload_start = Instant::now();
+            self.finish_frame()?;
             return Ok(FrameBuild {
                 panes_rebuilt: 0,
                 rows_rebuilt: 0,
                 reused: true,
                 geometry_ns: 0,
                 assemble_ns: 0,
-                upload_ns: 0,
+                upload_ns: upload_start.elapsed().as_nanos() as u64,
             });
         }
 
@@ -782,6 +797,11 @@ impl TextPipeline {
             // Default cells keep the pane clear. Memset once and only write
             // the cells that actually carry an explicit background.
             bg_row.fill([0; 4]);
+            let cursor_block_row = cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.is_block() && cursor.y == y);
+            let plain_row = row.selection.is_none() && !cursor_block_row;
+            let plain_fg = rgba(state.colors.foreground, 255);
 
             for (x, cell) in row.cells.iter().enumerate().take(cols) {
                 let x_u = x as u32;
@@ -789,6 +809,27 @@ impl TextPipeline {
                 // Only a tail shares the wide base's fill. A head occupies
                 // the last column of the previous row and owns that cell's fill.
                 if wide == Wide::SpacerTail {
+                    continue;
+                }
+
+                let codepoint = cell.raw.codepoint();
+                let plain = plain_row
+                    && cell.style == Style::DEFAULT
+                    && !matches!(
+                        cell.raw.content_tag(),
+                        ContentTag::BgColorPalette | ContentTag::BgColorRgb
+                    )
+                    && wide != Wide::SpacerHead
+                    && !((0x2500..=0x259F).contains(&codepoint) && cell.grapheme.is_empty());
+                if plain {
+                    push_cell_glyphs(
+                        cache,
+                        cell,
+                        x as f32 * cell_width,
+                        baseline,
+                        plain_fg,
+                        &mut items,
+                    );
                     continue;
                 }
                 let width_cells = if matches!(wide, Wide::Wide) { 2 } else { 1 };
@@ -999,6 +1040,29 @@ impl TextPipeline {
             bg_rows: geometry.row_count,
             cell_size: geometry.cell_size,
         }
+    }
+
+    /// Select the instance and background slot for the frame being recorded.
+    pub(super) fn set_frame(&mut self, frame: usize) {
+        self.frame_index = frame % super::FRAME_COUNT;
+    }
+
+    /// Whether a replaced instance buffer is waiting for all frames to finish.
+    pub(super) const fn has_retired(&self) -> bool {
+        !self.retired_instance_buffers.is_empty()
+    }
+
+    /// Drop instance buffers that no in-flight frame references.
+    pub(super) fn clear_retired(&mut self) {
+        self.retired_instance_buffers.clear();
+    }
+
+    /// Whether the cell-color texture or its SRV must be replaced.
+    pub(super) fn bg_growth_needed(&self) -> bool {
+        let (cols, rows) = required_bg_extent(&self.frame_draws);
+        cols != 0
+            && rows != 0
+            && (self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1)
     }
 
     /// Number of instances in the assembled frame, for debug metrics.
@@ -1225,7 +1289,7 @@ impl TextPipeline {
             uv: [0.0, 0.0, uv_max[0], uv_max[1]],
             color: [255, 255, 255, 255],
         };
-        let instance_upload = self.bg_quad_upload.clone();
+        let instance_upload = self.bg_quad_upload[self.frame_index].clone();
         let mut mapped = std::ptr::null_mut();
         unsafe {
             instance_upload.Map(
@@ -1348,12 +1412,12 @@ impl TextPipeline {
             .clone();
         let row_pitch = align_to(cols as usize * 4, 256) as u32;
         let needed = u64::from(row_pitch) * u64::from(rows);
-        if self.bg_upload.is_none() || self.bg_upload_capacity < needed {
-            self.bg_upload = Some(create_upload_buffer(&self.device, needed)?);
-            self.bg_upload_capacity = needed;
+        let frame = self.frame_index;
+        if self.bg_upload[frame].is_none() || self.bg_upload_capacity[frame] < needed {
+            self.bg_upload[frame] = Some(create_upload_buffer(&self.device, needed)?);
+            self.bg_upload_capacity[frame] = needed;
         }
-        let upload = self
-            .bg_upload
+        let upload = self.bg_upload[frame]
             .as_ref()
             .context("cell-color upload buffer is missing")?
             .clone();
@@ -1479,9 +1543,12 @@ impl TextPipeline {
     }
 
     fn bind_draw_state(&self, command_list: &ID3D12GraphicsCommandList) {
+        let slot_bytes = self.instance_capacity * size_of::<Instance>();
+        let used_bytes = (self.instances.len().max(1) * size_of::<Instance>()).min(slot_bytes);
         let view = D3D12_VERTEX_BUFFER_VIEW {
-            BufferLocation: unsafe { self.instance_buffer.GetGPUVirtualAddress() },
-            SizeInBytes: (self.instances.len().max(1) * size_of::<Instance>()) as u32,
+            BufferLocation: unsafe { self.instance_buffer.GetGPUVirtualAddress() }
+                + (self.frame_index * slot_bytes) as u64,
+            SizeInBytes: used_bytes as u32,
             StrideInBytes: size_of::<Instance>() as u32,
         };
         let viewport = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
@@ -1534,7 +1601,8 @@ impl TextPipeline {
             return Ok(());
         }
         let (buffer, capacity) = create_instance_buffer(&self.device, needed)?;
-        self.instance_buffer = buffer;
+        let old = std::mem::replace(&mut self.instance_buffer, buffer);
+        self.retired_instance_buffers.push(old);
         self.instance_capacity = capacity;
         Ok(())
     }
@@ -1549,6 +1617,8 @@ impl TextPipeline {
                 self.instances.len() * size_of::<Instance>(),
             )
         };
+        let slot_bytes = self.instance_capacity * size_of::<Instance>();
+        let offset = self.frame_index * slot_bytes;
         let mut mapped = std::ptr::null_mut();
         unsafe {
             self.instance_buffer.Map(
@@ -1559,7 +1629,11 @@ impl TextPipeline {
         }
         .context("failed to map the text instance buffer")?;
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len());
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (mapped as *mut u8).add(offset),
+                bytes.len(),
+            );
             self.instance_buffer.Unmap(0, None);
         }
         Ok(())
@@ -1766,21 +1840,21 @@ fn push_cell_glyphs(
         && let Some(ch) = char::from_u32(cell.raw.codepoint())
         && ch != '\0'
         && ch != ' '
-        && let Some(region) = cache.simple_glyph_region(ch, bold)
+        && let Some(glyph) = cache.simple_glyph_region(ch, bold)
     {
         items.push((
             Layer::Text,
             BatchKind::Atlas {
-                kind: region.kind,
-                page: region.page,
+                kind: glyph.kind,
+                page: glyph.page,
             },
             Instance {
                 position: [
-                    cell_origin_x.round() + region.left as f32,
-                    baseline.round() - region.top as f32,
+                    cell_origin_x.round() + glyph.left,
+                    baseline.round() - glyph.top,
                 ],
-                size: [region.width as f32, region.height as f32],
-                uv: region.uv(),
+                size: glyph.size,
+                uv: glyph.uv,
                 color: fg,
             },
         ));
@@ -2348,10 +2422,15 @@ fn create_instance_buffer(
     device: &ID3D12Device,
     requested: usize,
 ) -> Result<(ID3D12Resource, usize)> {
-    let bytes = requested
-        .max(INITIAL_INSTANCE_CAPACITY)
-        .saturating_mul(size_of::<Instance>());
-    let size = align_to(bytes, 64 * 1024) as u64;
+    // `requested` is the per-frame capacity; reserve one slot per frame in
+    // flight so a new frame cannot overwrite instances still being drawn.
+    let slot_bytes = align_to(
+        requested
+            .max(INITIAL_INSTANCE_CAPACITY)
+            .saturating_mul(size_of::<Instance>()),
+        64 * 1024,
+    );
+    let size = (slot_bytes as u64).saturating_mul(super::FRAME_COUNT as u64);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -2386,7 +2465,7 @@ fn create_instance_buffer(
         )
     }
     .context("failed to create the text instance buffer")?;
-    let capacity = (size as usize / size_of::<Instance>()).max(1);
+    let capacity = (slot_bytes / size_of::<Instance>()).max(1);
     Ok((
         resource.context("instance buffer creation returned no resource")?,
         capacity,

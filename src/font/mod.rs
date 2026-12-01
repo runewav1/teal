@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 
 pub use atlas::{Atlas, AtlasKind, AtlasPage, AtlasRegion, AtlasSet, DirtyRegion, PAGE_SIZE};
-pub use cache::GlyphCache;
+pub use cache::{GlyphCache, SimpleGlyph};
 pub use metrics::{FaceMetrics, Metrics};
 pub use raster::{GlyphContent, GlyphKey, PixelSize, RasterizedGlyph, Rasterizer};
 pub use shape::{ShapedGlyph, ShapedRun};

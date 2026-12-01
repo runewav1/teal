@@ -66,7 +66,7 @@ use self::shell::ShellPipeline;
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
-const FRAME_COUNT: usize = 2;
+const FRAME_COUNT: usize = 3;
 /// Animation frame interval until the host reports the display refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// How often `MINA_RENDER_DEBUG` prints a render summary.
@@ -115,6 +115,20 @@ struct RenderStats {
     drain_ns: u64,
 }
 
+/// Per-back-buffer resources for one frame in flight.
+///
+/// A command allocator and its command list can only be reset after the GPU
+/// has finished the frame that used them, so each swap-chain buffer owns one.
+struct FrameResources {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    base: ID3D12CommandList,
+    /// Fence value of the last submission using this back buffer.
+    fence: u64,
+    /// Upload buffers referenced by that submission.
+    uploads: Vec<ID3D12Resource>,
+}
+
 pub struct Renderer {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -130,14 +144,15 @@ pub struct Renderer {
     back_buffers: Vec<ID3D12Resource>,
     rtv_handles: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     buffer_states: Vec<D3D12_RESOURCE_STATES>,
-    command_allocator: ID3D12CommandAllocator,
+    /// Per-frame allocator, list, fence, and upload keepalives.
+    frames: Vec<FrameResources>,
+    /// Alias for the frame currently being recorded.
     command_list: ID3D12GraphicsCommandList,
+    /// Alias for the base interface of [`Self::command_list`].
     command_list_base: ID3D12CommandList,
     fence: ID3D12Fence,
     fence_value: u64,
     fence_event: HANDLE,
-    /// Upload resources that must stay alive until [`Self::fence_value`] completes.
-    frame_uploads: Vec<ID3D12Resource>,
     text: TextPipeline,
     glyph_cache: GlyphCache,
     cursor_trail: CursorTrail,
@@ -247,22 +262,36 @@ impl Renderer {
         let (back_buffers, rtv_handles) =
             create_back_buffers(&device, &swap_chain, &rtv_heap, rtv_descriptor_size)?;
 
-        let command_allocator: ID3D12CommandAllocator =
-            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .context("failed to create the command allocator")?;
-        let command_list: ID3D12GraphicsCommandList = unsafe {
-            device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &command_allocator,
-                None::<&ID3D12PipelineState>,
-            )
+        // One allocator/list per back buffer so the CPU can record a frame
+        // while up to two earlier frames are still on the GPU.
+        let mut frames = Vec::with_capacity(FRAME_COUNT);
+        for _ in 0..FRAME_COUNT {
+            let allocator: ID3D12CommandAllocator =
+                unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                    .context("failed to create the command allocator")?;
+            let list: ID3D12GraphicsCommandList = unsafe {
+                device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None::<&ID3D12PipelineState>,
+                )
+            }
+            .context("failed to create the command list")?;
+            unsafe { list.Close() }.context("failed to close the command list")?;
+            let base: ID3D12CommandList = list
+                .cast()
+                .context("failed to obtain the base command list interface")?;
+            frames.push(FrameResources {
+                allocator,
+                list,
+                base,
+                fence: 0,
+                uploads: Vec::new(),
+            });
         }
-        .context("failed to create the command list")?;
-        unsafe { command_list.Close() }.context("failed to close the command list")?;
-        let command_list_base: ID3D12CommandList = command_list
-            .cast()
-            .context("failed to obtain the base command list interface")?;
+        let command_list = frames[0].list.clone();
+        let command_list_base = frames[0].base.clone();
 
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .context("failed to create the frame fence")?;
@@ -305,13 +334,12 @@ impl Renderer {
             back_buffers,
             rtv_handles,
             buffer_states: vec![D3D12_RESOURCE_STATE_COMMON; FRAME_COUNT],
-            command_allocator,
+            frames,
             command_list,
             command_list_base,
             fence,
             fence_value: 0,
             fence_event,
-            frame_uploads: Vec::new(),
             text,
             glyph_cache,
             cursor_trail,
@@ -440,7 +468,7 @@ impl Renderer {
     pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
         if self.text.atlas_near_capacity() {
             // The last submitted frame may still sample these descriptors.
-            self.wait_for_previous_frame()?;
+            self.wait_for_all_frames()?;
             self.glyph_cache.clear_glyphs();
             self.text.invalidate_atlas_geometry();
             self.built_generation = None;
@@ -481,7 +509,7 @@ impl Renderer {
             self.config.font_size
         };
         let px = super::raster_font_px(size, self.scale_factor);
-        self.wait_for_previous_frame()?;
+        self.wait_for_all_frames()?;
         self.glyph_cache
             .set_size(px)
             .context("failed to change the font size")?;
@@ -505,11 +533,11 @@ impl Renderer {
         if family_changed || size_changed {
             let stack = FontStack::load(config.font_family.as_deref(), font_px)
                 .context("failed to reload the terminal font")?;
-            self.wait_for_previous_frame()?;
+            self.wait_for_all_frames()?;
             self.glyph_cache = GlyphCache::with_hinting(stack, config.font_hinting);
             self.text.invalidate_atlas_geometry();
         } else if config.font_hinting != self.config.font_hinting {
-            self.wait_for_previous_frame()?;
+            self.wait_for_all_frames()?;
             self.glyph_cache.set_hinting(config.font_hinting);
             self.text.invalidate_atlas_geometry();
         }
@@ -542,7 +570,7 @@ impl Renderer {
         // Drop every reference to the old back buffers before replacing the
         // surface. DirectComposition must also detach the old swap chain before
         // another one is attached to the same HWND.
-        self.wait_for_gpu()?;
+        self.wait_for_all_frames()?;
         self.back_buffers.clear();
         self.backdrop = None;
         self.swap_chain = None;
@@ -579,7 +607,7 @@ impl Renderer {
 
         // The swap chain cannot be resized while any references to its back
         // buffers are alive.
-        self.wait_for_gpu()?;
+        self.wait_for_all_frames()?;
         self.back_buffers.clear();
 
         // Composition swap chains resize in place like HWND ones; the
@@ -684,15 +712,17 @@ impl Renderer {
     }
 
     fn present_frame(&mut self, state: &RenderState, opacity: f32, rebuild: bool) -> Result<()> {
-        // Wait for the previous submitted frame before rewriting shared
-        // CPU-writable resources (instance buffer, command allocator). Returning
-        // from Present without this wait lets the event loop drain PTY bytes
-        // while the GPU finishes.
-        self.wait_for_previous_frame()?;
+        let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
+        // Only this back buffer's previous frame must be complete before its
+        // allocator, list, and instance slot are reused.
+        self.wait_for_frame(index)?;
+        if self.text.has_retired() {
+            self.wait_for_all_frames()?;
+        }
+        self.text.set_frame(index);
         if self.trail_pane.take().is_some() {
             self.reset_cursor_trail();
         }
-        let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
         let state_before = self.buffer_states[index];
         if std::env::var_os("MINA_DX12_DEBUG").is_some() {
             eprintln!(
@@ -712,6 +742,13 @@ impl Renderer {
                 margin_x,
                 margin_y,
             )?;
+        } else {
+            // Cached geometry still has to move into this frame's instance
+            // slot; the slot belongs to the back buffer, not the content.
+            self.text.finish_frame()?;
+        }
+        if self.text.bg_growth_needed() {
+            self.wait_for_all_frames()?;
         }
         self.text.prepare_cell_backgrounds()?;
 
@@ -731,19 +768,22 @@ impl Renderer {
         let trail_quad = self.cursor_trail.update(&trail_frame, now);
         self.last_frame_at = Some(now);
 
+        let allocator = self.frames[index].allocator.clone();
+        self.command_list = self.frames[index].list.clone();
+        self.command_list_base = self.frames[index].base.clone();
         unsafe {
-            self.command_allocator
+            allocator
                 .Reset()
                 .context("failed to reset the command allocator")?;
             self.command_list
-                .Reset(&self.command_allocator, None::<&ID3D12PipelineState>)
+                .Reset(&allocator, None::<&ID3D12PipelineState>)
                 .context("failed to reset the command list")?;
         }
 
         let recorded = self.record(index, state_before, state, opacity, trail_quad.as_ref());
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        self.frame_uploads = recorded?;
+        self.frames[index].uploads = recorded?;
         closed?;
 
         self.submit_frame(index)
@@ -758,20 +798,29 @@ impl Renderer {
         opacity: f32,
     ) -> Result<()> {
         let total_start = Instant::now();
-        let wait_start = Instant::now();
-        self.wait_for_previous_frame()?;
-        self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
         let index = unsafe { self.swap_chain()?.GetCurrentBackBufferIndex() } as usize;
+        let wait_start = Instant::now();
+        // Wait for the frame that used this back buffer, not the immediately
+        // previous submission, so up to two frames can be in flight.
+        self.wait_for_frame(index)?;
+        if self.text.has_retired() {
+            self.wait_for_all_frames()?;
+        }
+        self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
+        self.text.set_frame(index);
         let state_before = self.buffer_states[index];
         let now = Instant::now();
         self.last_frame_at = Some(now);
 
+        let allocator = self.frames[index].allocator.clone();
+        self.command_list = self.frames[index].list.clone();
+        self.command_list_base = self.frames[index].base.clone();
         unsafe {
-            self.command_allocator
+            allocator
                 .Reset()
                 .context("failed to reset the command allocator")?;
             self.command_list
-                .Reset(&self.command_allocator, None::<&ID3D12PipelineState>)
+                .Reset(&allocator, None::<&ID3D12PipelineState>)
                 .context("failed to reset the command list")?;
         }
 
@@ -789,7 +838,7 @@ impl Renderer {
         );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        self.frame_uploads = recorded?;
+        self.frames[index].uploads = recorded?;
         closed?;
 
         let submit_start = Instant::now();
@@ -809,7 +858,7 @@ impl Renderer {
         let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
         // Even if Present or DirectComposition fails, the command list was
         // submitted and still owns the allocator and upload resources.
-        self.signal_frame()?;
+        self.signal_frame(index)?;
         present.ok().context("failed to present the swap chain")?;
         if let Some(backdrop) = &self.backdrop {
             backdrop.commit()?;
@@ -962,6 +1011,11 @@ impl Renderer {
         ))?;
         let build = build?;
         self.render_stats.build_ns += build_start.elapsed().as_nanos() as u64;
+        if self.text.bg_growth_needed() {
+            // Replacing the shared bitmap texture or its SRV while an earlier
+            // frame samples it would change that frame's bindings.
+            self.wait_for_all_frames()?;
+        }
         let bg_start = Instant::now();
         self.text.prepare_cell_backgrounds()?;
         self.render_stats.bg_ns += bg_start.elapsed().as_nanos() as u64;
@@ -1185,30 +1239,37 @@ impl Renderer {
         }
     }
 
-    /// Block until every previously signaled frame has completed.
+    /// Block until every in-flight frame has completed.
     ///
-    /// Used before swap-chain resize/recreation and on drop. The per-frame path
-    /// calls [`Self::wait_for_previous_frame`] instead so Present can return
-    /// while the GPU is still working.
-    fn wait_for_gpu(&mut self) -> Result<()> {
+    /// Used before swap-chain resize/recreation, atlas invalidation, and on
+    /// drop, where shared resources must not be replaced under a frame.
+    fn wait_for_all_frames(&mut self) -> Result<()> {
         self.wait_fence(self.fence_value)?;
-        self.frame_uploads.clear();
+        for frame in &mut self.frames {
+            frame.uploads.clear();
+        }
+        self.text.clear_retired();
         Ok(())
     }
 
-    /// Wait for the last submitted frame before rewriting shared resources.
-    fn wait_for_previous_frame(&mut self) -> Result<()> {
-        self.wait_for_gpu()
+    /// Wait for the frame that used `index` before reusing its allocator,
+    /// command list, and instance slot.
+    fn wait_for_frame(&mut self, index: usize) -> Result<()> {
+        let fence = self.frames[index].fence;
+        self.wait_fence(fence)?;
+        self.frames[index].uploads.clear();
+        Ok(())
     }
 
     /// Signal the fence for the frame that was just submitted; do not wait.
-    fn signal_frame(&mut self) -> Result<()> {
+    fn signal_frame(&mut self, index: usize) -> Result<()> {
         self.fence_value += 1;
         unsafe {
             self.queue
                 .Signal(&self.fence, self.fence_value)
                 .context("failed to signal the frame fence")?;
         }
+        self.frames[index].fence = self.fence_value;
         Ok(())
     }
 
@@ -1232,7 +1293,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        let _ = self.wait_for_gpu();
+        let _ = self.wait_for_all_frames();
         unsafe {
             let _ = CloseHandle(self.fence_event);
         }

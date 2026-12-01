@@ -37,16 +37,16 @@ D2D code.
    (full / cold cache).
 4. Cell backgrounds fill a cols×rows color bitmap (shader mode 4); glyphs,
    decorations, and the cursor become instances.
-   The shared bitmap is sized once for the largest visible grid on each axis
-   before the first background draw. Its texture and SRV stay fixed while
-   recording; pane uploads and draws reuse them in GPU command order. The
-   bitmap's staging buffer and the one-instance quad buffer are persistent and
-   reused across frames; only their contents are rewritten.
+   The shared bitmap texture and SRV are sized once for the largest visible
+   grid on each axis. Each back buffer owns its own staging buffer and
+   one-instance quad buffer, so a frame can write them while earlier frames are
+   still on the GPU; the bitmap texture itself is rewritten in command order.
    Single-codepoint ASCII cells take a zero-allocation path:
-   `GlyphCache` caches the resolved face/glyph and atlas region in fixed
-   arrays, and plain `Style::DEFAULT` cells skip fg/bg resolution. Each row
-   reserves its instance vector for one instance per column, and the background
-   row is memset once so only explicit fills are written.
+   `GlyphCache` caches the resolved face/glyph and a `SimpleGlyph` (atlas
+   kind/page, UVs, pixel size, and left/top offsets) in fixed arrays, and plain
+   `Style::DEFAULT` cells skip fg/bg resolution, selection, and decoration work.
+   Each row reserves its instance vector for one instance per column, and the
+   background row is memset once so only explicit fills are written.
 5. Instances are grouped by layer (background/text/overlay) and atlas page.
 6. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
 7. One `DrawInstanced(6, count, 0, start)` per batch.
@@ -56,8 +56,11 @@ D2D code.
    marks rows that change.
 
 The VS generates six quad corners from `SV_VertexID`, so there is no vertex or
-index buffer. The instance buffer is a persistently allocated upload heap
-resource.
+index buffer. The instance buffer is a persistent upload-heap resource split
+into one slot per swap-chain buffer. Each slot is rewritten only after the
+fence for the frame that last used it, so up to three frames can overlap.
+Cached geometry that skips the cell walk still has to be copied into the
+current frame's slot; the slot belongs to the back buffer, not the content.
 
 ## Application shell layer
 
@@ -117,12 +120,14 @@ pane's instances and batches. This is the practical form of Windows Terminal's
   and assembled instances/batches. Batch starts are pane-local so a cached pane
   can be appended at any instance offset.
 - Frame reuse: when ordered keys and generations match the previous frame, the
-  assembly is skipped entirely (trail-only frames).
+  assembly is skipped, but the cached instances are still copied into the
+  current back buffer's instance slot. Reusing the cached CPU vectors without
+  that upload would draw a stale snapshot left by an earlier frame.
 - Partial rebuild: `Dirty::Partial` rebuilds only rows with `row.dirty`;
   `Dirty::Full` or a cold cache rebuilds the pane. Unchanged panes are copied
-  from their cache. The whole instance buffer is uploaded once when any pane
-  changes; at a 200×60 grid that copy is ~0.05 ms, so the cell walk, not the
-  upload, is the current per-frame cost.
+  from their cache. The whole instance buffer slot is uploaded once per frame;
+  at a 200×60 grid that copy is ~0.05 ms, so the cell walk, not the upload, is
+  the current per-frame cost.
 - Invalidation: `TextPipeline::invalidate_geometry` clears the cache on font
   size, configuration (font, padding, colors) and surface resize changes. These
   affect every pane and the atlas, so per-pane keys are not enough.
@@ -146,10 +151,13 @@ Measured on the development machine (Intel Iris Xe, 48 Hz panel) with a
 
 | Phase | Before | After |
 |---|---:|---:|
-| Cell walk | 5.16 ms | 0.70–0.80 ms |
-| Build (walk + assemble + upload) | 5.26 ms | 0.80–0.90 ms |
-| Draw recording | 0.46 ms | 0.08–0.12 ms |
+| Cell walk | 5.16 ms | 0.60–0.80 ms |
+| Build (walk + assemble + upload) | 5.26 ms | 0.72–0.90 ms |
+| Draw recording | 0.46 ms | 0.08–0.14 ms |
 | Renderer frame total | 6.23 ms | 1.40–1.70 ms |
+
+`submit` includes `Present(1)` and can block for a full vsync, so the wall-time
+total is not a CPU number; use the phase timings for renderer work.
 
 The same 600-repaint workload used 0.70–0.97 s of total process CPU for Mina
 versus 0.55–2.75 s for Alacritty 0.17 across five runs (median 0.77 s vs
@@ -200,8 +208,9 @@ phase timings are the in-tree source of truth.
   fields. Packing is a later optimization.
 - Whole-page atlas uploads instead of subresource dirty rectangles.
 - Frame fence wait runs before the next frame (not after Present) so PTY drain
-  can overlap GPU work; dual back buffers are not yet fully CPU-pipelined with
-  double-buffered instance heaps.
+  can overlap GPU work. The swap chain has three buffers, each with its own
+  command allocator, command list, fence, instance slot, and background staging
+  buffers; at most three frames are in flight.
 - Runtime shader compilation via `D3DCompile` (`d3dcompiler_47.dll`). Prebuilt
   DXIL should replace this once the shader set stabilizes.
 
@@ -366,3 +375,18 @@ $env:MINA_RENDER_CACHE = "0"; cargo run --bin mina
 The window should show the live ConPTY shell prompt. Type a command and resize
 the window to exercise keyboard input, terminal/PTY resize, swap-chain
 recreation, and the text viewport.
+
+An ASCII repaint flood is not enough to validate the renderer. Also check paths
+that use cell backgrounds, palette/RGB colors, underline, box drawing, wide
+cells, and the alternate screen:
+
+- `ls` from `$HOME` (directories carry a blue background in PowerShell),
+- `fd --color=always` and `git log --color=always --graph`,
+- `git log --stat | less -R`, `nvim`, or another alternate-screen TUI such as
+  `opencode`.
+
+For each, force redraws without changing content (focus change, window
+uncover, or `RedrawWindow`) and resize/maximize the window. Cached frames must
+redraw the full content from every back-buffer slot; blank cells or a rotating
+older snapshot mean instances were not uploaded into the slot being recorded.
+

@@ -10,6 +10,27 @@ use super::{
     Rasterizer, ShapedGlyph, ShapedRun,
 };
 
+/// Precomputed instance fields for a single-codepoint ASCII glyph.
+///
+/// The UV rectangle, pixel size, and baseline/pen offsets depend only on the
+/// atlas region and the selected size, so the renderer can build a quad every
+/// repaint without repeating the float conversions.
+#[derive(Debug, Clone, Copy)]
+pub struct SimpleGlyph {
+    /// Atlas containing the glyph.
+    pub kind: AtlasKind,
+    /// Page index inside that atlas.
+    pub page: u32,
+    /// Normalized texture coordinates.
+    pub uv: [f32; 4],
+    /// Pixel size of the glyph bitmap.
+    pub size: [f32; 2],
+    /// Horizontal offset from the pen origin.
+    pub left: f32,
+    /// Vertical offset from the baseline to the top of the bitmap.
+    pub top: f32,
+}
+
 /// Owns the font stack, rasterizer, and atlases for one surface.
 pub struct GlyphCache {
     stack: FontStack,
@@ -25,7 +46,7 @@ pub struct GlyphCache {
     ///
     /// Saves the per-cell glyph-key hash during full repaints. Cleared when
     /// the shaping size changes or the atlas is reset.
-    ascii_region: [[Option<AtlasRegion>; 128]; 2],
+    ascii_region: [[Option<SimpleGlyph>; 128]; 2],
     ascii_region_px: f32,
 }
 
@@ -140,18 +161,26 @@ impl GlyphCache {
     ///
     /// Returns `None` for non-ASCII characters or glyphs that need the normal
     /// fallback path.
-    pub fn simple_glyph_region(&mut self, ch: char, bold: bool) -> Option<AtlasRegion> {
+    pub fn simple_glyph_region(&mut self, ch: char, bold: bool) -> Option<SimpleGlyph> {
         if !ch.is_ascii() || ch == '\0' || ch == ' ' {
             return None;
         }
         let bold_index = usize::from(bold);
-        if let Some(region) = self.ascii_region[bold_index][ch as usize] {
-            return Some(region);
+        if let Some(glyph) = self.ascii_region[bold_index][ch as usize] {
+            return Some(glyph);
         }
         let (face, glyph_id) = self.simple_glyph(ch, bold)?;
         let region = self.glyph(face, glyph_id, bold)?;
-        self.ascii_region[bold_index][ch as usize] = Some(region);
-        Some(region)
+        let glyph = SimpleGlyph {
+            kind: region.kind,
+            page: region.page,
+            uv: region.uv(),
+            size: [region.width as f32, region.height as f32],
+            left: region.left as f32,
+            top: region.top as f32,
+        };
+        self.ascii_region[bold_index][ch as usize] = Some(glyph);
+        Some(glyph)
     }
 
     /// Get or rasterize a glyph and place it in the atlas.
