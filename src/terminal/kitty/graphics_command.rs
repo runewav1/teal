@@ -7,9 +7,8 @@
 //! * The parser and [`Command`] own their payload bytes in a [`Vec`], so
 //!   there is no allocator parameter and no explicit `deinit`; dropping the
 //!   value frees the payload.
-//! * Base64 payloads are decoded with a scalar loop that mirrors the scalar
-//!   fallback in Ghostty's `simd/base64.zig`, rather than the `simdutf` fast
-//!   path.
+//! * Base64 uses Mina's shared SSSE3/NEON decoder and preserves the permissive
+//!   padding behavior of Ghostty's scalar fallback.
 //! * [`Usage`] and [`Background`] keep their raw 32-bit bit patterns so the
 //!   wire representation is preserved.
 //! * Nested Zig types (`Control.Identifiers`, `Delete.Action`,
@@ -433,37 +432,7 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, ParseError> {
         return Ok(Vec::new());
     }
 
-    let mut output = Vec::with_capacity(size);
-    let mut acc: u32 = 0;
-    let mut acc_len: u32 = 0;
-    for &c in input {
-        let Some(digit) = base64_value(c) else {
-            return Err(ParseError::InvalidData);
-        };
-
-        // The scalar decoder accumulates into a 12-bit value, so keep only
-        // the low 12 bits after shifting.
-        acc = ((acc << 6) + u32::from(digit)) & 0xFFF;
-        acc_len += 6;
-        if acc_len >= 8 {
-            acc_len -= 8;
-            output.push((acc >> acc_len) as u8);
-        }
-    }
-
-    debug_assert_eq!(size, output.len());
-    Ok(output)
-}
-
-const fn base64_value(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    crate::simd::base64::decode_unpadded(input).map_err(|_| ParseError::InvalidData)
 }
 
 /// Represents a possible response to a command.

@@ -6,8 +6,10 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod base64;
+
 /// Runtime switch for benchmarking: `MINA_SIMD=0` forces scalar scans.
-fn simd_enabled() -> bool {
+pub(crate) fn simd_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("MINA_SIMD").map_or(true, |value| {

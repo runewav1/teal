@@ -27,8 +27,9 @@
 //! - Action payload slices are owned (`Vec<u32>`, `Vec<u8>`) because the
 //!   stream cannot borrow its input buffers across a handler call in Rust.
 //!   The parser already owns its CSI/ESC/DCS payloads, so those are moved in.
-//! - ASCII, APC, and OSC runs use the shared SIMD byte scanners. Multibyte
-//!   UTF-8 decoding and CSI parameter parsing still use scalar paths.
+//! - ASCII, APC, and OSC runs use shared SIMD byte scanners. Mixed UTF-8
+//!   runs use Rust's bulk validation and decoding; malformed or split
+//!   codepoints and CSI parameters still use the scalar state machine.
 //! - Continuation output goes to a `Vec<u8>` because partial UTF-8 bytes
 //!   cannot be stored in a Rust `String`.
 //! - Ghostty's "log unsupported once" counters are omitted; unsupported input
@@ -1125,8 +1126,13 @@ impl<H: Handler> Stream<H> {
                         offset += 1;
                         continue;
                     }
-                    // A non-ASCII lead byte falls through to the decoder.
-                    _ => {}
+                    _ => {
+                        let run = self.consume_utf8_run(&input[offset..]);
+                        if run > 0 {
+                            offset += run;
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -1161,6 +1167,40 @@ impl<H: Handler> Stream<H> {
             }
         }
         offset
+    }
+
+    /// Decode complete UTF-8 text up to a C0 byte. Leave any invalid or
+    /// incomplete suffix to the streaming decoder so error recovery and
+    /// continuation tracking are identical to byte-at-a-time input.
+    fn consume_utf8_run(&mut self, input: &[u8]) -> usize {
+        if input.len() < 16 || !crate::simd::simd_enabled() {
+            return 0;
+        }
+        // Bound the scan so a stream of invalid lead bytes cannot make each
+        // scalar recovery rescan the remainder of a large feed.
+        let input = &input[..input.len().min(256)];
+        let run = &input[..crate::simd::osc_payload_run(input)];
+        let text = match std::str::from_utf8(run) {
+            Ok(text) => text,
+            Err(error) => {
+                // SAFETY: valid_up_to identifies the validated UTF-8 prefix.
+                unsafe { std::str::from_utf8_unchecked(&run[..error.valid_up_to()]) }
+            }
+        };
+        let mut chars = text.chars();
+        loop {
+            let remaining = chars.as_str();
+            let Some(ch) = chars.next() else { break };
+            if ch.is_ascii() {
+                let bytes = remaining.as_bytes();
+                let count = 1 + crate::simd::printable_ascii_run(&bytes[1..]);
+                self.handler.print_ascii(&bytes[..count]);
+                chars = remaining[count..].chars();
+            } else {
+                self.handle_codepoint(u32::from(ch));
+            }
+        }
+        text.len()
     }
 
     /// Process escape-sequence input. Returns the number of bytes consumed.
@@ -2291,6 +2331,41 @@ mod tests {
     impl Handler for Recorder {
         fn vt(&mut self, action: Action) {
             self.actions.push(action);
+        }
+    }
+
+    #[test]
+    fn bulk_utf8_matches_bytewise_actions_and_continuation() {
+        let mut input = "é你好😀abc\u{009b}שלום".repeat(23).into_bytes();
+        input.extend_from_slice(b"\xe0\x80\xed\xa0\x80\xf4\x90\x80\x80\xc2\x1b[31m");
+        input.extend_from_slice("éx😀\n中".repeat(18).as_bytes());
+        input.extend_from_slice(b"\xf0\x9f");
+        let make_stream = || {
+            Stream::new(Options {
+                allocator: true,
+                continuation_max_bytes: Some(4096),
+                ..Options::new(Recorder::default())
+            })
+        };
+        let mut scalar = make_stream();
+        for &byte in &input {
+            scalar.next(byte);
+        }
+        for width in [1, 15, 16, 17, 255, 256, 257, input.len()] {
+            let mut bulk = make_stream();
+            for chunk in input.chunks(width) {
+                bulk.next_slice(chunk);
+            }
+            assert_eq!(
+                bulk.handler.actions, scalar.handler.actions,
+                "width {width}"
+            );
+            assert_eq!(bulk.utf8_pending, scalar.utf8_pending, "width {width}");
+            bulk.next_slice(b"\x98\x80");
+            assert_eq!(
+                bulk.handler.actions.last(),
+                Some(&Action::Print('😀' as u32))
+            );
         }
     }
 

@@ -14,11 +14,9 @@
 //! - [`Metadata`] and [`Payload`] own their decoded bytes. Zig takes an arena
 //!   allocator scoped to the packet and returns borrowed slices; allocation
 //!   failure aborts in this port.
-//! - The scalar base64 helpers live in [`base64`] because `src/simd/base64.zig`
-//!   is not part of this port. They implement the same strict RFC 4648
-//!   decoding (required padding, no whitespace, padding only as a terminal
-//!   suffix) and the same streaming decoder, including the reset-at-terminal-
-//!   padding behavior.
+//! - [`base64`] handles strict framing (required padding, no whitespace,
+//!   padding only as a terminal suffix) and reset-at-terminal-padding
+//!   behavior. Complete payloads use Mina's shared base64 decoder.
 //! - [`Payload`] stores only the decoded data; the Zig `buf`/`data` split
 //!   exists to free the allocation and is not needed for an owning `Vec`.
 //! - `mimeIterator` becomes [`Payload::mime_iterator`], which yields
@@ -316,15 +314,14 @@ pub const fn read_prompt_exempt(data_mimes: usize) -> bool {
     data_mimes == 0
 }
 
-/// Scalar base64 helpers replacing `src/simd/base64.zig`.
+/// Clipboard framing for the shared base64 decoder.
 ///
 /// Only the strict, padding-required decoding used by the Kitty clipboard
 /// protocol is ported, plus the streaming decoder for `wdata` chunks and the
 /// standard encoder used by responses.
 pub(crate) mod base64 {
-    /// A strict base64 decoding error.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Base64Error;
+    pub(crate) use crate::simd::base64::Base64Error;
+    use crate::simd::base64::{decode_unpadded, value};
 
     /// Decode strict RFC 4648 standard-alphabet base64: characters outside
     /// the alphabet (including whitespace) and misplaced padding are errors
@@ -349,16 +346,8 @@ pub(crate) mod base64 {
         // remaining '=' as a non-alphabet character.
         let decoded = decode_unpadded(strip_padding(input))?;
 
-        // Whitespace (and any other non-alphabet byte) being skipped would
-        // make the decoded length fall short of what the input length
-        // implies; comparing the two rejects it without a second pass.
-        let expected = match input.len() % 4 {
-            0 => input.len() / 4 * 3 - pad,
-            2 => input.len() / 4 * 3 + 1,
-            3 => input.len() / 4 * 3 + 2,
-            // Rejected above.
-            _ => return Err(Base64Error),
-        };
+        // The decoded length also rejects more than two trailing '=' bytes.
+        let expected = input.len() / 4 * 3 - pad;
         if decoded.len() != expected {
             return Err(Base64Error);
         }
@@ -373,29 +362,6 @@ pub(crate) mod base64 {
             end -= 1;
         }
         &input[..end]
-    }
-
-    /// Decode unpadded standard base64. Trailing bits of a partial group are
-    /// ignored, matching the scalar decoder Ghostty uses.
-    fn decode_unpadded(input: &[u8]) -> Result<Vec<u8>, Base64Error> {
-        if input.len() % 4 == 1 {
-            return Err(Base64Error);
-        }
-
-        let mut output = Vec::with_capacity(input.len() / 4 * 3 + 2);
-        let mut acc: u32 = 0;
-        let mut acc_len: u32 = 0;
-        for &c in input {
-            let value = value(c).ok_or(Base64Error)? as u32;
-            acc = ((acc << 6) | value) & 0xFFF;
-            acc_len += 6;
-            if acc_len >= 8 {
-                acc_len -= 8;
-                output.push((acc >> acc_len) as u8);
-                acc &= (1u32 << acc_len) - 1;
-            }
-        }
-        Ok(output)
     }
 
     /// Decode one complete four character group, the only place padding is
@@ -508,19 +474,6 @@ pub(crate) mod base64 {
 
     /// The standard base64 alphabet.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    /// The value of a standard alphabet byte, or `None` for anything else
-    /// (including padding).
-    const fn value(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
 
     /// Append standard base64 with padding to `out`.
     pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
