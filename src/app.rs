@@ -2230,18 +2230,22 @@ impl ApplicationHandler<SessionEvent> for App {
                 .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
                 .min();
 
-                if self.pane_drag.is_some() {
-                    self.update_layout();
-                }
                 let (Some(renderer), Some(workspace)) =
-                    (self.renderer.as_mut(), self.workspace.as_ref())
+                    (self.renderer.as_mut(), self.workspace.as_mut())
                 else {
                     return;
                 };
-                let focused_id = workspace.focused_id();
                 let Some(layout) = self.presented_motion.as_ref().or(self.layout.as_ref()) else {
                     return;
                 };
+                // Reflow to the sampled bounds before borrowing render state.
+                // Pointer bursts share one frame, and unchanged grids are skipped by Session.
+                if self.layout_motion.is_some()
+                    || self.pane_drag.as_ref().is_some_and(PaneDrag::resizes)
+                {
+                    action::fit_workspace_layout(workspace, renderer, layout);
+                }
+                let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len());
                 let scale = self.window.as_deref().map_or(1.0, Window::scale_factor) as f32;
                 for (index, pane) in layout.panes.iter().enumerate() {

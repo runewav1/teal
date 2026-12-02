@@ -84,7 +84,8 @@ value tracks. Multiple tracks can share one progress sample, and the host
 wakes at the next monitor interval or when the transition ends. Workspace
 swap and font zoom use these tracks for pane bounds and grid presentation.
 The workspace remains authoritative for layout. The host retargets from
-sampled visuals, honors reduced motion, and applies the final PTY fit.
+sampled visuals and honors reduced motion. Layout transitions fit terminal
+grids to the sampled bounds on each frame; font zoom refits on settle.
 
 ## Application shell layer
 

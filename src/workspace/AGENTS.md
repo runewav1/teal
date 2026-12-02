@@ -19,9 +19,9 @@ rectangles inside the window. The window **is** the terminal workspace: the
 application passes `show_bar = false`, so the content rect is the full window
 and no tab bar or chrome strip is reserved. Tabs are switched with actions.
 The tab-bar layout code remains for a future overlay, but nothing above the
-terminal is drawn. Callers resize each pane's PTY from those rectangles after
-each committed layout change. Animated swaps defer the fit to the final layout
-rather than resizing a PTY on every tween frame.
+terminal is drawn. Terminal grids fit the bounds being drawn, including during
+layout transitions and resize drags. Only changed grids are reflowed; the IO
+thread coalesces resize notifications to the PTY.
 
 ## Actions
 
@@ -50,7 +50,7 @@ Partty's 220x160 pixel floor.
 - **Resize:** `Ctrl+Alt+Shift+Arrow` (`Cmd+Option+Shift+Arrow` on macOS), or
   drag a tiled divider or intersection. `Alt`/`Option` + left-drag a float's
   edge or corner to resize it with the opposite edges anchored. Pane bounds
-  update during the drag; PTYs refit when it ends.
+  and terminal grids update together at frame cadence.
 - **Move:** `Alt`/`Option` + left-drag inside a float to raise and move it.
   Position-only drags reuse the current terminal grid. The compositor samples
   the lower layers at the float's current location on each frame.

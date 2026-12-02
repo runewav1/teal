@@ -34,7 +34,7 @@ use crate::renderer::{BackdropOptions, Renderer, RendererConfig, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
 use crate::terminal::pwd;
-use crate::workspace::{CloseResult, RectPx, Workspace};
+use crate::workspace::{CloseResult, ContentLayout, RectPx, Workspace};
 
 /// Which inherit-working-directory flag applies when spawning a new surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -929,6 +929,15 @@ pub(crate) fn apply_workspace_layout(
         },
         false,
     );
+    fit_workspace_layout(workspace, renderer, &layout);
+}
+
+/// Fit terminal grids to the pane bounds being presented this frame.
+pub(crate) fn fit_workspace_layout(
+    workspace: &mut Workspace,
+    renderer: &Renderer,
+    layout: &ContentLayout,
+) {
     for pane in &layout.panes {
         let surface = SurfaceRect {
             x: pane.rect.x,
