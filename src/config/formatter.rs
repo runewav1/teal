@@ -1163,6 +1163,12 @@ fn write_all(config: &Config) -> String {
         background_blur(config.background_blur)
     )
     .ok();
+    writeln!(
+        out,
+        "background-blur-unfocused = {}",
+        config.background_blur_unfocused
+    )
+    .ok();
     writeln!(out, "faint-opacity = {}", config.faint_opacity).ok();
 
     // ---- Cursor -----------------------------------------------------------

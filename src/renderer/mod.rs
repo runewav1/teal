@@ -90,6 +90,9 @@ pub const DEFAULT_BACKDROP_OPACITY: f32 = 0.85;
 ///
 /// - `background-blur` (any enabled value, including `true` or a radius) —
 ///   enables the backdrop. On Windows this is the acrylic material.
+/// - `background-blur-unfocused` — keep the blur material while the window is
+///   unfocused. Off by default so an inactive window does not keep paying for
+///   GPU blur.
 /// - `background-opacity` — tint/clear opacity in `0.0..=1.0`. A value of `1.0`
 ///   is opaque, so acrylic is only visible below `1.0`.
 /// - `background` — the tint color. The terminal background is still used by
@@ -101,6 +104,7 @@ pub const DEFAULT_BACKDROP_OPACITY: f32 = 0.85;
 /// - `MINA_ACRYLIC` — `1`/`true`/`yes`/`on` enables the backdrop.
 /// - `MINA_BACKGROUND_OPACITY` — tint/clear opacity in `0.0..=1.0`.
 /// - `MINA_ACRYLIC_TINT` — optional `RRGGBB` tint override.
+/// - `MINA_ACRYLIC_KEEP_UNFOCUSED` — keep the blur while unfocused.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropOptions {
     /// Whether the platform backdrop should be attempted.
@@ -109,6 +113,8 @@ pub struct BackdropOptions {
     pub opacity: f32,
     /// Optional tint override; `None` follows the terminal background color.
     pub tint: Option<[u8; 3]>,
+    /// Keep the blur material active while the window is unfocused.
+    pub keep_unfocused: bool,
 }
 
 impl Default for BackdropOptions {
@@ -117,6 +123,7 @@ impl Default for BackdropOptions {
             enabled: false,
             opacity: DEFAULT_BACKDROP_OPACITY,
             tint: None,
+            keep_unfocused: false,
         }
     }
 }
@@ -142,6 +149,7 @@ impl BackdropOptions {
                 config.colors.background.g,
                 config.colors.background.b,
             ]),
+            keep_unfocused: config.background_blur_unfocused,
         }
     }
 
@@ -159,6 +167,14 @@ impl BackdropOptions {
         if let Some(value) = std::env::var_os("MINA_ACRYLIC") {
             let value = value.to_string_lossy();
             self.enabled = matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+
+        if let Some(value) = std::env::var_os("MINA_ACRYLIC_KEEP_UNFOCUSED") {
+            let value = value.to_string_lossy();
+            self.keep_unfocused = matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             );
@@ -586,12 +602,14 @@ mod tests {
         let mut config = Config::default();
         assert!(!BackdropOptions::for_config(&config).enabled);
         assert_eq!(BackdropOptions::for_config(&config).opacity, 1.0);
+        assert!(!BackdropOptions::for_config(&config).keep_unfocused);
         assert_eq!(
             BackdropOptions::for_config(&config).tint,
             Some([0x28, 0x2C, 0x34])
         );
 
         config.background_blur = BackgroundBlur::Enabled;
+        config.background_blur_unfocused = true;
         config.background_opacity = 0.75;
         config.colors.background = crate::config::color::Color {
             r: 0x10,
@@ -601,6 +619,7 @@ mod tests {
 
         let options = BackdropOptions::for_config(&config);
         assert!(options.enabled);
+        assert!(options.keep_unfocused);
         assert!((options.opacity - 0.75).abs() < f32::EPSILON);
         assert_eq!(options.tint, Some([0x10, 0x20, 0x30]));
     }

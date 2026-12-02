@@ -316,6 +316,10 @@ pub struct Config {
     pub background_opacity: f64,
     /// `background-blur`.
     pub background_blur: BackgroundBlur,
+    /// `background-blur-unfocused`: keep the blur material while the window is
+    /// unfocused. Off by default because DWM stops rendering the blur for
+    /// inactive windows, which saves GPU work.
+    pub background_blur_unfocused: bool,
     /// `faint-opacity`, clamped to `0.0..=1.0`.
     pub faint_opacity: f64,
     /// `palette-generate`.
@@ -369,6 +373,7 @@ impl Default for Config {
             platform: PlatformConfig::default(),
             background_opacity: 1.0,
             background_blur: BackgroundBlur::Disabled,
+            background_blur_unfocused: false,
             faint_opacity: 0.5,
             palette_generate: false,
             palette_harmonious: false,
@@ -1235,6 +1240,9 @@ impl Config {
                 } else {
                     BackgroundBlur::parse(value)?
                 };
+            }
+            "background-blur-unfocused" => {
+                self.background_blur_unfocused = bool_value(value, false)?;
             }
 
             // ---- Cursor ---------------------------------------------------
@@ -2302,6 +2310,27 @@ palette = 0=#112233
         config.finalize();
         assert_eq!(config.background_opacity, 1.0);
         assert_eq!(config.cursor.opacity, 0.0);
+    }
+
+    #[test]
+    fn parses_background_blur_unfocused() {
+        let mut config = Config::default();
+        config.load_str(
+            "background-blur = true\nbackground-blur-unfocused = true\n",
+            None,
+        );
+        assert!(config.background_blur.enabled());
+        assert!(config.background_blur_unfocused);
+
+        // A bare key means true, matching the boolean flag form.
+        let mut config = Config::default();
+        config.load_str("background-blur-unfocused\n", None);
+        assert!(config.background_blur_unfocused);
+
+        // An empty value resets to the default (off).
+        let mut config = Config::default();
+        config.load_str("background-blur-unfocused =\n", None);
+        assert!(!config.background_blur_unfocused);
     }
 
     // Mirrors `Config.MouseScrollMultiplier` "parse".

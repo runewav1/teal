@@ -47,7 +47,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionTarget,
     IDCompositionVisual2,
@@ -59,7 +59,11 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE;
 use windows::core::{IUnknown, s, w};
+
+const BACKDROP_SUBCLASS_ID: usize = 0x4d49;
 
 const WCA_ACCENT_POLICY: i32 = 19;
 const ACCENT_STATE_NORMAL: i32 = 0;
@@ -123,6 +127,9 @@ pub struct Backdrop {
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
     kind: BackdropKind,
+    /// Whether the system-backdrop subclass that keeps the material active
+    /// while the window is unfocused is installed.
+    keep_unfocused: bool,
 }
 
 impl Backdrop {
@@ -133,7 +140,11 @@ impl Backdrop {
     /// is expected to destroy the composition swap chain and create an opaque
     /// HWND swap chain in that case. A missing blur material is not an error;
     /// see [`BackdropKind::Transparent`].
-    pub(crate) fn attach(hwnd: HWND, swap_chain: &IDXGISwapChain3) -> Result<Self> {
+    pub(crate) fn attach(
+        hwnd: HWND,
+        swap_chain: &IDXGISwapChain3,
+        keep_unfocused: bool,
+    ) -> Result<Self> {
         // The host is responsible for creating the window with
         // `WS_EX_NOREDIRECTIONBITMAP` (winit `with_no_redirection_bitmap`).
         // Without it DWM keeps a redirection surface next to the composition
@@ -142,7 +153,7 @@ impl Backdrop {
         // its island window with the same style. The style cannot be applied
         // after creation: `SetWindowLongPtrW` rejects it with
         // `ERROR_INVALID_PARAMETER`.
-        let attached = (|| -> Result<(IDCompositionDesktopDevice, IDCompositionTarget, IDCompositionVisual2, BackdropKind)> {
+        let attached = (|| -> Result<(IDCompositionDesktopDevice, IDCompositionTarget, IDCompositionVisual2, BackdropKind, bool)> {
             let device: IDCompositionDesktopDevice =
                 unsafe { DCompositionCreateDevice2(None::<&IUnknown>) }
                     .context("DCompositionCreateDevice2 is unavailable")?;
@@ -163,16 +174,29 @@ impl Backdrop {
                     .context("failed to commit the DirectComposition tree")?;
             }
 
-            Ok((device, target, visual, enable_material(hwnd)))
+            let kind = enable_material(hwnd);
+            let keep_unfocused = kind == BackdropKind::SystemBackdrop && keep_unfocused;
+            if keep_unfocused {
+                unsafe {
+                    let _ = SetWindowSubclass(
+                        hwnd,
+                        Some(backdrop_subclass_proc),
+                        BACKDROP_SUBCLASS_ID,
+                        0,
+                    );
+                }
+            }
+            Ok((device, target, visual, kind, keep_unfocused))
         })();
 
         match attached {
-            Ok((device, target, visual, kind)) => Ok(Self {
+            Ok((device, target, visual, kind, keep_unfocused)) => Ok(Self {
                 hwnd,
                 device,
                 _target: target,
                 visual,
                 kind,
+                keep_unfocused,
             }),
             Err(err) => Err(err),
         }
@@ -180,6 +204,35 @@ impl Backdrop {
 
     pub(crate) const fn kind(&self) -> BackdropKind {
         self.kind
+    }
+
+    /// Install or remove the subclass that keeps the system backdrop active
+    /// while the window is unfocused.
+    ///
+    /// This applies on config reload without recreating the composition
+    /// surface. It is a no-op for the accent and translucent fallbacks, which
+    /// do not use the system backdrop.
+    pub(crate) fn set_keep_unfocused(&mut self, keep: bool) {
+        if self.kind != BackdropKind::SystemBackdrop || self.keep_unfocused == keep {
+            return;
+        }
+        unsafe {
+            if keep {
+                let _ = SetWindowSubclass(
+                    self.hwnd,
+                    Some(backdrop_subclass_proc),
+                    BACKDROP_SUBCLASS_ID,
+                    0,
+                );
+            } else {
+                let _ = RemoveWindowSubclass(
+                    self.hwnd,
+                    Some(backdrop_subclass_proc),
+                    BACKDROP_SUBCLASS_ID,
+                );
+            }
+        }
+        self.keep_unfocused = keep;
     }
 
     /// Commit pending DirectComposition changes.
@@ -199,6 +252,15 @@ impl Drop for Backdrop {
         unsafe {
             let _ = self.visual.SetContent(None::<&IUnknown>);
             let _ = self.device.Commit();
+        }
+        if self.keep_unfocused {
+            unsafe {
+                let _ = RemoveWindowSubclass(
+                    self.hwnd,
+                    Some(backdrop_subclass_proc),
+                    BACKDROP_SUBCLASS_ID,
+                );
+            }
         }
         disable_backdrop(self.hwnd, self.kind);
     }
@@ -298,4 +360,25 @@ fn disable_backdrop(hwnd: HWND, kind: BackdropKind) {
         }
         BackdropKind::Transparent => {}
     }
+}
+
+/// Keep the system backdrop active when the window loses activation.
+///
+/// DWM replaces a system backdrop with a solid fallback for an inactive
+/// window. Returning `TRUE` from `WM_NCACTIVATE` tells Windows the active
+/// non-client state is handled, so DWM keeps the material. The subclass is
+/// only installed when `background-blur-unfocused` is enabled.
+unsafe extern "system" fn backdrop_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_NCACTIVATE && wparam.0 == 0 {
+        let _ = set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW);
+        return LRESULT(1);
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }

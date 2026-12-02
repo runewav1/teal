@@ -258,12 +258,14 @@ Configuration mapping:
 | Config key | Effect |
 |---|---|
 | `background-blur` | Enables the backdrop (Windows acrylic). `false`/`0` disables it |
+| `background-blur-unfocused` | Keeps the backdrop active while the window is unfocused; defaults to `false` to let DWM skip the blur for inactive windows |
 | `background-opacity` | Tint/clear opacity, `0.0..=1.0`. `1.0` is opaque, so the material is only visible below `1.0` |
 | `background-opacity-cells` | Applies the backdrop opacity to explicit cell backgrounds and their block glyphs; defaults to `false` |
 | `background` | Tint color, unless `MINA_ACRYLIC_TINT` overrides it |
 
-`MINA_ACRYLIC`, `MINA_BACKGROUND_OPACITY`, and `MINA_ACRYLIC_TINT` remain as
-development overrides and take precedence over the file.
+`MINA_ACRYLIC`, `MINA_ACRYLIC_KEEP_UNFOCUSED`, `MINA_BACKGROUND_OPACITY`, and
+`MINA_ACRYLIC_TINT` remain as development overrides and take precedence over
+the file.
 
 - Swap chain: `CreateSwapChainForComposition` with
   `DXGI_ALPHA_MODE_PREMULTIPLIED`, hosted by a DirectComposition visual. The
@@ -278,7 +280,10 @@ development overrides and take precedence over the file.
   renders opaque black under a DirectComposition window, so it must stay the
   fallback.
 - Inactive windows: DWM replaces a system backdrop with a solid fallback color
-  while the window is unfocused. This is the platform behavior, not a bug.
+  while the window is unfocused, which saves GPU blur work. With
+  `background-blur-unfocused = true`, a window subclass intercepts
+  `WM_NCACTIVATE` and returns `TRUE`, keeping the non-client area active so the
+  backdrop survives. It is off by default.
 - Tint: the terminal background is written into the swap chain, not the accent
   policy. The clear color is `tint * opacity` with alpha `opacity`, which is
   already premultiplied. The cell background pass replaces explicit fills
@@ -304,6 +309,7 @@ values:
 | Variable | Meaning |
 |---|---|
 | `MINA_ACRYLIC` | `1`/`true`/`yes`/`on` enables the backdrop, `0` disables it |
+| `MINA_ACRYLIC_KEEP_UNFOCUSED` | keeps the backdrop while unfocused |
 | `MINA_BACKGROUND_OPACITY` | overrides `background-opacity`, `0.0..=1.0` |
 | `MINA_ACRYLIC_TINT` | overrides the tint with `RRGGBB` |
 

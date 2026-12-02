@@ -75,7 +75,8 @@ Modules:
 `window-titlebar-background`, `window-titlebar-foreground`, `drag-handle`,
 `resize-overlay`, `resize-overlay-position`, `resize-overlay-duration`,
 `focus-follows-mouse`, `maximize`, `fullscreen`, `background-opacity`,
-`background-opacity-cells`, `background-blur`, `unfocused-split-opacity`,
+`background-opacity-cells`, `background-blur`, `background-blur-unfocused`,
+`unfocused-split-opacity`,
 `unfocused-split-fill`, `split-divider-color`, `split-preserve-zoom`,
 `background-image`, `background-image-opacity`, `background-image-position`,
 `background-image-fit`, `background-image-repeat`
@@ -135,8 +136,9 @@ Modules:
 
 Mina also supports `pane-swap-duration`, `pane-zoom-duration`,
 `scroll-to-zoom`, `scroll-zoom-step`, `cursor-trail`, `cursor-trail-decay`,
-`cursor-trail-start-threshold`, and `cursor-trail-color`. These settings are
-printed by `+show-config` and take effect on config reload.
+`cursor-trail-start-threshold`, `cursor-trail-color`, and
+`background-blur-unfocused`. These settings are printed by `+show-config` and
+take effect on config reload.
 
 Anything else produces an `unknown field` diagnostic.
 
@@ -304,7 +306,8 @@ Wired:
   `selection-background`, `selection-foreground`, `bold-color`,
   `faint-opacity`, `palette`, `cursor-style`, `cursor-style-blink`; backdrop
   `background-opacity`, `background-opacity-cells`,
-   `background-blur`, `unfocused-split-opacity`, `unfocused-split-fill`;
+   `background-blur`, `background-blur-unfocused`,
+   `unfocused-split-opacity`, `unfocused-split-fill`;
    `font-family` (first entry), `font-size`;
   `scrollback-limit-bytes`/`-lines`.
 

@@ -563,6 +563,9 @@ impl Renderer {
     pub fn set_backdrop(&mut self, options: BackdropOptions) -> Result<()> {
         let options = options.normalized();
         if self.backdrop.is_some() == options.enabled {
+            if let Some(backdrop) = self.backdrop.as_mut() {
+                backdrop.set_keep_unfocused(options.keep_unfocused);
+            }
             self.options = options;
             return Ok(());
         }
@@ -1320,7 +1323,7 @@ fn create_surface(
 ) -> Result<(IDXGISwapChain3, Option<Backdrop>)> {
     if options.enabled {
         match create_composition_swap_chain(factory, queue, width, height) {
-            Ok(swap_chain) => match Backdrop::attach(hwnd, &swap_chain) {
+            Ok(swap_chain) => match Backdrop::attach(hwnd, &swap_chain, options.keep_unfocused) {
                 Ok(backdrop) => {
                     let tint = match options.tint {
                         Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
