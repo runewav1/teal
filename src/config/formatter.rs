@@ -1215,6 +1215,12 @@ fn write_all(config: &Config) -> String {
     } else {
         writeln!(out, "cursor-trail-color = none").ok();
     }
+    writeln!(
+        out,
+        "cursor-trail-terminal-hopping = {}",
+        trail.terminal_hopping
+    )
+    .ok();
 
     // ---- Mouse ------------------------------------------------------------
     writeln!(out, "scroll-to-zoom = {}", config.mouse.scroll_to_zoom).ok();

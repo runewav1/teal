@@ -136,8 +136,8 @@ Modules:
 
 Mina also supports `pane-swap-duration`, `pane-zoom-duration`,
 `scroll-to-zoom`, `scroll-zoom-step`, `cursor-trail`, `cursor-trail-decay`,
-`cursor-trail-start-threshold`, `cursor-trail-color`, and
-`background-blur-unfocused`. These settings are printed by `+show-config` and
+`cursor-trail-start-threshold`, `cursor-trail-color`,
+`cursor-trail-terminal-hopping`, and `background-blur-unfocused`. These settings are printed by `+show-config` and
 take effect on config reload.
 
 Anything else produces an `unknown field` diagnostic.

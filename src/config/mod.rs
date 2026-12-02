@@ -93,7 +93,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
         "focus-follows-mouse = true\npane-swap-duration = 2s\npane-zoom-duration = 0\n\
          scroll-to-zoom = false\nscroll-zoom-step = 0.25\ncursor-trail = 3\n\
          cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
-         cursor-trail-color = ff0080\n",
+         cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n",
         None,
     );
     assert!(
@@ -110,6 +110,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.cursor.trail.decay, (0.4, 0.4));
     assert_eq!(config.cursor.trail.start_threshold, (1, 3));
     assert_eq!(config.cursor.trail.color, Some([255, 0, 128]));
+    assert!(config.cursor.trail.terminal_hopping);
     let mut copy = Config::default();
     copy.load_str(&formatter::format(&config), None);
     assert!(copy.diagnostics().is_empty(), "{:?}", copy.diagnostics());
@@ -1289,6 +1290,9 @@ impl Config {
                 self.cursor.trail.color = or_default(value, None, |input| {
                     cursor_trail::parse_color(input).ok_or(ValueError::InvalidValue)
                 })?;
+            }
+            "cursor-trail-terminal-hopping" => {
+                self.cursor.trail.terminal_hopping = bool_value(value, false)?;
             }
             "scroll-to-zoom" => self.mouse.scroll_to_zoom = bool_value(value, true)?,
             "scroll-zoom-step" => {

@@ -80,6 +80,8 @@ pub struct CursorTrailOptions {
     pub start_threshold: (u32, u32),
     /// Trail color; `None` uses the cursor color.
     pub color: Option<[u8; 3]>,
+    /// Carry motion between focused terminals on the same render surface.
+    pub terminal_hopping: bool,
 }
 
 impl Default for CursorTrailOptions {
@@ -89,6 +91,7 @@ impl Default for CursorTrailOptions {
             decay: DEFAULT_CURSOR_TRAIL_DECAY,
             start_threshold: DEFAULT_CURSOR_TRAIL_START_THRESHOLD,
             color: None,
+            terminal_hopping: false,
         }
     }
 }
@@ -102,6 +105,7 @@ impl CursorTrailOptions {
             decay: config.decay,
             start_threshold: config.start_threshold,
             color: config.color,
+            terminal_hopping: config.terminal_hopping,
         }
     }
 
@@ -314,6 +318,21 @@ impl CursorTrail {
         self.opacity_at = None;
         self.positioned = None;
         self.positioned_at = None;
+    }
+
+    /// Retarget the existing trail to another terminal's cursor without treating
+    /// the incoming terminal's independent position counter as a VT move.
+    pub fn retarget_terminal(&mut self, frame: &TrailFrame, now: Instant) -> Option<TrailQuad> {
+        if self.cursor.is_none() || frame.cursor.is_none() || frame.surface != self.surface {
+            self.reset();
+        } else {
+            // Corners are stored in surface coordinates. Only thresholds
+            // and the new target use the destination pane's cell size.
+            self.cell = frame.cell;
+            self.positioned = Some(frame.positioned_by_client);
+            self.positioned_at = None;
+        }
+        self.update(frame, now)
     }
 
     /// Advance the trail to `now` with this frame's observation. Returns the
@@ -680,6 +699,47 @@ mod tests {
             assert!(now < 5_000, "the trail never settled");
         }
         assert_eq!(trail.update(&frame(40.0, 20.0, 0), at(t0, now + 16)), None);
+    }
+
+    #[test]
+    fn terminal_handoff_preserves_corners_with_different_font_metrics() {
+        let mut trail = trail();
+        let t0 = Instant::now();
+        let source = frame(4.0, 5.0, 7);
+        trail.update(&source, t0);
+
+        let mut target = frame(40.0, 20.0, 1);
+        target.cell = [12.0, 24.0];
+        let switch = at(t0, 500);
+        let first = trail.retarget_terminal(&target, switch).unwrap();
+        assert_eq!(first.corners[3], [40.0, 100.0]);
+        assert_eq!(first.cursor_rect, target.cursor.unwrap());
+        assert_eq!(trail.next_wakeup(switch), Some(Wakeup::Frame));
+
+        let second = trail.update(&target, at(t0, 516)).unwrap();
+        assert!(second.corners[3][0] > first.corners[3][0]);
+        let reverse = trail.retarget_terminal(&source, at(t0, 516)).unwrap();
+        assert_eq!(reverse.corners, second.corners);
+        assert_eq!(reverse.cursor_rect, source.cursor.unwrap());
+    }
+
+    #[test]
+    fn terminal_handoff_does_not_draw_from_a_hidden_cursor_or_after_resize() {
+        let mut trail = trail();
+        let t0 = Instant::now();
+        let source = frame(4.0, 5.0, 0);
+        trail.update(&source, t0);
+        let mut target = frame(40.0, 20.0, 1);
+        target.cursor = None;
+        assert_eq!(trail.retarget_terminal(&target, at(t0, 500)), None);
+        assert_eq!(trail.next_wakeup(at(t0, 500)), None);
+        assert_eq!(trail.retarget_terminal(&source, at(t0, 600)), None);
+        let resized = TrailFrame {
+            surface: [1000.0, 600.0],
+            ..frame(40.0, 20.0, 1)
+        };
+        assert_eq!(trail.retarget_terminal(&resized, at(t0, 700)), None);
+        assert_eq!(trail.next_wakeup(at(t0, 700)), None);
     }
 
     #[test]

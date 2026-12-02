@@ -370,9 +370,6 @@ struct App {
     reported_unsupported: HashSet<&'static str>,
     /// Whether `mouse-hide-while-typing` currently hides the pointer.
     cursor_hidden: bool,
-    /// [`Session::viewport_generation`] at the last frame; a change resets
-    /// the cursor trail so it does not animate across a scroll.
-    rendered_viewport: Option<(PaneId, u64)>,
     /// Whether the window has keyboard focus.
     focused: bool,
     /// Whether `bell-features = title` currently marks the title.
@@ -464,7 +461,6 @@ impl App {
             scroll_route: ScrollRoute::Viewport,
             reported_unsupported: HashSet::new(),
             cursor_hidden: false,
-            rendered_viewport: None,
             focused: true,
             bell_in_title: false,
             awaiting_close: false,
@@ -2243,13 +2239,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 };
                 let focused_id = workspace.focused_id();
-                let viewport = self
-                    .focused
-                    .then(|| (focused_id, workspace.focused().viewport_generation()));
-                if viewport != self.rendered_viewport {
-                    self.rendered_viewport = viewport;
-                    renderer.reset_cursor_trail();
-                }
                 let Some(layout) = self.presented_motion.as_ref().or(self.layout.as_ref()) else {
                     return;
                 };
@@ -2266,6 +2255,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         .map(|motion| motion.sample(now));
                     panes.push(PaneFrame {
                         id: pane.id.get(),
+                        viewport_generation: session.viewport_generation(),
                         state: session.render_state(),
                         generation: session.render_generation(),
                         rect: surface_rect(pane.rect),

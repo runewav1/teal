@@ -136,6 +136,7 @@ impl Renderer {
             decay: crate::renderer::cursor_trail::DEFAULT_CURSOR_TRAIL_DECAY,
             start_threshold: crate::renderer::cursor_trail::DEFAULT_CURSOR_TRAIL_START_THRESHOLD,
             color: None,
+            terminal_hopping: false,
         };
         &DISABLED
     }

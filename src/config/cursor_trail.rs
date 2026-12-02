@@ -11,6 +11,7 @@ pub struct CursorTrailConfig {
     pub decay: (f32, f32),
     pub start_threshold: (u32, u32),
     pub color: Option<[u8; 3]>,
+    pub terminal_hopping: bool,
 }
 
 impl Default for CursorTrailConfig {
@@ -20,6 +21,7 @@ impl Default for CursorTrailConfig {
             decay: DEFAULT_DECAY,
             start_threshold: DEFAULT_THRESHOLD,
             color: None,
+            terminal_hopping: false,
         }
     }
 }

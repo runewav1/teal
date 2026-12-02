@@ -353,10 +353,12 @@ and corner order match it; divergences are listed in `cursor_trail.rs`.
   instances when `Session::render_generation` is unchanged, and
   `render_panes` reuses per-pane cached geometry. Resize, font, and config
   changes invalidate the caches.
-- Resets: surface or cell size changes (in the model) and user viewport scrolls
-  (`Session::viewport_generation`, checked by the host before each frame).
-  Changing the focused pane or its rectangle also drops the previous trail.
-  Only the focused pane emits cursor geometry, and its trail uses its clip.
+- Resets: surface or cell size changes and user viewport scrolls. Changing
+  the focused pane or its rectangle also drops the previous trail by default.
+  Only the focused pane emits cursor geometry. Its trail uses its pane clip,
+  except during an opt-in handoff between focused terminals: the renderer
+  retargets from the previous visible cursor and draws across the workspace
+  above panes. This works within a tab and across tabs.
 - Windows' "Show animations in Windows" off disables the trail, like Partty's
   `prefers-reduced-motion`.
 
@@ -371,6 +373,7 @@ disabled by default, like Kitty. The parser is in `config/cursor_trail.rs`:
 | `cursor-trail-decay` | `cursor_trail_decay` | `decay` | `FAST SLOW` seconds, `parse_decay` (default `0.1 0.4`) |
 | `cursor-trail-start-threshold` | `cursor_trail_start_threshold` | `start_threshold` | `N` or `X Y` cells, `parse_start_threshold` (default `2`) |
 | `cursor-trail-color` | `cursor_trail_color` | `color` | `none` or a color, `parse_color` (default `none` = cursor color) |
+| `cursor-trail-terminal-hopping` | — | `terminal_hopping` | `true` carries an enabled trail between focused terminals, including across tabs (default `false`) |
 
 The renderer applies the development overrides last:
 `MINA_CURSOR_TRAIL`, `MINA_CURSOR_TRAIL_DECAY`,

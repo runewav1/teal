@@ -45,6 +45,8 @@ pub struct PaneFrame<'a> {
     /// panes. The renderer keys its per-pane geometry cache by this id to
     /// avoid reusing one pane's cached instances for another.
     pub id: u64,
+    /// Session viewport generation, used to reset the trail after scrolling.
+    pub viewport_generation: u64,
     /// Terminal render state.
     pub state: &'a crate::terminal::render::RenderState,
     /// [`crate::session::Session::render_generation`] for this pane.

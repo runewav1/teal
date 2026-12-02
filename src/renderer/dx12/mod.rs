@@ -132,6 +132,13 @@ struct FrameResources {
     uploads: Vec<ID3D12Resource>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrailView {
+    pane_id: u64,
+    rect: SurfaceRect,
+    viewport_generation: u64,
+}
+
 pub struct Renderer {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -159,7 +166,8 @@ pub struct Renderer {
     text: TextPipeline,
     glyph_cache: GlyphCache,
     cursor_trail: CursorTrail,
-    trail_pane: Option<(u64, SurfaceRect)>,
+    trail_view: Option<TrailView>,
+    hopping_trail: bool,
     trail: TrailPipeline,
     /// Rounded panels for window chrome and the command island.
     shell: ShellPipeline,
@@ -349,7 +357,8 @@ impl Renderer {
             text,
             glyph_cache,
             cursor_trail,
-            trail_pane: None,
+            trail_view: None,
+            hopping_trail: false,
             trail,
             shell,
             compositor: None,
@@ -373,6 +382,9 @@ impl Renderer {
     /// The trail also stays off while Windows' "Show animations in Windows"
     /// setting is off, which is re-read here.
     pub fn set_cursor_trail(&mut self, options: CursorTrailOptions) {
+        if self.hopping_trail && !options.terminal_hopping {
+            self.reset_cursor_trail();
+        }
         self.cursor_trail.set_options(options);
         self.cursor_trail.set_reduced_motion(os_reduced_motion());
     }
@@ -385,6 +397,7 @@ impl Renderer {
     /// Drop any in-flight cursor trail, for example after a viewport scroll
     /// so the trail does not animate across the scroll.
     pub const fn reset_cursor_trail(&mut self) {
+        self.hopping_trail = false;
         self.cursor_trail.reset();
     }
 
@@ -741,7 +754,7 @@ impl Renderer {
             self.wait_for_all_frames()?;
         }
         self.text.set_frame(index);
-        if self.trail_pane.take().is_some() {
+        if self.trail_view.take().is_some() {
             self.reset_cursor_trail();
         }
         let state_before = self.buffer_states[index];
@@ -1082,22 +1095,42 @@ impl Renderer {
 
         let trail_pane = panes
             .iter()
-            .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none())
-            .map(|pane| (pane.id, pane.rect));
-        if trail_pane != self.trail_pane {
+            .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none());
+        let trail_view = trail_pane.map(|pane| TrailView {
+            pane_id: pane.id,
+            rect: pane.rect,
+            viewport_generation: pane.viewport_generation,
+        });
+        let hop = self.cursor_trail.options().enabled()
+            && self.cursor_trail.options().terminal_hopping
+            && self
+                .trail_view
+                .zip(trail_view)
+                .is_some_and(|(from, to)| from.pane_id != to.pane_id);
+        if hop {
+            self.cursor_trail.set_reduced_motion(os_reduced_motion());
+            self.hopping_trail = self.cursor_trail.is_enabled();
+        } else if trail_view != self.trail_view {
             self.reset_cursor_trail();
-            self.trail_pane = trail_pane;
         }
+        self.trail_view = trail_view;
         let draw_start = Instant::now();
         let back_buffer = &self.back_buffers[index];
         enum Draw<'a> {
             Pane(usize),
+            HoppingTrail,
             Panel(&'a ShellPanel),
         }
         let mut layers: Vec<_> = panes
             .iter()
             .enumerate()
             .map(|(index, pane)| (pane.z_index, Draw::Pane(index)))
+            // Draw across all terminal panes, below shell layers that stack
+            // above the workspace. Equal z keeps insertion order.
+            .chain(self.hopping_trail.then(|| {
+                let z = panes.iter().map(|pane| pane.z_index).max().unwrap_or(0);
+                (z, Draw::HoppingTrail)
+            }))
             .chain(
                 shell
                     .panels
@@ -1107,9 +1140,16 @@ impl Renderer {
             .collect();
         layers.sort_by_key(|(z, _)| *z);
 
+        let mut hopping_quad = None;
         for (_, layer) in layers {
             let index = match layer {
                 Draw::Pane(index) => index,
+                Draw::HoppingTrail => {
+                    if let Some(quad) = &hopping_quad {
+                        self.trail.draw(&self.command_list, quad, None)?;
+                    }
+                    continue;
+                }
                 Draw::Panel(panel) => {
                     if panel.backdrop_blur > 0.0
                         && let Some(compositor) = &self.compositor
@@ -1187,7 +1227,18 @@ impl Renderer {
                         }),
                     positioned_by_client: pane.state.cursor.positioned_by_client,
                 };
-                self.cursor_trail.update(&trail_frame, now)
+                let quad = if hop {
+                    self.cursor_trail.retarget_terminal(&trail_frame, now)
+                } else {
+                    self.cursor_trail.update(&trail_frame, now)
+                };
+                if self.hopping_trail {
+                    hopping_quad = quad;
+                    self.hopping_trail = self.cursor_trail.next_wakeup(now).is_some();
+                    None
+                } else {
+                    quad
+                }
             } else {
                 None
             };
