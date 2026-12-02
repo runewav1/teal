@@ -186,6 +186,15 @@ An absolute path or `~/` path is loaded directly; other names may not contain a
 path separator, matching upstream. Theme files may set any supported key except
 `theme` and `config-file`, which are ignored like upstream.
 
+Install the pinned Ghostty theme collection with
+`pwsh -File scripts/install-ghostty-themes.ps1`. The script uses
+`MINA_RESOURCES_DIR` if set, otherwise `target/share/mina` for Cargo builds.
+For a packaged executable, pass `-ResourcesDir` with the install's `share/mina`
+path. Existing files are kept. Use `mina +list-themes` to see the names you can
+set with `theme = Name`. The three upstream names containing `:` use `：`
+instead so they work in Windows filenames and Mina config.
+[Theme licenses and sources are tracked upstream](https://github.com/mbadolato/iTerm2-Color-Schemes/blob/c7fd7a8/licenses.yml).
+
 `change_conditional_state` rebuilds the configuration for a new appearance,
 re-reading the variant's theme file, and returns `None` when the state cannot
 affect this configuration (for example, a single theme was configured).
@@ -243,7 +252,7 @@ This makes the `Mode::All` output of `+show-config --default`, which prints
   input layer does not consume them yet.
 - `conditional::State.os` is recorded but no user-facing conditional syntax
   exists in this Ghostty revision, and no option is gated on it.
-- Theme files are not bundled. `MINA_THEME` is the only appearance source.
+- Theme files are installed separately. `MINA_THEME` is the only appearance source.
 - `click-repeat-interval` stays at its configured value (default `0`); Ghostty
   replaces `0` with the OS double-click interval (falling back to 500 ms)
   during `finalize`. Mina leaves that to the runtime so configuration loading

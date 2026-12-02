@@ -17,7 +17,8 @@
 //!   uses `ghostty/config.ghostty` and its legacy paths.
 //! - Theme lookup searches the user theme directory and then the installed
 //!   resources directory (`MINA_RESOURCES_DIR`, or `<prefix>/share/mina`).
-//!   Ghostty ships built-in themes; Mina does not.
+//!   Ghostty's theme collection can be installed as resources with
+//!   `scripts/install-ghostty-themes.ps1`.
 
 use std::fs;
 use std::io;
@@ -147,14 +148,15 @@ pub fn resources_dir() -> Option<PathBuf> {
 /// directory. Directories that do not exist are still returned; callers check
 /// for the file itself.
 pub fn theme_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(dir) = theme_dir() {
-        dirs.push(dir);
-    }
-    if let Some(dir) = resources_dir() {
-        dirs.push(dir.join("themes"));
-    }
-    dirs
+    theme_sources().map(|(dir, _)| dir).collect()
+}
+
+/// Search directories and their labels for `+list-themes`.
+pub(crate) fn theme_sources() -> impl Iterator<Item = (PathBuf, &'static str)> {
+    theme_dir()
+        .into_iter()
+        .map(|dir| (dir, "user"))
+        .chain(resources_dir().map(|dir| (dir.join("themes"), "resources")))
 }
 
 /// The preferred configuration file path.

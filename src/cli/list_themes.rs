@@ -6,13 +6,10 @@
 //!
 //! - The interactive TUI preview is not ported. Output is always the plain
 //!   listing that upstream emits when stdout is not a TTY.
-//! - Theme lookup searches [`crate::config::file::theme_dir`] and
-//!   `MINA_RESOURCES_DIR/themes`. Upstream also searches its installed
-//!   resources path and ships built-in themes.
+//! - Theme lookup uses the same directories as `theme = ...`.
 //! - `--plain` is accepted but has no effect because there is no preview.
 //! - Theme directories are read one level deep, like upstream.
 
-use std::env;
 use std::fs;
 use std::path::PathBuf;
 
@@ -67,16 +64,8 @@ pub fn run(argv: &[String]) -> Result<u8> {
     }
 
     let mut themes = Vec::new();
-    let mut dirs = Vec::new();
 
-    if let Some(dir) = file::theme_dir() {
-        dirs.push((dir, "user"));
-    }
-    if let Some(resources) = env::var_os("MINA_RESOURCES_DIR") {
-        dirs.push((PathBuf::from(resources).join("themes"), "resources"));
-    }
-
-    for (dir, location) in dirs {
+    for (dir, location) in file::theme_sources() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
