@@ -17,6 +17,8 @@ use crate::terminal::render::RenderState;
 pub struct Renderer;
 
 impl Renderer {
+    pub(crate) const SUPPORTS_PANE_SWAP: bool = false;
+
     pub fn new(_window: &Window) -> Result<Self> {
         bail!("mina: no renderer backend for this platform yet")
     }

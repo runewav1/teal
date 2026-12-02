@@ -8,8 +8,7 @@
 //! - Inspector, quick-terminal, and macOS-menu bindings are omitted until the
 //!   corresponding actions exist. Tab and split bindings match Ghostty's
 //!   defaults where Mina implements the action.
-//! - On Windows, Partty's window move/maximize bindings replace Ghostty's
-//!   `swap_split` defaults on the Alt+Shift+arrow chords.
+//! - Windows adds pane swaps and Partty's window move/maximize bindings.
 //! - There are no named key tables. Ghostty's `Set` already supports chained
 //!   bindings, but the table container is not ported.
 //! - Binding-set insertion order is not observable because [`Set`] uses a
@@ -88,10 +87,6 @@ const DEFAULTS: &[&str] = &[
     "super+shift+alt+right=resize_split:right,25",
     "super+shift+alt+up=resize_split:up,25",
     "super+shift+alt+down=resize_split:down,25",
-    "performable:super+ctrl+alt+left=swap_split:left",
-    "performable:super+ctrl+alt+right=swap_split:right",
-    "performable:super+ctrl+alt+up=swap_split:up",
-    "performable:super+ctrl+alt+down=swap_split:down",
     "alt+o=new_floating_pane",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
@@ -136,10 +131,6 @@ const DEFAULTS: &[&str] = &[
     "ctrl+shift+alt+right=resize_split:right,25",
     "ctrl+shift+alt+up=resize_split:up,25",
     "ctrl+shift+alt+down=resize_split:down,25",
-    "performable:alt+shift+left=swap_split:left",
-    "performable:alt+shift+right=swap_split:right",
-    "performable:alt+shift+up=swap_split:up",
-    "performable:alt+shift+down=swap_split:down",
     "alt+o=new_floating_pane",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
@@ -147,9 +138,11 @@ const DEFAULTS: &[&str] = &[
 
 #[cfg(windows)]
 const WINDOW_DEFAULTS: &[&str] = &[
-    // Ported from Partty's window actions. These are applied after DEFAULTS,
-    // so on Windows they replace Ghostty's `swap_split` bindings on the same
-    // chords.
+    "performable:ctrl+shift+left=swap_split:left",
+    "performable:ctrl+shift+right=swap_split:right",
+    "performable:ctrl+shift+up=swap_split:up",
+    "performable:ctrl+shift+down=swap_split:down",
+    // Ported from Partty's window actions.
     "alt+shift+left=window_move_prev_monitor",
     "alt+shift+right=window_move_next_monitor",
     "alt+shift+up=window_maximize",
@@ -197,6 +190,43 @@ mod tests {
                 Some(&Action::GotoSplit(direction))
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pane_swap_defaults_can_be_unbound_and_remapped() {
+        use binding::{Action, SplitResizeDirection, Trigger, Value};
+
+        let mut keybinds = Keybinds::with_defaults();
+        for (key, direction) in [
+            ("left", SplitResizeDirection::Left),
+            ("right", SplitResizeDirection::Right),
+            ("up", SplitResizeDirection::Up),
+            ("down", SplitResizeDirection::Down),
+        ] {
+            let trigger = Trigger::parse(&format!("ctrl+shift+{key}")).unwrap();
+            let leaf = keybinds
+                .set
+                .bindings
+                .get(&trigger)
+                .and_then(Value::as_leaf)
+                .unwrap();
+            assert_eq!(leaf.action, Action::SwapSplit(direction));
+            assert!(leaf.flags.performable);
+        }
+        let default = Trigger::parse("ctrl+shift+left").unwrap();
+        keybinds.parse("ctrl+shift+left=unbind").unwrap();
+        assert!(!keybinds.set.bindings.contains_key(&default));
+        keybinds.parse("performable:alt+j=swap_split:left").unwrap();
+        let remap = Trigger::parse("alt+j").unwrap();
+        let leaf = keybinds
+            .set
+            .bindings
+            .get(&remap)
+            .and_then(Value::as_leaf)
+            .unwrap();
+        assert_eq!(leaf.action, Action::SwapSplit(SplitResizeDirection::Left));
+        assert!(leaf.flags.performable);
     }
 
     #[cfg(windows)]

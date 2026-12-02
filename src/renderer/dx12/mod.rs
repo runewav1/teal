@@ -182,6 +182,8 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub(crate) const SUPPORTS_PANE_SWAP: bool = true;
+
     pub fn new(window: &Window) -> Result<Self> {
         Self::new_with(window, BackdropOptions::from_env())
     }

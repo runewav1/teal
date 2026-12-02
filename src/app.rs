@@ -1217,9 +1217,12 @@ impl App {
         let previous = self
             .font_motion
             .as_ref()
-            .filter(|motion| motion.pane == zoom.pane);
-        let from = previous.map_or(zoom.from_height as f32, |motion| motion.height(now));
-        let origin = previous.map_or(zoom.from_origin, |motion| motion.origin(now));
+            .filter(|motion| motion.pane == zoom.pane)
+            .map(|motion| motion.sample(now));
+        let (from, origin) = previous
+            .map_or((zoom.from_height as f32, zoom.from_origin), |sample| {
+                (sample.height, sample.origin)
+            });
         self.pending_font_zoom = Some(zoom);
         self.font_motion = if self.pressed_buttons.is_empty()
             && self.pane_drag.is_none()
@@ -1785,8 +1788,7 @@ impl ApplicationHandler<SessionEvent> for App {
             self.apply_scroll(steps, route);
         }
 
-        // Renderer animations (the cursor trail) ask for a redraw when their
-        // next frame or debounce deadline arrives.
+        // Merge the backend's cursor trail deadline with workspace transitions.
         let animation = self
             .renderer
             .as_ref()
@@ -2201,14 +2203,14 @@ impl ApplicationHandler<SessionEvent> for App {
                 let reduced_motion =
                     self.pane_motion_active() && crate::renderer::os_reduced_motion();
                 if self.layout_motion.as_ref().is_some_and(|motion| {
-                    motion.finished(now)
+                    motion.timeline.finished(now)
                         || self.layout.as_ref() != Some(&motion.target)
                         || reduced_motion
                 }) {
                     self.apply_layout();
                 }
                 if self.font_motion.as_ref().is_some_and(|motion| {
-                    motion.finished(now)
+                    motion.timeline.finished(now)
                         || reduced_motion
                         || !self.layout.as_ref().is_some_and(|layout| {
                             layout.panes.iter().any(|pane| pane.id == motion.pane)
@@ -2216,11 +2218,21 @@ impl ApplicationHandler<SessionEvent> for App {
                 }) {
                     self.finish_font_motion();
                 }
-                self.presented_motion =
-                    self.layout_motion.as_ref().map(|motion| motion.sample(now));
-                self.motion_frame_at = self
-                    .pane_motion_active()
-                    .then_some(now + self.motion_interval);
+                if let Some(motion) = &self.layout_motion {
+                    if let Some(presented) = &mut self.presented_motion {
+                        motion.sample_bounds(now, presented);
+                    } else {
+                        self.presented_motion = Some(motion.sample(now));
+                    }
+                }
+                self.motion_frame_at = [
+                    self.layout_motion.as_ref().map(|motion| &motion.timeline),
+                    self.font_motion.as_ref().map(|motion| &motion.timeline),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
+                .min();
 
                 if self.pane_drag.is_some() {
                     self.update_layout();
@@ -2250,7 +2262,8 @@ impl ApplicationHandler<SessionEvent> for App {
                     let zoom = self
                         .font_motion
                         .as_ref()
-                        .filter(|motion| motion.pane == pane.id);
+                        .filter(|motion| motion.pane == pane.id)
+                        .map(|motion| motion.sample(now));
                     panes.push(PaneFrame {
                         id: pane.id.get(),
                         state: session.render_state(),
@@ -2268,8 +2281,8 @@ impl ApplicationHandler<SessionEvent> for App {
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         moving: self.layout_motion.is_some(),
                         font_size: session.font_size_override(),
-                        font_scale: zoom.map_or(1.0, |motion| motion.scale(now)),
-                        font_origin: zoom.map(|motion| motion.origin(now)),
+                        font_scale: zoom.as_ref().map_or(1.0, |sample| sample.scale),
+                        font_origin: zoom.map(|sample| sample.origin),
                         focused: self.focused && pane.id == focused_id,
                     });
                 }

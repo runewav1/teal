@@ -2,7 +2,7 @@
 
 use super::{FloatingState, PaneId, Workspace, prune_floating};
 use crate::config::window::WindowShowTabBar;
-use crate::datastruct::split_tree::{Handle, Layout, Node, Slot};
+use crate::datastruct::split_tree::{Direction, Handle, Layout, Node, Slot};
 
 /// A rectangle in physical window pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,6 +90,60 @@ pub(crate) struct Divider {
 }
 
 impl ContentLayout {
+    /// Find a directional neighbor when floats and tiles share the layout.
+    pub(super) fn focus_neighbor(&self, focused: PaneId, direction: Direction) -> Option<PaneId> {
+        if self.content.width == 0 || self.content.height == 0 {
+            return None;
+        }
+        let index = self.panes.iter().position(|pane| pane.id == focused)?;
+        // Express both axes in pixels, rotating the primary axis for vertical
+        // movement. Doubled centers keep half pixels exact.
+        let vertical = matches!(direction, Direction::Up | Direction::Down);
+        let axes = |rect: RectPx| {
+            if vertical {
+                [rect.y, rect.height, rect.x, rect.width]
+            } else {
+                [rect.x, rect.width, rect.y, rect.height]
+            }
+            .map(i64::from)
+        };
+        let forward = matches!(direction, Direction::Right | Direction::Down);
+        let sign = if forward { 1 } else { -1 };
+        let [origin, extent, cross, cross_extent] = axes(self.panes[index].rect);
+        let wrap = 2 * axes(self.content)[1];
+        let count = self.panes.len();
+
+        self.panes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(i, _)| i != index)
+            .min_by_key(|&(i, pane)| {
+                let [start, length, side, breadth] = axes(pane.rect);
+                let along = sign * (2 * (start - origin) + length - extent);
+                let across = 2 * (side - cross) + breadth - cross_extent;
+                if (along, across) == (0, 0) {
+                    // A centered float can share a tile's center. Traverse
+                    // their stack before wrapping around the workspace.
+                    let steps = if forward {
+                        i + count - index
+                    } else {
+                        index + count - i
+                    };
+                    return (1, false, (steps % count) as i128);
+                }
+                let (rank, along) = if along > 0 {
+                    (0, along)
+                } else {
+                    (2, along + wrap)
+                };
+                let outside_lane = side >= cross + cross_extent || cross >= side + breadth;
+                let distance = i128::from(along).pow(2) + i128::from(across).pow(2);
+                (rank, outside_lane, distance)
+            })
+            .map(|(_, pane)| pane.id)
+    }
+
     pub(crate) fn dividers_at(&self, point: [f64; 2], slop: f64) -> [Option<Divider>; 2] {
         let mut result = [None; 2];
         let mut distance = [slop; 2];
@@ -398,6 +452,85 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_focus_moves_between_tiles_and_floats() {
+        let pane = |id, x, y, width, height, floating| PaneRect {
+            id: PaneId(id),
+            rect: RectPx {
+                x,
+                y,
+                width,
+                height,
+            },
+            z: 0,
+            floating,
+        };
+        let layout = ContentLayout {
+            content: RectPx {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            panes: vec![
+                pane(1, 0, 0, 300, 300, false),
+                pane(2, 300, 0, 500, 300, false),
+                pane(3, 300, 80, 200, 140, true),
+                pane(4, 300, 350, 200, 140, true),
+            ],
+            tab_bar: None,
+            dividers: Vec::new(),
+        };
+        let neighbor = |id, direction| layout.focus_neighbor(PaneId(id), direction);
+        assert_eq!(neighbor(1, Direction::Right), Some(PaneId(3)));
+        assert_eq!(neighbor(3, Direction::Left), Some(PaneId(1)));
+        assert_eq!(neighbor(3, Direction::Right), Some(PaneId(2)));
+        assert_eq!(neighbor(3, Direction::Down), Some(PaneId(4)));
+        assert_eq!(neighbor(4, Direction::Down), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn directional_focus_can_enter_and_leave_a_centered_float() {
+        let content = RectPx {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let layout = ContentLayout {
+            content,
+            panes: vec![
+                PaneRect {
+                    id: PaneId(1),
+                    rect: content,
+                    z: 0,
+                    floating: false,
+                },
+                PaneRect {
+                    id: PaneId(2),
+                    rect: RectPx {
+                        x: 200,
+                        y: 150,
+                        width: 400,
+                        height: 300,
+                    },
+                    z: 1,
+                    floating: true,
+                },
+            ],
+            tab_bar: None,
+            dividers: Vec::new(),
+        };
+        assert_eq!(
+            layout.focus_neighbor(PaneId(1), Direction::Right),
+            Some(PaneId(2))
+        );
+        assert_eq!(
+            layout.focus_neighbor(PaneId(2), Direction::Left),
+            Some(PaneId(1))
+        );
+    }
 
     #[test]
     fn slot_scales_into_content() {

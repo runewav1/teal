@@ -22,6 +22,7 @@ D2D code.
 | `dx12/trail.rs` | cursor trail root signature, PSO (lazy), root-constant draw |
 | `dx12/shell.rs` | application-shell rounded-panel root signature, PSO (lazy), root-constant draw |
 | `shell.rs` | platform-neutral shell panels and command-island geometry |
+| `animation.rs` | platform-neutral transition timing, frame deadlines, and interpolation |
 | `cursor_trail.rs` | platform-neutral cursor trail options and animation model |
 | `shaders/text_vs.hlsl` | quad expansion from `SV_VertexID` and pixel-to-NDC transform |
 | `shaders/text_ps.hlsl` | R8 coverage / RGBA color atlas sampling and blending |
@@ -69,6 +70,15 @@ fence for the frame that last used it, so up to three frames can overlap.
 Cached geometry that skips the cell walk still has to be copied into the
 current frame's slot; the slot belongs to the back buffer, not the content.
 
+## Presentation transitions
+
+`animation.rs` provides a monotonic cubic ease-out timeline and fixed-size
+value tracks. Multiple tracks can share one progress sample, and the host
+wakes at the next monitor interval or when the transition ends. Workspace
+swap and font zoom use these tracks for pane bounds and grid presentation.
+The workspace remains authoritative for layout. The host retargets from
+sampled visuals, honors reduced motion, and applies the final PTY fit.
+
 ## Application shell layer
 
 `renderer/shell.rs` is the platform-neutral model: `ShellFrame` is an ordered
@@ -112,8 +122,7 @@ or visible chrome. The host implements the missing pieces itself:
 - `window_move_next_monitor` / `window_move_prev_monitor` move the window
   across the monitor list, preserving its relative offset and re-maximizing on
   the destination; `window_maximize` / `window_restore` set the maximized
-  state. On Windows the defaults are Partty's Alt+Shift+Right/Left/Up/Down,
-  which replace the `swap_split` defaults on those chords;
+  state. On Windows the defaults are Partty's Alt+Shift+Right/Left/Up/Down;
 - `window-decoration = client` requests the same behavior on other platforms.
 
 `mina` is a console-subsystem binary so CLI modes keep stdout/stderr. After
@@ -427,4 +436,3 @@ For each, force redraws without changing content (focus change, window
 uncover, or `RedrawWindow`) and resize/maximize the window. Cached frames must
 redraw the full content from every back-buffer slot; blank cells or a rotating
 older snapshot mean instances were not uploaded into the slot being recorded.
-

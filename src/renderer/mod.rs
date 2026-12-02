@@ -9,6 +9,8 @@ use crate::config::window::{PaddingBalance, PaddingColor};
 use crate::terminal::color::RGB;
 use crate::terminal::style::BoldColor;
 
+pub(crate) mod animation;
+
 // The trail compares floating-point decays directly to mirror Kitty; the
 // negated comparisons deliberately treat NaN as "no motion".
 #[allow(clippy::neg_cmp_op_on_partial_ord)]

@@ -386,8 +386,8 @@ impl Workspace {
         true
     }
 
-    /// Cycle visible panes, or move focus to a spatially neighboring tiled split.
-    pub fn goto_split(&mut self, direction: SplitFocusDirection) -> bool {
+    /// Cycle visible panes, or move focus to a spatial neighbor in `window`.
+    pub fn goto_split(&mut self, direction: SplitFocusDirection, window: RectPx) -> bool {
         let tab = &self.tabs[self.active_tab];
         if matches!(
             direction,
@@ -415,31 +415,27 @@ impl Workspace {
             .is_some_and(|id| self.focus(id));
         }
 
-        if self.is_floating(self.focused) {
-            return false;
+        let direction = match direction {
+            SplitFocusDirection::Previous | SplitFocusDirection::Next => unreachable!(),
+            SplitFocusDirection::Up => Direction::Up,
+            SplitFocusDirection::Down => Direction::Down,
+            SplitFocusDirection::Left => Direction::Left,
+            SplitFocusDirection::Right => Direction::Right,
+        };
+        if !tab.floating.is_empty() || !self.follow.is_empty() {
+            let layout = self.layout(window, false);
+            return layout
+                .focus_neighbor(self.focused, direction)
+                .is_some_and(|id| self.focus(id));
         }
         if tab.tree.zoomed().is_some() {
             return false;
         }
-        let tiled = prune_floating(&tab.tree, &self.floating_ids_for_tab(tab));
-        let from = match tiled.locate(&self.focused) {
-            Some(handle) => handle,
-            None => return false,
-        };
-        let goto = match direction {
-            SplitFocusDirection::Previous | SplitFocusDirection::Next => unreachable!(),
-            SplitFocusDirection::Up => Goto::Spatial(Direction::Up),
-            SplitFocusDirection::Down => Goto::Spatial(Direction::Down),
-            SplitFocusDirection::Left => Goto::Spatial(Direction::Left),
-            SplitFocusDirection::Right => Goto::Spatial(Direction::Right),
-        };
-        let Some(handle) = tiled.goto(from, goto) else {
-            return false;
-        };
-        let Some(&id) = tiled.view(handle) else {
-            return false;
-        };
-        self.focus(id)
+        tab.tree
+            .locate(&self.focused)
+            .and_then(|from| tab.tree.goto(from, Goto::Spatial(direction)))
+            .and_then(|handle| tab.tree.view(handle).copied())
+            .is_some_and(|id| self.focus(id))
     }
 
     /// Whether a visible tiled neighbor exists in the requested direction.

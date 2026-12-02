@@ -30,8 +30,10 @@ extensions (`toggle_float`, `new_floating_pane`, `toggle_float_follow`).
 
 `goto_split:next` and `goto_split:previous` cycle the visible tiled panes,
 tab-local floats, and follow floats, wrapping at either end. The defaults are
-Ctrl+Alt+Page Down / Page Up (Cmd+Option on macOS). Directional actions still
-navigate tiled splits; zoom-hidden panes aren't focus targets.
+Ctrl+Alt+Page Down / Page Up (Cmd+Option on macOS). The directional bindings
+also navigate floats. When floats are present, focus prefers nearby panes in
+the same horizontal or vertical lane, then falls back to diagonal or wrapped
+neighbors. Zoom-hidden panes aren't focus targets.
 
 `resize_split` resizes the focused pane in place when it floats, reusing the
 same direction/amount bindings as tiled splits. Each action moves one edge and
@@ -46,9 +48,12 @@ Partty's 220x160 pixel floor.
 - **Move:** `Alt`/`Option` + left-drag inside a float to raise and move it.
   Position-only drags reuse the current terminal grid. The compositor samples
   the lower layers at the float's current location on each frame.
-- **Swap tiled panes:** `Alt+Shift+Arrow` (`Cmd+Ctrl+Option+Arrow` on macOS).
-  `swap_split:<direction>` swaps with a neighbor without wrapping; the session
-  and focus stay with the pane. Floats and maximized splits aren't swap targets.
+- **Swap tiled panes (Windows):** `Ctrl+Shift+Arrow`.
+  `swap_split:<direction>` swaps with a neighbor without wrapping; the
+  session and focus stay with the pane. Floats and maximized splits aren't
+  swap targets. Rebind or remove defaults with standard `keybind` entries,
+  for example `keybind = ctrl+shift+left=unbind` and
+  `keybind = performable:alt+j=swap_split:left`.
 - **Font zoom:** `Ctrl`/`Cmd` + `+`, `-`, or `0` (reset) changes only the
   focused pane's font and grid. `Ctrl` + vertical wheel or touchpad scroll
   also zooms the focused pane, even in application mouse mode. This is
@@ -65,7 +70,8 @@ inside the active window. It does not change focus during drags or animations.
 `scroll-to-zoom` toggles Ctrl+wheel zoom; `scroll-zoom-step` sets the change per
 notch (default `1.0`).
 
-`motion.rs` shares a cubic ease-out and monotonic clock for swap and font zoom.
+`motion.rs` uses `renderer/animation.rs` for swap and font zoom timing and
+interpolation.
 Set `pane-swap-duration` (default `150ms`) and `pane-zoom-duration` (default
 `120ms`). `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` override the config
 (0–500 ms; `0` disables that transition). Windows reduced motion takes

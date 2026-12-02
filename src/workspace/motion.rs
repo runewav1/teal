@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{ContentLayout, PaneId, RectPx};
+use crate::renderer::animation::{Timeline, Tween};
 
 pub fn swap_duration(configured: crate::config::value::Duration) -> Duration {
     duration_override("MINA_PANE_SWAP_MS", configured)
@@ -24,20 +25,17 @@ fn duration_override(key: &str, configured: crate::config::value::Duration) -> D
         .min(max)
 }
 
-fn ease_out(now: Instant, started: Instant, duration: Duration) -> f64 {
-    let linear =
-        (now.saturating_duration_since(started).as_secs_f64() / duration.as_secs_f64()).min(1.0);
-    1.0 - (1.0 - linear).powi(3)
-}
-
 pub struct FontMotion {
     pub(crate) pane: PaneId,
-    from_height: f32,
-    to_height: f32,
     base_height: f32,
-    origins: [[f32; 2]; 2],
-    started: Instant,
-    duration: Duration,
+    grid: Tween<3>,
+    pub(crate) timeline: Timeline,
+}
+
+pub(crate) struct FontSample {
+    pub(crate) height: f32,
+    pub(crate) scale: f32,
+    pub(crate) origin: [f32; 2],
 }
 
 impl FontMotion {
@@ -50,45 +48,37 @@ impl FontMotion {
         started: Instant,
         duration: Duration,
     ) -> Option<Self> {
-        let to_height = to_height.max(1) as f32;
-        (!duration.is_zero() && (from_height != to_height || origins[0] != origins[1])).then_some(
-            Self {
-                pane,
-                from_height,
-                to_height,
-                base_height: base_height.max(1) as f32,
-                origins,
-                started,
-                duration,
-            },
-        )
+        let [[x0, y0], [x1, y1]] = origins;
+        let from = [f64::from(from_height), f64::from(x0), f64::from(y0)];
+        let to = [f64::from(to_height.max(1)), f64::from(x1), f64::from(y1)];
+        if from == to {
+            return None;
+        }
+        Some(Self {
+            pane,
+            base_height: base_height.max(1) as f32,
+            grid: Tween::new(from, to),
+            timeline: Timeline::new(started, duration)?,
+        })
     }
 
-    pub(crate) fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= self.duration
-    }
-
-    pub(crate) fn height(&self, now: Instant) -> f32 {
-        let t = ease_out(now, self.started, self.duration) as f32;
-        (self.to_height - self.from_height).mul_add(t, self.from_height)
-    }
-
-    pub(crate) fn scale(&self, now: Instant) -> f32 {
-        self.height(now) / self.base_height
-    }
-
-    pub(crate) fn origin(&self, now: Instant) -> [f32; 2] {
-        let t = ease_out(now, self.started, self.duration) as f32;
-        let [from, to] = self.origins;
-        std::array::from_fn(|axis| (to[axis] - from[axis]).mul_add(t, from[axis]))
+    pub(crate) fn sample(&self, now: Instant) -> FontSample {
+        let [height, x, y] = self
+            .grid
+            .sample(self.timeline.progress(now))
+            .map(|v| v as f32);
+        FontSample {
+            height,
+            scale: height / self.base_height,
+            origin: [x, y],
+        }
     }
 }
 
 pub struct LayoutMotion {
-    start: ContentLayout,
     pub(crate) target: ContentLayout,
-    started: Instant,
-    duration: Duration,
+    bounds: Vec<Tween<4>>,
+    pub(crate) timeline: Timeline,
 }
 
 impl LayoutMotion {
@@ -98,61 +88,57 @@ impl LayoutMotion {
         now: Instant,
         duration: Duration,
     ) -> Option<Self> {
-        if duration.is_zero()
-            || start.content != target.content
+        let timeline = Timeline::new(now, duration)?;
+        if start.content != target.content
             || start.tab_bar != target.tab_bar
             || start.panes.len() != target.panes.len()
-            || !target.panes.iter().all(|to| {
-                start
-                    .panes
-                    .iter()
-                    .any(|from| from.id == to.id && from.floating == to.floating)
-            })
             || start == target
         {
             return None;
         }
+        let mut bounds = Vec::with_capacity(target.panes.len());
+        // Pair endpoints once; each frame can walk the tracks in draw order.
+        for to in &target.panes {
+            let from = start
+                .panes
+                .iter()
+                .find(|from| from.id == to.id && from.floating == to.floating)?;
+            bounds.push(Tween::new(rect_edges(from.rect), rect_edges(to.rect)));
+        }
         Some(Self {
-            start,
             target,
-            started: now,
-            duration,
+            bounds,
+            timeline,
         })
     }
 
-    pub(crate) fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= self.duration
+    pub(crate) fn sample(&self, now: Instant) -> ContentLayout {
+        let mut layout = self.target.clone();
+        self.sample_bounds(now, &mut layout);
+        layout
     }
 
-    pub(crate) fn sample(&self, now: Instant) -> ContentLayout {
-        let progress = ease_out(now, self.started, self.duration);
-        let mut layout = self.target.clone();
-        for pane in &mut layout.panes {
-            let from = self
-                .start
-                .panes
-                .iter()
-                .find(|from| from.id == pane.id)
-                .expect("motion endpoints have identical pane identities");
-            pane.rect = tween_rect(from.rect, pane.rect, progress);
+    /// Update a layout produced by this transition's `sample`, reusing storage.
+    pub(crate) fn sample_bounds(&self, now: Instant, layout: &mut ContentLayout) {
+        let progress = self.timeline.progress(now);
+        for (pane, bounds) in layout.panes.iter_mut().zip(&self.bounds) {
+            pane.rect = rect_from_edges(bounds.sample(progress));
         }
-        layout
     }
 }
 
-fn tween_rect(from: RectPx, to: RectPx, t: f64) -> RectPx {
-    let lerp =
-        |a: u32, b: u32| f64::mul_add(f64::from(b) - f64::from(a), t, f64::from(a)).round() as u32;
-    let x = lerp(from.x, to.x);
-    let y = lerp(from.y, to.y);
-    let right = lerp(
-        from.x.saturating_add(from.width),
-        to.x.saturating_add(to.width),
-    );
-    let bottom = lerp(
-        from.y.saturating_add(from.height),
-        to.y.saturating_add(to.height),
-    );
+fn rect_edges(rect: RectPx) -> [f64; 4] {
+    [
+        rect.x,
+        rect.y,
+        rect.x.saturating_add(rect.width),
+        rect.y.saturating_add(rect.height),
+    ]
+    .map(f64::from)
+}
+
+fn rect_from_edges(edges: [f64; 4]) -> RectPx {
+    let [x, y, right, bottom] = edges.map(|edge| edge.round() as u32);
     RectPx {
         x,
         y,
@@ -179,10 +165,11 @@ mod tests {
             width: 80,
             height: 50,
         };
-        assert_eq!(tween_rect(from, to, 0.0), from);
-        assert_eq!(tween_rect(from, to, 1.0), to);
+        let tween = Tween::new(rect_edges(from), rect_edges(to));
+        assert_eq!(rect_from_edges(tween.sample(0.0)), from);
+        assert_eq!(rect_from_edges(tween.sample(1.0)), to);
         assert_eq!(
-            tween_rect(from, to, 0.5),
+            rect_from_edges(tween.sample(0.5)),
             RectPx {
                 x: 10,
                 y: 5,
@@ -207,11 +194,10 @@ mod tests {
         )
         .unwrap();
         let mid = now + duration / 2;
-        let height = original.height(mid);
-        assert_eq!(original.scale(now), 1.0);
-        assert_eq!(original.scale(now + duration), 1.25);
+        let FontSample { height, origin, .. } = original.sample(mid);
+        assert_eq!(original.sample(now).scale, 1.0);
+        assert_eq!(original.sample(now + duration).scale, 1.25);
         assert!(height > 16.0 && height < 20.0);
-        let origin = original.origin(mid);
         let reverse = FontMotion::new(
             PaneId(1),
             height,
@@ -222,10 +208,11 @@ mod tests {
             duration,
         )
         .unwrap();
-        assert_eq!(reverse.height(mid), height);
-        assert_eq!(reverse.origin(mid), origin);
-        assert_eq!(reverse.origin(mid + duration), [2.0, 5.0]);
-        assert_eq!(reverse.scale(mid + duration), 1.0);
+        assert_eq!(reverse.sample(mid).height, height);
+        assert_eq!(reverse.sample(mid).origin, origin);
+        let settled = reverse.sample(mid + duration);
+        assert_eq!(settled.origin, [2.0, 5.0]);
+        assert_eq!(settled.scale, 1.0);
         assert!(
             FontMotion::new(PaneId(1), 16.0, 20, 16, [[0.0; 2]; 2], now, Duration::ZERO).is_none()
         );
@@ -274,10 +261,12 @@ mod tests {
             super::super::PaneRect { rect: right, ..a },
         ];
         let motion = LayoutMotion::new(from.clone(), to.clone(), now, duration).unwrap();
-        assert_eq!(motion.sample(now).panes[0], b);
+        let mut sampled = motion.sample(now);
+        assert_eq!(sampled.panes[0], b);
         assert_eq!(motion.sample(now + duration), to);
         let mid = now + duration / 2;
-        let sampled = motion.sample(mid);
+        motion.sample_bounds(mid, &mut sampled);
+        assert_eq!(sampled, motion.sample(mid));
         let reverse = LayoutMotion::new(sampled.clone(), from.clone(), mid, duration).unwrap();
         assert_eq!(reverse.sample(mid).panes[0], sampled.panes[1]);
         assert_eq!(reverse.sample(mid + duration), from);

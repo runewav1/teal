@@ -158,7 +158,7 @@ impl Context<'_> {
             | Action::ScrollPageFractional(_)
             | Action::ScrollPageLines(_) => self.workspace.is_some(),
 
-            Action::SwapSplit(direction) => self
+            Action::SwapSplit(direction) if Renderer::SUPPORTS_PANE_SWAP => self
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.can_swap_split(*direction)),
@@ -343,12 +343,22 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::GotoSplit(direction) => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.goto_split(*direction);
+                if let (Some(workspace), Some(window)) =
+                    (self.workspace.as_deref_mut(), self.window)
+                {
+                    let size = window.inner_size();
+                    workspace.goto_split(
+                        *direction,
+                        RectPx {
+                            width: size.width,
+                            height: size.height,
+                            ..RectPx::default()
+                        },
+                    );
                 }
                 self.request_redraw();
             }
-            Action::SwapSplit(direction) => {
+            Action::SwapSplit(direction) if Renderer::SUPPORTS_PANE_SWAP => {
                 if self
                     .workspace
                     .as_deref_mut()
