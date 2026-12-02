@@ -28,6 +28,12 @@ rather than resizing a PTY on every tween frame.
 Ghostty bindings (`new_split`, `goto_split`, `new_tab`, …) plus Mina/Partty
 extensions (`toggle_float`, `new_floating_pane`, `toggle_float_follow`).
 
+`Ctrl+1` through `Ctrl+9` select tabs by position; `Ctrl+0` selects the tenth.
+A shortcut for a tab that does not exist does nothing. `Ctrl+Tab` invokes
+`last_accessed_tab` to toggle between the current tab and the most recently
+used open tab. Tab reordering preserves this history. Use standard `keybind`
+entries to change these defaults.
+
 `goto_split:next` and `goto_split:previous` cycle the visible tiled panes,
 tab-local floats, and follow floats, wrapping at either end. The defaults are
 Ctrl+Alt+Page Down / Page Up (Cmd+Option on macOS). The directional bindings
@@ -54,8 +60,9 @@ Partty's 220x160 pixel floor.
   swap targets. Rebind or remove defaults with standard `keybind` entries,
   for example `keybind = ctrl+shift+left=unbind` and
   `keybind = performable:alt+j=swap_split:left`.
-- **Font zoom:** `Ctrl`/`Cmd` + `+`, `-`, or `0` (reset) changes only the
-  focused pane's font and grid. `Ctrl` + vertical wheel or touchpad scroll
+- **Font zoom:** `Ctrl`/`Cmd` + `+` or `-` changes only the focused pane's
+  font and grid. `reset_font_size` is rebindable (default `Cmd+0` on macOS).
+  `Ctrl` + vertical wheel or touchpad scroll
   also zooms the focused pane, even in application mouse mode. This is
   separate from `toggle_split_zoom`.
 

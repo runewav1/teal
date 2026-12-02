@@ -9,6 +9,8 @@
 //!   corresponding actions exist. Tab and split bindings match Ghostty's
 //!   defaults where Mina implements the action.
 //! - Windows adds pane swaps and Partty's window move/maximize bindings.
+//! - Ctrl+1 through Ctrl+0 select tabs by position, and Ctrl+Tab switches to
+//!   the last accessed tab.
 //! - There are no named key tables. Ghostty's `Set` already supports chained
 //!   bindings, but the table container is not ported.
 //! - Binding-set insertion order is not observable because [`Set`] uses a
@@ -33,7 +35,7 @@ impl Keybinds {
     /// Create a set with Ghostty's default bindings for this platform.
     pub fn with_defaults() -> Self {
         let mut set = binding::Set::default();
-        for entry in DEFAULTS.iter().chain(WINDOW_DEFAULTS) {
+        for entry in DEFAULTS.iter().chain(TAB_DEFAULTS).chain(WINDOW_DEFAULTS) {
             // The parse must run in release too. `debug_assert!` evaluates its
             // expression only in debug builds, so never put the call inside it.
             if let Err(err) = set.parse_and_put(entry) {
@@ -109,7 +111,6 @@ const DEFAULTS: &[&str] = &[
     "ctrl+==increase_font_size:1",
     "ctrl++=increase_font_size:1",
     "ctrl+-=decrease_font_size:1",
-    "ctrl+0=reset_font_size",
     "shift+Home=scroll_to_top",
     "shift+End=scroll_to_bottom",
     "shift+PageUp=scroll_page_up",
@@ -119,7 +120,6 @@ const DEFAULTS: &[&str] = &[
     "ctrl+shift+e=new_split:down",
     "ctrl+shift+t=new_tab",
     "ctrl+shift+w=close_surface",
-    "ctrl+tab=next_tab",
     "ctrl+shift+tab=previous_tab",
     "ctrl+alt+left=goto_split:left",
     "ctrl+alt+right=goto_split:right",
@@ -134,6 +134,20 @@ const DEFAULTS: &[&str] = &[
     "alt+o=new_floating_pane",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
+];
+
+const TAB_DEFAULTS: &[&str] = &[
+    "ctrl+1=goto_tab:1",
+    "ctrl+2=goto_tab:2",
+    "ctrl+3=goto_tab:3",
+    "ctrl+4=goto_tab:4",
+    "ctrl+5=goto_tab:5",
+    "ctrl+6=goto_tab:6",
+    "ctrl+7=goto_tab:7",
+    "ctrl+8=goto_tab:8",
+    "ctrl+9=goto_tab:9",
+    "ctrl+0=goto_tab:10",
+    "ctrl+tab=last_accessed_tab",
 ];
 
 #[cfg(windows)]
@@ -190,6 +204,34 @@ mod tests {
                 Some(&Action::GotoSplit(direction))
             );
         }
+    }
+
+    #[test]
+    fn tab_shortcuts_select_exact_positions_and_can_be_rebound() {
+        use binding::{Action, Trigger, Value};
+
+        let mut keybinds = Keybinds::with_defaults();
+        let action = |keybinds: &Keybinds, chord: &str| {
+            let trigger = Trigger::parse(chord).unwrap();
+            keybinds
+                .set
+                .bindings
+                .get(&trigger)
+                .and_then(Value::as_leaf)
+                .map(|leaf| leaf.action.clone())
+        };
+        for tab in 1..=10 {
+            let chord = format!("ctrl+{}", tab % 10);
+            assert_eq!(action(&keybinds, &chord), Some(Action::GotoTab(tab)));
+        }
+        assert_eq!(action(&keybinds, "ctrl+tab"), Some(Action::LastAccessedTab));
+
+        keybinds.parse("ctrl+tab=next_tab").unwrap();
+        keybinds.parse("alt+j=last_accessed_tab").unwrap();
+        keybinds.parse("ctrl+0=unbind").unwrap();
+        assert_eq!(action(&keybinds, "ctrl+tab"), Some(Action::NextTab));
+        assert_eq!(action(&keybinds, "alt+j"), Some(Action::LastAccessedTab));
+        assert_eq!(action(&keybinds, "ctrl+0"), None);
     }
 
     #[cfg(windows)]

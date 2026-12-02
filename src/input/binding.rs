@@ -659,6 +659,9 @@ pub enum Action {
     /// Go to the last tab.
     LastTab,
 
+    /// Go to the most recently accessed tab other than the current one.
+    LastAccessedTab,
+
     /// Go to the tab with the given 1-based index.
     GotoTab(usize),
 
@@ -996,6 +999,10 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::LastTab)
             }
+            "last_accessed_tab" => {
+                no_param(param)?;
+                Ok(Self::LastAccessedTab)
+            }
             "goto_tab" => Ok(Self::GotoTab(
                 required(param)?
                     .parse::<usize>()
@@ -1292,6 +1299,7 @@ impl Action {
             | Self::PreviousTab
             | Self::NextTab
             | Self::LastTab
+            | Self::LastAccessedTab
             | Self::GotoTab(_)
             | Self::MoveTab(_)
             | Self::MoveTabToNewWindow
@@ -1357,6 +1365,7 @@ impl Action {
             Self::PreviousTab => "previous_tab",
             Self::NextTab => "next_tab",
             Self::LastTab => "last_tab",
+            Self::LastAccessedTab => "last_accessed_tab",
             Self::GotoTab(_) => "goto_tab",
             Self::MoveTab(_) => "move_tab",
             Self::MoveTabToNewWindow => "move_tab_to_new_window",
@@ -1444,6 +1453,7 @@ impl fmt::Display for Action {
             | Self::PreviousTab
             | Self::NextTab
             | Self::LastTab
+            | Self::LastAccessedTab
             | Self::MoveTabToNewWindow
             | Self::ToggleTabOverview
             | Self::PromptSurfaceTitle

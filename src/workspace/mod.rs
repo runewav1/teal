@@ -122,6 +122,8 @@ pub struct Workspace {
     panes: HashMap<PaneId, Pane>,
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// Open tabs ordered from least to most recently accessed.
+    tab_history: Vec<TabId>,
     /// Follow floats visible on every tab. Keys are also leaves in some tab's
     /// tree (the tab they were created on).
     follow: HashMap<PaneId, FloatingState>,
@@ -156,6 +158,7 @@ impl Workspace {
                 focused: pane_id,
             }],
             active_tab: 0,
+            tab_history: vec![tab_id],
             follow: HashMap::new(),
             focused: pane_id,
             next_pane_id: 2,
@@ -238,18 +241,14 @@ impl Workspace {
         if !self.panes.contains_key(&id) {
             return false;
         }
-        self.focused = id;
-        if self.follow.contains_key(&id) {
-            return true;
-        }
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.focused = id;
-        }
         // Focusing a pane on another tab switches to that tab.
-        if let Some(index) = self.tab_index_of_pane(id) {
-            self.active_tab = index;
+        if !self.follow.contains_key(&id)
+            && let Some(index) = self.tab_index_of_pane(id)
+        {
+            self.set_active_tab(index);
             self.tabs[index].focused = id;
         }
+        self.focused = id;
         true
     }
 
@@ -306,8 +305,9 @@ impl Workspace {
                 let mut state = state;
                 state.follow = false;
                 self.tabs[index].floating.insert(id, state);
-                self.active_tab = index;
+                self.set_active_tab(index);
                 self.tabs[index].focused = id;
+                self.focused = id;
             }
             return true;
         }
@@ -361,8 +361,9 @@ impl Workspace {
             state.follow = false;
             if let Some(index) = self.tab_index_of_pane(id) {
                 self.tabs[index].floating.insert(id, state);
-                self.active_tab = index;
+                self.set_active_tab(index);
                 self.tabs[index].focused = id;
+                self.focused = id;
             }
             return true;
         }
@@ -554,7 +555,7 @@ impl Workspace {
             self.tabs.len()
         };
         self.tabs.insert(insert_at, tab);
-        self.active_tab = insert_at;
+        self.set_active_tab(insert_at);
         self.focused = new_id;
         new_id
     }
@@ -569,8 +570,7 @@ impl Workspace {
         } else {
             self.active_tab - 1
         };
-        self.set_active_tab(index);
-        true
+        self.set_active_tab(index)
     }
 
     /// Activate the next tab.
@@ -579,8 +579,19 @@ impl Workspace {
             return false;
         }
         let index = (self.active_tab + 1) % self.tabs.len();
-        self.set_active_tab(index);
-        true
+        self.set_active_tab(index)
+    }
+
+    /// Index of the most recently accessed open tab other than the active one.
+    pub(crate) fn last_accessed_tab_index(&self) -> Option<usize> {
+        let id = self.tab_history.iter().rev().nth(1)?;
+        self.tabs.iter().position(|tab| tab.id == *id)
+    }
+
+    /// Toggle back to the most recently accessed open tab.
+    pub(crate) fn last_accessed_tab(&mut self) -> bool {
+        self.last_accessed_tab_index()
+            .is_some_and(|index| self.set_active_tab(index))
     }
 
     /// Activate tab `n` (1-based, matching Ghostty `goto_tab`). `0` is the
@@ -596,8 +607,7 @@ impl Workspace {
         } else {
             return false;
         };
-        self.set_active_tab(index);
-        true
+        self.set_active_tab(index)
     }
 
     /// Move the active tab by `delta` positions.
@@ -760,11 +770,22 @@ impl Workspace {
         None
     }
 
-    fn set_active_tab(&mut self, index: usize) {
+    fn set_active_tab(&mut self, index: usize) -> bool {
+        if self.active_tab == index {
+            return false;
+        }
         self.active_tab = index;
+        self.remember_active_tab();
         if !self.follow.contains_key(&self.focused) {
             self.focused = self.tabs[index].focused;
         }
+        true
+    }
+
+    fn remember_active_tab(&mut self) {
+        let id = self.tabs[self.active_tab].id;
+        self.tab_history.retain(|&previous| previous != id);
+        self.tab_history.push(id);
     }
 
     fn close_tab_at(&mut self, index: usize) -> CloseResult {
@@ -775,13 +796,15 @@ impl Workspace {
             return CloseResult::Empty;
         }
         let tab = self.tabs.remove(index);
+        self.tab_history.retain(|&id| id != tab.id);
         for id in tab.tree.iter().map(|(_, id)| *id) {
             if !self.follow.contains_key(&id) {
                 self.panes.remove(&id);
             }
         }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if index == self.active_tab {
+            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            self.remember_active_tab();
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
@@ -844,8 +867,9 @@ impl Workspace {
                 .expect("tree still has a leaf");
         }
         if self.focused == id {
-            self.active_tab = index;
-            self.focused = tab.focused;
+            let focused = tab.focused;
+            self.set_active_tab(index);
+            self.focused = focused;
         }
         CloseResult::Closed
     }

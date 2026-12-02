@@ -162,6 +162,10 @@ impl Context<'_> {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.can_swap_split(*direction)),
+            Action::LastAccessedTab => self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.last_accessed_tab_index().is_some()),
 
             Action::NewSplit(_)
             | Action::GotoSplit(_)
@@ -428,33 +432,26 @@ impl Context<'_> {
                 self.apply_layout();
                 self.request_redraw();
             }
-            Action::PreviousTab => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.previous_tab();
+            Action::PreviousTab
+            | Action::NextTab
+            | Action::LastTab
+            | Action::LastAccessedTab
+            | Action::GotoTab(_) => {
+                if self
+                    .workspace
+                    .as_deref_mut()
+                    .is_some_and(|workspace| match action {
+                        Action::PreviousTab => workspace.previous_tab(),
+                        Action::NextTab => workspace.next_tab(),
+                        Action::LastTab => workspace.goto_tab(0),
+                        Action::LastAccessedTab => workspace.last_accessed_tab(),
+                        Action::GotoTab(n) => workspace.goto_tab(*n),
+                        _ => unreachable!(),
+                    })
+                {
+                    self.apply_layout();
+                    self.request_redraw();
                 }
-                self.apply_layout();
-                self.request_redraw();
-            }
-            Action::NextTab => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.next_tab();
-                }
-                self.apply_layout();
-                self.request_redraw();
-            }
-            Action::LastTab => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.goto_tab(0);
-                }
-                self.apply_layout();
-                self.request_redraw();
-            }
-            Action::GotoTab(n) => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.goto_tab(*n);
-                }
-                self.apply_layout();
-                self.request_redraw();
             }
             Action::MoveTab(delta) => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
