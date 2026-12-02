@@ -76,38 +76,6 @@ fn selection_click_interval() -> u32 {
     500
 }
 
-#[cfg(windows)]
-fn keyboard_modifiers(event: &winit::event::KeyEvent, reported: ModifiersState) -> ModifiersState {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
-    };
-
-    // Use the window thread's message-queue state. Async key state can already
-    // reflect the release of a key whose press we're still processing.
-    let mut state = [0u8; 256];
-    // SAFETY: GetKeyboardState writes exactly 256 bytes to this buffer.
-    if unsafe { GetKeyboardState(&mut state) }.is_err() {
-        return reported;
-    }
-    let down = |key: VIRTUAL_KEY| state[usize::from(key.0)] & 0x80 != 0;
-    // Winit knows which layouts translate right Alt into AltGr and filters
-    // the synthetic Ctrl+Alt pair. Keep that filtering for text and bindings.
-    let alt_graph = event.logical_key
-        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)
-        || (down(VK_RMENU) && !reported.alt_key());
-    let mut mods = ModifiersState::empty();
-    mods.set(ModifiersState::CONTROL, !alt_graph && down(VK_CONTROL));
-    mods.set(ModifiersState::ALT, !alt_graph && down(VK_MENU));
-    mods.set(ModifiersState::SHIFT, down(VK_SHIFT));
-    mods.set(ModifiersState::SUPER, down(VK_LWIN) || down(VK_RWIN));
-    mods
-}
-
-#[cfg(not(windows))]
-fn keyboard_modifiers(_: &winit::event::KeyEvent, reported: ModifiersState) -> ModifiersState {
-    reported
-}
-
 fn pane_pointer_point(position: PhysicalPosition<f64>) -> Option<(u32, u32)> {
     let valid = |axis: f64| (0.0..=f64::from(u32::MAX)).contains(&axis);
     (valid(position.x) && valid(position.y)).then_some((position.x as u32, position.y as u32))
@@ -2366,7 +2334,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.consumed_keys.remove(&physical);
                 }
 
-                let mods = keyboard_modifiers(&event, self.modifiers);
+                // Winit reports modifiers from the native key message and
+                // filters AltGr according to the active keyboard layout.
+                let mods = self.modifiers;
                 let mut key_event = winit_bridge::key_event_from_winit_composing(
                     &event,
                     mods,
@@ -2379,10 +2349,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     key_event.composing = false;
                 }
                 if self.key_debug {
-                    eprintln!(
-                        "mina: key event {key_event:?} (reported {:?})",
-                        self.modifiers
-                    );
+                    eprintln!("mina: key event {key_event:?}");
                 }
 
                 // Configured keybindings take precedence over key encoding.
