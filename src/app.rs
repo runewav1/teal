@@ -1097,8 +1097,19 @@ impl App {
                 zoomed: self.pending_font_zoom,
             };
 
-            // `performable` bindings only fire when the action can actually do
-            // something; otherwise the key falls through to normal encoding.
+            // Preserve terminal Ctrl+C even when a user bound it to copy
+            // without the `performable` prefix.
+            if mods == ModifiersState::CONTROL
+                && (event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
+                    || key_event.unshifted_codepoint == u32::from('c'))
+                && actions.iter().any(|action| {
+                    matches!(action, crate::input::binding::Action::CopyToClipboard(_))
+                        && !context.performable(action)
+                })
+            {
+                return false;
+            }
+            // `performable` bindings fall through when their action cannot run.
             if flags.performable && !actions.iter().all(|action| context.performable(action)) {
                 return false;
             }

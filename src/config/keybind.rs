@@ -103,6 +103,7 @@ const DEFAULTS: &[&str] = &[
     "Paste=paste_from_clipboard",
     "ctrl+Insert=copy_to_clipboard",
     "shift+Insert=paste_from_clipboard",
+    "performable:ctrl+c=copy_to_clipboard",
     "ctrl+shift+c=copy_to_clipboard",
     "ctrl+shift+v=paste_from_clipboard",
     // Increase font size on both the '=' and '+' unshifted keys so layouts
