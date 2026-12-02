@@ -44,3 +44,8 @@ windows = { version = "0.62", features = [
 [workspace]
 resolver = "3"
 exclude = ["vendor/portable-pty", "vendor/filedescriptor"]
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1

@@ -182,6 +182,14 @@ reusing the background upload buffers instead of creating GPU resources every
 frame. Re-measure with a temporary harness outside the repository; the debug
 phase timings are the in-tree source of truth.
 
+The release profile matches Partty's (`strip`, fat LTO, one codegen unit).
+Re-measuring it on the same machine left steady-state phase timings unchanged
+within noise (build ~0.63–0.68 ms, total ~1.29–1.35 ms across nine summaries);
+the measurable effects are a smaller binary (~4.23 MB vs ~4.68 MB) and slightly
+faster cold code. A `-C target-cpu=native` build measured the same. The earlier
+numbers were already an `opt-level = 3` release build, so LTO is not a hidden
+win for the renderer hot path.
+
 ## Ghostty bridge decisions
 
 - Cell backgrounds come from `RenderState` cell styles, selection, and inverse
