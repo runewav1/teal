@@ -45,11 +45,7 @@ fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let mut config = mina::config::Config::load();
-    config.load_cli_args(&parsed.config_args);
-    // CLI `--config-file=` paths were just queued.
-    config.load_pending_includes();
-    config.finalize();
+    let config = mina::config::Config::load_with_cli_args(&parsed.config_args);
     match command {
         Some(command) => mina::app::run_with_config_command(config, Some(command)),
         None => mina::app::run_with_config(config),

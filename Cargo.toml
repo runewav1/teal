@@ -17,6 +17,7 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 fontdb = "0.24"
+notify = "9"
 portable-pty = { path = "vendor/portable-pty" }
 rustybuzz = "0.20"
 swash = "0.2"

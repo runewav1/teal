@@ -41,6 +41,8 @@ use crate::termio::{self, Termio};
 /// Event sent from the session's background threads to the application loop.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
+    /// A source used by the application's configuration changed on disk.
+    ConfigChanged,
     /// Parsed output or a timer event is ready to be observed.
     Wakeup,
     /// The PTY reader reached EOF.

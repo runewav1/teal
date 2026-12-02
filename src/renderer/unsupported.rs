@@ -113,6 +113,8 @@ impl Renderer {
         Ok(())
     }
 
+    pub(crate) fn update_backdrop_material(&mut self, _options: BackdropOptions) {}
+
     pub fn render(&mut self, _state: &RenderState) -> Result<()> {
         bail!("mina: no renderer backend for this platform yet")
     }

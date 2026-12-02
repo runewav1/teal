@@ -23,6 +23,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Ghostty's maximum config line length. Mina does not reject longer lines
 /// because it reads whole files, but the constant documents the upstream
@@ -106,6 +107,28 @@ pub fn strip_bom(source: &str) -> &str {
 /// Read a configuration file as UTF-8.
 pub fn read(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
+}
+
+/// Detect edits between reading a source and registering a new watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceStamp {
+    Present {
+        modified: Option<SystemTime>,
+        len: u64,
+    },
+    Unavailable(io::ErrorKind),
+}
+
+impl SourceStamp {
+    pub(crate) fn read(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self::Present {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            },
+            Err(error) => Self::Unavailable(error.kind()),
+        }
+    }
 }
 
 /// The user configuration directory.

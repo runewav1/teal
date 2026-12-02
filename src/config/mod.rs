@@ -66,6 +66,7 @@ pub mod platform;
 pub mod quick_terminal;
 pub mod terminal;
 pub mod value;
+pub(crate) mod watch;
 pub mod window;
 
 use std::fmt;
@@ -352,6 +353,7 @@ pub struct Config {
     replay: Vec<Entry>,
     includes: Vec<path::PathValue>,
     loaded_paths: std::collections::HashSet<PathBuf>,
+    sources: std::collections::HashMap<PathBuf, file::SourceStamp>,
     theme_loaded: bool,
     conditional_state: State,
     conditional_theme: bool,
@@ -394,6 +396,7 @@ impl Default for Config {
             replay: Vec::new(),
             includes: Vec::new(),
             loaded_paths: std::collections::HashSet::new(),
+            sources: std::collections::HashMap::new(),
             theme_loaded: false,
             conditional_state: State {
                 theme: ConditionalTheme::from_env(),
@@ -459,8 +462,16 @@ impl Config {
     /// Load the default configuration and finalize it.
     #[must_use]
     pub fn load() -> Self {
+        Self::load_with_cli_args(&[])
+    }
+
+    /// Read the files and command-line overrides before resolving the final theme.
+    #[must_use]
+    pub fn load_with_cli_args(args: &[String]) -> Self {
         let mut config = Self::default();
         config.load_default_files();
+        config.load_pending_includes();
+        config.load_cli_args(args);
         config.load_pending_includes();
         config.finalize();
         config
@@ -492,9 +503,7 @@ impl Config {
     /// sources are loaded.
     pub fn load_file(&mut self, path: &Path) -> io::Result<()> {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let source = file::read(&path)?;
-        self.load_str_phase(&source, Some(&path), Phase::Config);
-        Ok(())
+        self.load_file_phase(&path, Phase::Config)
     }
 
     /// Parse configuration from a string.
@@ -556,8 +565,8 @@ impl Config {
                 continue;
             }
 
-            match file::read(&path) {
-                Ok(source) => self.load_str_phase(&source, Some(&path), Phase::Config),
+            match self.load_file_phase(&path, Phase::Config) {
+                Ok(()) => {}
                 Err(err) => {
                     if include.is_optional() && err.kind() == io::ErrorKind::NotFound {
                         continue;
@@ -602,7 +611,13 @@ impl Config {
                 self.conditional_theme = true;
             }
 
-            match resolve_theme(&name) {
+            let path = theme_candidates(&name).into_iter().find(|path| {
+                // Watch higher-priority candidates too, in case a user theme
+                // is created over a resource theme or a missing theme appears.
+                self.record_source(path);
+                path.is_file()
+            });
+            match path {
                 Some(path) => {
                     theme_applied = true;
                     self.theme_condition = Some(variant);
@@ -746,21 +761,32 @@ impl Config {
     /// then the original `--key[=value]` arguments are applied again so they
     /// keep winning over file values.
     pub fn reload(&mut self) {
-        let cli_args = std::mem::take(&mut self.cli_args);
-        *self = Self::load();
-        let loaded_theme = self.theme.clone();
-        self.load_cli_args(&cli_args);
-        // CLI `--config-file=` paths may have queued new includes.
-        self.load_pending_includes();
-        if self.theme != loaded_theme {
-            // A CLI `--theme=...` override needs the theme overlay to run
-            // again over the freshly loaded replay.
-            self.theme_loaded = false;
-        }
-        self.finalize();
+        *self = self.reloaded();
+    }
+
+    /// Load a prospective config without changing the running configuration.
+    pub(crate) fn reloaded(&self) -> Self {
+        Self::load_with_cli_args(&self.cli_args)
+    }
+
+    pub(crate) fn source_paths(&self) -> impl Iterator<Item = &Path> {
+        self.sources.keys().map(PathBuf::as_path)
+    }
+
+    pub(crate) fn sources_changed(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|(path, stamp)| file::SourceStamp::read(path) != *stamp)
+    }
+
+    fn record_source(&mut self, path: &Path) {
+        self.sources
+            .entry(path.to_path_buf())
+            .or_insert_with(|| file::SourceStamp::read(path));
     }
 
     fn load_file_phase(&mut self, path: &Path, phase: Phase) -> io::Result<()> {
+        self.record_source(path);
         let source = file::read(path)?;
         self.load_str_phase(&source, Some(path), phase);
         Ok(())
@@ -2187,12 +2213,12 @@ fn base_dir(origin: Option<&Origin>) -> PathBuf {
         .to_path_buf()
 }
 
-/// Resolve a theme name to a file.
+/// Theme files to try in search order, including paths that do not yet exist.
 ///
 /// A `~/` path is expanded and absolute paths are used directly. Other names
 /// must not contain a path separator and are looked up in [`file::theme_dirs`]
 /// in priority order, matching upstream.
-fn resolve_theme(name: &str) -> Option<PathBuf> {
+fn theme_candidates(name: &str) -> Vec<PathBuf> {
     let expanded = if let Some(rest) = name.strip_prefix("~/") {
         path::home_dir()
             .map(|home| home.join(rest).to_string_lossy().into_owned())
@@ -2207,19 +2233,19 @@ fn resolve_theme(name: &str) -> Option<PathBuf> {
 
     let path = Path::new(&expanded);
     if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
+        return vec![path.to_path_buf()];
     }
 
     // Upstream rejects relative paths containing separators so a theme name is
     // always resolved through the theme directories.
     if expanded.contains('/') || expanded.contains('\\') {
-        return None;
+        return Vec::new();
     }
 
     file::theme_dirs()
         .into_iter()
         .map(|dir| dir.join(&expanded))
-        .find(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// Parse `mouse-scroll-multiplier` as `precision:N,discrete:N` or a bare number

@@ -10,12 +10,8 @@
 //!
 //! # Reload behavior
 //!
-//! [`Context::execute`] supports `reload_config` live for colors, cursor
-//! style, title, backdrop options, font family, font size, and padding. Window
-//! style decisions made at creation time still need a restart: enabling or
-//! disabling acrylic (the `WS_EX_NOREDIRECTIONBITMAP` style is fixed when the
-//! window is created), window decorations, window theme, save state, and any
-//! startup-only size defaults.
+//! The `reload_config` action asks the host to validate and apply the new
+//! configuration through the same path used by the file watcher.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -31,7 +27,7 @@ use crate::config::window::WindowNewTabPosition;
 use crate::input::binding::{Action, MonitorDirection};
 use crate::input::paste;
 use crate::input::{clipboard, winit_bridge};
-use crate::renderer::{BackdropOptions, Renderer, RendererConfig, SurfaceRect};
+use crate::renderer::{Renderer, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
 use crate::terminal::pwd;
@@ -114,6 +110,8 @@ pub struct Context<'a> {
 
     /// Set when the action requested a clipboard paste.
     pub pasted: bool,
+    /// Set when the action requested a configuration reload.
+    pub(crate) reload_requested: bool,
     /// The host applies the final PTY layout after a pane swap transition.
     pub swapped: bool,
     /// Focused font zoom: pane id, old and new physical cell heights.
@@ -308,7 +306,7 @@ impl Context<'_> {
             }
 
             Action::OpenConfig(_mode) => self.open_config(),
-            Action::ReloadConfig => self.reload_config(),
+            Action::ReloadConfig => self.reload_requested = true,
 
             Action::SetWindowTitle(title) => {
                 if let Some(window) = self.window {
@@ -740,36 +738,6 @@ impl Context<'_> {
                 to_origin: [after.left as f32, after.top as f32],
             });
         }
-        self.request_redraw();
-    }
-
-    /// Re-read the configuration and apply everything that can change live.
-    fn reload_config(&mut self) {
-        self.config.reload();
-        for diagnostic in self.config.diagnostics() {
-            eprintln!("mina: config: {diagnostic}");
-        }
-
-        if let Some(workspace) = self.workspace.as_deref_mut() {
-            for (_, session) in workspace.sessions_mut() {
-                session.apply_config(self.config);
-            }
-        }
-        if let Some(window) = self.window {
-            window.set_title(self.config.window.title.as_deref().unwrap_or("Mina"));
-        }
-        if let Some(renderer) = self.renderer.as_deref_mut() {
-            let backdrop = BackdropOptions::from_config(self.config);
-            if let Err(err) = renderer.set_backdrop(backdrop) {
-                eprintln!("mina: backdrop reload failed: {err:#}");
-            }
-            let config = RendererConfig::from_config(self.config);
-            if let Err(err) = renderer.apply_config(config) {
-                eprintln!("mina: renderer reload failed: {err:#}");
-            }
-        }
-
-        self.apply_layout();
         self.request_redraw();
     }
 

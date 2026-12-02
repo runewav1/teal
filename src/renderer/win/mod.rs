@@ -628,6 +628,15 @@ impl Renderer {
         Ok(())
     }
 
+    /// Update material properties while keeping the startup window style.
+    pub(crate) fn update_backdrop_material(&mut self, mut options: BackdropOptions) {
+        options.enabled = self.options.enabled;
+        self.options = options.normalized();
+        if let Some(backdrop) = &mut self.backdrop {
+            backdrop.set_keep_unfocused(self.options.keep_unfocused);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return Ok(());

@@ -20,6 +20,7 @@ use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window, Wi
 use crate::action;
 use crate::config::Config;
 use crate::config::terminal::CopyOnSelect;
+use crate::config::watch::ConfigWatch;
 use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
 use crate::input::mouse;
@@ -61,6 +62,8 @@ const MIN_WINDOW_HEIGHT: u32 = 200;
 /// Maximum gap between two clicks in the drag band that counts as a
 /// double-click.
 const CHROME_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Wait for the last write or rename in an editor save.
+const CONFIG_SAVE_QUIET: Duration = Duration::from_millis(200);
 
 #[cfg(windows)]
 fn selection_click_interval() -> u32 {
@@ -357,6 +360,8 @@ struct App {
     physical_modifiers: ModifiersState,
     /// The loaded configuration, shared by the renderer and host.
     config: Config,
+    config_watch: Option<ConfigWatch>,
+    config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
@@ -438,6 +443,18 @@ impl App {
         );
         let client_side = config.window.decorations.client_side();
         let client_chrome = config.window.decorations.client_chrome();
+        let config_proxy = proxy.clone();
+        let config_watch = ConfigWatch::new(move || {
+            let _ = config_proxy.send_event(SessionEvent::ConfigChanged);
+        })
+        .inspect_err(|error| eprintln!("mina: cannot start the config watcher: {error}"))
+        .ok()
+        .map(|mut watcher| {
+            watcher.update(config.source_paths());
+            watcher
+        });
+        let config_reload_at = (config_watch.is_some() && config.sources_changed())
+            .then(|| Instant::now() + CONFIG_SAVE_QUIET);
         Self {
             window: None,
             renderer: None,
@@ -457,6 +474,8 @@ impl App {
             client_side,
             client_chrome,
             config,
+            config_watch,
+            config_reload_at,
             initial_command,
             proxy,
             modifiers: ModifiersState::empty(),
@@ -484,6 +503,52 @@ impl App {
             awaiting_close: false,
             content_redraw: false,
         }
+    }
+
+    fn reload_config(&mut self) {
+        self.config_reload_at = None;
+        let next = self.config.reloaded();
+        if let Some(watcher) = &mut self.config_watch {
+            // Keep watching newly referenced files even if this save is rejected.
+            watcher.update(next.source_paths());
+            if next.sources_changed() {
+                self.config_reload_at = Some(Instant::now() + CONFIG_SAVE_QUIET);
+                return;
+            }
+        }
+        if !next.diagnostics().is_empty() {
+            for diagnostic in next.diagnostics() {
+                eprintln!("mina: config reload rejected: {diagnostic}");
+            }
+            return;
+        }
+
+        if let Some(renderer) = &mut self.renderer {
+            if let Err(error) = renderer.apply_config(RendererConfig::from_config(&next)) {
+                eprintln!("mina: config reload rejected: {error:#}");
+                return;
+            }
+            renderer.update_backdrop_material(BackdropOptions::from_config(&next));
+        }
+        self.config = next;
+        if let Some(workspace) = &mut self.workspace {
+            for (_, session) in workspace.sessions_mut() {
+                session.apply_config(&self.config);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.set_theme(window_theme(&self.config));
+        }
+        self.scroller.cancel();
+        self.scroller.set_multipliers(
+            self.config.mouse.scroll_multiplier_precise,
+            self.config.mouse.scroll_multiplier_discrete,
+        );
+        self.wheel_zoom_remainder = 0.0;
+        self.refresh_title();
+        self.apply_layout();
+        self.sync_cursor();
+        self.request_content_redraw();
     }
 
     /// Request a redraw immediately, or schedule one at the next refresh slot.
@@ -1235,6 +1300,7 @@ impl App {
         self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
+        let reload_requested;
         let swapped;
         let zoomed;
         {
@@ -1247,6 +1313,7 @@ impl App {
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
+                reload_requested: false,
                 swapped: false,
                 zoomed: self.pending_font_zoom,
             };
@@ -1272,6 +1339,7 @@ impl App {
                 context.execute(action);
             }
             pasted = context.pasted;
+            reload_requested = context.reload_requested;
             swapped = context.swapped;
             zoomed = context.zoomed;
         }
@@ -1282,6 +1350,9 @@ impl App {
             self.start_font_motion(zoom);
         }
         self.pane_focus_changed(focused_before);
+        if reload_requested {
+            self.reload_config();
+        }
 
         // Paste traffic must swallow its release and auto-repeats, even when
         // the binding came from the user's configuration rather than the
@@ -1501,6 +1572,7 @@ impl App {
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
+                reload_requested: false,
                 swapped: false,
                 zoomed: self.pending_font_zoom,
             };
@@ -1938,6 +2010,9 @@ impl ApplicationHandler<SessionEvent> for App {
         // Drive touchpad momentum: wake when the gesture is released and then
         // once per inertia frame until the glide stops.
         let now = Instant::now();
+        if self.config_reload_at.is_some_and(|at| at <= now) {
+            self.reload_config();
+        }
         if self.scroller.next_wakeup().is_some_and(|at| at <= now) {
             let route = self.sync_scroll_route();
             let steps = self.scroller.tick(self.scroll_cell_px(), now);
@@ -1972,10 +2047,10 @@ impl ApplicationHandler<SessionEvent> for App {
         }
         let pending = due.filter(|&at| at > now);
 
-        let wakeup = match (self.scroller.next_wakeup(), pending) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let wakeup = [self.scroller.next_wakeup(), pending, self.config_reload_at]
+            .into_iter()
+            .flatten()
+            .min();
         event_loop.set_control_flow(match wakeup {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -1984,6 +2059,9 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
+            SessionEvent::ConfigChanged => {
+                self.config_reload_at = Some(Instant::now() + CONFIG_SAVE_QUIET);
+            }
             SessionEvent::Wakeup => {
                 let drain_start = Instant::now();
                 let mut changed = false;

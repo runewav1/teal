@@ -231,6 +231,12 @@ This makes the `Mode::All` output of `+show-config --default`, which prints
   `load_pending_includes()` and `finalize()` explicitly.
 - `Config::reload()` re-reads files and themes and replays the saved
   `--key[=value]` CLI overrides, so runtime reload does not lose them.
+- The app watches the main config, its includes, and the active theme.
+  An editor's write or atomic replacement triggers validation after a short
+  quiet period. A rejected save leaves the running settings in place and
+  reports diagnostics to stderr. `reload_config` uses the same apply path.
+  Existing panes get live colors, font and padding, and input settings.
+  Window decorations and switching acrylic on or off require a restart.
 - `apply_cli_arg("--theme=x")` marks the theme as unloaded; call `finalize()` to
   apply the overlay.
 - Diagnostics are recoverable and ordered by load time. `Display` produces
