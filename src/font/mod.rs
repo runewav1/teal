@@ -18,10 +18,11 @@ mod raster;
 mod shape;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use fontdb::{Database, Family, Query, Stretch, Style, Weight};
+use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
 
 pub use atlas::{Atlas, AtlasKind, AtlasPage, AtlasRegion, AtlasSet, DirtyRegion, PAGE_SIZE};
 pub use cache::{GlyphCache, SimpleGlyph};
@@ -48,7 +49,7 @@ const DEFAULT_PRIMARY_FAMILIES: &[&str] = &[
     "Ubuntu Mono",
 ];
 
-/// Families loaded for characters the primary face does not cover.
+/// Families considered for characters the primary face does not cover.
 const FALLBACK_FAMILIES: &[&str] = &[
     "Segoe UI Emoji",
     "Segoe UI Symbol",
@@ -110,16 +111,30 @@ pub struct FaceData {
     pub emoji: bool,
 }
 
-/// A loaded primary face plus its fallback faces.
+#[derive(Clone, Copy)]
+struct Fallback {
+    id: fontdb::ID,
+    emoji: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum SourceKey {
+    File(PathBuf),
+    // The database retains the Arc for the lifetime of the cache.
+    Binary(usize),
+}
+
+/// A primary face and a list of fallback candidates loaded on demand.
 pub struct FontStack {
     db: Database,
-    source_ids: Vec<fontdb::ID>,
+    source_faces: HashMap<fontdb::ID, FaceId>,
+    source_data: HashMap<SourceKey, Arc<[u8]>>,
     faces: Vec<FaceData>,
     primary: FaceId,
     /// Bold face for the primary family, when a real bold weight exists.
     /// Prefer this over synthetic embolden so SGR bold matches other terminals.
     bold: Option<FaceId>,
-    emoji_faces: Vec<FaceId>,
+    fallbacks: Vec<Fallback>,
     size_px: f32,
     metrics: Metrics,
     coverage_cache: HashMap<(u32, bool), FaceId>,
@@ -136,62 +151,55 @@ impl FontStack {
         db.load_system_fonts();
 
         let primary_id = resolve_primary(&db, family)?;
-        let mut faces = Vec::new();
-        let mut source_ids = Vec::new();
-        let primary = push_face(&db, primary_id, &mut faces)?;
-        source_ids.push(primary_id);
+        let mut source_data = HashMap::new();
+        let primary = FaceId(0);
+        let primary_face = load_face(&db, &mut source_data, primary_id, primary, None)
+            .context("failed to read the primary font face")?;
+        let metrics = Metrics::from_face(&primary_face, size_px)
+            .context("failed to compute metrics for the primary font face")?;
+        let mut stack = Self {
+            db,
+            source_faces: HashMap::from([(primary_id, primary)]),
+            source_data,
+            faces: vec![primary_face],
+            primary,
+            bold: None,
+            fallbacks: Vec::new(),
+            size_px,
+            metrics,
+            coverage_cache: HashMap::new(),
+        };
 
         // Prefer a real bold weight for the primary family (Cascadia Mono Bold,
         // Consolas Bold, …). Ghostty and Windows Terminal do the same; only
         // fall back to synthetic embolden when no bold face exists.
-        let bold = resolve_bold(&db, primary_id, family).and_then(|id| {
-            if source_ids.contains(&id) {
-                return None;
-            }
-            let face = push_face(&db, id, &mut faces).ok()?;
-            source_ids.push(id);
-            Some(face)
-        });
-
-        let mut emoji_faces = Vec::new();
+        if let Some(id) = resolve_bold(&stack.db, primary_id, family)
+            && let Some(face) = stack.activate_face(id, None)
+        {
+            stack.bold = Some(face);
+            // Keep the pre-existing order: bold can cover characters missing
+            // from the regular face, but does not join the emoji priority list.
+            stack.fallbacks.push(Fallback { id, emoji: false });
+        }
         for family in FALLBACK_FAMILIES {
-            let Some(id) = query_family(&db, family) else {
-                continue;
-            };
-            if source_ids.contains(&id) {
-                continue;
-            }
-            let Ok(face) = push_face(&db, id, &mut faces) else {
-                continue;
-            };
-            source_ids.push(id);
-            if faces[face.0].emoji {
-                emoji_faces.push(face);
+            if let Some(id) = query_family(&stack.db, family)
+                && id != primary_id
+                && !stack.fallbacks.iter().any(|fallback| fallback.id == id)
+            {
+                let emoji = is_emoji_family(face_family(&stack.db, id));
+                stack.fallbacks.push(Fallback { id, emoji });
             }
         }
 
         // Always keep a generic monospace fallback available.
-        if let Some(id) = db.query(&query(&[Family::Monospace]))
-            && !source_ids.contains(&id)
-            && push_face(&db, id, &mut faces).is_ok()
+        if let Some(id) = stack.db.query(&query(&[Family::Monospace]))
+            && id != primary_id
+            && !stack.fallbacks.iter().any(|fallback| fallback.id == id)
         {
-            source_ids.push(id);
+            stack.fallbacks.push(Fallback { id, emoji: false });
         }
 
-        let metrics = Metrics::from_face(&faces[primary.0], size_px)
-            .context("failed to compute metrics for the primary font face")?;
-
-        Ok(Self {
-            db,
-            source_ids,
-            faces,
-            primary,
-            bold,
-            emoji_faces,
-            size_px,
-            metrics,
-            coverage_cache: HashMap::new(),
-        })
+        Ok(stack)
     }
 
     /// All loaded faces, primary first.
@@ -309,28 +317,39 @@ impl FontStack {
             return face;
         }
 
-        let mut candidates = Vec::with_capacity(self.faces.len());
-        if emoji_pref {
-            candidates.extend_from_slice(&self.emoji_faces);
-        }
-        candidates.push(self.primary);
-        if !emoji_pref {
-            candidates.extend_from_slice(&self.emoji_faces);
-        }
-        for index in 0..self.faces.len() {
-            let id = FaceId(index);
-            if !candidates.contains(&id) {
-                candidates.push(id);
-            }
-        }
-
-        let chosen = candidates
-            .into_iter()
-            .find(|&face| self.has_glyph(face, ch))
+        let chosen = self
+            .find_fallback(ch, emoji_pref)
             .or_else(|| self.load_system_fallback(ch))
             .unwrap_or(self.primary);
         self.coverage_cache.insert(key, chosen);
         chosen
+    }
+
+    fn find_fallback(&mut self, ch: char, emoji_pref: bool) -> Option<FaceId> {
+        let primary_covers = self.has_glyph(self.primary, ch);
+        if primary_covers && !emoji_pref {
+            return Some(self.primary);
+        }
+        for index in 0..self.fallbacks.len() {
+            let fallback = self.fallbacks[index];
+            if fallback.emoji
+                && let Some(face) = self.activate_face(fallback.id, Some(ch))
+            {
+                return Some(face);
+            }
+        }
+        if primary_covers {
+            return Some(self.primary);
+        }
+        for index in 0..self.fallbacks.len() {
+            let fallback = self.fallbacks[index];
+            if !fallback.emoji
+                && let Some(face) = self.activate_face(fallback.id, Some(ch))
+            {
+                return Some(face);
+            }
+        }
+        None
     }
 
     /// Search the full system font database for a face covering `ch`.
@@ -340,6 +359,10 @@ impl FontStack {
     /// only once.
     fn load_system_fallback(&mut self, ch: char) -> Option<FaceId> {
         let mut candidates = Vec::new();
+        let is_new = |id| {
+            !self.source_faces.contains_key(&id)
+                && !self.fallbacks.iter().any(|fallback| fallback.id == id)
+        };
         for family in [
             Family::SansSerif,
             Family::Serif,
@@ -348,7 +371,7 @@ impl FontStack {
             Family::Fantasy,
         ] {
             if let Some(id) = self.db.query(&query(&[family]))
-                && !self.source_ids.contains(&id)
+                && is_new(id)
             {
                 candidates.push(id);
             }
@@ -358,19 +381,15 @@ impl FontStack {
             if info.style != Style::Normal || info.weight != Weight::NORMAL {
                 continue;
             }
-            if !self.source_ids.contains(&info.id) {
+            if is_new(info.id) {
                 candidates.push(info.id);
             }
         }
 
         for id in candidates {
-            let covers = self
-                .db
-                .with_face_data(id, |data, index| {
-                    face_glyph_id_bytes(data, index, ch).is_some()
-                })
-                .unwrap_or(false);
-            if covers && let Ok(face) = self.push_source_face(id) {
+            if let Some(face) = self.activate_face(id, Some(ch)) {
+                let emoji = self.face(face).emoji;
+                self.fallbacks.push(Fallback { id, emoji });
                 return Some(face);
             }
         }
@@ -378,13 +397,17 @@ impl FontStack {
         None
     }
 
-    fn push_source_face(&mut self, id: fontdb::ID) -> Result<FaceId> {
-        let face = push_face(&self.db, id, &mut self.faces)?;
-        self.source_ids.push(id);
-        if self.faces[face.0].emoji {
-            self.emoji_faces.push(face);
+    fn activate_face(&mut self, id: fontdb::ID, required: Option<char>) -> Option<FaceId> {
+        if let Some(&face) = self.source_faces.get(&id) {
+            return required
+                .is_none_or(|ch| self.has_glyph(face, ch))
+                .then_some(face);
         }
-        Ok(face)
+        let face_id = FaceId(self.faces.len());
+        let face = load_face(&self.db, &mut self.source_data, id, face_id, required)?;
+        self.faces.push(face);
+        self.source_faces.insert(id, face_id);
+        Some(face_id)
     }
 
     /// Shape `text` into runs of glyphs with per-cluster fallback.
@@ -448,30 +471,51 @@ const fn query<'a>(families: &'a [Family<'a>]) -> Query<'a> {
     }
 }
 
-fn push_face(db: &Database, id: fontdb::ID, faces: &mut Vec<FaceData>) -> Result<FaceId> {
-    let info = db
-        .face(id)
-        .context("font database returned an unknown face id")?;
-    let (data, index) = db
-        .with_face_data(id, |data, index| (data.to_vec(), index))
-        .context("failed to read font face data")?;
-    let family = info
-        .families
-        .first()
-        .map(|(name, _)| name.clone())
-        .unwrap_or_default();
-    let face_id = FaceId(faces.len());
-    let emoji = family.to_ascii_lowercase().contains("emoji")
-        || family.to_ascii_lowercase().contains("symbola");
-    faces.push(FaceData {
+fn load_face(
+    db: &Database,
+    sources: &mut HashMap<SourceKey, Arc<[u8]>>,
+    id: fontdb::ID,
+    face_id: FaceId,
+    required: Option<char>,
+) -> Option<FaceData> {
+    let info = db.face(id)?;
+    let covers =
+        |data: &[u8]| required.is_none_or(|ch| face_glyph_id_bytes(data, info.index, ch).is_some());
+    let key = match &info.source {
+        Source::File(path) | Source::SharedFile(path, _) => SourceKey::File(path.clone()),
+        Source::Binary(data) => SourceKey::Binary(Arc::as_ptr(data).cast::<()>() as usize),
+    };
+    let data = match sources.get(&key) {
+        Some(data) => covers(data).then(|| Arc::clone(data))?,
+        None => {
+            // fontdb exposes a temporary view of the file. Copy it only when
+            // selecting a face, and retain one owned snapshot per collection.
+            let data = db.with_face_data(id, |data, _| covers(data).then(|| Arc::from(data)))??;
+            sources.insert(key, Arc::clone(&data));
+            data
+        }
+    };
+    let family = face_family(db, id).to_owned();
+    let emoji = is_emoji_family(&family);
+    Some(FaceData {
         id: face_id,
         family,
-        data: Arc::from(data),
-        index,
+        data,
+        index: info.index,
         monospace: info.monospaced,
         emoji,
-    });
-    Ok(face_id)
+    })
+}
+
+fn face_family(db: &Database, id: fontdb::ID) -> &str {
+    db.face(id)
+        .and_then(|face| face.families.first())
+        .map_or("", |(name, _)| name)
+}
+
+fn is_emoji_family(family: &str) -> bool {
+    let family = family.to_ascii_lowercase();
+    family.contains("emoji") || family.contains("symbola")
 }
 
 fn face_has_glyph(face: &FaceData, ch: char) -> bool {

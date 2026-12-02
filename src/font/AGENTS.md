@@ -32,8 +32,10 @@ only at this boundary.
   particular, `top` is the positive-up distance from the baseline to the top
   of the bitmap; a renderer draws at `baseline_y - top`.
 - Fallback is per grapheme cluster. Emoji clusters try color faces first;
-  otherwise the primary face wins, then the curated fallback list, then a
-  full system database scan.
+  otherwise the primary face wins before the emoji and remaining curated
+  fallbacks. A full system database scan is the last resort. Only the primary
+  and its available bold face load at startup. Coverage probes retain bytes
+  only for selected faces; faces from the same collection share one snapshot.
 - The primary family's bold weight is loaded when available (Cascadia Mono
   Bold, Consolas Bold, …). SGR bold uses that face without synthetic
   embolden. Synthetic embolden is the fallback only, at Ghostty's FreeType
