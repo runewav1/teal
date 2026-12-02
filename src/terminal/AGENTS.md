@@ -53,6 +53,8 @@ in release builds too, not just with `debug_assert!`.
 
 ## Testing
 
+- `MINA_SIMD=0` selects the scalar equivalents of the ASCII, APC, OSC, and
+  continuation scans for differential tests and release benchmarks.
 - `cargo test --lib print_slice` covers the ported Ghostty `printSlice` and
   `printSliceAscii` tests, including the differential fuzz against `print`.
 - Keep a release throughput harness outside the repository when tuning. A

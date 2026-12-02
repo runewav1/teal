@@ -27,10 +27,8 @@
 //! - Action payload slices are owned (`Vec<u32>`, `Vec<u8>`) because the
 //!   stream cannot borrow its input buffers across a handler call in Rust.
 //!   The parser already owns its CSI/ESC/DCS payloads, so those are moved in.
-//! - The SIMD run scanners and the parser-internal `csi_param` fast paths are
-//!   replaced by scalar loops. The action stream is identical. APC and OSC
-//!   payloads are still delivered in bulk (`apc_put_slice`) so large payloads
-//!   do not degrade to one callback per byte.
+//! - ASCII, APC, and OSC runs use the shared SIMD byte scanners. Multibyte
+//!   UTF-8 decoding and CSI parameter parsing still use scalar paths.
 //! - Continuation output goes to a `Vec<u8>` because partial UTF-8 bytes
 //!   cannot be stored in a Rust `String`.
 //! - Ghostty's "log unsupported once" counters are omitted; unsupported input
@@ -1180,7 +1178,7 @@ impl<H: Handler> Stream<H> {
 
             // Bulk APC payload.
             if self.parser.state == State::SosPmApcString {
-                let end = apc_payload_len(input, offset);
+                let end = offset + crate::simd::apc_payload_run(&input[offset..]);
                 if end > offset {
                     self.handler.apc_put_slice(&input[offset..end]);
                     offset = end;
@@ -1207,7 +1205,7 @@ impl<H: Handler> Stream<H> {
 
             // Bulk OSC payload.
             if self.parser.state == State::OscString {
-                let end = osc_payload_len(input, offset);
+                let end = offset + crate::simd::osc_payload_run(&input[offset..]);
                 if end > offset {
                     self.parser.osc_parser.next_slice(&input[offset..end]);
                     offset = end;
@@ -1314,28 +1312,6 @@ fn record_string_end(stop: &mut Option<Stop>, kind: StringKind, c: u8, boundarie
         },
         byte: c,
     });
-}
-
-const fn apc_payload_len(input: &[u8], offset: usize) -> usize {
-    let mut end = offset;
-    while end < input.len() {
-        match input[end] {
-            0x18 | 0x1A | 0x1B | 0x80..=0xFF => break,
-            _ => end += 1,
-        }
-    }
-    end
-}
-
-const fn osc_payload_len(input: &[u8], offset: usize) -> usize {
-    let mut end = offset;
-    while end < input.len() {
-        if input[end] < 0x20 {
-            break;
-        }
-        end += 1;
-    }
-    end
 }
 
 const fn erase_display_from_int(value: u16) -> Option<csi::EraseDisplay> {

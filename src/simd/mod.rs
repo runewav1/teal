@@ -1,21 +1,12 @@
 //! SIMD helpers for the terminal hot paths.
 //!
-//! These are ports of Ghostty's `src/simd/` fast paths, limited to the parts
-//! the terminal stream uses today. Ghostty calls into C++ for AVX2/NEON; this
-//! module uses `std::arch` so the terminal core stays dependency-free.
-//!
-//! # Divergence from Ghostty
-//!
-//! - Only the printable-ASCII scanner is ported for now. Ghostty's SIMD
-//!   UTF-8 decoder, codepoint-width table, and base64 decoder remain scalar.
-//! - AVX2 and SSE2 are selected at runtime; other architectures use the
-//!   scalar fallback until NEON is added.
-//! - The scanner stops at ESC, C0 controls, and non-ASCII bytes. DEL (`0x7F`)
-//!   stays in the printable run, matching the scalar stream behavior.
+//! The terminal stream uses these scans to keep regular input off the
+//! per-byte state machine. Ghostty uses Zig vectors and Highway; Mina uses
+//! `std::arch` with a scalar fallback.
 
 use std::sync::OnceLock;
 
-/// Runtime switch for benchmarking: `MINA_SIMD=0` forces the scalar scanner.
+/// Runtime switch for benchmarking: `MINA_SIMD=0` forces scalar scans.
 fn simd_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -35,75 +26,179 @@ fn simd_enabled() -> bool {
 /// the scalar terminal path prints it.
 #[must_use]
 pub fn printable_ascii_run(input: &[u8]) -> usize {
-    if !simd_enabled() {
-        return printable_ascii_run_scalar(input);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the feature check above guarantees AVX2 is present.
-            return unsafe { printable_ascii_run_avx2(input) };
-        }
-        if std::is_x86_feature_detected!("sse2") {
-            // SAFETY: x86_64 always has SSE2, and the check keeps this
-            // explicit for the target-feature contract.
-            return unsafe { printable_ascii_run_sse2(input) };
-        }
-    }
-
-    printable_ascii_run_scalar(input)
+    scan::<PRINTABLE>(input).unwrap_or(input.len())
 }
 
-fn printable_ascii_run_scalar(input: &[u8]) -> usize {
-    input
-        .iter()
-        .position(|&byte| !(0x20..=0x7F).contains(&byte))
-        .unwrap_or(input.len())
+/// Length of the leading APC payload, excluding cancel and escape bytes.
+pub(crate) fn apc_payload_run(input: &[u8]) -> usize {
+    scan::<APC>(input).unwrap_or(input.len())
+}
+
+/// Length of the leading OSC payload, stopping at any C0 control.
+pub(crate) fn osc_payload_run(input: &[u8]) -> usize {
+    scan::<OSC>(input).unwrap_or(input.len())
+}
+
+/// Index of the final ESC byte in a VT continuation.
+pub(crate) fn last_escape(input: &[u8]) -> Option<usize> {
+    scan::<ESC_REVERSE>(input)
+}
+
+const PRINTABLE: u8 = 0;
+const APC: u8 = 1;
+const OSC: u8 = 2;
+const ESC_REVERSE: u8 = 3;
+
+#[inline]
+fn scan<const KIND: u8>(input: &[u8]) -> Option<usize> {
+    if input.len() >= 16 && simd_enabled() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if input.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was detected at runtime.
+                return unsafe { scan_avx2::<KIND>(input) };
+            }
+            // SAFETY: SSE2 is baseline on x86_64.
+            return unsafe { scan_sse2::<KIND>(input) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON was detected at runtime.
+            return unsafe { scan_neon::<KIND>(input) };
+        }
+    }
+    scan_scalar::<KIND>(input)
+}
+
+#[inline]
+fn scan_scalar<const KIND: u8>(input: &[u8]) -> Option<usize> {
+    match KIND {
+        PRINTABLE => input.iter().position(|&b| !(0x20..=0x7F).contains(&b)),
+        APC => input
+            .iter()
+            .position(|&b| matches!(b, 0x18 | 0x1A | 0x1B | 0x80..=0xFF)),
+        OSC => input.iter().position(|&b| b < 0x20),
+        ESC_REVERSE => input.iter().rposition(|&b| b == 0x1B),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn scan_blocks<const KIND: u8, const N: usize>(
+    input: &[u8],
+    mut find: impl FnMut(&[u8; N]) -> Option<usize>,
+) -> Option<usize> {
+    if KIND == ESC_REVERSE {
+        let (head, blocks) = input.as_rchunks::<N>();
+        for (i, block) in blocks.iter().enumerate().rev() {
+            if let Some(lane) = find(block) {
+                return Some(head.len() + i * N + lane);
+            }
+        }
+        return scan_scalar::<KIND>(head);
+    }
+    let (blocks, tail) = input.as_chunks::<N>();
+    for (i, block) in blocks.iter().enumerate() {
+        if let Some(lane) = find(block) {
+            return Some(i * N + lane);
+        }
+    }
+    scan_scalar::<KIND>(tail).map(|lane| blocks.len() * N + lane)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn printable_ascii_run_avx2(input: &[u8]) -> usize {
-    use std::arch::x86_64::{
-        _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+macro_rules! x86_scan {
+    ($name:ident, $feature:literal, $width:literal, $load:ident, $splat:ident,
+     $gt:ident, $eq:ident, $and:ident, $or:ident, $movemask:ident) => {
+        #[target_feature(enable = $feature)]
+        unsafe fn $name<const KIND: u8>(input: &[u8]) -> Option<usize> {
+            scan_blocks::<KIND, $width>(input, |block| {
+                use std::arch::x86_64::*;
+
+                // SAFETY: block is exactly one vector wide; loads are unaligned.
+                let bytes = unsafe { $load(block.as_ptr().cast()) };
+                let mask = match KIND {
+                    // Signed comparison also catches bytes >= 0x80.
+                    PRINTABLE => $gt($splat(0x20), bytes),
+                    APC => $or(
+                        bytes,
+                        $or(
+                            $eq(bytes, $splat(0x18)),
+                            $or($eq(bytes, $splat(0x1A)), $eq(bytes, $splat(0x1B))),
+                        ),
+                    ),
+                    OSC => $eq($and(bytes, $splat(0xE0u8 as i8)), $splat(0)),
+                    ESC_REVERSE => $eq(bytes, $splat(0x1B)),
+                    _ => unreachable!(),
+                };
+                let bits = $movemask(mask) as u32;
+                (bits != 0).then(|| {
+                    if KIND == ESC_REVERSE {
+                        31 - bits.leading_zeros() as usize
+                    } else {
+                        bits.trailing_zeros() as usize
+                    }
+                })
+            })
+        }
     };
-
-    let mut offset = 0;
-    let limit = _mm256_set1_epi8(0x20);
-    while offset + 32 <= input.len() {
-        // SAFETY: the bounds check guarantees a full 32-byte load.
-        let bytes = unsafe { _mm256_loadu_si256(input.as_ptr().add(offset).cast()) };
-        // Signed comparison: bytes >= 0x80 are negative and therefore also
-        // compare less than 0x20. This covers controls, ESC, and non-ASCII.
-        let special = _mm256_cmpgt_epi8(limit, bytes);
-        let mask = _mm256_movemask_epi8(special) as u32;
-        if mask != 0 {
-            return offset + mask.trailing_zeros() as usize;
-        }
-        offset += 32;
-    }
-    offset + printable_ascii_run_scalar(&input[offset..])
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn printable_ascii_run_sse2(input: &[u8]) -> usize {
-    use std::arch::x86_64::{_mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+x86_scan!(
+    scan_sse2,
+    "sse2",
+    16,
+    _mm_loadu_si128,
+    _mm_set1_epi8,
+    _mm_cmpgt_epi8,
+    _mm_cmpeq_epi8,
+    _mm_and_si128,
+    _mm_or_si128,
+    _mm_movemask_epi8
+);
+#[cfg(target_arch = "x86_64")]
+x86_scan!(
+    scan_avx2,
+    "avx2",
+    32,
+    _mm256_loadu_si256,
+    _mm256_set1_epi8,
+    _mm256_cmpgt_epi8,
+    _mm256_cmpeq_epi8,
+    _mm256_and_si256,
+    _mm256_or_si256,
+    _mm256_movemask_epi8
+);
 
-    let mut offset = 0;
-    let limit = _mm_set1_epi8(0x20);
-    while offset + 16 <= input.len() {
-        // SAFETY: the bounds check guarantees a full 16-byte load.
-        let bytes = unsafe { _mm_loadu_si128(input.as_ptr().add(offset).cast()) };
-        let special = _mm_cmpgt_epi8(limit, bytes);
-        let mask = _mm_movemask_epi8(special) as u32;
-        if mask != 0 {
-            return offset + mask.trailing_zeros() as usize;
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scan_neon<const KIND: u8>(input: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::*;
+
+    scan_blocks::<KIND, 16>(input, |block| {
+        // SAFETY: block is exactly one vector wide.
+        let bytes = unsafe { vld1q_u8(block.as_ptr()) };
+        let stop = match KIND {
+            PRINTABLE => vcltq_s8(vreinterpretq_s8_u8(bytes), vdupq_n_s8(0x20)),
+            APC => vorrq_u8(
+                vorrq_u8(bytes, vceqq_u8(bytes, vdupq_n_u8(0x18))),
+                vorrq_u8(
+                    vceqq_u8(bytes, vdupq_n_u8(0x1A)),
+                    vceqq_u8(bytes, vdupq_n_u8(0x1B)),
+                ),
+            ),
+            OSC => vcltq_u8(bytes, vdupq_n_u8(0x20)),
+            ESC_REVERSE => vceqq_u8(bytes, vdupq_n_u8(0x1B)),
+            _ => unreachable!(),
+        };
+        // NEON has no byte movemask. Only inspect lanes in a matching block.
+        if vmaxvq_u8(stop) >= 0x80 {
+            scan_scalar::<KIND>(block)
+        } else {
+            None
         }
-        offset += 16;
-    }
-    offset + printable_ascii_run_scalar(&input[offset..])
+    })
 }
 
 #[cfg(test)]
@@ -158,5 +253,28 @@ mod tests {
         let mut input = vec![b'a'; 128];
         input[37] = 0xC3;
         assert_eq!(printable_ascii_run(&input), 37);
+    }
+
+    #[test]
+    fn string_scans_match_scalar_for_all_bytes_at_chunk_boundaries() {
+        for length in [15, 16, 17, 31, 32, 33, 67] {
+            let mut storage = vec![b'x'; length + 1];
+            let input = &mut storage[1..];
+            for index in 0..length {
+                for byte in 0..=u8::MAX {
+                    input[index] = byte;
+                    assert_eq!(scan::<APC>(input), scan_scalar::<APC>(input));
+                    assert_eq!(scan::<OSC>(input), scan_scalar::<OSC>(input));
+                    assert_eq!(last_escape(input), scan_scalar::<ESC_REVERSE>(input));
+                }
+                input[index] = b'x';
+            }
+        }
+        let mut input = [b'x'; 100];
+        input[1] = 0x1B;
+        input[47] = 0x1B;
+        input[75] = 0x1B;
+        assert_eq!(last_escape(&input), Some(75));
+        assert_eq!(last_escape(&input[..75]), Some(47));
     }
 }

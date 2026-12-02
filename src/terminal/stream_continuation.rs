@@ -20,8 +20,7 @@
 //! state private, so [`BoundaryScanner`] and the stream track whether the last
 //! decoder call was incomplete. That boolean is exactly `state != 0`.
 //!
-//! The SIMD backward search in `findVTReplayStart` is replaced by a scalar
-//! backward scan. The result is identical.
+//! The backward escape search uses the shared SIMD byte scanners.
 
 use crate::terminal::parser::{Parser, State};
 use crate::terminal::utf8_decoder::Utf8Decoder;
@@ -369,8 +368,7 @@ impl Tracker {
 /// result means the sequence began in an earlier feed, so this entire input
 /// must be appended to the continuation bytes already retained.
 pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
-    const ESC: u8 = 0x1B;
-    input.iter().rposition(|&c| c == ESC)
+    crate::simd::last_escape(input)
 }
 
 /// Find where replay must begin when a feed ends inside a UTF-8 codepoint.
