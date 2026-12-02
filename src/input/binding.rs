@@ -310,6 +310,14 @@ simple_enum! {
     }
 }
 
+simple_enum! {
+    /// Direction to move the window across the monitor list.
+    pub enum MonitorDirection {
+        Previous => "previous",
+        Next => "next",
+    }
+}
+
 /// Resize amount for a split: direction and pixel amount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SplitResizeParameter(pub SplitResizeDirection, pub u16);
@@ -746,6 +754,12 @@ pub enum Action {
     /// Close all windows.
     CloseAllWindows,
 
+    /// Move the window to the previous or next monitor.
+    MoveWindowToMonitor(MonitorDirection),
+
+    /// Maximize or restore the current window.
+    SetWindowMaximized(bool),
+
     /// Toggle maximize.
     ToggleMaximize,
 
@@ -1097,6 +1111,22 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::CloseAllWindows)
             }
+            "window_move_next_monitor" => {
+                no_param(param)?;
+                Ok(Self::MoveWindowToMonitor(MonitorDirection::Next))
+            }
+            "window_move_prev_monitor" => {
+                no_param(param)?;
+                Ok(Self::MoveWindowToMonitor(MonitorDirection::Previous))
+            }
+            "window_maximize" => {
+                no_param(param)?;
+                Ok(Self::SetWindowMaximized(true))
+            }
+            "window_restore" => {
+                no_param(param)?;
+                Ok(Self::SetWindowMaximized(false))
+            }
             "toggle_maximize" => {
                 no_param(param)?;
                 Ok(Self::ToggleMaximize)
@@ -1236,6 +1266,8 @@ impl Action {
             | Self::CloseSurface
             | Self::CloseTab(_)
             | Self::CloseWindow
+            | Self::MoveWindowToMonitor(_)
+            | Self::SetWindowMaximized(_)
             | Self::ToggleMaximize
             | Self::ToggleFullscreen
             | Self::ToggleWindowDecorations
@@ -1357,6 +1389,10 @@ impl Action {
             Self::CloseTab(_) => "close_tab",
             Self::CloseWindow => "close_window",
             Self::CloseAllWindows => "close_all_windows",
+            Self::MoveWindowToMonitor(MonitorDirection::Next) => "window_move_next_monitor",
+            Self::MoveWindowToMonitor(MonitorDirection::Previous) => "window_move_prev_monitor",
+            Self::SetWindowMaximized(true) => "window_maximize",
+            Self::SetWindowMaximized(false) => "window_restore",
             Self::ToggleMaximize => "toggle_maximize",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::ToggleWindowDecorations => "toggle_window_decorations",
@@ -1426,6 +1462,8 @@ impl fmt::Display for Action {
             | Self::CloseSurface
             | Self::CloseWindow
             | Self::CloseAllWindows
+            | Self::MoveWindowToMonitor(_)
+            | Self::SetWindowMaximized(_)
             | Self::ToggleMaximize
             | Self::ToggleFullscreen
             | Self::ToggleWindowDecorations
@@ -3519,6 +3557,30 @@ mod tests {
             parse_single("a=ignore:A").unwrap_err(),
             ParseSingleError::InvalidFormat
         );
+    }
+
+    #[test]
+    fn parse_window_actions() {
+        for (text, action) in [
+            (
+                "window_move_next_monitor",
+                Action::MoveWindowToMonitor(MonitorDirection::Next),
+            ),
+            (
+                "window_move_prev_monitor",
+                Action::MoveWindowToMonitor(MonitorDirection::Previous),
+            ),
+            ("window_maximize", Action::SetWindowMaximized(true)),
+            ("window_restore", Action::SetWindowMaximized(false)),
+        ] {
+            let binding = parse_single(&format!("a={text}")).unwrap();
+            assert_eq!(binding.action, action);
+            assert_eq!(binding.action.to_string(), text);
+            assert_eq!(
+                parse_single(&format!("a={text}:1")).unwrap_err(),
+                ParseSingleError::InvalidFormat
+            );
+        }
     }
 
     #[test]

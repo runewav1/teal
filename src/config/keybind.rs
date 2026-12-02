@@ -8,6 +8,8 @@
 //! - Inspector, quick-terminal, and macOS-menu bindings are omitted until the
 //!   corresponding actions exist. Tab and split bindings match Ghostty's
 //!   defaults where Mina implements the action.
+//! - On Windows, Partty's window move/maximize bindings replace Ghostty's
+//!   `swap_split` defaults on the Alt+Shift+arrow chords.
 //! - There are no named key tables. Ghostty's `Set` already supports chained
 //!   bindings, but the table container is not ported.
 //! - Binding-set insertion order is not observable because [`Set`] uses a
@@ -32,7 +34,7 @@ impl Keybinds {
     /// Create a set with Ghostty's default bindings for this platform.
     pub fn with_defaults() -> Self {
         let mut set = binding::Set::default();
-        for entry in DEFAULTS {
+        for entry in DEFAULTS.iter().chain(WINDOW_DEFAULTS) {
             // The parse must run in release too. `debug_assert!` evaluates its
             // expression only in debug builds, so never put the call inside it.
             if let Err(err) = set.parse_and_put(entry) {
@@ -143,6 +145,20 @@ const DEFAULTS: &[&str] = &[
     "alt+f=toggle_float_follow",
 ];
 
+#[cfg(windows)]
+const WINDOW_DEFAULTS: &[&str] = &[
+    // Ported from Partty's window actions. These are applied after DEFAULTS,
+    // so on Windows they replace Ghostty's `swap_split` bindings on the same
+    // chords.
+    "alt+shift+left=window_move_prev_monitor",
+    "alt+shift+right=window_move_next_monitor",
+    "alt+shift+up=window_maximize",
+    "alt+shift+down=window_restore",
+];
+
+#[cfg(not(windows))]
+const WINDOW_DEFAULTS: &[&str] = &[];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +195,34 @@ mod tests {
             assert_eq!(
                 leaf.map(|leaf| &leaf.action),
                 Some(&Action::GotoSplit(direction))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installs_partty_window_shortcuts() {
+        use binding::{Action, MonitorDirection, Trigger, Value};
+
+        let keybinds = Keybinds::with_defaults();
+        for (chord, action) in [
+            (
+                "alt+shift+left",
+                Action::MoveWindowToMonitor(MonitorDirection::Previous),
+            ),
+            (
+                "alt+shift+right",
+                Action::MoveWindowToMonitor(MonitorDirection::Next),
+            ),
+            ("alt+shift+up", Action::SetWindowMaximized(true)),
+            ("alt+shift+down", Action::SetWindowMaximized(false)),
+        ] {
+            let trigger = Trigger::parse(chord).unwrap();
+            let leaf = keybinds.set.bindings.get(&trigger).and_then(Value::as_leaf);
+            assert_eq!(
+                leaf.map(|leaf| &leaf.action),
+                Some(&action),
+                "{chord} should be {action:?}"
             );
         }
     }

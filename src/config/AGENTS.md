@@ -295,6 +295,10 @@ Wired:
   drag band on Windows, `server` keeps the native frame, `none` is borderless),
   `window-theme`, `window-padding-x`/`-y`. `window-show-tab-bar` is parsed and
   stored but no bar is drawn; the terminal fills the window.
+- Window actions: `window_maximize`, `window_restore`,
+  `window_move_next_monitor`, and `window_move_prev_monitor`; on Windows their
+  defaults are Partty's Alt+Shift+Up/Down/Right/Left, and Alt+Shift+primary drag
+  moves the window from anywhere in the client area.
 - Colors and cursor: `background`, `foreground`, `cursor-color` (including
   `cell-foreground`/`cell-background`), `cursor-text`, `cursor-opacity`,
   `selection-background`, `selection-foreground`, `bold-color`,

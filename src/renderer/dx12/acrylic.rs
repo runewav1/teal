@@ -17,10 +17,11 @@
 //!
 //! The blurred material is the Windows 11 system backdrop
 //! (`DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)`,
-//! the acrylic variant of `IslandWindow::UseMica`). DWM only paints a system
-//! backdrop under the window frame, so the frame is extended over the whole
-//! client area with `DwmExtendFrameIntoClientArea`, as
-//! `NonClientIslandWindow::_UpdateFrameMargins` does for Mica.
+//! the acrylic variant of `IslandWindow::UseMica`). `DWMWA_SYSTEMBACKDROP_TYPE`
+//! paints behind the whole window, including the client area, so the frame is
+//! deliberately not extended: `DwmExtendFrameIntoClientArea` with `-1` margins
+//! makes DWM draw the native caption buttons over a borderless client area,
+//! which Mina has no titlebar to host.
 //!
 //! Windows 10 (and Windows 11 before 22H2) reject that attribute; there the
 //! undocumented acrylic accent (`SetWindowCompositionAttribute` with
@@ -253,9 +254,10 @@ fn enable_material(hwnd: HWND) -> BackdropKind {
 fn enable_system_backdrop(hwnd: HWND) -> Result<()> {
     set_system_backdrop(hwnd, DWMSBT_TRANSIENTWINDOW)
         .context("DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) failed")?;
-    // A system backdrop is drawn behind the frame only; extending the frame
-    // over the whole window ("sheet of glass") puts it behind the client area.
-    if let Err(err) = extend_frame(hwnd, -1) {
+    // The system backdrop covers the client area without a frame extension.
+    // Clearing the margins (rather than extending the frame with -1) keeps DWM
+    // from drawing the native caption buttons over the terminal.
+    if let Err(err) = extend_frame(hwnd, 0) {
         let _ = set_system_backdrop(hwnd, DWMSBT_NONE);
         return Err(err).context("DwmExtendFrameIntoClientArea failed");
     }

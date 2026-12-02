@@ -21,12 +21,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
+use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window};
 
 use crate::config::Config;
 use crate::config::window::WindowNewTabPosition;
-use crate::input::binding::Action;
+use crate::input::binding::{Action, MonitorDirection};
 use crate::input::paste;
 use crate::input::{clipboard, winit_bridge};
 use crate::renderer::{BackdropOptions, Renderer, RendererConfig, SurfaceRect};
@@ -184,6 +185,8 @@ impl Context<'_> {
             | Action::Quit
             | Action::CloseWindow
             | Action::CloseAllWindows
+            | Action::MoveWindowToMonitor(_)
+            | Action::SetWindowMaximized(_)
             | Action::ToggleFullscreen
             | Action::ToggleMaximize
             | Action::SetWindowTitle(_) => true,
@@ -313,6 +316,12 @@ impl Context<'_> {
                     window.set_maximized(!window.is_maximized());
                 }
             }
+            Action::SetWindowMaximized(maximized) => {
+                if let Some(window) = self.window {
+                    window.set_maximized(*maximized);
+                }
+            }
+            Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
             Action::NewSplit(direction) => {
                 if std::env::var_os("MINA_KEY_DEBUG").is_some() {
@@ -480,6 +489,58 @@ impl Context<'_> {
                 self.request_redraw();
             }
             CloseResult::Unchanged => {}
+        }
+    }
+
+    /// Move the window one monitor to the left or right in the monitor list.
+    ///
+    /// The offset inside the source monitor is preserved and clamped to the
+    /// destination work area, and a maximized window is re-maximized there,
+    /// matching Partty's `window_move_next_monitor` behavior.
+    fn move_window_to_monitor(&self, direction: MonitorDirection) {
+        let Some(window) = self.window else {
+            return;
+        };
+        let monitors: Vec<_> = window.available_monitors().collect();
+        if monitors.len() < 2 {
+            return;
+        }
+        let Some(current) = window.current_monitor() else {
+            return;
+        };
+        let Some(index) = monitors.iter().position(|monitor| {
+            monitor.position() == current.position() && monitor.size() == current.size()
+        }) else {
+            return;
+        };
+        let next = match direction {
+            MonitorDirection::Next => (index + 1) % monitors.len(),
+            MonitorDirection::Previous => (index + monitors.len() - 1) % monitors.len(),
+        };
+        let from = monitors[index].position();
+        let to = monitors[next].position();
+        let to_size = monitors[next].size();
+
+        let was_maximized = window.is_maximized();
+        if was_maximized {
+            window.set_maximized(false);
+        }
+        let Ok(position) = window.outer_position() else {
+            if was_maximized {
+                window.set_maximized(true);
+            }
+            return;
+        };
+        let size = window.outer_size();
+        let relative_x = position.x - from.x;
+        let relative_y = position.y - from.y;
+        let max_x = to.x + to_size.width.saturating_sub(size.width) as i32;
+        let max_y = to.y + to_size.height.saturating_sub(size.height) as i32;
+        let next_x = (to.x + relative_x).clamp(to.x, max_x.max(to.x));
+        let next_y = (to.y + relative_y).clamp(to.y, max_y.max(to.y));
+        window.set_outer_position(PhysicalPosition::new(next_x, next_y));
+        if was_maximized {
+            window.set_maximized(true);
         }
     }
 

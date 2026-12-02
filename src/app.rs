@@ -1864,6 +1864,21 @@ impl ApplicationHandler<SessionEvent> for App {
                     }
                     return;
                 }
+                // Partty moves the window from anywhere in the client area
+                // with Alt+Shift + primary drag. Capture it before the
+                // terminal sees the press so it cannot start a selection.
+                let drag_mods = self.binding_modifiers();
+                if state == ElementState::Pressed
+                    && button == mouse::Button::Left
+                    && drag_mods.alt_key()
+                    && drag_mods.shift_key()
+                    && !drag_mods.control_key()
+                    && !drag_mods.super_key()
+                    && let Some(window) = &self.window
+                    && window.drag_window().is_ok()
+                {
+                    return;
+                }
                 if state == ElementState::Pressed && self.begin_window_chrome(button) {
                     return;
                 }

@@ -101,11 +101,19 @@ or visible chrome. The host implements the missing pieces itself:
 
 - an invisible 6 px band just below the 4 px top resize border calls
   `Window::drag_window()`; nothing is drawn there;
+- Alt+Shift + primary drag anywhere in the client area also calls
+  `Window::drag_window()`, before the terminal can start a selection, matching
+  Partty;
 - double-click in that band toggles maximize;
 - right-click in that band calls `Window::show_window_menu` for the system
   menu;
 - a 4 px border/corner drag resizes the window, because winit removes
   `WS_SIZEBOX` from undecorated windows;
+- `window_move_next_monitor` / `window_move_prev_monitor` move the window
+  across the monitor list, preserving its relative offset and re-maximizing on
+  the destination; `window_maximize` / `window_restore` set the maximized
+  state. On Windows the defaults are Partty's Alt+Shift+Right/Left/Up/Down,
+  which replace the `swap_split` defaults on those chords;
 - `window-decoration = client` requests the same behavior on other platforms.
 
 `mina` is a console-subsystem binary so CLI modes keep stdout/stderr. After
@@ -253,10 +261,11 @@ development overrides and take precedence over the file.
   `DXGI_ALPHA_MODE_PREMULTIPLIED`, hosted by a DirectComposition visual. The
   opaque path keeps `CreateSwapChainForHwnd` with `DXGI_ALPHA_MODE_IGNORE`.
 - Material: `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE,
-  DWMSBT_TRANSIENTWINDOW)` plus `DwmExtendFrameIntoClientArea` with `-1`
-  margins (Windows 11 22H2+). DWM only paints a system backdrop under the
-  frame, so without the extension the client area shows no material. Windows
-  10 falls back to `SetWindowCompositionAttribute` with
+  DWMSBT_TRANSIENTWINDOW)` (Windows 11 22H2+). The system backdrop covers the
+  client area, so the DWM frame is not extended. Extending it with `-1`
+  margins makes DWM draw the native caption buttons over the borderless client
+  area; `DwmExtendFrameIntoClientArea` is called with zero margins instead.
+  Windows 10 falls back to `SetWindowCompositionAttribute` with
   `ACCENT_ENABLE_ACRYLICBLURBEHIND`; on current Windows 11 builds that accent
   renders opaque black under a DirectComposition window, so it must stay the
   fallback.
@@ -358,7 +367,8 @@ same value syntax (the duration environment override takes bare milliseconds).
 - Clipboard paste and IME commit through the host input layer
 - Acrylic/system backdrop with configurable opacity and tint
 - Kitty-style cursor trail
-- Borderless window with an invisible drag band, resize, maximize, and system menu
+- Borderless window with an invisible drag band, Alt+Shift+drag anywhere,
+  resize, monitor movement, maximize/restore, and the system menu
 - Rounded shell panels and the command-island geometry, dormant until a palette view opens
 
 ## Not yet implemented
