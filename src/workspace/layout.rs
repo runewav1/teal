@@ -2,7 +2,7 @@
 
 use super::{FloatingState, PaneId, Workspace, prune_floating};
 use crate::config::window::WindowShowTabBar;
-use crate::datastruct::split_tree::Slot;
+use crate::datastruct::split_tree::{Handle, Layout, Node, Slot};
 
 /// A rectangle in physical window pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,6 +78,40 @@ pub struct ContentLayout {
     /// Tab bar, when a future host draws one. The application currently passes
     /// `false`, so the terminal fills the window.
     pub tab_bar: Option<TabBarLayout>,
+    pub(crate) dividers: Vec<Divider>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Divider {
+    pub(crate) split: Handle,
+    pub(crate) axis: usize,
+    pub(crate) position: u32,
+    pub(crate) bounds: RectPx,
+}
+
+impl ContentLayout {
+    pub(crate) fn dividers_at(&self, point: [f64; 2], slop: f64) -> [Option<Divider>; 2] {
+        let mut result = [None; 2];
+        let mut distance = [slop; 2];
+        for &divider in &self.dividers {
+            let cross = point[1 - divider.axis];
+            let bounds = divider.bounds;
+            let (start, extent) = if divider.axis == 0 {
+                (bounds.y, bounds.height)
+            } else {
+                (bounds.x, bounds.width)
+            };
+            if cross < f64::from(start) - slop || cross > f64::from(start + extent) + slop {
+                continue;
+            }
+            let delta = (point[divider.axis] - f64::from(divider.position)).abs();
+            if delta <= distance[divider.axis] {
+                distance[divider.axis] = delta;
+                result[divider.axis] = Some(divider);
+            }
+        }
+        result
+    }
 }
 
 /// Whether the tab bar should be shown for `tab_count`.
@@ -93,16 +127,16 @@ pub const fn show_tab_bar(mode: WindowShowTabBar, tab_count: usize) -> bool {
 /// Height of the tab bar in physical pixels.
 pub const TAB_BAR_HEIGHT: u32 = 28;
 
-/// An edge or corner drag, anchored to the pane rectangle at mouse-down.
-pub(crate) struct FloatResize {
+/// A floating move or resize anchored to the pane rectangle at mouse-down.
+pub(crate) struct FloatDrag {
     pub(crate) id: PaneId,
     pub(crate) content: RectPx,
     initial: RectPx,
     origin: [f64; 2],
-    edges: [i32; 2],
+    pub(crate) edges: [i32; 2],
 }
 
-impl FloatResize {
+impl FloatDrag {
     pub(crate) fn begin(pane: PaneRect, content: RectPx, position: [f64; 2]) -> Option<Self> {
         if !pane.floating {
             return None;
@@ -123,7 +157,7 @@ impl FloatResize {
             edge(position[0] - f64::from(rect.x), rect.width),
             edge(position[1] - f64::from(rect.y), rect.height),
         ];
-        (edges != [0, 0]).then_some(Self {
+        Some(Self {
             id: pane.id,
             content,
             initial: rect,
@@ -132,9 +166,36 @@ impl FloatResize {
         })
     }
 
+    pub(crate) fn is_resize(&self) -> bool {
+        self.edges != [0, 0]
+    }
+
     pub(crate) fn sample(&self, position: [f64; 2]) -> RectPx {
         let [dx, dy] =
             std::array::from_fn(|axis| (position[axis] - self.origin[axis]).round() as i64);
+        if !self.is_resize() {
+            let clamp = |start: u32, delta: i64, min: u32, travel: u32| {
+                i64::from(start)
+                    .saturating_add(delta)
+                    .clamp(i64::from(min), i64::from(min.saturating_add(travel)))
+                    as u32
+            };
+            return RectPx {
+                x: clamp(
+                    self.initial.x,
+                    dx,
+                    self.content.x,
+                    self.content.width.saturating_sub(self.initial.width),
+                ),
+                y: clamp(
+                    self.initial.y,
+                    dy,
+                    self.content.y,
+                    self.content.height.saturating_sub(self.initial.height),
+                ),
+                ..self.initial
+            };
+        }
         let (x, width) = resize_axis(
             self.initial.x,
             self.initial.width,
@@ -236,6 +297,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
     };
 
     let mut panes = Vec::new();
+    let mut dividers = Vec::new();
     if let Some(tab) = workspace.tabs().get(workspace.active_tab_index()) {
         let floating_ids = workspace.floating_ids_for_tab(tab);
         let tiled = prune_floating(&tab.tree, &floating_ids);
@@ -253,6 +315,29 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
             }
         } else if !tiled.is_empty() {
             let spatial = tiled.spatial();
+            for (index, &slot) in spatial.slots.iter().enumerate() {
+                let handle = Handle::from_idx(index);
+                let Some(Node::Split(split)) = tiled.node(handle) else {
+                    continue;
+                };
+                let first = content.slot(spatial.slots[split.left.idx()]);
+                let (axis, position) = match split.layout {
+                    Layout::Horizontal => (0, first.x + first.width),
+                    Layout::Vertical => (1, first.y + first.height),
+                };
+                if let Some(original) = if floating_ids.is_empty() {
+                    Some(handle)
+                } else {
+                    super::original_divider(&tab.tree, &tiled, *split)
+                } {
+                    dividers.push(Divider {
+                        split: original,
+                        axis,
+                        position,
+                        bounds: content.slot(slot),
+                    });
+                }
+            }
             for (handle, id) in tiled.iter() {
                 let slot = spatial.slots.get(handle.idx()).copied().unwrap_or(Slot {
                     x: 0.0,
@@ -306,6 +391,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
         content,
         panes,
         tab_bar,
+        dividers,
     }
 }
 
@@ -360,7 +446,7 @@ mod tests {
             z: 0,
             floating: true,
         };
-        let drag = FloatResize::begin(pane, content, [101.0, 129.0]).unwrap();
+        let drag = FloatDrag::begin(pane, content, [101.0, 129.0]).unwrap();
         assert_eq!(
             drag.sample([-500.0, -500.0]),
             RectPx {
@@ -379,6 +465,12 @@ mod tests {
                 height: 160
             }
         );
-        assert!(FloatResize::begin(pane, content, [150.0, 200.0]).is_none());
+        let move_drag = FloatDrag::begin(pane, content, [150.0, 200.0]).unwrap();
+        assert!(!move_drag.is_resize());
+        let moved = move_drag.sample([10_000.0, -10_000.0]);
+        assert_eq!(moved.width, pane.rect.width);
+        assert_eq!(moved.height, pane.rect.height);
+        assert_eq!(moved.x + moved.width, content.x + content.width);
+        assert_eq!(moved.y, content.y);
     }
 }

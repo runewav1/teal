@@ -266,6 +266,7 @@ mod tests {
             },
             panes: vec![a, b],
             tab_bar: None,
+            dividers: Vec::new(),
         };
         let mut to = from.clone();
         to.panes = vec![

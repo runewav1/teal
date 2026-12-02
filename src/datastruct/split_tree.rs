@@ -40,7 +40,7 @@ impl Handle {
     }
 
     /// Build a handle from an index, guarding the 16-bit handle space.
-    fn from_idx(idx: usize) -> Self {
+    pub(crate) fn from_idx(idx: usize) -> Self {
         assert!(idx <= usize::from(u16::MAX), "split tree handle overflow");
         Self(idx as u16)
     }

@@ -39,10 +39,13 @@ keeps the opposite edge anchored: `right`/`down` grow, `left`/`up` shrink.
 Floats stay inside the content area, with a minimum size that approximates
 Partty's 220x160 pixel floor.
 
-- **Resize:** `Ctrl+Alt+Shift+Arrow` (`Cmd+Option+Shift+Arrow` on macOS).
-  `Alt`/`Option` + left-drag a floating pane's edge or corner to resize it
-  directly, with the opposite edges anchored. Tiled key resizing moves the
-  nearest visible divider on that axis; floating leaves don't intercept it.
+- **Resize:** `Ctrl+Alt+Shift+Arrow` (`Cmd+Option+Shift+Arrow` on macOS), or
+  drag a tiled divider or intersection. `Alt`/`Option` + left-drag a float's
+  edge or corner to resize it with the opposite edges anchored. Pane bounds
+  update during the drag; PTYs refit when it ends.
+- **Move:** `Alt`/`Option` + left-drag inside a float to raise and move it.
+  Position-only drags reuse the current terminal grid. The compositor samples
+  the lower layers at the float's current location on each frame.
 - **Swap tiled panes:** `Alt+Shift+Arrow` (`Cmd+Ctrl+Option+Arrow` on macOS).
   `swap_split:<direction>` swaps with a neighbor without wrapping; the session
   and focus stay with the pane. Floats and maximized splits aren't swap targets.

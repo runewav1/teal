@@ -32,7 +32,7 @@ use crate::terminal::modes::Mode;
 use crate::terminal::mouse::Event as MouseEvent;
 use crate::terminal::point::Coordinate;
 use crate::terminal::screen_set::Key as ScreenKey;
-use crate::workspace::layout::FloatResize;
+use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{FontMotion, LayoutMotion};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
 
@@ -105,9 +105,33 @@ fn wheel_zoom_accumulates_partial_deltas_and_ignores_horizontal_input() {
     assert_eq!(wheel_zoom_steps(&mut rest, line(100.0), 1.0), 8.0);
 }
 
+enum PaneDrag {
+    Float(FloatDrag),
+    Tiled {
+        grips: [Option<(Divider, f32)>; 2],
+        origin: [f64; 2],
+    },
+}
+
+impl PaneDrag {
+    fn resizes(&self) -> bool {
+        match self {
+            Self::Float(drag) => drag.is_resize(),
+            Self::Tiled { .. } => true,
+        }
+    }
+
+    fn cursor(&self) -> CursorIcon {
+        match self {
+            Self::Float(drag) => resize_cursor(drag.edges).unwrap_or(CursorIcon::Grabbing),
+            Self::Tiled { grips, .. } => resize_cursor(grips.map(|grip| i32::from(grip.is_some())))
+                .unwrap_or(CursorIcon::Default),
+        }
+    }
+}
+
 /// A manual window resize begun on a border or corner of the client-side
-/// frame. winit removes `WS_SIZEBOX` from undecorated windows on Windows, so a
-/// borderless window needs to drive the resize itself.
+/// frame. winit removes `WS_SIZEBOX` from undecorated windows on Windows.
 struct WindowResize {
     edges: [i32; 2],
     start_cursor: PhysicalPosition<f64>,
@@ -299,7 +323,7 @@ struct App {
     font_motion: Option<FontMotion>,
     pending_font_zoom: Option<action::FontZoom>,
     wheel_zoom_remainder: f64,
-    float_resize: Option<FloatResize>,
+    pane_drag: Option<PaneDrag>,
     /// Active border/corner drag for a client-side window frame.
     window_resize: Option<WindowResize>,
     /// Time of the last click in the client chrome, for double-click maximize.
@@ -413,7 +437,7 @@ impl App {
             font_motion: None,
             pending_font_zoom: None,
             wheel_zoom_remainder: 0.0,
-            float_resize: None,
+            pane_drag: None,
             window_resize: None,
             last_chrome_click: None,
             hover_resize: false,
@@ -847,6 +871,9 @@ impl App {
 
     /// Apply the terminal's current mouse shape to the window cursor.
     fn sync_cursor(&mut self) {
+        if self.hover_resize {
+            return;
+        }
         let (Some(window), Some(workspace)) = (self.window.as_ref(), self.workspace.as_ref())
         else {
             return;
@@ -1055,6 +1082,7 @@ impl App {
             eprintln!("mina: keybinding -> {actions:?}");
         }
 
+        self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
         let swapped;
@@ -1128,6 +1156,7 @@ impl App {
 
     /// Resize every pane to match the window and refresh the stored layout.
     fn apply_layout(&mut self) {
+        self.pane_drag = None;
         self.layout_motion = None;
         self.presented_motion = None;
         self.motion_frame_at = None;
@@ -1154,7 +1183,7 @@ impl App {
         self.scroller.cancel();
         self.last_mouse_cell = None;
         if self.pressed_buttons.is_empty()
-            && self.float_resize.is_none()
+            && self.pane_drag.is_none()
             && !crate::renderer::os_reduced_motion()
         {
             self.layout_motion = previous.zip(self.layout.clone()).and_then(|(from, to)| {
@@ -1193,7 +1222,7 @@ impl App {
         let origin = previous.map_or(zoom.from_origin, |motion| motion.origin(now));
         self.pending_font_zoom = Some(zoom);
         self.font_motion = if self.pressed_buttons.is_empty()
-            && self.float_resize.is_none()
+            && self.pane_drag.is_none()
             && !crate::renderer::os_reduced_motion()
         {
             let duration = workspace::motion::zoom_duration(self.config.window.pane_zoom_duration);
@@ -1283,7 +1312,7 @@ impl App {
         }
         if phase == TouchPhase::Cancelled
             || self.layout_motion.is_some()
-            || self.float_resize.is_some()
+            || self.pane_drag.is_some()
             || !self.pressed_buttons.is_empty()
         {
             self.wheel_zoom_remainder = 0.0;
@@ -1419,21 +1448,49 @@ impl App {
         true
     }
 
-    /// Show a resize cursor on the window border, or restore the terminal's
-    /// cursor after leaving it.
+    /// Show the cursor for the active drag or the handle under the pointer.
     fn update_resize_cursor(&mut self, position: PhysicalPosition<f64>) {
-        if !self.client_side {
-            return;
-        }
         let Some(window) = &self.window else {
             return;
         };
-        if window.fullscreen().is_some() || window.is_maximized() {
-            return;
-        }
-        let border = WINDOW_RESIZE_BORDER * window.scale_factor();
-        let edges = resize_edges(window.outer_size(), position, border);
-        if let Some(icon) = resize_cursor(edges) {
+        let icon = self.pane_drag.as_ref().map(PaneDrag::cursor).or_else(|| {
+            if self.client_side && window.fullscreen().is_none() && !window.is_maximized() {
+                let border = WINDOW_RESIZE_BORDER * window.scale_factor();
+                if let Some(icon) =
+                    resize_cursor(resize_edges(window.outer_size(), position, border))
+                {
+                    return Some(icon);
+                }
+            }
+            if self.pane_motion_active() || !self.pressed_buttons.is_empty() || !self.cursor_inside
+            {
+                return None;
+            }
+            let mods = self.binding_modifiers();
+            let layout = self.layout.as_ref()?;
+            let (x, y) = pane_pointer_point(position)?;
+            let point = [position.x, position.y];
+            let pane = layout
+                .panes
+                .iter()
+                .rev()
+                .find(|pane| pane.rect.contains(x, y))?;
+            if pane.floating {
+                return (mods == ModifiersState::ALT)
+                    .then(|| FloatDrag::begin(*pane, layout.content, point))
+                    .flatten()
+                    .map(|drag| resize_cursor(drag.edges).unwrap_or(CursorIcon::Grab));
+            }
+            if !mods.is_empty() && mods != ModifiersState::ALT {
+                return None;
+            }
+            resize_cursor(
+                layout
+                    .dividers_at(point, 4.0 * window.scale_factor())
+                    .map(|divider| i32::from(divider.is_some())),
+            )
+        });
+        if let Some(icon) = icon {
             if icon != self.cursor_icon {
                 window.set_cursor(icon);
                 self.cursor_icon = icon;
@@ -1445,14 +1502,15 @@ impl App {
         }
     }
 
-    fn begin_float_resize(&mut self, button: mouse::Button) -> bool {
+    fn begin_pane_drag(&mut self, button: mouse::Button) -> bool {
+        let mods = self.binding_modifiers();
         if button != mouse::Button::Left
-            || !self.modifiers.alt_key()
             || !self.pressed_buttons.is_empty()
+            || (!mods.is_empty() && mods != ModifiersState::ALT)
         {
             return false;
         }
-        let (Some(workspace), Some(layout)) = (self.workspace.as_ref(), self.layout.as_ref())
+        let (Some(workspace), Some(layout)) = (self.workspace.as_mut(), self.layout.as_ref())
         else {
             return false;
         };
@@ -1466,38 +1524,75 @@ impl App {
         let Some(&pane) = layout.panes.iter().find(|pane| pane.id == id) else {
             return false;
         };
-        self.float_resize = FloatResize::begin(pane, layout.content, [position.x, position.y]);
-        if self.float_resize.is_some() {
-            self.scroller.cancel();
-            self.last_mouse_cell = None;
-            true
+        let point = [position.x, position.y];
+        let before = workspace.focused_id();
+        let drag = if pane.floating {
+            if mods != ModifiersState::ALT {
+                return false;
+            }
+            let Some(drag) = FloatDrag::begin(pane, layout.content, point) else {
+                return false;
+            };
+            workspace.raise_float(pane.id);
+            workspace.focus(pane.id);
+            PaneDrag::Float(drag)
         } else {
-            false
-        }
+            let dpi = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor());
+            let dividers = layout.dividers_at(point, 4.0 * dpi);
+            let ratios = workspace.divider_ratios(dividers);
+            let grips = std::array::from_fn(|axis| dividers[axis].zip(ratios[axis]));
+            if grips == [None; 2] {
+                return false;
+            }
+            PaneDrag::Tiled {
+                grips,
+                origin: point,
+            }
+        };
+        self.pane_drag = Some(drag);
+        self.scroller.cancel();
+        self.last_mouse_cell = None;
+        self.pane_focus_changed(Some(before));
+        self.update_resize_cursor(position);
+        self.request_content_redraw();
+        true
     }
 
-    fn drag_float_resize(&mut self, position: PhysicalPosition<f64>) -> bool {
-        let Some(drag) = &self.float_resize else {
+    fn drag_pane(&mut self, position: PhysicalPosition<f64>) -> bool {
+        let (Some(drag), Some(workspace)) = (&self.pane_drag, self.workspace.as_mut()) else {
             return false;
         };
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|layout| layout.content == drag.content)
-            && self.workspace.as_mut().is_some_and(|workspace| {
-                workspace.set_float_rect(
-                    drag.id,
-                    drag.sample([position.x, position.y]),
-                    drag.content,
-                )
-            })
-        {
-            self.apply_layout();
+        let changed = match drag {
+            PaneDrag::Float(drag) => workspace.set_float_rect(
+                drag.id,
+                drag.sample([position.x, position.y]),
+                drag.content,
+            ),
+            PaneDrag::Tiled { grips, origin } => {
+                workspace.drag_dividers(*grips, [position.x - origin[0], position.y - origin[1]])
+            }
+        };
+        if changed {
+            self.request_content_redraw();
+        }
+        true
+    }
+
+    fn finish_pane_drag(&mut self) {
+        if let Some(drag) = self.pane_drag.take() {
+            if drag.resizes() {
+                self.apply_layout();
+            } else {
+                self.update_layout();
+            }
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
+            self.update_resize_cursor(self.mouse_position);
         }
-        true
     }
 
     /// Handle exited child processes: close panes in a multi-pane workspace, or
@@ -1781,6 +1876,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if self.modifiers != ModifiersState::CONTROL {
                     self.wheel_zoom_remainder = 0.0;
                 }
+                self.update_resize_cursor(self.mouse_position);
             }
             WindowEvent::Resized(size) => {
                 // Minimizing reports 0x0; resizing the grid then would
@@ -1829,7 +1925,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.scroller.cancel();
                     self.wheel_zoom_remainder = 0.0;
                     self.pressed_buttons.clear();
-                    self.float_resize = None;
+                    self.finish_pane_drag();
                     self.window_resize = None;
                     self.last_chrome_click = None;
                     self.hover_resize = false;
@@ -1880,7 +1976,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 }
                 self.update_resize_cursor(position);
-                if self.drag_float_resize(position) {
+                if self.drag_pane(position) {
                     return;
                 }
                 if !self.cursor_inside || self.pane_motion_active() {
@@ -1909,9 +2005,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     }
                     return;
                 }
-                if self.float_resize.is_some() {
+                if self.pane_drag.is_some() {
                     if button == mouse::Button::Left && state == ElementState::Released {
-                        self.float_resize = None;
+                        self.finish_pane_drag();
                     }
                     return;
                 }
@@ -1933,7 +2029,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if state == ElementState::Pressed && self.begin_window_chrome(button) {
                     return;
                 }
-                if state == ElementState::Pressed && self.begin_float_resize(button) {
+                if state == ElementState::Pressed && self.begin_pane_drag(button) {
                     return;
                 }
                 match state {
@@ -1958,7 +2054,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if self.handle_wheel_zoom(event_loop, delta, phase) {
                     return;
                 }
-                if self.pane_motion_active() || self.float_resize.is_some() {
+                if self.pane_motion_active() || self.pane_drag.is_some() {
                     return;
                 }
                 if matches!(phase, TouchPhase::Started | TouchPhase::Cancelled) {
@@ -2126,6 +2222,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     .pane_motion_active()
                     .then_some(now + self.motion_interval);
 
+                if self.pane_drag.is_some() {
+                    self.update_layout();
+                }
                 let (Some(renderer), Some(workspace)) =
                     (self.renderer.as_mut(), self.workspace.as_ref())
                 else {

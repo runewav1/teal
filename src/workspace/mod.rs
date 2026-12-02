@@ -697,6 +697,56 @@ impl Workspace {
         *state != old
     }
 
+    pub(crate) fn raise_float(&mut self, id: PaneId) {
+        let z = self.alloc_z();
+        if let Some(state) = self
+            .follow
+            .get_mut(&id)
+            .or_else(|| self.tabs[self.active_tab].floating.get_mut(&id))
+        {
+            state.z = z;
+        }
+    }
+
+    pub(crate) fn divider_ratios(
+        &self,
+        dividers: [Option<layout::Divider>; 2],
+    ) -> [Option<f32>; 2] {
+        dividers.map(
+            |divider| match self.tabs[self.active_tab].tree.node(divider?.split)? {
+                crate::datastruct::split_tree::Node::Split(split) => Some(split.ratio),
+                _ => None,
+            },
+        )
+    }
+
+    pub(crate) fn drag_dividers(
+        &mut self,
+        grips: [Option<(layout::Divider, f32)>; 2],
+        delta: [f64; 2],
+    ) -> bool {
+        use crate::datastruct::split_tree::Node;
+        let tree = &mut self.tabs[self.active_tab].tree;
+        let mut changed = false;
+        for (divider, initial) in grips.into_iter().flatten() {
+            let Some(Node::Split(split)) = tree.node(divider.split) else {
+                continue;
+            };
+            let extent = if divider.axis == 0 {
+                divider.bounds.width
+            } else {
+                divider.bounds.height
+            };
+            let ratio =
+                (initial + delta[divider.axis] as f32 / extent.max(1) as f32).clamp(0.1, 0.9);
+            if split.ratio != ratio {
+                tree.resize_in_place(divider.split, ratio);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Compute the on-screen layout for the current window content area.
     #[must_use]
     pub fn layout(&self, window: RectPx, show_tab_bar: bool) -> ContentLayout {
@@ -1006,14 +1056,7 @@ fn resize_tiled(
     let crate::datastruct::split_tree::Node::Split(split) = tiled.node(divider)? else {
         return None;
     };
-    let left = first_leaf_at(&tiled, split.left)?;
-    let right = first_leaf_at(&tiled, split.right)?;
-    let original = common_ancestor(
-        tree,
-        tree.locate(&left)?,
-        tree.locate(&right)?,
-        Handle::ROOT,
-    )?;
+    let original = original_divider(tree, &tiled, *split)?;
     let slot = tiled.spatial().slots[divider.idx()];
     let scale = if layout == Layout::Horizontal {
         slot.width
@@ -1030,6 +1073,21 @@ fn resize_tiled(
     let mut result = tree.clone();
     result.resize_in_place(original, ratio);
     Some(result)
+}
+
+fn original_divider(
+    tree: &SplitTree<PaneId>,
+    tiled: &SplitTree<PaneId>,
+    split: crate::datastruct::split_tree::Split,
+) -> Option<Handle> {
+    let left = first_leaf_at(tiled, split.left)?;
+    let right = first_leaf_at(tiled, split.right)?;
+    common_ancestor(
+        tree,
+        tree.locate(&left)?,
+        tree.locate(&right)?,
+        Handle::ROOT,
+    )
 }
 
 fn first_leaf_at(tree: &SplitTree<PaneId>, at: Handle) -> Option<PaneId> {
