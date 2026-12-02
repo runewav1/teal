@@ -1,14 +1,13 @@
 //! One terminal surface: terminal state, render state, and PTY.
 //!
-//! The PTY reader runs on a dedicated thread and feeds byte chunks to the IO
-//! thread, which owns the VT parser and terminal state. The application thread
-//! shares that state through `Termio`'s mutex: it takes the lock to build
-//! the render state, answer input queries, and apply user actions.
+//! The PTY reader parses into shared terminal state on its dedicated thread.
+//! The application takes `Termio`'s mutex to build the render state, answer
+//! input queries, and apply user actions.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -18,7 +17,7 @@ use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
 use crate::config::terminal::XtChecksumExtension;
 use crate::config::{Config, CursorStyle};
 use crate::effects::HostEvent;
-use crate::io_thread::{IoEvent, IoThread, IoWriter};
+use crate::io_thread::{IoEvent, IoThread};
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
@@ -34,10 +33,10 @@ use crate::terminal::terminal::{
 use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
 
-/// Event sent from the PTY reader thread to the application event loop.
+/// Event sent from the session's background threads to the application loop.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    /// New output is available in the session's channel.
+    /// Parsed output or a timer event is ready to be observed.
     Wakeup,
     /// The PTY reader reached EOF.
     Closed,
@@ -48,10 +47,10 @@ pub enum SessionEvent {
 /// A terminal session and its child process.
 pub struct Session {
     render_state: RenderState,
-    /// Parser and terminal state, shared with the IO thread.
+    /// Parser and terminal state, shared with the reader and IO threads.
     termio: Arc<Mutex<Termio>>,
     /// Set while a [`SessionEvent::Wakeup`] is queued but not yet drained.
-    /// The IO thread uses it to coalesce a burst of parsed output into one
+    /// Background threads use it to coalesce work into one
     /// application wakeup.
     wakeup_pending: Arc<AtomicBool>,
     // `pty` is declared before `io` so dropping the session kills the child
@@ -256,18 +255,17 @@ impl Session {
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let wake_pending = Arc::clone(&wakeup_pending);
         let wake_proxy = proxy.clone();
-        let io = IoThread::spawn(pty_writer, pty.resize_handle(), move || {
+        let wake = move || {
             if !wake_pending.swap(true, Ordering::SeqCst) {
                 let _ = wake_proxy.send_event(SessionEvent::Wakeup);
             }
-        })
-        .context("failed to start the terminal IO thread")?;
+        };
+        let io = IoThread::spawn(pty_writer, pty.resize_handle(), wake.clone())
+            .context("failed to start the terminal IO thread")?;
 
         let mut render_state = RenderState::new();
         render_state.update(&mut terminal);
 
-        // The IO thread parses PTY output; the application thread shares the
-        // same terminal through this lock.
         let termio = Termio::new(terminal, io.writer(), terminfo_name, config);
         let termio = Arc::new(Mutex::new(termio));
         io.install_termio(Arc::clone(&termio))
@@ -285,10 +283,12 @@ impl Session {
                 .context("failed to start the child exit watcher")?;
         }
 
-        let feeder = io.writer();
+        // A reader blocked in the platform pipe must not keep scrollback alive
+        // after the session and its IO thread are gone.
+        let reader_termio = Arc::downgrade(&termio);
         std::thread::Builder::new()
             .name("mina-pty-reader".into())
-            .spawn(move || read_pty(reader, feeder, proxy))
+            .spawn(move || read_pty(reader, reader_termio, wake, proxy))
             .context("failed to start the PTY reader thread")?;
 
         Ok(Self {
@@ -395,7 +395,7 @@ impl Session {
 
     /// Take parsed output and IO-thread events, then update the render state.
     ///
-    /// Parsing itself happens on the IO thread. This only observes the shared
+    /// Parsing itself happens on the reader thread. This only observes the shared
     /// terminal: handler effects queued by the parser, and the dirty flag that
     /// says the render state is behind.
     pub fn drain(&mut self) -> bool {
@@ -1012,7 +1012,8 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
 
 fn read_pty(
     mut reader: Box<dyn Read + Send>,
-    feeder: IoWriter,
+    termio: Weak<Mutex<Termio>>,
+    wake: impl Fn(),
     proxy: EventLoopProxy<SessionEvent>,
 ) {
     let mut buffer = [0u8; 8192];
@@ -1020,10 +1021,13 @@ fn read_pty(
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                // The IO thread parses the chunk and wakes the application.
-                if feeder.feed(&buffer[..count]).is_err() {
+                let Some(termio) = termio.upgrade() else {
                     break;
-                }
+                };
+                // Finish parsing each read before asking the PTY for more.
+                // The pipe applies backpressure without a userspace queue.
+                termio::lock(&termio).feed(&buffer[..count]);
+                wake();
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {

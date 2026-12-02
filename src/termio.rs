@@ -1,9 +1,8 @@
-//! Terminal IO state owned by the IO thread.
+//! Shared terminal IO state.
 //!
 //! A port of Ghostty's `src/termio/Termio.zig`. The VT parser and the terminal
-//! state live together so the IO thread can drain PTY bytes and parse them
-//! without waking the application thread for every read. The application
-//! thread shares this state through a mutex: it takes the lock to build the
+//! state live together so the PTY reader can parse directly from its read
+//! buffer. The application accesses this state through a mutex to build the
 //! render state, answer input queries, and apply user actions.
 //!
 //! Keeping the stream next to the terminal also preserves the handler
@@ -12,10 +11,8 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Ghostty's `Termio` also owns the backend process and the reader. Mina
-//!   keeps the PTY reader on its own thread and feeds chunks into the IO
-//!   thread's mailbox; the parser still runs only on the IO thread. Merging
-//!   the reader into the IO loop is a later step.
+//! - Ghostty's `Termio` also owns the backend process and the reader. Mina's
+//!   session owns the process and runs PTY reads and writes on separate threads.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -26,7 +23,7 @@ use crate::terminal::stream;
 use crate::terminal::stream_terminal;
 use crate::terminal::terminal::Terminal;
 
-/// The VT parser and terminal state shared by the IO and application threads.
+/// The VT parser and terminal state shared by the reader, IO and application threads.
 pub(crate) struct Termio {
     // The stream's handler points into `terminal`, so it must drop first.
     stream: stream_terminal::Stream,

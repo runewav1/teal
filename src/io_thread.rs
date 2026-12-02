@@ -1,11 +1,9 @@
 //! Terminal IO thread.
 //!
-//! A port of Ghostty's `src/termio/Thread.zig` plus the IO half of
-//! `Termio.zig`: the VT parser and terminal state are owned here, and PTY
-//! output read by the reader thread is parsed before the application thread
-//! wakes. This module provides:
+//! A port of Ghostty's `src/termio/Thread.zig` plus the write half of
+//! `Termio.zig`. This module provides:
 //!
-//! - a typed mailbox for PTY writes, output chunks, and the terminal handle,
+//! - a typed mailbox for PTY writes and the terminal handle,
 //! - resize coalescing so a drag-resize does not thrash the child's
 //!   `SIGWINCH` / ConPTY size updates,
 //! - a watchdog that clears synchronized output (mode 2026) after a second so
@@ -24,9 +22,9 @@
 //!   message when it changes. Here the application resolves the mode when it
 //!   queues a write and sends it with the bytes, so a parse that changes the
 //!   mode cannot race a write already in flight.
-//! - The PTY reader stays on its own thread and feeds chunks into this
-//!   mailbox; upstream polls the PTY directly. The parser only ever runs on
-//!   this thread.
+//! - The PTY reader parses on its own thread; upstream polls the PTY
+//!   directly. Keeping reads and writes on separate threads lets the reader
+//!   drain output while a write is blocked.
 //! - Terminal mutations that are not part of parsing (resize, scroll,
 //!   selection, config reload) still run on the application thread under the
 //!   shared `Termio` mutex; they do not need a round trip through this
@@ -143,8 +141,6 @@ enum Message {
         /// Whether CR bytes are expanded to CRLF (DEC linefeed mode).
         linefeed: bool,
     },
-    /// Parse bytes read from the PTY.
-    Feed(Vec<u8>),
     /// Attach the terminal state shared with the application thread.
     InstallTermio(Arc<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
@@ -179,11 +175,6 @@ impl IoWriter {
     /// call sites.
     pub fn write_raw(&self, data: &[u8]) -> io::Result<()> {
         self.write(data, false)
-    }
-
-    /// Queue PTY output for parsing on the IO thread.
-    pub(crate) fn feed(&self, data: &[u8]) -> io::Result<()> {
-        self.send(Message::Feed(data.to_vec()))
     }
 
     /// Queue a coalesced resize.
@@ -266,10 +257,7 @@ impl IoThread {
         self.writer.clone()
     }
 
-    /// Attach the terminal state that the reader's chunks are parsed into.
-    ///
-    /// Sent before the reader starts, so the IO thread installs it before the
-    /// first [`Message::Feed`].
+    /// Attach the terminal state so the watchdog can clear synchronized output.
     pub(crate) fn install_termio(&self, termio: Arc<Mutex<Termio>>) -> io::Result<()> {
         self.writer.send(Message::InstallTermio(termio))
     }
@@ -320,7 +308,7 @@ fn run(
         }
         if sync_at.is_some_and(|at| at <= now) {
             sync_at = None;
-            // Clear the mode on the same thread that parsed it, then tell the
+            // Clear the mode under the terminal lock, then tell the
             // application to release its render hold.
             let reset = termio
                 .as_ref()
@@ -353,15 +341,8 @@ fn run(
         // every message.
         let mut next = Some(message);
         let mut wrote = false;
-        let mut parsed = false;
         while let Some(message) = next.take() {
             match message {
-                Message::Feed(bytes) => {
-                    if let Some(termio) = &termio {
-                        termio::lock(termio).feed(&bytes);
-                        parsed = true;
-                    }
-                }
                 Message::InstallTermio(installed) => termio = Some(installed),
                 Message::Write { request, linefeed } => {
                     if !exited {
@@ -397,12 +378,6 @@ fn run(
                 }
             }
             next = rx.try_recv().ok();
-        }
-
-        // One wakeup per parsed batch; the application then takes the mutex
-        // and rebuilds the render state if `Termio` is dirty.
-        if parsed {
-            wake();
         }
 
         if wrote && let Err(err) = writer.flush() {
