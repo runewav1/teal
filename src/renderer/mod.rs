@@ -48,8 +48,14 @@ pub struct PaneFrame<'a> {
     pub generation: u64,
     /// Destination rectangle in surface pixels.
     pub rect: SurfaceRect,
+    /// Back-to-front order, shared with shell panels. Equal values keep submission order.
+    pub z_index: u64,
     /// Whether the pane overlays other terminal content.
     pub floating: bool,
+    /// Background alpha for a floating pane. Unset uses window background alpha.
+    pub floating_opacity: Option<f32>,
+    /// Blur radius for the layers underneath this floating pane, in physical pixels.
+    pub backdrop_blur: f32,
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
     /// Optional pane-specific font size in points.
@@ -58,6 +64,25 @@ pub struct PaneFrame<'a> {
     pub font_scale: f32,
     /// Whether this pane has keyboard focus and may draw a cursor and trail.
     pub focused: bool,
+}
+
+#[cfg(windows)]
+impl PaneFrame<'_> {
+    fn background_opacity(&self, window_opacity: f32) -> f32 {
+        if self.floating {
+            self.floating_opacity
+                .filter(|alpha| alpha.is_finite())
+                .map_or(window_opacity, |alpha| alpha.clamp(0.0, 1.0))
+        } else {
+            window_opacity
+        }
+    }
+
+    fn is_composited(&self, window_opacity: f32) -> bool {
+        self.floating
+            && self.background_opacity(window_opacity) < 1.0
+            && (self.floating_opacity.is_some() || self.backdrop_blur > 0.0)
+    }
 }
 
 /// Optional tab-bar chrome for a multi-pane frame.

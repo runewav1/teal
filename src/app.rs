@@ -2094,7 +2094,8 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 };
                 let mut panes = Vec::with_capacity(layout.panes.len());
-                for pane in &layout.panes {
+                let scale = self.window.as_deref().map_or(1.0, Window::scale_factor) as f32;
+                for (index, pane) in layout.panes.iter().enumerate() {
                     let Some(session) = workspace.session(pane.id) else {
                         continue;
                     };
@@ -2103,7 +2104,16 @@ impl ApplicationHandler<SessionEvent> for App {
                         state: session.render_state(),
                         generation: session.render_generation(),
                         rect: surface_rect(pane.rect),
+                        // Layout already orders tiled, tab-local and follow panes
+                        // exactly as their hit tests see them.
+                        z_index: index as u64,
                         floating: pane.floating,
+                        floating_opacity: self
+                            .config
+                            .background
+                            .floating_pane_opacity
+                            .map(|a| a as f32),
+                        backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         moving: self.layout_motion.is_some(),
                         font_size: session.font_size_override(),
                         font_scale: self

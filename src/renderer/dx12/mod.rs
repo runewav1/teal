@@ -11,6 +11,7 @@
 
 mod acrylic;
 mod cell_glyph;
+mod composite;
 mod shell;
 mod text;
 mod trail;
@@ -57,11 +58,13 @@ use crate::renderer::cursor_trail::{
     CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
 };
 use crate::renderer::{
-    BackdropOptions, Insets, PaneFrame, RendererConfig, ShellFrame, SurfaceRect, TabBarFrame,
+    BackdropOptions, Insets, PaneFrame, RendererConfig, ShellFrame, ShellLayer, ShellPanel,
+    SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
 use self::acrylic::Backdrop;
+use self::composite::Compositor;
 use self::shell::ShellPipeline;
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
@@ -160,6 +163,7 @@ pub struct Renderer {
     trail: TrailPipeline,
     /// Rounded panels for window chrome and the command island.
     shell: ShellPipeline,
+    compositor: Option<Compositor>,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
@@ -346,6 +350,7 @@ impl Renderer {
             trail_pane: None,
             trail,
             shell,
+            compositor: None,
             built_generation: None,
             render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
             render_stats: RenderStats::default(),
@@ -611,6 +616,7 @@ impl Renderer {
         // The swap chain cannot be resized while any references to its back
         // buffers are alive.
         self.wait_for_all_frames()?;
+        self.compositor = None;
         self.back_buffers.clear();
 
         // Composition swap chains resize in place like HWND ones; the
@@ -684,8 +690,8 @@ impl Renderer {
     /// rectangle. The cursor trail runs only for the focused pane. Per-pane
     /// geometry is cached, so a frame where no pane's generation, rectangle,
     /// or focus changed reuses the previous instances and batches and only
-    /// redraws them; when one pane changes, only that pane is rebuilt. Shell
-    /// panels draw last, above all terminal content.
+    /// redraws them; when one pane changes, only that pane is rebuilt. Panes
+    /// and shell panels compose together in z-index order.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
@@ -810,6 +816,23 @@ impl Renderer {
         self.wait_for_frame(index)?;
         if self.text.has_retired() {
             self.wait_for_all_frames()?;
+        }
+        let needs_compositor = panes.iter().any(|pane| pane.is_composited(opacity))
+            || shell
+                .panels
+                .iter()
+                .any(|panel| !panel.is_empty() && panel.backdrop_blur > 0.0);
+        match (needs_compositor, self.compositor.is_some()) {
+            (true, false) => {
+                self.compositor = Some(Compositor::new(&self.device, self.width, self.height)?);
+            }
+            (false, true) => {
+                // The final overlay's command list can still use the scratch
+                // textures and their descriptor heaps after the UI hides it.
+                self.wait_for_all_frames()?;
+                self.compositor = None;
+            }
+            _ => {}
         }
         self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
         self.text.set_frame(index);
@@ -957,7 +980,6 @@ impl Renderer {
             opacity,
             now,
         } = params;
-        let cell_opacity = self.cell_background_opacity(opacity);
         self.transition(
             &self.back_buffers[index],
             state_before,
@@ -1042,14 +1064,61 @@ impl Renderer {
             self.trail_pane = trail_pane;
         }
         let draw_start = Instant::now();
-        for (index, pane) in panes.iter().enumerate() {
+        let back_buffer = &self.back_buffers[index];
+        enum Draw<'a> {
+            Pane(usize),
+            Panel(&'a ShellPanel),
+        }
+        let mut layers: Vec<_> = panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| (pane.z_index, Draw::Pane(index)))
+            .chain(
+                shell
+                    .panels
+                    .iter()
+                    .map(|panel| (panel.z_index, Draw::Panel(panel))),
+            )
+            .collect();
+        layers.sort_by_key(|(z, _)| *z);
+
+        for (_, layer) in layers {
+            let index = match layer {
+                Draw::Pane(index) => index,
+                Draw::Panel(panel) => {
+                    if panel.backdrop_blur > 0.0
+                        && let Some(compositor) = &self.compositor
+                    {
+                        compositor.draw(&self.command_list, back_buffer, rtv, panel, false);
+                    }
+                    self.shell.draw(&self.command_list, panel)?;
+                    continue;
+                }
+            };
+            let pane = &panes[index];
+            if pane.rect.width == 0
+                || pane.rect.height == 0
+                || pane.rect.x >= self.width
+                || pane.rect.y >= self.height
+            {
+                continue;
+            }
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
-            // Replace the backing pixels before compositing this pane. A
-            // floating pane's blank cells must not show another pane's text.
             let pane_tint = self.options.tint.unwrap_or(pane_bg);
-            if pane.floating || pane.moving || pane_tint != tint {
-                self.clear_rect(rtv, pane.rect, pane_tint, opacity);
+            let pane_opacity = pane.background_opacity(opacity);
+            let isolated = self
+                .compositor
+                .as_ref()
+                .filter(|_| pane.is_composited(opacity));
+            if let Some(compositor) = isolated {
+                compositor.begin_layer(
+                    &self.command_list,
+                    pane.rect,
+                    premultiplied(pane_tint, pane_opacity),
+                );
+            } else if pane.floating || pane.moving || pane_tint != tint {
+                self.clear_rect(rtv, pane.rect, pane_tint, pane_opacity);
             }
             let origin = [
                 pane.rect.x.saturating_add(self.padding.left) as f32,
@@ -1095,6 +1164,7 @@ impl Renderer {
                 None
             };
 
+            let cell_opacity = self.cell_background_opacity(pane_opacity);
             self.text
                 .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity)?;
             self.text
@@ -1107,11 +1177,19 @@ impl Renderer {
             }
             self.text
                 .draw_foreground_range(&self.command_list, &draw.batch_range);
-            if let Some(color) = self
+            let dim = self
                 .config
                 .splits
-                .overlay(pane.focused, panes.len(), pane_bg)
-            {
+                .overlay(pane.focused, panes.len(), pane_bg);
+            if let Some(compositor) = isolated {
+                let mut panel = ShellPanel::solid(ShellLayer::Chrome, pane.rect, 0.0, [0; 3], 0.0)
+                    .with_backdrop_blur(pane.backdrop_blur);
+                if let Some([r, g, b, alpha]) = dim {
+                    panel.border =
+                        crate::renderer::shell::premultiply([r, g, b], f32::from(alpha) / 255.0);
+                }
+                compositor.draw(&self.command_list, back_buffer, rtv, &panel, true);
+            } else if let Some(color) = dim {
                 self.text.draw_pane_overlay(&self.command_list, color);
             }
         }
@@ -1119,10 +1197,6 @@ impl Renderer {
         // Restore full-surface scissor for any later draws.
         self.text.set_scissor(0, 0, self.width, self.height);
         self.text.set_draw_transform([0.0; 2], 1.0);
-
-        // Chrome and the command island draw above terminal content. The
-        // pipeline only allocates its PSO on the first non-empty frame.
-        self.shell.draw(&self.command_list, shell)?;
 
         self.transition(
             &self.back_buffers[index],
@@ -1193,12 +1267,7 @@ impl Renderer {
         rgb: [u8; 3],
         opacity: f32,
     ) {
-        let color = [
-            f32::from(rgb[0]) / 255.0 * opacity,
-            f32::from(rgb[1]) / 255.0 * opacity,
-            f32::from(rgb[2]) / 255.0 * opacity,
-            opacity,
-        ];
+        let color = premultiplied(rgb, opacity);
         let area = RECT {
             left: rect.x as i32,
             top: rect.y as i32,
@@ -1223,29 +1292,44 @@ impl Renderer {
         state_before: D3D12_RESOURCE_STATES,
         state_after: D3D12_RESOURCE_STATES,
     ) {
-        let transition = D3D12_RESOURCE_TRANSITION_BARRIER {
-            pResource: ManuallyDrop::new(Some(resource.clone())),
-            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            StateBefore: state_before,
-            StateAfter: state_after,
-        };
-        let mut barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: ManuallyDrop::new(transition),
-            },
-        };
-
-        unsafe {
-            self.command_list
-                .ResourceBarrier(std::slice::from_ref(&barrier));
-            // The GPU does not retain the resource reference, so release the
-            // temporary COM reference that the barrier description held.
-            ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
-        }
+        transition_resource(&self.command_list, resource, state_before, state_after);
     }
+}
 
+fn premultiplied(rgb: [u8; 3], opacity: f32) -> [f32; 4] {
+    let [r, g, b] = rgb.map(|channel| f32::from(channel) / 255.0 * opacity);
+    [r, g, b, opacity]
+}
+
+fn transition_resource(
+    list: &ID3D12GraphicsCommandList,
+    resource: &ID3D12Resource,
+    state_before: D3D12_RESOURCE_STATES,
+    state_after: D3D12_RESOURCE_STATES,
+) {
+    let transition = D3D12_RESOURCE_TRANSITION_BARRIER {
+        pResource: ManuallyDrop::new(Some(resource.clone())),
+        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        StateBefore: state_before,
+        StateAfter: state_after,
+    };
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(transition),
+        },
+    };
+
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&barrier));
+        // The GPU does not retain the resource reference, so release the
+        // temporary COM reference that the barrier description held.
+        ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+    }
+}
+
+impl Renderer {
     /// Block until every in-flight frame has completed.
     ///
     /// Used before swap-chain resize/recreation, atlas invalidation, and on

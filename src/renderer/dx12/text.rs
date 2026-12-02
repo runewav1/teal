@@ -174,14 +174,16 @@ struct PaneKey {
     id: u64,
     focused: bool,
     font_px_bits: u32,
+    opacity_bits: u32,
 }
 
 impl PaneKey {
-    const fn new(pane: &PaneFrame<'_>, font_px: f32) -> Self {
+    const fn new(pane: &PaneFrame<'_>, font_px: f32, opacity: f32) -> Self {
         Self {
             id: pane.id,
             focused: pane.focused,
             font_px_bits: font_px.to_bits(),
+            opacity_bits: opacity.to_bits(),
         }
     }
 }
@@ -527,6 +529,7 @@ impl TextPipeline {
             PaneKey::new(
                 pane,
                 crate::renderer::raster_font_px(pane.font_size.unwrap_or(base_font_size), dpi),
+                pane.background_opacity(surface_opacity),
             )
         };
         if self.cache_enabled
@@ -565,6 +568,7 @@ impl TextPipeline {
 
         for pane in panes {
             let key = key(pane);
+            let pane_opacity = pane.background_opacity(surface_opacity);
             self.frame_keys.push(key);
             self.frame_generations.push(pane.generation);
             let cached = if self.cache_enabled {
@@ -599,7 +603,7 @@ impl TextPipeline {
                         pane.focused,
                         &mut geometry,
                         &mut self.pending_uploads,
-                        surface_opacity,
+                        pane_opacity,
                         background_opacity_cells,
                     )?;
                     geometry_ns += geometry_start.elapsed().as_nanos() as u64;
@@ -623,7 +627,7 @@ impl TextPipeline {
                 colors,
                 pane.focused,
                 &mut self.pending_uploads,
-                surface_opacity,
+                pane_opacity,
                 background_opacity_cells,
             )?;
             geometry_ns += geometry_start.elapsed().as_nanos() as u64;

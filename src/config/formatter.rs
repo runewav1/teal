@@ -526,6 +526,17 @@ fn write_all(config: &Config) -> String {
     .ok();
     writeln!(out, "maximize = {}", config.window.maximize).ok();
     writeln!(out, "fullscreen = {}", config.window.fullscreen).ok();
+    if let Some(opacity) = config.background.floating_pane_opacity {
+        writeln!(out, "floating-pane-opacity = {opacity}").ok();
+    } else {
+        writeln!(out, "floating-pane-opacity =").ok();
+    }
+    writeln!(
+        out,
+        "floating-pane-blur = {}",
+        config.background.floating_pane_blur
+    )
+    .ok();
     for (key, duration) in [
         ("pane-swap-duration", config.window.pane_swap_duration),
         ("pane-zoom-duration", config.window.pane_zoom_duration),

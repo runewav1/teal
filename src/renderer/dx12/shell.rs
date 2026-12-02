@@ -19,13 +19,18 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
     D3D12_BLEND_OP_ADD, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMPARISON_FUNC_ALWAYS,
     D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC,
-    D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_LOGIC_OP_NOOP, D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-    D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC, D3D12_ROOT_CONSTANTS,
-    D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_VISIBILITY_ALL, D3D12_VIEWPORT, D3D12SerializeRootSignature, ID3D12Device,
-    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+    D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_LOGIC_OP_NOOP, D3D12_PIPELINE_STATE_FLAG_NONE,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC,
+    D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+    D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
+    D3D12_SHADER_VISIBILITY_PIXEL, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+    D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_VIEWPORT,
+    D3D12SerializeRootSignature, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -33,14 +38,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::s;
 
 use super::text::{blob_message, compile_shader};
-use crate::renderer::shell::{ShellFrame, ShellPanel};
+use crate::renderer::shell::ShellPanel;
 
 /// Root-constant count; see `shell_vs.hlsl`.
-const CONSTANT_COUNT: u32 = 20;
+pub(super) const CONSTANT_COUNT: u32 = 20;
 
-struct Pipeline {
-    root_signature: ID3D12RootSignature,
-    pipeline_state: ID3D12PipelineState,
+pub(super) struct Pipeline {
+    pub(super) root_signature: ID3D12RootSignature,
+    pub(super) pipeline_state: ID3D12PipelineState,
 }
 
 /// GPU state for the shell layer. The shaders, root signature, and PSO are
@@ -87,17 +92,17 @@ impl ShellPipeline {
         };
     }
 
-    /// Record every panel in `frame`. The render target must already be bound.
+    /// Record a panel. The render target must already be bound.
     pub(super) fn draw(
         &mut self,
         command_list: &ID3D12GraphicsCommandList,
-        frame: ShellFrame<'_>,
+        panel: &ShellPanel,
     ) -> Result<()> {
-        if frame.is_empty() {
+        if panel.is_empty() {
             return Ok(());
         }
         if self.pipeline.is_none() {
-            self.pipeline = Some(create_pipeline(&self.device)?);
+            self.pipeline = Some(create_pipeline(&self.device, false)?);
         }
         let Some(pipeline) = &self.pipeline else {
             return Ok(());
@@ -111,27 +116,25 @@ impl ShellPipeline {
             command_list.RSSetScissorRects(&[self.scissor]);
         }
 
-        for panel in frame.panels {
-            if panel.is_empty() {
-                continue;
-            }
-            let values = constants(panel, self.position_scale);
-            unsafe {
-                command_list.SetGraphicsRoot32BitConstants(
-                    0,
-                    CONSTANT_COUNT,
-                    values.as_ptr() as *const c_void,
-                    0,
-                );
-                command_list.DrawInstanced(6, 1, 0, 0);
-            }
+        let values = constants(panel, self.position_scale);
+        unsafe {
+            command_list.SetGraphicsRoot32BitConstants(
+                0,
+                CONSTANT_COUNT,
+                values.as_ptr() as *const c_void,
+                0,
+            );
+            command_list.DrawInstanced(6, 1, 0, 0);
         }
         Ok(())
     }
 }
 
 /// Pack one panel into the shader's root constants.
-fn constants(panel: &ShellPanel, position_scale: [f32; 2]) -> [f32; CONSTANT_COUNT as usize] {
+pub(super) fn constants(
+    panel: &ShellPanel,
+    position_scale: [f32; 2],
+) -> [f32; CONSTANT_COUNT as usize] {
     let fill = panel.fill.map(|channel| f32::from(channel) / 255.0);
     let border = panel.border.map(|channel| f32::from(channel) / 255.0);
     [
@@ -158,14 +161,14 @@ fn constants(panel: &ShellPanel, position_scale: [f32; 2]) -> [f32; CONSTANT_COU
     ]
 }
 
-fn create_pipeline(device: &ID3D12Device) -> Result<Pipeline> {
+pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<Pipeline> {
     let vertex_shader = compile_shader(include_str!("../shaders/shell_vs.hlsl"), s!("vs_5_1"))?;
-    let pixel_shader = compile_shader(include_str!("../shaders/shell_ps.hlsl"), s!("ps_5_1"))?;
-    let root_signature = create_root_signature(device)?;
+    let pixel_shader = compile_pixel_shader(composite)?;
+    let root_signature = create_root_signature(device, composite)?;
 
     let mut blend = D3D12_BLEND_DESC::default();
     blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: true.into(),
+        BlendEnable: (!composite).into(),
         LogicOpEnable: false.into(),
         SrcBlend: D3D12_BLEND_ONE,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
@@ -239,23 +242,65 @@ fn create_pipeline(device: &ID3D12Device) -> Result<Pipeline> {
     })
 }
 
-fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
-    let parameters = [D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Constants: D3D12_ROOT_CONSTANTS {
-                ShaderRegister: 0,
-                RegisterSpace: 0,
-                Num32BitValues: CONSTANT_COUNT,
+fn compile_pixel_shader(composite: bool) -> Result<Vec<u8>> {
+    let source = include_str!("../shaders/shell_ps.hlsl");
+    if composite {
+        compile_shader(&format!("#define COMPOSITE\n{source}"), s!("ps_5_1"))
+    } else {
+        compile_shader(source, s!("ps_5_1"))
+    }
+}
+
+fn create_root_signature(device: &ID3D12Device, composite: bool) -> Result<ID3D12RootSignature> {
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 2,
+        ..Default::default()
+    };
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+        MaxLOD: f32::MAX,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..Default::default()
+    };
+    let parameters = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: CONSTANT_COUNT,
+                },
             },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    }];
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
+        NumParameters: if composite { 2 } else { 1 },
         pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
+        NumStaticSamplers: u32::from(composite),
+        pStaticSamplers: if composite {
+            &sampler
+        } else {
+            std::ptr::null()
+        },
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
 
@@ -294,8 +339,8 @@ mod tests {
     fn shaders_compile() {
         compile_shader(include_str!("../shaders/shell_vs.hlsl"), s!("vs_5_1"))
             .expect("shell vertex shader");
-        compile_shader(include_str!("../shaders/shell_ps.hlsl"), s!("ps_5_1"))
-            .expect("shell pixel shader");
+        compile_pixel_shader(false).expect("shell pixel shader");
+        compile_pixel_shader(true).expect("compositor pixel shader");
     }
 
     #[test]

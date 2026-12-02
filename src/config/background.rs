@@ -86,6 +86,10 @@ pub struct BackgroundConfig {
     pub image_repeat: bool,
     /// `background-opacity-cells`.
     pub opacity_cells: bool,
+    /// `floating-pane-opacity`; unset uses the normal window background.
+    pub floating_pane_opacity: Option<f64>,
+    /// `floating-pane-blur`, in logical pixels; zero disables in-window blur.
+    pub floating_pane_blur: u32,
     /// `unfocused-split-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
     /// `unfocused-split-fill`.
@@ -105,6 +109,8 @@ impl Default for BackgroundConfig {
             image_fit: BackgroundImageFit::Contain,
             image_repeat: false,
             opacity_cells: false,
+            floating_pane_opacity: None,
+            floating_pane_blur: 0,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
             split_divider_color: None,

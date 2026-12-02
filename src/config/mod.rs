@@ -1234,6 +1234,16 @@ impl Config {
             "background-opacity" => {
                 self.background_opacity = or_default(value, 1.0, window::parse_opacity)?;
             }
+            "floating-pane-opacity" => {
+                self.background.floating_pane_opacity = match value {
+                    Some("") => None,
+                    _ => Some(window::parse_opacity(value::required(value)?)?),
+                };
+            }
+            "floating-pane-blur" => {
+                self.background.floating_pane_blur =
+                    or_default(value, 0, value::parse_u32)?.min(32);
+            }
             "background-blur" => {
                 self.background_blur = if value == Some("") {
                     BackgroundBlur::Disabled

@@ -4,17 +4,15 @@
 //! shared command island that Partty anchors below the tab area; the palette,
 //! settings, theme picker, and find bar are later views of the same island.
 //!
-//! A frame is an ordered list of rounded panels. Panels are drawn after the
-//! terminal and before Present. Colors are **premultiplied** RGBA so they
-//! compose directly onto the acrylic/premultiplied swap chain, matching the
-//! cursor trail and the swap-chain clear.
+//! A frame is a list of rounded panels that share a z-order with terminal
+//! panes. Colors are **premultiplied** RGBA so they compose directly onto the
+//! acrylic/premultiplied swap chain, matching the cursor trail and its clear.
 
 use super::SurfaceRect;
 
 /// Stacking band for a shell panel.
 ///
-/// Callers supply panels in draw order. The band is informational so a host
-/// can build chrome and island geometry separately without interleaving them.
+/// These bands provide default z-indices above terminal panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShellLayer {
     /// Window chrome, such as the titlebar/tab strip.
@@ -28,8 +26,10 @@ pub enum ShellLayer {
 /// One rounded, optionally bordered panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShellPanel {
-    /// Stacking band.
-    pub layer: ShellLayer,
+    /// Back-to-front order, shared with terminal panes.
+    pub z_index: u64,
+    /// Blur radius for the layers below the panel, in physical pixels.
+    pub backdrop_blur: f32,
     /// Pixel rectangle.
     pub rect: SurfaceRect,
     /// Per-corner radius in pixels: top-left, top-right, bottom-right,
@@ -55,13 +55,28 @@ impl ShellPanel {
         alpha: f32,
     ) -> Self {
         Self {
-            layer,
+            z_index: (1 << 32) + layer as u64,
+            backdrop_blur: 0.0,
             rect,
             radii: [radius; 4],
             fill: premultiply(rgb, alpha),
             border: [0; 4],
             border_width: 0.0,
         }
+    }
+
+    /// Override the default stacking band.
+    #[must_use]
+    pub const fn with_z_index(mut self, z_index: u64) -> Self {
+        self.z_index = z_index;
+        self
+    }
+
+    /// Blur the layers behind the rounded panel before drawing its tint and border.
+    #[must_use]
+    pub const fn with_backdrop_blur(mut self, radius: f32) -> Self {
+        self.backdrop_blur = radius;
+        self
     }
 
     /// Replace the per-corner radii.
@@ -97,7 +112,7 @@ pub fn premultiply(rgb: [u8; 3], alpha: f32) -> [u8; 4] {
 /// One frame of shell geometry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShellFrame<'a> {
-    /// Panels in draw order.
+    /// Panels in submission order. Equal z-indices keep this order.
     pub panels: &'a [ShellPanel],
 }
 
