@@ -134,7 +134,8 @@ Modules:
 
 `link`, `link-url`, `link-osc8`, `link-previews`
 
-Mina also supports `pane-swap-duration`, `pane-zoom-duration`,
+Mina also supports `pane-animation-speed` (`off`, `fast`, `smooth`, `slow`),
+`pane-swap-duration`, `pane-zoom-duration`,
 `scroll-to-zoom`, `scroll-zoom-step`, `cursor-trail`, `cursor-trail-decay`,
 `cursor-trail-start-threshold`, `cursor-trail-color`,
 `cursor-trail-terminal-hopping`, and `background-blur-unfocused`. These settings are printed by `+show-config` and

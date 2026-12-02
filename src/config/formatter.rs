@@ -537,6 +537,12 @@ fn write_all(config: &Config) -> String {
         config.background.floating_pane_blur
     )
     .ok();
+    writeln!(
+        out,
+        "pane-animation-speed = {}",
+        config.window.pane_animation_speed
+    )
+    .ok();
     for (key, duration) in [
         ("pane-swap-duration", config.window.pane_swap_duration),
         ("pane-zoom-duration", config.window.pane_zoom_duration),

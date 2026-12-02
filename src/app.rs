@@ -1183,8 +1183,7 @@ impl App {
             && !crate::renderer::os_reduced_motion()
         {
             self.layout_motion = previous.zip(self.layout.clone()).and_then(|(from, to)| {
-                let duration =
-                    workspace::motion::swap_duration(self.config.window.pane_swap_duration);
+                let duration = workspace::motion::swap_duration(&self.config.window);
                 LayoutMotion::new(from, to, now, duration)
             });
         } else {
@@ -1224,7 +1223,7 @@ impl App {
             && self.pane_drag.is_none()
             && !crate::renderer::os_reduced_motion()
         {
-            let duration = workspace::motion::zoom_duration(self.config.window.pane_zoom_duration);
+            let duration = workspace::motion::zoom_duration(&self.config.window);
             FontMotion::new(
                 zoom.pane,
                 from,

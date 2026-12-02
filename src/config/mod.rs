@@ -90,7 +90,8 @@ use self::value::{Limit, ValueError};
 fn pane_interaction_and_cursor_trail_settings_round_trip() {
     let mut config = Config::default();
     config.load_str(
-        "focus-follows-mouse = true\npane-swap-duration = 2s\npane-zoom-duration = 0\n\
+        "focus-follows-mouse = true\npane-animation-speed = slow\n\
+         pane-swap-duration = 2s\npane-zoom-duration = 0\n\
          scroll-to-zoom = false\nscroll-zoom-step = 0.25\ncursor-trail = 3\n\
          cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
          cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n",
@@ -102,6 +103,10 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
         config.diagnostics()
     );
     assert!(config.window.focus_follows_mouse);
+    assert_eq!(
+        config.window.pane_animation_speed,
+        window::PaneAnimationSpeed::Slow
+    );
     assert_eq!(config.window.pane_swap_duration.as_millis(), 500);
     assert_eq!(config.window.pane_zoom_duration.as_millis(), 0);
     assert!(!config.mouse.scroll_to_zoom);
@@ -1211,6 +1216,13 @@ impl Config {
                 )?;
             }
             "focus-follows-mouse" => self.window.focus_follows_mouse = bool_value(value, false)?,
+            "pane-animation-speed" => {
+                self.window.pane_animation_speed = or_default(
+                    value,
+                    window::PaneAnimationSpeed::default(),
+                    window::PaneAnimationSpeed::parse,
+                )?;
+            }
             "pane-swap-duration" => {
                 self.window.pane_swap_duration = or_default(
                     value,

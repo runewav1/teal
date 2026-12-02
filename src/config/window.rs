@@ -467,6 +467,8 @@ pub struct WindowConfig {
     pub resize_overlay_duration: Duration,
     /// `focus-follows-mouse`.
     pub focus_follows_mouse: bool,
+    /// `pane-animation-speed`.
+    pub pane_animation_speed: PaneAnimationSpeed,
     /// `pane-swap-duration`.
     pub pane_swap_duration: Duration,
     /// `pane-zoom-duration`.
@@ -516,6 +518,7 @@ impl Default for WindowConfig {
             resize_overlay_position: ResizeOverlayPosition::Center,
             resize_overlay_duration: Duration::from_millis(750),
             focus_follows_mouse: false,
+            pane_animation_speed: PaneAnimationSpeed::default(),
             pane_swap_duration: PANE_SWAP_DURATION,
             pane_zoom_duration: PANE_ZOOM_DURATION,
             maximize: false,
@@ -533,6 +536,17 @@ impl WindowConfig {
         if self.height > 0 {
             self.height = self.height.max(4);
         }
+    }
+}
+
+config_enum! {
+    /// Timing preset for pane layout and font zoom transitions.
+    pub enum PaneAnimationSpeed {
+        Off = "off",
+        Fast = "fast",
+        #[default]
+        Smooth = "smooth",
+        Slow = "slow",
     }
 }
 

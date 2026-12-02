@@ -3,26 +3,49 @@
 use std::time::{Duration, Instant};
 
 use super::{ContentLayout, PaneId, RectPx};
+use crate::config::window::{MAX_PANE_MOTION_MS, PaneAnimationSpeed, WindowConfig};
 use crate::renderer::animation::{Timeline, Tween};
 
-pub fn swap_duration(configured: crate::config::value::Duration) -> Duration {
-    duration_override("MINA_PANE_SWAP_MS", configured)
+pub fn swap_duration(config: &WindowConfig) -> Duration {
+    motion_duration(
+        config.pane_animation_speed,
+        Duration::from_nanos(config.pane_swap_duration.duration),
+        "MINA_PANE_SWAP_MS",
+    )
 }
 
-pub fn zoom_duration(configured: crate::config::value::Duration) -> Duration {
-    duration_override("MINA_PANE_ZOOM_MS", configured)
+pub fn zoom_duration(config: &WindowConfig) -> Duration {
+    motion_duration(
+        config.pane_animation_speed,
+        Duration::from_nanos(config.pane_zoom_duration.duration),
+        "MINA_PANE_ZOOM_MS",
+    )
 }
 
-fn duration_override(key: &str, configured: crate::config::value::Duration) -> Duration {
-    let max = Duration::from_millis(crate::config::window::MAX_PANE_MOTION_MS);
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map_or_else(
-            || Duration::from_nanos(configured.duration),
-            Duration::from_millis,
-        )
-        .min(max)
+fn motion_duration(speed: PaneAnimationSpeed, configured: Duration, key: &str) -> Duration {
+    let override_ms = std::env::var(key).ok().and_then(|value| value.parse().ok());
+    resolve_duration(speed, configured, override_ms)
+}
+
+fn resolve_duration(
+    speed: PaneAnimationSpeed,
+    configured: Duration,
+    override_ms: Option<u64>,
+) -> Duration {
+    let max = Duration::from_millis(MAX_PANE_MOTION_MS);
+    if let Some(ms) = override_ms
+        && speed != PaneAnimationSpeed::Off
+    {
+        return Duration::from_millis(ms).min(max);
+    }
+    let configured = configured.min(max);
+    let duration = match speed {
+        PaneAnimationSpeed::Off => Duration::ZERO,
+        PaneAnimationSpeed::Fast => configured * 2 / 3,
+        PaneAnimationSpeed::Smooth => configured,
+        PaneAnimationSpeed::Slow => configured * 3 / 2,
+    };
+    duration.min(max)
 }
 
 pub struct FontMotion {
@@ -150,6 +173,21 @@ fn rect_from_edges(edges: [f64; 4]) -> RectPx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_presets_scale_durations_and_respect_overrides() {
+        use PaneAnimationSpeed::{Fast, Off, Slow, Smooth};
+
+        let ms = Duration::from_millis;
+        assert_eq!(resolve_duration(Smooth, ms(150), None), ms(150));
+        assert_eq!(resolve_duration(Fast, ms(150), None), ms(100));
+        assert_eq!(resolve_duration(Slow, ms(120), None), ms(180));
+        assert_eq!(resolve_duration(Slow, ms(400), None), ms(500));
+        assert_eq!(resolve_duration(Slow, Duration::ZERO, None), Duration::ZERO);
+        assert_eq!(resolve_duration(Fast, ms(150), Some(250)), ms(250));
+        assert_eq!(resolve_duration(Fast, ms(150), Some(900)), ms(500));
+        assert_eq!(resolve_duration(Off, ms(150), Some(250)), Duration::ZERO);
+    }
 
     #[test]
     fn tween_uses_both_edges_and_keeps_exact_endpoints() {

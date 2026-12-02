@@ -79,9 +79,12 @@ notch (default `1.0`).
 
 `motion.rs` uses `renderer/animation.rs` for swap and font zoom timing and
 interpolation.
-Set `pane-swap-duration` (default `150ms`) and `pane-zoom-duration` (default
-`120ms`). `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` override the config
-(0–500 ms; `0` disables that transition). Windows reduced motion takes
+`pane-animation-speed` scales `pane-swap-duration` (default `150ms`) and
+`pane-zoom-duration` (default `120ms`): `fast` uses two-thirds of the duration,
+`smooth` (default) leaves it unchanged, `slow` uses 1.5×, and `off` disables
+both transitions. `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` set exact durations
+in milliseconds unless the preset is `off`. Durations cap at `500ms`;
+`0` disables the corresponding transition. Windows reduced motion takes
 precedence. Zoom previews the current grid with a uniform scale and interpolated
 origin; repeated input retargets that preview. When it settles, the PTY reflows
 once at the target size. Keyboard input stays live; terminal pointer input pauses
