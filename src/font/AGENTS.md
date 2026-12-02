@@ -52,7 +52,7 @@ emoji, rasterization, and atlas placement.
 
 ## Next
 
-Atlas upload and instanced glyph quads now exist in `renderer/dx12/text.rs`.
+Atlas upload and instanced glyph quads now exist in `renderer/win/text.rs`.
 The next renderer step is to replace the static sample line with live
 `RenderState` rows: cell backgrounds, glyph runs, cursor, underline,
 strikethrough, and selection.

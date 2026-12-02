@@ -7,7 +7,7 @@ const DOWN: u8 = 8;
 
 /// Emit disjoint pixel rectangles `[left, top, right, bottom]` and coverage.
 /// Returns false for characters that should still use the font atlas.
-pub(super) fn rectangles(
+pub fn rectangles(
     codepoint: u32,
     [width, height]: [u32; 2],
     box_thickness: u32,

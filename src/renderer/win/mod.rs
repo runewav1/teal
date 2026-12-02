@@ -1,16 +1,6 @@
-//! Direct3D 12 renderer backend.
-//!
-//! This is the M0 bring-up path: a DXGI flip-model swap chain attached to the
-//! `winit` window, cleared to a solid color every frame. Terminal glyph and
-//! cell rendering is layered on top of this command list in later milestones.
-//!
-//! Architecture note: the backend mirrors the shape of Windows Terminal's
-//! `BackendD3D` rather than its D2D layer. The queue, swap chain, descriptor
-//! heaps, and frame fence are the pieces that survive unchanged once glyph
-//! atlases and instanced cell quads are added.
+//! Windows renderer: Direct3D 12 drawing, DXGI presentation, and DirectComposition.
 
 mod acrylic;
-mod cell_glyph;
 mod composite;
 mod shell;
 mod text;
@@ -68,6 +58,8 @@ use self::composite::Compositor;
 use self::shell::ShellPipeline;
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
+
+pub(super) use acrylic::apply_env_overrides as apply_backdrop_env_overrides;
 
 const FRAME_COUNT: usize = 3;
 /// Animation frame interval until the host reports the display refresh rate.
@@ -1409,34 +1401,10 @@ fn padding_extension(
     rect: SurfaceRect,
     grid_clip: RECT,
 ) -> Option<(SurfaceRect, u32)> {
-    use crate::config::window::PaddingColor;
-    use crate::terminal::{page::SemanticPrompt, screen_set::Key};
-
-    if mode == PaddingColor::Background
-        || state.rows == 0
-        || state.cols == 0
-        || grid_clip.left >= grid_clip.right
-        || grid_clip.top >= grid_clip.bottom
-    {
+    if grid_clip.left >= grid_clip.right || grid_clip.top >= grid_clip.bottom {
         return None;
     }
-    if mode == PaddingColor::ExtendAlways || state.screen == Key::Alternate {
-        return Some((rect, 3));
-    }
-
-    let start = state.viewport_start();
-    let extend_row = |index| {
-        state.row_data.get(index).is_some_and(|row: &crate::terminal::render::RenderRow| {
-            row.raw.semantic_prompt() == SemanticPrompt::None
-                && row.cells.iter().all(|cell| {
-                    !matches!(cell.raw.codepoint(), 0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4)
-                        && cell.style.bg(&cell.raw, &state.colors.palette)
-                            .is_some_and(|bg| bg != state.colors.background)
-                })
-        })
-    };
-    let top = extend_row(start);
-    let bottom = extend_row(start + usize::from(state.rows) - 1);
+    let [top, bottom] = super::padding::extended_rows(mode, state)?;
     Some((rect, u32::from(top) | (u32::from(bottom) << 1)))
 }
 

@@ -1,8 +1,7 @@
-//! Platform renderer backends.
+//! Shared renderer contracts and target-selected backend.
 //!
-//! The host and terminal layers are platform-neutral. Only the Direct3D 12
-//! backend exists today; Linux and macOS will get backends alongside the
-//! Ghostty OpenGL/Metal ports.
+//! Shared frame descriptions and rendering math have no graphics API dependency.
+//! Windows uses Direct3D 12; other targets currently use the placeholder backend.
 
 use crate::config::Config;
 use crate::config::window::{PaddingBalance, PaddingColor};
@@ -10,6 +9,12 @@ use crate::terminal::color::RGB;
 use crate::terminal::style::BoldColor;
 
 pub(crate) mod animation;
+
+/// Cell-aligned shapes for built-in terminal glyphs.
+pub mod cell_glyph;
+
+/// Terminal grid padding color policy.
+pub mod padding;
 
 // The trail compares floating-point decays directly to mirror Kitty; the
 // negated comparisons deliberately treat NaN as "no motion".
@@ -23,7 +28,7 @@ pub mod shell;
 
 pub use shell::{IslandLayout, ShellFrame, ShellLayer, ShellPanel, island_layout};
 
-/// A pixel rectangle in the swap-chain surface.
+/// A pixel rectangle in the render surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SurfaceRect {
     /// Left edge.
@@ -73,9 +78,9 @@ pub struct PaneFrame<'a> {
     pub focused: bool,
 }
 
-#[cfg(windows)]
 impl PaneFrame<'_> {
-    fn background_opacity(&self, window_opacity: f32) -> f32 {
+    /// Effective background opacity, including a floating pane's override.
+    pub fn background_opacity(&self, window_opacity: f32) -> f32 {
         if self.floating {
             self.floating_opacity
                 .filter(|alpha| alpha.is_finite())
@@ -85,7 +90,8 @@ impl PaneFrame<'_> {
         }
     }
 
-    fn is_composited(&self, window_opacity: f32) -> bool {
+    /// Whether the floating pane needs to composite against lower layers.
+    pub fn is_composited(&self, window_opacity: f32) -> bool {
         self.floating
             && self.background_opacity(window_opacity) < 1.0
             && (self.floating_opacity.is_some() || self.backdrop_blur > 0.0)
@@ -130,8 +136,7 @@ pub const DEFAULT_BACKDROP_OPACITY: f32 = 0.85;
 /// - `background` — the tint color. The terminal background is still used by
 ///   the renderer if a caller leaves [`BackdropOptions::tint`] as `None`.
 ///
-/// The `MINA_*` environment variables remain as overrides for development and
-/// for the pre-config behavior:
+/// On Windows the `MINA_*` environment variables provide development overrides:
 ///
 /// - `MINA_ACRYLIC` — `1`/`true`/`yes`/`on` enables the backdrop.
 /// - `MINA_BACKGROUND_OPACITY` — tint/clear opacity in `0.0..=1.0`.
@@ -196,46 +201,8 @@ impl BackdropOptions {
     }
 
     fn apply_env_overrides(&mut self) {
-        if let Some(value) = std::env::var_os("MINA_ACRYLIC") {
-            let value = value.to_string_lossy();
-            self.enabled = matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
-        }
-
-        if let Some(value) = std::env::var_os("MINA_ACRYLIC_KEEP_UNFOCUSED") {
-            let value = value.to_string_lossy();
-            self.keep_unfocused = matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
-        }
-
-        if let Some(value) = std::env::var_os("MINA_BACKGROUND_OPACITY") {
-            let value = value.to_string_lossy();
-            match value.trim().parse::<f32>() {
-                Ok(opacity) if opacity.is_finite() => {
-                    self.opacity = opacity.clamp(0.0, 1.0);
-                }
-                _ => eprintln!(
-                    "mina: ignoring invalid MINA_BACKGROUND_OPACITY={value:?} \
-                     (expected 0.0..=1.0); using {}",
-                    self.opacity
-                ),
-            }
-        }
-
-        if let Some(value) = std::env::var_os("MINA_ACRYLIC_TINT") {
-            let value = value.to_string_lossy();
-            match parse_hex_color(value.trim()) {
-                Some(tint) => self.tint = Some(tint),
-                None => eprintln!(
-                    "mina: ignoring invalid MINA_ACRYLIC_TINT={value:?} \
-                     (expected RRGGBB); using the configured background"
-                ),
-            }
-        }
+        #[cfg(windows)]
+        win::apply_backdrop_env_overrides(self);
     }
 
     /// Clamp opacity and disable the backdrop for a fully opaque background.
@@ -577,12 +544,9 @@ impl ColorConfig {
     }
 }
 
-/// Renderer text and layout configuration.
-///
 /// Bound the physical em size used by both layout and the glyph atlas, even
 /// when the configured size or monitor scale is unusually large.
-#[cfg(any(windows, test))]
-pub(crate) fn raster_font_px(size: f32, scale: f32) -> f32 {
+pub fn raster_font_px(size: f32, scale: f32) -> f32 {
     if size.is_nan() {
         12.0 * scale
     } else {
@@ -617,8 +581,8 @@ impl Default for SplitAppearance {
 }
 
 impl SplitAppearance {
-    #[cfg(any(windows, test))]
-    fn overlay(self, focused: bool, pane_count: usize, background: [u8; 3]) -> Option<[u8; 4]> {
+    /// Resolve the RGBA dimming fill for an inactive pane.
+    pub fn overlay(self, focused: bool, pane_count: usize, background: [u8; 3]) -> Option<[u8; 4]> {
         if focused || pane_count <= 1 || !self.unfocused_opacity.is_finite() {
             return None;
         }
@@ -711,34 +675,19 @@ impl RendererConfig {
     }
 }
 
-fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
-    let value = value.strip_prefix('#').unwrap_or(value);
-    if value.len() != 6 || !value.is_ascii() {
-        return None;
-    }
-    let r = u8::from_str_radix(&value[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&value[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&value[4..6], 16).ok()?;
-    Some([r, g, b])
-}
-
 #[cfg(windows)]
-mod dx12;
-
-#[cfg(windows)]
-pub use dx12::Renderer;
-#[cfg(windows)]
-pub(crate) use dx12::os_reduced_motion;
-#[cfg(not(windows))]
-pub(crate) fn os_reduced_motion() -> bool {
-    false
-}
+mod win;
 
 #[cfg(not(windows))]
 mod unsupported;
 
 #[cfg(not(windows))]
-pub use unsupported::Renderer;
+use unsupported as backend;
+#[cfg(windows)]
+use win as backend;
+
+pub use backend::Renderer;
+pub(crate) use backend::os_reduced_motion;
 
 #[cfg(test)]
 mod tests {
@@ -773,15 +722,6 @@ mod tests {
             .overlay(false, 2, background),
             None
         );
-    }
-
-    #[test]
-    fn parses_hex_colors() {
-        assert_eq!(parse_hex_color("ff8000"), Some([0xff, 0x80, 0x00]));
-        assert_eq!(parse_hex_color("#00FF10"), Some([0x00, 0xff, 0x10]));
-        assert_eq!(parse_hex_color("12345"), None);
-        assert_eq!(parse_hex_color("gg0000"), None);
-        assert_eq!(parse_hex_color(""), None);
     }
 
     #[test]

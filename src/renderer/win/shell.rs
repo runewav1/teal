@@ -162,7 +162,7 @@ pub(super) fn constants(
 }
 
 pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<Pipeline> {
-    let vertex_shader = compile_shader(include_str!("../shaders/shell_vs.hlsl"), s!("vs_5_1"))?;
+    let vertex_shader = compile_shader(include_str!("shaders/shell_vs.hlsl"), s!("vs_5_1"))?;
     let pixel_shader = compile_pixel_shader(composite)?;
     let root_signature = create_root_signature(device, composite)?;
 
@@ -243,7 +243,7 @@ pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<
 }
 
 fn compile_pixel_shader(composite: bool) -> Result<Vec<u8>> {
-    let source = include_str!("../shaders/shell_ps.hlsl");
+    let source = include_str!("shaders/shell_ps.hlsl");
     if composite {
         compile_shader(&format!("#define COMPOSITE\n{source}"), s!("ps_5_1"))
     } else {
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn shaders_compile() {
-        compile_shader(include_str!("../shaders/shell_vs.hlsl"), s!("vs_5_1"))
+        compile_shader(include_str!("shaders/shell_vs.hlsl"), s!("vs_5_1"))
             .expect("shell vertex shader");
         compile_pixel_shader(false).expect("shell pixel shader");
         compile_pixel_shader(true).expect("compositor pixel shader");

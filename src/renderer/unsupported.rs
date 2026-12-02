@@ -16,6 +16,10 @@ use crate::terminal::render::RenderState;
 
 pub struct Renderer;
 
+pub(crate) fn os_reduced_motion() -> bool {
+    false
+}
+
 impl Renderer {
     pub(crate) const SUPPORTS_PANE_SWAP: bool = false;
 

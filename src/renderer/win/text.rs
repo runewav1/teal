@@ -308,8 +308,8 @@ pub(super) struct TextPipeline {
 
 impl TextPipeline {
     pub(super) fn new(device: &ID3D12Device) -> Result<Self> {
-        let vertex_shader = compile_shader(include_str!("../shaders/text_vs.hlsl"), s!("vs_5_1"))?;
-        let pixel_shader = compile_shader(include_str!("../shaders/text_ps.hlsl"), s!("ps_5_1"))?;
+        let vertex_shader = compile_shader(include_str!("shaders/text_vs.hlsl"), s!("vs_5_1"))?;
+        let pixel_shader = compile_shader(include_str!("shaders/text_ps.hlsl"), s!("ps_5_1"))?;
         let root_signature = create_root_signature(device)?;
         let pipeline_state =
             create_pipeline_state(device, &root_signature, &vertex_shader, &pixel_shader, true)?;
@@ -984,7 +984,7 @@ impl TextPipeline {
                 let codepoint = cell.raw.codepoint();
                 let builtin = (0x2500..=0x259F).contains(&codepoint)
                     && cell.grapheme.is_empty()
-                    && super::cell_glyph::rectangles(
+                    && crate::renderer::cell_glyph::rectangles(
                         codepoint,
                         [cell_width_px as u32, metrics.cell_height],
                         metrics.box_thickness,
@@ -2282,8 +2282,8 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
 #[cfg(test)]
 #[test]
 fn text_shaders_compile_with_pane_draw_constants() {
-    compile_shader(include_str!("../shaders/text_vs.hlsl"), s!("vs_5_1")).unwrap();
-    compile_shader(include_str!("../shaders/text_ps.hlsl"), s!("ps_5_1")).unwrap();
+    compile_shader(include_str!("shaders/text_vs.hlsl"), s!("vs_5_1")).unwrap();
+    compile_shader(include_str!("shaders/text_ps.hlsl"), s!("ps_5_1")).unwrap();
 }
 
 pub(super) fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {

@@ -63,6 +63,66 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE;
 use windows::core::{IUnknown, s, w};
 
+use crate::renderer::BackdropOptions;
+
+pub(in crate::renderer) fn apply_env_overrides(options: &mut BackdropOptions) {
+    let enabled = |value: &std::ffi::OsStr| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    };
+    if let Some(value) = std::env::var_os("MINA_ACRYLIC") {
+        options.enabled = enabled(&value);
+    }
+    if let Some(value) = std::env::var_os("MINA_ACRYLIC_KEEP_UNFOCUSED") {
+        options.keep_unfocused = enabled(&value);
+    }
+    if let Some(value) = std::env::var_os("MINA_BACKGROUND_OPACITY") {
+        let value = value.to_string_lossy();
+        match value.trim().parse::<f32>() {
+            Ok(opacity) if opacity.is_finite() => {
+                options.opacity = opacity.clamp(0.0, 1.0);
+            }
+            _ => eprintln!(
+                "mina: ignoring invalid MINA_BACKGROUND_OPACITY={value:?} \
+                 (expected 0.0..=1.0); using {}",
+                options.opacity
+            ),
+        }
+    }
+    if let Some(value) = std::env::var_os("MINA_ACRYLIC_TINT") {
+        let value = value.to_string_lossy();
+        match parse_hex_color(value.trim()) {
+            Some(tint) => options.tint = Some(tint),
+            None => eprintln!(
+                "mina: ignoring invalid MINA_ACRYLIC_TINT={value:?} \
+                 (expected RRGGBB); using the configured background"
+            ),
+        }
+    }
+}
+
+fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let value = value.strip_prefix('#').unwrap_or(value);
+    if value.len() != 6 || !value.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&value[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&value[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&value[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+#[test]
+fn parses_hex_colors() {
+    assert_eq!(parse_hex_color("ff8000"), Some([0xff, 0x80, 0x00]));
+    assert_eq!(parse_hex_color("#00FF10"), Some([0x00, 0xff, 0x10]));
+    assert_eq!(parse_hex_color("12345"), None);
+    assert_eq!(parse_hex_color("gg0000"), None);
+    assert_eq!(parse_hex_color(""), None);
+}
+
 const BACKDROP_SUBCLASS_ID: usize = 0x4d49;
 
 const WCA_ACCENT_POLICY: i32 = 19;

@@ -1,5 +1,11 @@
 # Renderer
 
+`mod.rs` selects the backend at compile time and exposes it through
+`renderer::Renderer`. Windows compiles `win/`, which owns DX12, DXGI,
+DirectComposition, and HLSL. Linux and macOS currently compile the
+`unsupported.rs` placeholder. Keep graphics API types and platform policy in
+the selected backend; shared code should produce geometry or rendering inputs.
+
 Windows-first renderer infrastructure. The design reference is the Windows
 Terminal clone at `../terminal/src/renderer`, especially:
 
@@ -16,17 +22,18 @@ D2D code.
 
 | File | Responsibility |
 |---|---|
-| `dx12/mod.rs` | device, queue, swap chain, RTVs, command list, fence, frame loop |
-| `dx12/acrylic.rs` | DirectComposition backdrop, acrylic/system-backdrop material |
-| `dx12/text.rs` | root signature, PSO, atlas textures, instance buffer, batches |
-| `dx12/trail.rs` | cursor trail root signature, PSO (lazy), root-constant draw |
-| `dx12/shell.rs` | application-shell rounded-panel root signature, PSO (lazy), root-constant draw |
+| `win/mod.rs` | DX12 device, queue, swap chain, RTVs, command list, fence, frame loop |
+| `win/acrylic.rs` | DirectComposition backdrop, acrylic/system-backdrop material and overrides |
+| `win/composite.rs` | DX12 in-window backdrop compositing |
+| `win/text.rs` | root signature, PSO, atlas textures, instance buffer, batches |
+| `win/trail.rs` | cursor trail root signature, PSO (lazy), root-constant draw |
+| `win/shell.rs` | application-shell rounded-panel root signature, PSO (lazy), root-constant draw |
 | `shell.rs` | platform-neutral shell panels and command-island geometry |
 | `animation.rs` | platform-neutral transition timing, frame deadlines, and interpolation |
 | `cursor_trail.rs` | platform-neutral cursor trail options and animation model |
-| `shaders/text_vs.hlsl` | quad expansion from `SV_VertexID` and pixel-to-NDC transform |
-| `shaders/text_ps.hlsl` | R8 coverage / RGBA color atlas sampling and blending |
-| `shaders/trail_vs.hlsl` / `trail_ps.hlsl` | trail quad as two triangles; cursor mask, premultiplied output |
+| `cell_glyph.rs` | backend-independent coverage rectangles for built-in block and box glyphs |
+| `padding.rs` | backend-independent policy for extending cell backgrounds into padding |
+| `win/shaders/` | Windows HLSL for text, shell panels, and cursor trails |
 
 ## Current pipeline
 
@@ -88,7 +95,7 @@ island anchored under the chrome, with square top corners and rounded bottom
 corners, so the palette, settings, theme picker, and find bar can later morph
 inside one surface.
 
-`renderer/dx12/shell.rs` draws it. Each panel is one `DrawInstanced(6, 1)`
+`renderer/win/shell.rs` draws it on Windows. Each panel is one `DrawInstanced(6, 1)`
 whose rect, radii, colors, and border width arrive as root constants; there is
 no vertex or instance buffer because a frame has only a few panels. The shader
 computes a rounded-rect signed distance, one-pixel antialiasing, and an inner
