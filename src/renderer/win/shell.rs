@@ -1,6 +1,6 @@
 //! Direct3D 12 application-shell pipeline.
 //!
-//! Draws the platform-neutral [`ShellFrame`] panels as rounded rectangles. Each
+//! Draws the platform-neutral shell panels as rounded rectangles. Each
 //! panel is one `DrawInstanced(6, 1)` whose geometry, corner radii, and colors
 //! arrive as root constants, so the shell has no vertex or instance resources.
 //! Panels are few (chrome plus the command island), so one draw per panel is
@@ -39,6 +39,7 @@ use windows::core::s;
 
 use super::text::{blob_message, compile_shader};
 use crate::renderer::shell::ShellPanel;
+use crate::renderer::{SurfaceRect, effects::RoundedMask};
 
 /// Root-constant count; see `shell_vs.hlsl`.
 pub(super) const CONSTANT_COUNT: u32 = 20;
@@ -56,7 +57,7 @@ pub(super) struct ShellPipeline {
     pipeline: Option<Pipeline>,
     position_scale: [f32; 2],
     viewport: D3D12_VIEWPORT,
-    scissor: RECT,
+    surface: SurfaceRect,
 }
 
 impl ShellPipeline {
@@ -66,7 +67,7 @@ impl ShellPipeline {
             pipeline: None,
             position_scale: [1.0, -1.0],
             viewport: D3D12_VIEWPORT::default(),
-            scissor: RECT::default(),
+            surface: SurfaceRect::default(),
         };
         pipeline.set_viewport(1, 1);
         pipeline
@@ -84,11 +85,11 @@ impl ShellPipeline {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        self.scissor = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
+        self.surface = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: width as u32,
+            height: height as u32,
         };
     }
 
@@ -98,7 +99,10 @@ impl ShellPipeline {
         command_list: &ID3D12GraphicsCommandList,
         panel: &ShellPanel,
     ) -> Result<()> {
-        if panel.is_empty() {
+        let clip = panel.mask().visible_in(self.surface);
+        if clip.is_empty()
+            || (panel.fill[3] == 0 && (panel.border[3] == 0 || panel.border_width <= 0.0))
+        {
             return Ok(());
         }
         if self.pipeline.is_none() {
@@ -113,7 +117,7 @@ impl ShellPipeline {
             command_list.SetPipelineState(&pipeline.pipeline_state);
             command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             command_list.RSSetViewports(&[self.viewport]);
-            command_list.RSSetScissorRects(&[self.scissor]);
+            command_list.RSSetScissorRects(&[scissor(clip)]);
         }
 
         let values = constants(panel, self.position_scale);
@@ -130,35 +134,39 @@ impl ShellPipeline {
     }
 }
 
-/// Pack one panel into the shader's root constants.
-pub(super) fn constants(
-    panel: &ShellPanel,
+pub(super) fn scissor(clip: SurfaceRect) -> RECT {
+    RECT {
+        left: clip.x as i32,
+        top: clip.y as i32,
+        right: (clip.x + clip.width) as i32,
+        bottom: (clip.y + clip.height) as i32,
+    }
+}
+
+/// Shared position and mask constants; each pixel shader owns the remaining values.
+pub(super) fn mask_constants(
+    mask: RoundedMask,
     position_scale: [f32; 2],
 ) -> [f32; CONSTANT_COUNT as usize] {
-    let fill = panel.fill.map(|channel| f32::from(channel) / 255.0);
-    let border = panel.border.map(|channel| f32::from(channel) / 255.0);
-    [
-        panel.rect.x as f32,
-        panel.rect.y as f32,
-        panel.rect.width as f32,
-        panel.rect.height as f32,
-        panel.radii[0],
-        panel.radii[1],
-        panel.radii[2],
-        panel.radii[3],
-        position_scale[0],
-        position_scale[1],
-        panel.border_width,
-        0.0,
-        fill[0],
-        fill[1],
-        fill[2],
-        fill[3],
-        border[0],
-        border[1],
-        border[2],
-        border[3],
-    ]
+    let rect = mask.rect;
+    let mut values = [0.0; CONSTANT_COUNT as usize];
+    values[..4].copy_from_slice(&[
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    ]);
+    values[4..8].copy_from_slice(&mask.radii.map(|radius| radius.max(0.0)));
+    values[8..10].copy_from_slice(&position_scale);
+    values
+}
+
+fn constants(panel: &ShellPanel, position_scale: [f32; 2]) -> [f32; CONSTANT_COUNT as usize] {
+    let mut values = mask_constants(panel.mask(), position_scale);
+    values[10] = panel.border_width.max(0.0);
+    values[12..16].copy_from_slice(&panel.fill.map(|channel| f32::from(channel) / 255.0));
+    values[16..20].copy_from_slice(&panel.border.map(|channel| f32::from(channel) / 255.0));
+    values
 }
 
 pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<Pipeline> {
@@ -243,12 +251,13 @@ pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<
 }
 
 fn compile_pixel_shader(composite: bool) -> Result<Vec<u8>> {
-    let source = include_str!("shaders/shell_ps.hlsl");
-    if composite {
-        compile_shader(&format!("#define COMPOSITE\n{source}"), s!("ps_5_1"))
+    const MASK: &str = include_str!("shaders/rounded_mask.hlsl");
+    let shader = if composite {
+        include_str!("shaders/composite_ps.hlsl")
     } else {
-        compile_shader(source, s!("ps_5_1"))
-    }
+        include_str!("shaders/shell_ps.hlsl")
+    };
+    compile_shader(&format!("{MASK}\n{shader}"), s!("ps_5_1"))
 }
 
 fn create_root_signature(device: &ID3D12Device, composite: bool) -> Result<ID3D12RootSignature> {

@@ -47,15 +47,16 @@ use crate::font::{FontStack, GlyphCache};
 use crate::renderer::cursor_trail::{
     CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
 };
+use crate::renderer::effects::RoundedMask;
 use crate::renderer::{
-    BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame, ShellLayer,
-    ShellPanel, SurfaceRect, TabBarFrame,
+    BackdropBlur, BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
+    ShellItem, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
 use self::acrylic::Backdrop;
-use self::composite::Compositor;
-use self::shell::ShellPipeline;
+use self::composite::{CompositeEffect, Compositor};
+use self::shell::{Pipeline, ShellPipeline};
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
@@ -164,6 +165,7 @@ pub struct Renderer {
     /// Rounded panels for window chrome and the command island.
     shell: ShellPipeline,
     compositor: Option<Compositor>,
+    composite_pipeline: Option<Pipeline>,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
@@ -354,6 +356,7 @@ impl Renderer {
             trail,
             shell,
             compositor: None,
+            composite_pipeline: None,
             built_generation: None,
             render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
             render_stats: RenderStats::default(),
@@ -708,7 +711,7 @@ impl Renderer {
     /// geometry is cached, so a frame where no pane's generation, rectangle,
     /// or focus changed reuses the previous instances and batches and only
     /// redraws them; when one pane changes, only that pane is rebuilt. Panes
-    /// and shell panels compose together in z-index order.
+    /// and shell items compose together in z-index order.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
@@ -745,6 +748,7 @@ impl Renderer {
         if self.text.has_retired() {
             self.wait_for_all_frames()?;
         }
+        self.prepare_compositor(false, false)?;
         self.text.set_frame(index);
         if self.trail_view.take().is_some() {
             self.reset_cursor_trail();
@@ -837,23 +841,15 @@ impl Renderer {
         if self.text.has_retired() {
             self.wait_for_all_frames()?;
         }
-        let needs_compositor = panes.iter().any(|pane| pane.is_composited(opacity))
-            || shell
-                .panels
-                .iter()
-                .any(|panel| !panel.is_empty() && panel.backdrop_blur > 0.0);
-        match (needs_compositor, self.compositor.is_some()) {
-            (true, false) => {
-                self.compositor = Some(Compositor::new(&self.device, self.width, self.height)?);
-            }
-            (false, true) => {
-                // The final overlay's command list can still use the scratch
-                // textures and their descriptor heaps after the UI hides it.
-                self.wait_for_all_frames()?;
-                self.compositor = None;
-            }
-            _ => {}
-        }
+        let surface = self.surface_rect();
+        let needs_isolation = panes
+            .iter()
+            .any(|pane| pane.is_composited(opacity) && !pane.rect.intersection(surface).is_empty());
+        let needs_blur = shell.items.iter().any(|item| {
+            matches!(item, ShellItem::Panel(panel)
+            if panel.backdrop_blur.enabled() && !panel.mask().visible_in(surface).is_empty())
+        });
+        self.prepare_compositor(needs_isolation, needs_blur)?;
         self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
         self.text.set_frame(index);
         let state_before = self.buffer_states[index];
@@ -894,6 +890,36 @@ impl Renderer {
         self.render_stats.submit_ns += submit_start.elapsed().as_nanos() as u64;
         self.render_stats.total_ns += total_start.elapsed().as_nanos() as u64;
         submitted
+    }
+
+    fn prepare_compositor(&mut self, needs_isolation: bool, needs_blur: bool) -> Result<()> {
+        if !needs_isolation && !needs_blur {
+            if self.compositor.is_some() {
+                self.wait_for_all_frames()?;
+                self.compositor = None;
+            }
+            return Ok(());
+        }
+        if self.composite_pipeline.is_none() {
+            self.composite_pipeline = Some(Compositor::create_pipeline(&self.device)?);
+        }
+        if let Some(compositor) = &self.compositor {
+            if compositor.has_isolated_layer() != needs_isolation {
+                // Do not rewrite t1 while submitted frames can still read it.
+                self.wait_for_all_frames()?;
+                self.compositor
+                    .as_mut()
+                    .expect("compositor exists")
+                    .set_isolated_layer(&self.device, needs_isolation)?;
+            }
+        } else {
+            let mut compositor = Compositor::new(&self.device, self.width, self.height)?;
+            if needs_isolation {
+                compositor.set_isolated_layer(&self.device, true)?;
+            }
+            self.compositor = Some(compositor);
+        }
+        Ok(())
     }
 
     fn submit_frame(&mut self, index: usize) -> Result<()> {
@@ -1055,7 +1081,7 @@ impl Renderer {
         // read the last pane's instances. Unchanged panes are copied from the
         // per-pane cache instead of walking every cell again.
         let build_start = Instant::now();
-        let build = self.text.build_frame(
+        let mut build = self.text.build_frame(
             &mut self.glyph_cache,
             panes,
             &self.config.colors,
@@ -1063,12 +1089,33 @@ impl Renderer {
             self.scale_factor,
             opacity,
             self.config.background_opacity_cells,
-        );
+        )?;
+        let surface = self.surface_rect();
+        let shell_batches = shell
+            .items
+            .iter()
+            .map(|item| match item {
+                ShellItem::Text(label)
+                    if !label
+                        .clip
+                        .unwrap_or(surface)
+                        .intersection(surface)
+                        .is_empty() =>
+                {
+                    self.text
+                        .append_shell_text(&mut self.glyph_cache, label, self.scale_factor)
+                }
+                _ => Ok(0..0),
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.glyph_cache.select_size(super::raster_font_px(
             self.config.font_size,
             self.scale_factor,
         ))?;
-        let build = build?;
+        let upload_start = Instant::now();
+        // Even reused pane geometry must be copied into the current back-buffer slot.
+        self.text.finish_frame()?;
+        build.upload_ns = upload_start.elapsed().as_nanos() as u64;
         self.render_stats.build_ns += build_start.elapsed().as_nanos() as u64;
         if self.text.bg_growth_needed() {
             // Replacing the shared bitmap texture or its SRV while an earlier
@@ -1108,10 +1155,10 @@ impl Renderer {
         self.trail_view = trail_view;
         let draw_start = Instant::now();
         let back_buffer = &self.back_buffers[index];
-        enum Draw<'a> {
+        enum Draw {
             Pane(usize),
             HoppingTrail,
-            Panel(&'a ShellPanel),
+            Shell(usize),
         }
         let mut layers: Vec<_> = panes
             .iter()
@@ -1125,9 +1172,10 @@ impl Renderer {
             }))
             .chain(
                 shell
-                    .panels
+                    .items
                     .iter()
-                    .map(|panel| (panel.z_index, Draw::Panel(panel))),
+                    .enumerate()
+                    .map(|(index, item)| (item.z_index(), Draw::Shell(index))),
             )
             .collect();
         layers.sort_by_key(|(z, _)| *z);
@@ -1142,13 +1190,35 @@ impl Renderer {
                     }
                     continue;
                 }
-                Draw::Panel(panel) => {
-                    if panel.backdrop_blur > 0.0
-                        && let Some(compositor) = &self.compositor
-                    {
-                        compositor.draw(&self.command_list, back_buffer, rtv, panel, false);
+                Draw::Shell(index) => {
+                    match &shell.items[index] {
+                        ShellItem::Panel(panel) => {
+                            if panel.backdrop_blur.enabled()
+                                && let Some(compositor) = &self.compositor
+                                && let Some(pipeline) = &self.composite_pipeline
+                            {
+                                compositor.draw(
+                                    pipeline,
+                                    &self.command_list,
+                                    back_buffer,
+                                    rtv,
+                                    CompositeEffect {
+                                        mask: panel.mask(),
+                                        blur: panel.backdrop_blur,
+                                        layer_dim: None,
+                                    },
+                                );
+                            }
+                            self.shell.draw(&self.command_list, panel)?;
+                        }
+                        ShellItem::Text(label) => {
+                            self.text
+                                .set_scissor(label.clip.unwrap_or(surface).intersection(surface));
+                            self.text.set_draw_transform([0.0; 2], 1.0);
+                            self.text
+                                .draw_foreground_range(&self.command_list, &shell_batches[index]);
+                        }
                     }
-                    self.shell.draw(&self.command_list, panel)?;
                     continue;
                 }
             };
@@ -1262,13 +1332,22 @@ impl Renderer {
                 .splits
                 .overlay(pane.focused, panes.len(), pane_bg);
             if let Some(compositor) = isolated {
-                let mut panel = ShellPanel::solid(ShellLayer::Chrome, pane.rect, 0.0, [0; 3], 0.0)
-                    .with_backdrop_blur(pane.backdrop_blur);
-                if let Some([r, g, b, alpha]) = dim {
-                    panel.border =
-                        crate::renderer::shell::premultiply([r, g, b], f32::from(alpha) / 255.0);
-                }
-                compositor.draw(&self.command_list, back_buffer, rtv, &panel, true);
+                let dim = dim.map_or([0.0; 4], |[r, g, b, alpha]| {
+                    premultiplied([r, g, b], f32::from(alpha) / 255.0)
+                });
+                compositor.draw(
+                    self.composite_pipeline
+                        .as_ref()
+                        .expect("compositor pipeline exists"),
+                    &self.command_list,
+                    back_buffer,
+                    rtv,
+                    CompositeEffect {
+                        mask: RoundedMask::rectangle(pane.rect),
+                        blur: BackdropBlur::new(pane.backdrop_blur),
+                        layer_dim: Some(dim),
+                    },
+                );
             } else if let Some(color) = dim {
                 self.text.set_scissor(pane.rect);
                 self.text.draw_pane_overlay(&self.command_list, color);
@@ -1300,10 +1379,8 @@ impl Renderer {
         self.render_stats.geom_ns += build.geometry_ns;
         self.render_stats.assemble_ns += build.assemble_ns;
         self.render_stats.upload_ns += build.upload_ns;
-        if !build.reused {
-            self.render_stats.instances_uploaded += self.text.instance_count() as u64;
-            self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
-        }
+        self.render_stats.instances_uploaded += self.text.instance_count() as u64;
+        self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
 
         if !self.render_debug {
             return;

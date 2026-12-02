@@ -23,10 +23,17 @@ pub mod cursor_trail;
 
 pub use cursor_trail::CursorTrailOptions;
 
-/// Application shell geometry: chrome and the shared command island.
+/// Backend-independent in-window effects.
+pub mod effects;
+pub use effects::BackdropBlur;
+
+/// Application-shell drawing primitives and layout geometry.
 pub mod shell;
 
-pub use shell::{IslandLayout, ShellFrame, ShellLayer, ShellPanel, island_layout};
+pub use shell::{
+    IslandLayout, ShellFrame, ShellItem, ShellLayer, ShellPanel, ShellText, TextAlign,
+    island_layout,
+};
 
 /// A pixel rectangle in the render surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,6 +48,32 @@ pub struct SurfaceRect {
     pub height: u32,
 }
 
+impl SurfaceRect {
+    /// True when either dimension is zero.
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Intersect two rectangles without overflowing their edges.
+    pub fn intersection(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            width: self
+                .x
+                .saturating_add(self.width)
+                .min(other.x.saturating_add(other.width))
+                .saturating_sub(x),
+            height: self
+                .y
+                .saturating_add(self.height)
+                .min(other.y.saturating_add(other.height))
+                .saturating_sub(y),
+        }
+    }
+}
 /// One pane to draw in a multi-pane frame.
 #[derive(Clone, Copy)]
 pub struct PaneFrame<'a> {
@@ -94,7 +127,7 @@ impl PaneFrame<'_> {
     pub fn is_composited(&self, window_opacity: f32) -> bool {
         self.floating
             && self.background_opacity(window_opacity) < 1.0
-            && (self.floating_opacity.is_some() || self.backdrop_blur > 0.0)
+            && (self.floating_opacity.is_some() || BackdropBlur::new(self.backdrop_blur).enabled())
     }
 }
 

@@ -1,14 +1,14 @@
-//! Platform-neutral application shell geometry.
+//! Platform-neutral application shell drawing.
 //!
 //! The shell is the layer above terminal content. It owns window chrome and the
 //! shared command island that Partty anchors below the tab area; the palette,
 //! settings, theme picker, and find bar are later views of the same island.
 //!
-//! A frame is a list of rounded panels that share a z-order with terminal
-//! panes. Colors are **premultiplied** RGBA so they compose directly onto the
-//! acrylic/premultiplied swap chain, matching the cursor trail and its clear.
+//! Items share a z-order with terminal panes. Panel colors are premultiplied;
+//! text colors are straight RGBA so glyph coverage is applied exactly once.
 
-use super::SurfaceRect;
+use super::effects::RoundedMask;
+use super::{BackdropBlur, SurfaceRect};
 
 /// Stacking band for a shell panel.
 ///
@@ -23,15 +23,24 @@ pub enum ShellLayer {
     Overlay = 2,
 }
 
+impl ShellLayer {
+    /// Base z-index for items in this band.
+    pub const fn z_index(self) -> u64 {
+        (1 << 32) + self as u64
+    }
+}
+
 /// One rounded, optionally bordered panel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShellPanel {
     /// Back-to-front order, shared with terminal panes.
     pub z_index: u64,
-    /// Blur radius for the layers below the panel, in physical pixels.
-    pub backdrop_blur: f32,
+    /// Filter applied to layers below the panel.
+    pub backdrop_blur: BackdropBlur,
     /// Pixel rectangle.
     pub rect: SurfaceRect,
+    /// Optional axis-aligned clip in surface pixels.
+    pub clip: Option<SurfaceRect>,
     /// Per-corner radius in pixels: top-left, top-right, bottom-right,
     /// bottom-left. The command island uses square top corners and rounded
     /// bottom corners so it joins the chrome edge, like Partty's island.
@@ -55,9 +64,10 @@ impl ShellPanel {
         alpha: f32,
     ) -> Self {
         Self {
-            z_index: (1 << 32) + layer as u64,
-            backdrop_blur: 0.0,
+            z_index: layer.z_index(),
+            backdrop_blur: BackdropBlur::default(),
             rect,
+            clip: None,
             radii: [radius; 4],
             fill: premultiply(rgb, alpha),
             border: [0; 4],
@@ -74,8 +84,21 @@ impl ShellPanel {
 
     /// Blur the layers behind the rounded panel before drawing its tint and border.
     #[must_use]
-    pub const fn with_backdrop_blur(mut self, radius: f32) -> Self {
-        self.backdrop_blur = radius;
+    pub fn with_backdrop_blur(self, radius: f32) -> Self {
+        self.with_backdrop(BackdropBlur::new(radius))
+    }
+
+    /// Set the backdrop radius and strength independently of the material.
+    #[must_use]
+    pub const fn with_backdrop(mut self, blur: BackdropBlur) -> Self {
+        self.backdrop_blur = blur;
+        self
+    }
+
+    /// Clip the material and its backdrop effect to the same visible region.
+    #[must_use]
+    pub const fn with_clip(mut self, clip: SurfaceRect) -> Self {
+        self.clip = Some(clip);
         self
     }
 
@@ -97,7 +120,90 @@ impl ShellPanel {
     /// True when this panel covers no pixels.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.rect.width == 0 || self.rect.height == 0
+        self.rect.is_empty()
+    }
+
+    /// Mask shared by the panel material and any backdrop effect.
+    pub const fn mask(&self) -> RoundedMask {
+        RoundedMask {
+            rect: self.rect,
+            radii: self.radii,
+            clip: self.clip,
+        }
+    }
+}
+
+/// Horizontal alignment around a text item's baseline anchor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    /// The anchor is at the left edge.
+    #[default]
+    Left,
+    /// The anchor is at the center.
+    Center,
+    /// The anchor is at the right edge.
+    Right,
+}
+
+/// A shaped, single-line label independent of the terminal grid.
+#[derive(Debug, Clone, Copy)]
+pub struct ShellText<'a> {
+    /// Equal z-indices retain submission order.
+    pub z_index: u64,
+    /// Text to shape, using the renderer's configured font and fallback.
+    pub text: &'a str,
+    /// Horizontal anchor and baseline, in surface pixels.
+    pub anchor: [f32; 2],
+    /// Font size in logical pixels; the backend applies the window DPI.
+    pub size: f32,
+    /// Straight RGBA, including label opacity.
+    pub color: [u8; 4],
+    /// Optional axis-aligned clip in surface pixels.
+    pub clip: Option<SurfaceRect>,
+    /// Horizontal alignment around the anchor.
+    pub align: TextAlign,
+    /// Use the configured font's bold face.
+    pub bold: bool,
+}
+
+impl<'a> ShellText<'a> {
+    /// Create a left-aligned label in the given stacking band.
+    pub const fn new(
+        layer: ShellLayer,
+        text: &'a str,
+        anchor: [f32; 2],
+        size: f32,
+        color: [u8; 4],
+    ) -> Self {
+        Self {
+            z_index: layer.z_index(),
+            text,
+            anchor,
+            size,
+            color,
+            clip: None,
+            align: TextAlign::Left,
+            bold: false,
+        }
+    }
+}
+
+/// One shell draw, ordered with other shell items and terminal panes.
+#[derive(Debug, Clone, Copy)]
+pub enum ShellItem<'a> {
+    /// Rounded fill, border, and optional backdrop effect.
+    Panel(ShellPanel),
+    /// Single-line shaped text.
+    Text(ShellText<'a>),
+}
+
+impl ShellItem<'_> {
+    /// Back-to-front order; equal values keep submission order.
+    pub const fn z_index(&self) -> u64 {
+        match self {
+            Self::Panel(panel) => panel.z_index,
+            Self::Text(text) => text.z_index,
+        }
     }
 }
 
@@ -112,18 +218,23 @@ pub fn premultiply(rgb: [u8; 3], alpha: f32) -> [u8; 4] {
 /// One frame of shell geometry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShellFrame<'a> {
-    /// Panels in submission order. Equal z-indices keep this order.
-    pub panels: &'a [ShellPanel],
+    /// Shapes and text in submission order. Equal z-indices keep this order.
+    pub items: &'a [ShellItem<'a>],
 }
 
 impl<'a> ShellFrame<'a> {
     /// An empty frame; drawing it is a no-op.
-    pub const EMPTY: Self = Self { panels: &[] };
+    pub const EMPTY: Self = Self::new(&[]);
 
-    /// True when the frame has no panels.
+    /// Borrow a frame's items without allocating or copying them.
+    pub const fn new(items: &'a [ShellItem<'a>]) -> Self {
+        Self { items }
+    }
+
+    /// True when the frame has no items.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.panels.is_empty()
+        self.items.is_empty()
     }
 }
 

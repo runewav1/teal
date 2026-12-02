@@ -2498,8 +2498,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
                 let pane_ids: Vec<_> = layout.panes.iter().map(|pane| pane.id).collect();
-                // The terminal fills the window. Shell panels stay empty until
-                // a command-palette view is opened.
+                // The terminal fills the window until a shell view submits UI items.
                 if let Err(err) = renderer.render_panes(&panes, None, ShellFrame::EMPTY, clear_rgb)
                 {
                     eprintln!("mina: render failed: {err:#}");

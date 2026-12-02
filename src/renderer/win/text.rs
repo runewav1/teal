@@ -60,7 +60,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{PCSTR, s};
 
 use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE, ShapedRun};
-use crate::renderer::{ColorConfig, PaneFrame};
+use crate::renderer::{ColorConfig, PaneFrame, ShellText, TextAlign};
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
@@ -222,8 +222,6 @@ pub(super) struct FrameBuild {
     pub panes_rebuilt: usize,
     /// Viewport rows that ran the cell walk this frame.
     pub rows_rebuilt: usize,
-    /// True when the previous frame was reused without reassembly or upload.
-    pub reused: bool,
     /// Time spent in the per-cell walk.
     pub geometry_ns: u64,
     /// Time spent copying cached/new pane instances into the frame.
@@ -280,7 +278,9 @@ pub(super) struct TextPipeline {
     frame_draws: Vec<PaneDraw>,
     /// Cell-color bitmaps for the current frame, indexed by [`PaneDraw::bg_index`].
     frame_bgs: Vec<Vec<[u8; 4]>>,
-    /// Whether `instances`, `batches`, and `frame_draws` match `frame_keys`.
+    /// End of the cached pane data, before any temporary shell labels.
+    pane_geometry_end: (usize, usize),
+    /// Whether the cached pane geometry matches `frame_keys`.
     frame_valid: bool,
     /// Per-pane geometry reuse; `MINA_RENDER_CACHE=0` rebuilds every frame.
     cache_enabled: bool,
@@ -384,6 +384,7 @@ impl TextPipeline {
             frame_generations: Vec::new(),
             frame_draws: Vec::new(),
             frame_bgs: Vec::new(),
+            pane_geometry_end: (0, 0),
             frame_valid: false,
             cache_enabled: true,
             bg_texture: None,
@@ -546,19 +547,14 @@ impl TextPipeline {
                 .map(|pane| pane.generation)
                 .eq(self.frame_generations.iter().copied())
         {
-            // The instance buffer is per back buffer, so a reused frame must
-            // still copy the cached instances into this frame's slot. Without
-            // this, redraws that do not change content draw whatever snapshot
-            // an earlier frame left in the slot.
-            let upload_start = Instant::now();
-            self.finish_frame()?;
+            self.instances.truncate(self.pane_geometry_end.0);
+            self.batches.truncate(self.pane_geometry_end.1);
             return Ok(FrameBuild {
                 panes_rebuilt: 0,
                 rows_rebuilt: 0,
-                reused: true,
                 geometry_ns: 0,
                 assemble_ns: 0,
-                upload_ns: upload_start.elapsed().as_nanos() as u64,
+                upload_ns: 0,
             });
         }
 
@@ -672,19 +668,79 @@ impl TextPipeline {
         self.panes
             .retain(|entry| self.frame_keys.iter().any(|key| key.id == entry.key.id));
 
-        let upload_start = Instant::now();
-        self.finish_frame()?;
-        let upload_ns = upload_start.elapsed().as_nanos() as u64;
+        self.pane_geometry_end = (self.instances.len(), self.batches.len());
         self.frame_valid = true;
 
         Ok(FrameBuild {
             panes_rebuilt,
             rows_rebuilt,
-            reused: false,
             geometry_ns,
             assemble_ns,
-            upload_ns,
+            upload_ns: 0,
         })
+    }
+
+    pub(super) fn append_shell_text(
+        &mut self,
+        cache: &mut GlyphCache,
+        label: &ShellText<'_>,
+        dpi: f32,
+    ) -> Result<Range<usize>> {
+        let start = self.batches.len();
+        if label.text.is_empty()
+            || label.color[3] == 0
+            || !label.anchor.iter().all(|coordinate| coordinate.is_finite())
+        {
+            return Ok(start..start);
+        }
+        cache.select_size(crate::renderer::raster_font_px(label.size, dpi))?;
+        let runs = cache.shape_style(label.text, label.bold);
+        let advance: f32 = runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| glyph.x_advance)
+            .sum();
+        let [x, baseline] = label.anchor;
+        let x = x - match label.align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => advance * 0.5,
+            TextAlign::Right => advance,
+        };
+        position_glyph_runs(
+            cache,
+            &runs,
+            label.bold,
+            [x, baseline],
+            label.color,
+            |kind, instance| {
+                // Merge neighboring glyphs on the same page without reordering
+                // overlapping glyphs from different faces/atlas pages.
+                let previous = self
+                    .batches
+                    .len()
+                    .checked_sub(1)
+                    .filter(|&index| index >= start);
+                if let Some(batch) = previous.map(|index| &mut self.batches[index])
+                    && batch.kind == kind
+                {
+                    batch.count += 1;
+                } else {
+                    self.batches.push(Batch {
+                        layer: Layer::Text,
+                        kind,
+                        start: self.instances.len() as u32,
+                        count: 1,
+                    });
+                }
+                self.instances.push(instance);
+            },
+        );
+        for (kind, page, _) in cache.take_dirty() {
+            if !self.pending_uploads.contains(&(kind, page)) {
+                self.pending_uploads.push((kind, page));
+            }
+        }
+        Ok(start..self.batches.len())
     }
 
     pub(super) fn pane_draw(&self, index: usize) -> &PaneDraw {
@@ -1965,12 +2021,31 @@ fn push_cell_glyphs(
     }
 
     let runs = cell_shaped_runs(cache, cell);
-    let mut pen_x = cell_origin_x;
+    position_glyph_runs(
+        cache,
+        &runs,
+        bold,
+        [cell_origin_x, baseline],
+        fg,
+        |kind, instance| {
+            items.push((Layer::Text, kind, instance));
+        },
+    );
+}
+
+fn position_glyph_runs(
+    cache: &mut GlyphCache,
+    runs: &[ShapedRun],
+    bold: bool,
+    anchor: [f32; 2],
+    color: [u8; 4],
+    mut push: impl FnMut(BatchKind, Instance),
+) {
+    let [mut pen_x, baseline] = anchor;
     for run in runs {
         for glyph in &run.glyphs {
-            if let Some(region) = cache.glyph(run.face, glyph.glyph_id, cell.style.bold()) {
-                items.push((
-                    Layer::Text,
+            if let Some(region) = cache.glyph(run.face, glyph.glyph_id, bold) {
+                push(
                     BatchKind::Atlas {
                         kind: region.kind,
                         page: region.page,
@@ -1982,9 +2057,9 @@ fn push_cell_glyphs(
                         ],
                         size: [region.width as f32, region.height as f32],
                         uv: region.uv(),
-                        color: fg,
+                        color,
                     },
-                ));
+                );
             }
             pen_x += glyph.x_advance;
         }

@@ -3,36 +3,40 @@
 use std::mem::ManuallyDrop;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-use crate::renderer::{ShellPanel, SurfaceRect};
+use crate::renderer::{BackdropBlur, SurfaceRect, effects::RoundedMask};
 
-use super::shell::{CONSTANT_COUNT, Pipeline, constants, create_pipeline};
+use super::shell::{CONSTANT_COUNT, Pipeline, create_pipeline, mask_constants, scissor};
 use super::transition_resource;
 
 /// Shared scratch surfaces. Command lists on the same queue use them in
-/// submission order, and their descriptors stay immutable until swap-chain resize.
+/// submission order. Wait for all frames before replacing an existing view.
 pub(super) struct Compositor {
-    pipeline: Pipeline,
     below: ID3D12Resource,
-    layer: ID3D12Resource,
+    isolated: Option<IsolatedLayer>,
     views: ID3D12DescriptorHeap,
-    layer_target: ID3D12DescriptorHeap,
+    surface: SurfaceRect,
     viewport: D3D12_VIEWPORT,
+}
+
+struct IsolatedLayer {
+    texture: ID3D12Resource,
+    target: ID3D12DescriptorHeap,
+}
+
+pub(super) struct CompositeEffect {
+    pub mask: RoundedMask,
+    pub blur: BackdropBlur,
+    /// `Some` composites the isolated foreground, optionally with a premultiplied dim color.
+    pub layer_dim: Option<[f32; 4]>,
 }
 
 impl Compositor {
     pub(super) fn new(device: &ID3D12Device, width: u32, height: u32) -> Result<Self> {
         let below = texture(device, width, height, D3D12_RESOURCE_FLAG_NONE)?;
-        let layer = texture(
-            device,
-            width,
-            height,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        )?;
         let views: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -42,40 +46,86 @@ impl Compositor {
             })
         }
         .context("failed to create layer shader views")?;
-        let layer_target: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: 1,
-                ..Default::default()
-            })
-        }
-        .context("failed to create the isolated layer render-target view")?;
         unsafe {
-            let mut handle = views.GetCPUDescriptorHandleForHeapStart();
-            device.CreateShaderResourceView(&below, None, handle);
-            handle.ptr += device
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                as usize;
-            device.CreateShaderResourceView(&layer, None, handle);
-            device.CreateRenderTargetView(
-                &layer,
+            device.CreateShaderResourceView(
+                &below,
                 None,
-                layer_target.GetCPUDescriptorHandleForHeapStart(),
+                views.GetCPUDescriptorHandleForHeapStart(),
             );
         }
-        Ok(Self {
-            pipeline: create_pipeline(device, true)?,
+        let compositor = Self {
             below,
-            layer,
+            isolated: None,
             views,
-            layer_target,
+            surface: SurfaceRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
             viewport: D3D12_VIEWPORT {
                 Width: width as f32,
                 Height: height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             },
-        })
+        };
+        compositor.write_layer_view(device);
+        Ok(compositor)
+    }
+
+    pub(super) fn create_pipeline(device: &ID3D12Device) -> Result<Pipeline> {
+        create_pipeline(device, true)
+    }
+
+    pub(super) const fn has_isolated_layer(&self) -> bool {
+        self.isolated.is_some()
+    }
+
+    pub(super) fn set_isolated_layer(&mut self, device: &ID3D12Device, needed: bool) -> Result<()> {
+        self.isolated = if needed {
+            let texture = texture(
+                device,
+                self.surface.width,
+                self.surface.height,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            )?;
+            let target: ID3D12DescriptorHeap = unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+            }
+            .context("failed to create the isolated layer render-target view")?;
+            unsafe {
+                device.CreateRenderTargetView(
+                    &texture,
+                    None,
+                    target.GetCPUDescriptorHandleForHeapStart(),
+                )
+            };
+            Some(IsolatedLayer { texture, target })
+        } else {
+            None
+        };
+        self.write_layer_view(device);
+        Ok(())
+    }
+
+    fn write_layer_view(&self, device: &ID3D12Device) {
+        // The shader only samples the second view for isolated draws.
+        let source = self
+            .isolated
+            .as_ref()
+            .map_or(&self.below, |layer| &layer.texture);
+        unsafe {
+            let mut handle = self.views.GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            device.CreateShaderResourceView(source, None, handle);
+        }
     }
 
     /// Select a blank isolated layer. Cell fills can replace its background
@@ -86,16 +136,21 @@ impl Compositor {
         rect: SurfaceRect,
         clear: [f32; 4],
     ) {
+        let layer = self.isolated.as_ref().expect("isolated layer was prepared");
         transition_resource(
             list,
-            &self.layer,
+            &layer.texture,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
         unsafe {
-            let target = self.layer_target.GetCPUDescriptorHandleForHeapStart();
+            let target = layer.target.GetCPUDescriptorHandleForHeapStart();
             list.OMSetRenderTargets(1, Some(&target), false, None);
-            list.ClearRenderTargetView(target, &clear, Some(&[self.clip(rect)]));
+            list.ClearRenderTargetView(
+                target,
+                &clear,
+                Some(&[scissor(rect.intersection(self.surface))]),
+            );
         }
     }
 
@@ -103,35 +158,39 @@ impl Compositor {
     /// The source is the current render target, including earlier overlays.
     pub(super) fn draw(
         &self,
+        pipeline: &Pipeline,
         list: &ID3D12GraphicsCommandList,
         target: &ID3D12Resource,
         target_view: D3D12_CPU_DESCRIPTOR_HANDLE,
-        panel: &ShellPanel,
-        isolated: bool,
+        effect: CompositeEffect,
     ) {
-        if isolated {
+        if effect.layer_dim.is_some() {
+            let layer = self.isolated.as_ref().expect("isolated layer was prepared");
             transition_resource(
                 list,
-                &self.layer,
+                &layer.texture,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             );
         }
-        let clip = self.clip(panel.rect);
-        if clip.left >= clip.right || clip.top >= clip.bottom {
+        let visible = effect.mask.visible_in(self.surface);
+        if visible.is_empty() {
             return;
         }
-        let radius = panel.backdrop_blur.clamp(0.0, 64.0);
         // Bilinear taps can read one pixel beyond the kernel radius.
-        let margin = radius.ceil() as u32 + 1;
-        let left = (clip.left as u32).saturating_sub(margin);
-        let top = (clip.top as u32).saturating_sub(margin);
+        let margin = if effect.blur.enabled() {
+            effect.blur.radius().ceil() as u32 + 1
+        } else {
+            0
+        };
+        let left = visible.x.saturating_sub(margin);
+        let top = visible.y.saturating_sub(margin);
         let region = D3D12_BOX {
             left,
             top,
             front: 0,
-            right: (clip.right as u32 + margin).min(self.viewport.Width as u32),
-            bottom: (clip.bottom as u32 + margin).min(self.viewport.Height as u32),
+            right: (visible.x + visible.width + margin).min(self.surface.width),
+            bottom: (visible.y + visible.height + margin).min(self.surface.height),
             back: 1,
         };
 
@@ -167,36 +226,27 @@ impl Compositor {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
 
-        let mut values = constants(
-            panel,
+        let mut values = mask_constants(
+            effect.mask,
             [2.0 / self.viewport.Width, -2.0 / self.viewport.Height],
         );
-        // The compositor variant uses the shell geometry constants, but
-        // substitutes blur radius and a foreground-source flag for material data.
-        values[11] = radius;
-        values[15] = f32::from(u8::from(isolated));
+        values[10] = effect.blur.strength();
+        values[11] = effect.blur.radius();
+        if let Some(dim) = effect.layer_dim {
+            values[12] = 1.0;
+            values[16..20].copy_from_slice(&dim);
+        }
         unsafe {
             list.OMSetRenderTargets(1, Some(&target_view), false, None);
-            list.SetGraphicsRootSignature(&self.pipeline.root_signature);
-            list.SetPipelineState(&self.pipeline.pipeline_state);
+            list.SetGraphicsRootSignature(&pipeline.root_signature);
+            list.SetPipelineState(&pipeline.pipeline_state);
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootDescriptorTable(1, self.views.GetGPUDescriptorHandleForHeapStart());
             list.SetGraphicsRoot32BitConstants(0, CONSTANT_COUNT, values.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[self.viewport]);
-            list.RSSetScissorRects(&[clip]);
+            list.RSSetScissorRects(&[scissor(visible)]);
             list.DrawInstanced(6, 1, 0, 0);
-        }
-    }
-
-    fn clip(&self, rect: SurfaceRect) -> RECT {
-        let width = self.viewport.Width as u32;
-        let height = self.viewport.Height as u32;
-        RECT {
-            left: rect.x.min(width) as i32,
-            top: rect.y.min(height) as i32,
-            right: rect.x.saturating_add(rect.width).min(width) as i32,
-            bottom: rect.y.saturating_add(rect.height).min(height) as i32,
         }
     }
 }

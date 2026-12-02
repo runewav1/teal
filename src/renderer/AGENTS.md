@@ -24,11 +24,12 @@ D2D code.
 |---|---|
 | `win/mod.rs` | DX12 device, queue, swap chain, RTVs, command list, fence, frame loop |
 | `win/acrylic.rs` | DirectComposition backdrop, acrylic/system-backdrop material and overrides |
-| `win/composite.rs` | DX12 in-window backdrop compositing |
+| `win/composite.rs` | DX12 backdrop snapshots, blur, and isolated layer composition |
 | `win/text.rs` | root signature, PSO, atlas textures, instance buffer, batches |
 | `win/trail.rs` | cursor trail root signature, PSO (lazy), root-constant draw |
 | `win/shell.rs` | application-shell rounded-panel root signature, PSO (lazy), root-constant draw |
-| `shell.rs` | platform-neutral shell panels and command-island geometry |
+| `shell.rs` | platform-neutral shell panels, text, and command-island geometry |
+| `effects.rs` | in-window backdrop effect parameters |
 | `animation.rs` | platform-neutral transition timing, frame deadlines, and interpolation |
 | `cursor_trail.rs` | platform-neutral cursor trail options and animation model |
 | `cell_glyph.rs` | backend-independent coverage rectangles for built-in block and box glyphs |
@@ -89,26 +90,25 @@ grids to the sampled bounds on each frame; font zoom refits on settle.
 
 ## Application shell layer
 
-`renderer/shell.rs` is the platform-neutral model: `ShellFrame` is an ordered
-list of `ShellPanel`s (rounded rectangles with per-corner radii, a premultiplied
-fill, and an optional border). `island_layout` computes the shared command
-island anchored under the chrome, with square top corners and rounded bottom
-corners, so the palette, settings, theme picker, and find bar can later morph
-inside one surface.
+`ShellFrame` borrows an ordered list of rounded panels and single-line text.
+Both accept screen-space clips and z-indices. Equal z-indices keep submission
+order. Panels have independent fill and border alpha. Labels take a baseline
+anchor, horizontal alignment, DPI-scaled size, color, and weight. Labels use
+the existing font fallback, glyph atlas, and frame instance upload; temporary
+UI batches never become part of the terminal geometry cache.
 
-`renderer/win/shell.rs` draws it on Windows. Each panel is one `DrawInstanced(6, 1)`
-whose rect, radii, colors, and border width arrive as root constants; there is
-no vertex or instance buffer because a frame has only a few panels. The shader
-computes a rounded-rect signed distance, one-pixel antialiasing, and an inner
-border, and outputs premultiplied `ONE`/`INV_SRC_ALPHA` like the trail and the
-composition swap chain. The PSO is created on the first non-empty frame, so a
-host with no shell surfaces pays nothing.
+`BackdropBlur` specifies a physical-pixel radius and an independent strength.
+The DX12 compositor copies only the visible region plus its kernel margin,
+filters premultiplied pixels from already-drawn layers, and writes back through
+the same rounded mask and clip as the panel. Floating panes use the same effect
+with an isolated foreground; their text opacity is preserved. The backdrop
+scratch texture is lazy, the second texture exists only for isolated draws,
+and descriptor changes and releases are fenced. This is separate from desktop
+acrylic.
 
-`app.rs` builds the frame after terminal panes and passes it to
-`Renderer::render_panes`. The frame is empty until a command-palette view is
-opened; the island then hangs from the top edge of the terminal workspace.
-Nothing is reserved above the terminal and no shell surface is visible while
-the frame is empty.
+`island_layout` provides the shared command-island geometry below the chrome.
+The application currently submits an empty shell frame. View state, input
+routing, and control layout belong to the application.
 
 ## Borderless window
 
@@ -403,14 +403,13 @@ same value syntax (the duration environment override takes bare milliseconds).
 - Kitty-style cursor trail
 - Borderless window with an invisible drag band, Alt+Shift+drag anywhere,
   resize, monitor movement, maximize/restore, and the system menu
-- Rounded shell panels and the command-island geometry, dormant until a palette view opens
+- Rounded shell panels, single-line labels, backdrop effects, and command-island geometry
 
 ## Not yet implemented
 
 - Command-island view state (palette, settings, theme, find), morph
   animation, and focus/overlay routing
-- Tab labels, window controls, and other shell text (the shell pipeline
-  currently draws rounded panels only)
+- Visible tab chrome, window controls, and shell accessibility
 - Selection gestures and search highlights
 - Underline variants (double, curly, dotted, dashed)
 - Atlas eviction and dirty-rect atlas uploads
