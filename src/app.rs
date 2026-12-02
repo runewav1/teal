@@ -1917,11 +1917,6 @@ impl ApplicationHandler<SessionEvent> for App {
 
         match self.initialize(event_loop) {
             Ok((window, renderer, mut workspace)) => {
-                // The window and its PTY are live. If Explorer launched us
-                // with a private console, hide it so the client-side frame is
-                // the only window. A launch from an existing terminal keeps
-                // that terminal's console (and its stdout/stderr).
-                hide_private_console();
                 workspace.drain_all();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
@@ -2718,32 +2713,6 @@ fn grid_inner_size(
 }
 
 /// Play the OS alert sound (`bell-features = system`).
-/// Hide a console window that was created for this process alone.
-///
-/// A GUI launch from Explorer gets its own console because the binary is a
-/// console-subsystem executable. Launching from an existing terminal must keep
-/// that terminal visible, so the process count disambiguates the two cases.
-#[cfg(windows)]
-fn hide_private_console() {
-    use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-
-    // SAFETY: both calls are valid without a console; they return null/zero.
-    unsafe {
-        let window = GetConsoleWindow();
-        if window.0.is_null() {
-            return;
-        }
-        let mut processes = [0u32; 2];
-        if GetConsoleProcessList(&mut processes) == 1 {
-            let _ = ShowWindow(window, SW_HIDE);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn hide_private_console() {}
-
 fn system_bell() {
     #[cfg(windows)]
     unsafe {

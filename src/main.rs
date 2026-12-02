@@ -4,9 +4,14 @@
 //! layer and exit. Otherwise the terminal launches with the default
 //! configuration plus any `--key=value` overrides.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::io::Write;
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
+
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -48,6 +53,37 @@ fn main() -> anyhow::Result<()> {
     match command {
         Some(command) => mina::app::run_with_config_command(config, Some(command)),
         None => mina::app::run_with_config(config),
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    // SAFETY: These calls use standard-handle slots and borrowed process handles.
+    // Run before any Rust stdio or worker threads use the handles.
+    unsafe {
+        let inherited = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|slot| {
+            (
+                slot,
+                GetStdHandle(slot)
+                    .ok()
+                    .filter(|handle| !handle.is_invalid()),
+            )
+        });
+        // Explorer has no console to attach to. Only join an existing console;
+        // never allocate one for a desktop launch.
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            // Keep any files or pipes supplied by the launcher.
+            for (slot, handle) in inherited {
+                if let Some(handle) = handle {
+                    let _ = SetStdHandle(slot, handle);
+                }
+            }
+        }
     }
 }
 
