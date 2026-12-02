@@ -27,22 +27,23 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FILL_MODE_SOLID,
-    D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_GPU_DESCRIPTOR_HANDLE,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
-    D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_LOGIC_OP_NOOP,
-    D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RASTERIZER_DESC,
-    D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_CONSTANTS,
-    D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
-    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_FILTER_MIN_MAG_MIP_POINT,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, D3D12_INPUT_ELEMENT_DESC,
+    D3D12_INPUT_LAYOUT_DESC, D3D12_LOGIC_OP_NOOP, D3D12_PIPELINE_STATE_FLAG_NONE,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE,
+    D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_TABLE,
+    D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
     D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SRV_DIMENSION_TEXTURE2D,
     D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_SAMPLER_DESC, D3D12_SUBRESOURCE_FOOTPRINT,
     D3D12_TEX2D_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_COPY_LOCATION,
@@ -419,13 +420,19 @@ impl TextPipeline {
     }
 
     /// Clip subsequent draws to a pane rectangle in surface pixels.
-    pub(super) fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
-        self.scissor = RECT {
-            left: x as i32,
-            top: y as i32,
-            right: x.saturating_add(width.max(1)) as i32,
-            bottom: y.saturating_add(height.max(1)) as i32,
-        };
+    pub(super) fn set_scissor(&mut self, rect: crate::renderer::SurfaceRect) {
+        self.scissor = self.scissor_for(rect);
+    }
+
+    fn scissor_for(&self, rect: crate::renderer::SurfaceRect) -> RECT {
+        let width = self.viewport[2] as u32;
+        let height = self.viewport[3] as u32;
+        RECT {
+            left: rect.x.min(width) as i32,
+            top: rect.y.min(height) as i32,
+            right: rect.x.saturating_add(rect.width).min(width) as i32,
+            bottom: rect.y.saturating_add(rect.height).min(height) as i32,
+        }
     }
 
     pub(super) const fn set_draw_transform(&mut self, origin: [f32; 2], scale: f32) {
@@ -435,29 +442,28 @@ impl TextPipeline {
 
     /// Convert the terminal render state into background, glyph, decoration,
     /// and cursor instances.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         &mut self,
         cache: &mut GlyphCache,
         state: &RenderState,
         colors: &ColorConfig,
-        origin_x: f32,
-        origin_y: f32,
         surface_opacity: f32,
         background_opacity_cells: bool,
     ) -> Result<()> {
         self.begin_frame();
         self.frame_draws.clear();
         self.frame_bgs.clear();
-        let draw = self.build_pane(
+        let (geometry, _) = Self::build_pane_geometry(
             cache,
             state,
             colors,
-            origin_x,
-            origin_y,
+            true,
+            &mut self.pending_uploads,
             surface_opacity,
             background_opacity_cells,
         )?;
+        self.cursor = geometry.cursor;
+        let draw = self.append_geometry(geometry);
         self.frame_draws.push(draw);
         self.finish_frame()
     }
@@ -691,35 +697,6 @@ impl TextPipeline {
 
     pub(super) const fn scissor(&self) -> RECT {
         self.scissor
-    }
-
-    /// Append one pane to the current frame, bypassing the pane cache.
-    ///
-    /// Used by the single-pane [`Self::build`] path. The multi-pane path uses
-    /// [`Self::build_frame`].
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_pane(
-        &mut self,
-        cache: &mut GlyphCache,
-        state: &RenderState,
-        colors: &ColorConfig,
-        origin_x: f32,
-        origin_y: f32,
-        surface_opacity: f32,
-        background_opacity_cells: bool,
-    ) -> Result<PaneDraw> {
-        let _ = (origin_x, origin_y);
-        let (geometry, _) = Self::build_pane_geometry(
-            cache,
-            state,
-            colors,
-            true,
-            &mut self.pending_uploads,
-            surface_opacity,
-            background_opacity_cells,
-        )?;
-        self.cursor = geometry.cursor;
-        Ok(self.append_geometry(geometry))
     }
 
     /// Build one pane's instances and batches, independent of frame position.
@@ -1350,6 +1327,7 @@ impl TextPipeline {
         command_list: &ID3D12GraphicsCommandList,
         draw: &PaneDraw,
         opacity: f32,
+        extend: Option<(crate::renderer::SurfaceRect, u32)>,
     ) -> Result<()> {
         if draw.bg_cols == 0 || draw.bg_rows == 0 {
             return Ok(());
@@ -1430,10 +1408,30 @@ impl TextPipeline {
             command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             command_list.IASetVertexBuffers(0, Some(&[view]));
             command_list.RSSetViewports(&[viewport]);
-            command_list.RSSetScissorRects(&[self.scissor]);
+            let scissor = extend.map_or(self.scissor, |(rect, _)| self.scissor_for(rect));
+            command_list.RSSetScissorRects(&[scissor]);
             command_list.SetGraphicsRootDescriptorTable(0, gpu_handle);
         }
-        self.set_draw_constants(command_list, 4, opacity.to_bits());
+        if let Some((_, flags)) = extend {
+            self.set_draw_constants(command_list, 5, opacity.to_bits());
+            let grid = [
+                flags,
+                draw.cell_size[0].to_bits(),
+                draw.cell_size[1].to_bits(),
+                cols,
+                rows,
+            ];
+            unsafe {
+                command_list.SetGraphicsRoot32BitConstants(
+                    1,
+                    grid.len() as u32,
+                    grid.as_ptr().cast(),
+                    7,
+                );
+            }
+        } else {
+            self.set_draw_constants(command_list, 4, opacity.to_bits());
+        }
         unsafe { command_list.DrawInstanced(6, 1, 0, 0) };
         Ok(())
     }
@@ -2358,7 +2356,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 7,
+                    Num32BitValues: 12,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -2379,11 +2377,19 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
     };
+    let samplers = [
+        sampler,
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+            ShaderRegister: 1,
+            ..sampler
+        },
+    ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 1,
-        pStaticSamplers: &sampler,
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
     };
 

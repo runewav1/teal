@@ -116,7 +116,7 @@ pub struct Context<'a> {
     /// The host applies the final PTY layout after a pane swap transition.
     pub swapped: bool,
     /// Focused font zoom: pane id, old and new physical cell heights.
-    pub zoomed: Option<(crate::workspace::PaneId, u32, u32)>,
+    pub(crate) zoomed: Option<FontZoom>,
 }
 
 impl Context<'_> {
@@ -620,11 +620,14 @@ impl Context<'_> {
     }
 
     fn focused_font_size(&self) -> Option<f32> {
+        let workspace = self.workspace.as_ref()?;
         Some(
-            self.workspace
-                .as_ref()?
-                .focused()
-                .font_size_override()
+            self.zoomed
+                .filter(|zoom| zoom.pane == workspace.focused_id())
+                .map_or_else(
+                    || workspace.focused().font_size_override(),
+                    |zoom| zoom.size,
+                )
                 .unwrap_or_else(|| {
                     self.renderer
                         .as_ref()
@@ -683,7 +686,12 @@ impl Context<'_> {
                 height: pane.rect.height,
             };
             let session = workspace.focused_mut();
-            if session.font_size_override() == size {
+            if self
+                .zoomed
+                .filter(|zoom| zoom.pane == id)
+                .map_or_else(|| session.font_size_override(), |zoom| zoom.size)
+                == size
+            {
                 return;
             }
             let old_cell = session.cell_size();
@@ -698,33 +706,22 @@ impl Context<'_> {
             } else {
                 renderer.cell_size()
             };
-            let pad = renderer.padding_insets();
-            let usable = (
-                surface
-                    .width
-                    .saturating_sub(pad.left.saturating_add(pad.right)),
-                surface
-                    .height
-                    .saturating_sub(pad.top.saturating_add(pad.bottom)),
-            );
+            let usable = renderer.padding_insets().available(surface);
             if !zoom_cell_fits(old_cell, cell, usable) {
                 return;
             }
-            let (cols, rows) = renderer.grid_size_with_cell(surface, cell);
-            if let Err(err) = renderer.prepare_pane_font_change() {
-                eprintln!("mina: font zoom atlas reset failed: {err:#}");
-                return;
-            }
-            if let Err(err) = session.resize_with_cell_size(cols, rows, cell.0, cell.1) {
-                eprintln!("mina: font zoom resize failed: {err:#}");
-                return;
-            }
-            session.set_font_size_override(size);
-            let from = self
-                .zoomed
-                .filter(|(pane, _, _)| *pane == id)
-                .map_or(old_cell.1, |(_, initial, _)| initial);
-            self.zoomed = Some((id, from, cell.1));
+            let old_fit = renderer.grid_fit(surface, old_cell);
+            let new_fit = renderer.grid_fit(surface, cell);
+            let before = old_fit.place(session.grid_size(), 1.0).padding;
+            let after = new_fit.place(new_fit.grid_size(), 1.0).padding;
+            self.zoomed = Some(FontZoom {
+                pane: id,
+                size,
+                from_height: old_cell.1,
+                to_height: cell.1,
+                from_origin: [before.left as f32, before.top as f32],
+                to_origin: [after.left as f32, after.top as f32],
+            });
         }
         self.request_redraw();
     }
@@ -845,6 +842,64 @@ impl Context<'_> {
             eprintln!("mina: action not supported yet: {name}");
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct FontZoom {
+    pub(crate) pane: crate::workspace::PaneId,
+    pub(crate) size: Option<f32>,
+    pub(crate) from_height: u32,
+    pub(crate) to_height: u32,
+    pub(crate) from_origin: [f32; 2],
+    pub(crate) to_origin: [f32; 2],
+}
+
+pub(crate) fn commit_font_zoom(
+    workspace: &mut Workspace,
+    renderer: &mut Renderer,
+    window: &Window,
+    zoom: FontZoom,
+) -> anyhow::Result<()> {
+    let size = window.inner_size();
+    let layout = workspace.layout(
+        RectPx {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        },
+        false,
+    );
+    let Some(pane) = layout.panes.iter().find(|pane| pane.id == zoom.pane) else {
+        return Ok(());
+    };
+    let Some(session) = workspace.session_mut(zoom.pane) else {
+        return Ok(());
+    };
+    if session.font_size_override() == zoom.size {
+        return Ok(());
+    }
+    let surface = SurfaceRect {
+        x: pane.rect.x,
+        y: pane.rect.y,
+        width: pane.rect.width,
+        height: pane.rect.height,
+    };
+    let cell = match zoom.size {
+        Some(size) => renderer.cell_size_for_font(size)?,
+        None => renderer.cell_size(),
+    };
+    if zoom_cell_fits(
+        session.cell_size(),
+        cell,
+        renderer.padding_insets().available(surface),
+    ) {
+        let (cols, rows) = renderer.grid_size_with_cell(surface, cell);
+        renderer.prepare_pane_font_change()?;
+        session.resize_with_cell_size(cols, rows, cell.0, cell.1)?;
+        session.set_font_size_override(zoom.size);
+    }
+    Ok(())
 }
 
 /// Resize every visible pane to match the current window layout.

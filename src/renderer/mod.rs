@@ -5,6 +5,7 @@
 //! Ghostty OpenGL/Metal ports.
 
 use crate::config::Config;
+use crate::config::window::{PaddingBalance, PaddingColor};
 use crate::terminal::color::RGB;
 use crate::terminal::style::BoldColor;
 
@@ -62,6 +63,8 @@ pub struct PaneFrame<'a> {
     pub font_size: Option<f32>,
     /// Visual scale around the pane's grid origin, used during font zoom.
     pub font_scale: f32,
+    /// Transient zoom origin in pane-local pixels. Settled grids use fitted padding.
+    pub font_origin: Option<[f32; 2]>,
     /// Whether this pane has keyboard focus and may draw a cursor and trail.
     pub focused: bool,
 }
@@ -256,6 +259,16 @@ pub struct Insets {
 }
 
 impl Insets {
+    /// Available physical pixels after reserving the configured insets.
+    pub const fn available(self, rect: SurfaceRect) -> (u32, u32) {
+        (
+            rect.width
+                .saturating_sub(self.left.saturating_add(self.right)),
+            rect.height
+                .saturating_sub(self.top.saturating_add(self.bottom)),
+        )
+    }
+
     /// Scale logical padding into physical pixels.
     pub fn scaled(self, scale_factor: f32) -> Self {
         let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
@@ -291,6 +304,170 @@ impl Insets {
             left: px(config.window.padding_x.top_left),
         }
     }
+}
+
+/// Physical-pixel sizing and positioning for a terminal within its pane.
+#[derive(Clone, Copy)]
+pub(crate) struct GridFit {
+    pub(crate) rect: SurfaceRect,
+    pub(crate) padding: Insets,
+    pub(crate) balance: PaddingBalance,
+    pub(crate) cell: (u32, u32),
+}
+
+impl GridFit {
+    pub(crate) fn grid_size(self) -> (u16, u16) {
+        let (width, height) = self.padding.available(self.rect);
+        (
+            (width / self.cell.0.max(1)).clamp(1, u32::from(u16::MAX)) as u16,
+            (height / self.cell.1.max(1)).clamp(1, u32::from(u16::MAX)) as u16,
+        )
+    }
+
+    /// Position the committed grid, or a scaled preview of it. Clip the preview
+    /// to the padded viewport until the PTY can commit the new grid.
+    pub(crate) fn place(self, grid: (u16, u16), requested_scale: f32) -> GridPlacement {
+        let (available_width, available_height) = self.padding.available(self.rect);
+        let width = u32::from(grid.0).saturating_mul(self.cell.0);
+        let height = u32::from(grid.1).saturating_mul(self.cell.1);
+        let scale = requested_scale;
+        let scaled = |px| {
+            if scale == 1.0 {
+                px
+            } else {
+                (px as f32 * scale).ceil() as u32
+            }
+        };
+        let (width, height) = (scaled(width), scaled(height));
+        let mut padding = self.padding;
+        let mut clip_width = available_width;
+        let mut clip_height = available_height;
+        if self.balance != PaddingBalance::False {
+            // Ghostty first fits with the explicit padding, then centers
+            // within the pane. Preserve both edges on odd pixel counts.
+            if available_width > 0 {
+                clip_width = width.min(available_width);
+                let remaining = self.rect.width - clip_width;
+                padding.left = remaining / 2;
+                padding.right = remaining - padding.left;
+            }
+            if available_height > 0 {
+                clip_height = height.min(available_height);
+                let remaining = self.rect.height - clip_height;
+                padding.top = remaining / 2;
+                if self.balance == PaddingBalance::True {
+                    let cap = self
+                        .padding
+                        .left
+                        .saturating_add(self.padding.right)
+                        .saturating_add(scaled(self.cell.0))
+                        / 2;
+                    padding.top = padding.top.min(cap);
+                }
+                padding.bottom = remaining - padding.top;
+            }
+        }
+        GridPlacement {
+            clip: SurfaceRect {
+                x: self
+                    .rect
+                    .x
+                    .saturating_add(padding.left.min(self.rect.width)),
+                y: self
+                    .rect
+                    .y
+                    .saturating_add(padding.top.min(self.rect.height)),
+                width: clip_width,
+                height: clip_height,
+            },
+            padding,
+            scale,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GridPlacement {
+    pub(crate) clip: SurfaceRect,
+    pub(crate) padding: Insets,
+    pub(crate) scale: f32,
+}
+
+#[cfg(test)]
+#[test]
+fn zoom_fit_keeps_padding_and_balances_only_after_sizing_the_grid() {
+    let fit = GridFit {
+        rect: SurfaceRect {
+            x: 50,
+            y: 20,
+            width: 123,
+            height: 97,
+        },
+        padding: Insets {
+            left: 9,
+            right: 13,
+            top: 17,
+            bottom: 25,
+        },
+        balance: PaddingBalance::Equal,
+        cell: (10, 16),
+    };
+    assert_eq!(fit.grid_size(), (10, 3));
+    let placed = fit.place(fit.grid_size(), 1.0);
+    assert_eq!(
+        placed.clip,
+        SurfaceRect {
+            x: 61,
+            y: 44,
+            width: 100,
+            height: 48
+        }
+    );
+    assert_eq!(
+        placed.padding,
+        Insets {
+            left: 11,
+            right: 12,
+            top: 24,
+            bottom: 25
+        }
+    );
+    let capped = GridFit {
+        balance: PaddingBalance::True,
+        ..fit
+    };
+    assert_eq!(capped.place(capped.grid_size(), 1.0).padding.top, 16);
+
+    let smaller = GridFit {
+        cell: (8, 12),
+        balance: PaddingBalance::False,
+        ..fit
+    };
+    assert_eq!(smaller.grid_size(), (12, 4));
+    let preview = smaller.place(smaller.grid_size(), 1.5);
+    assert_eq!(preview.scale, 1.5);
+    assert_eq!(preview.padding, fit.padding);
+    assert_eq!(
+        preview.clip,
+        SurfaceRect {
+            x: 59,
+            y: 37,
+            width: 101,
+            height: 55
+        }
+    );
+
+    let tiny = GridFit {
+        rect: SurfaceRect {
+            width: 5,
+            height: 8,
+            ..fit.rect
+        },
+        ..fit
+    };
+    assert_eq!(tiny.grid_size(), (1, 1));
+    let placed = tiny.place(tiny.grid_size(), 1.0);
+    assert_eq!((placed.clip.width, placed.clip.height), (0, 0));
 }
 
 /// A color that is fixed or follows the cell it is drawn on, Ghostty's
@@ -460,6 +637,10 @@ pub struct RendererConfig {
     pub font_hinting: bool,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
+    /// Distribution of leftover pixels around the grid.
+    pub padding_balance: PaddingBalance,
+    /// How to paint the area surrounding the terminal grid.
+    pub padding_color: PaddingColor,
     /// Cell, selection, and cursor colors.
     pub colors: ColorConfig,
     /// Apply the backdrop opacity to explicit cell background fills.
@@ -484,6 +665,8 @@ impl Default for RendererConfig {
                 bottom: 8,
                 left: 8,
             },
+            padding_balance: PaddingBalance::default(),
+            padding_color: PaddingColor::default(),
             colors: ColorConfig::default(),
             background_opacity_cells: false,
             splits: SplitAppearance::default(),
@@ -508,6 +691,8 @@ impl RendererConfig {
                 bottom: config.window.padding_y.bottom_right,
                 left: config.window.padding_x.top_left,
             },
+            padding_balance: config.window.padding_balance,
+            padding_color: config.window.padding_color,
             colors: ColorConfig::from_config(config),
             background_opacity_cells: config.background.opacity_cells,
             cursor_trail: cursor_trail::CursorTrailOptions::from_config(config.cursor.trail),

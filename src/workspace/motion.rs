@@ -34,6 +34,8 @@ pub struct FontMotion {
     pub(crate) pane: PaneId,
     from_height: f32,
     to_height: f32,
+    base_height: f32,
+    origins: [[f32; 2]; 2],
     started: Instant,
     duration: Duration,
 }
@@ -43,17 +45,23 @@ impl FontMotion {
         pane: PaneId,
         from_height: f32,
         to_height: u32,
+        base_height: u32,
+        origins: [[f32; 2]; 2],
         started: Instant,
         duration: Duration,
     ) -> Option<Self> {
         let to_height = to_height.max(1) as f32;
-        (!duration.is_zero() && from_height != to_height).then_some(Self {
-            pane,
-            from_height,
-            to_height,
-            started,
-            duration,
-        })
+        (!duration.is_zero() && (from_height != to_height || origins[0] != origins[1])).then_some(
+            Self {
+                pane,
+                from_height,
+                to_height,
+                base_height: base_height.max(1) as f32,
+                origins,
+                started,
+                duration,
+            },
+        )
     }
 
     pub(crate) fn finished(&self, now: Instant) -> bool {
@@ -66,7 +74,13 @@ impl FontMotion {
     }
 
     pub(crate) fn scale(&self, now: Instant) -> f32 {
-        self.height(now) / self.to_height
+        self.height(now) / self.base_height
+    }
+
+    pub(crate) fn origin(&self, now: Instant) -> [f32; 2] {
+        let t = ease_out(now, self.started, self.duration) as f32;
+        let [from, to] = self.origins;
+        std::array::from_fn(|axis| (to[axis] - from[axis]).mul_add(t, from[axis]))
     }
 }
 
@@ -182,15 +196,39 @@ mod tests {
     fn font_tween_retargets_from_its_current_visual_height() {
         let now = Instant::now();
         let duration = Duration::from_millis(120);
-        let original = FontMotion::new(PaneId(1), 16.0, 20, now, duration).unwrap();
+        let original = FontMotion::new(
+            PaneId(1),
+            16.0,
+            20,
+            16,
+            [[2.0, 5.0], [6.0, 1.0]],
+            now,
+            duration,
+        )
+        .unwrap();
         let mid = now + duration / 2;
         let height = original.height(mid);
-        assert_eq!(original.scale(now), 0.8);
+        assert_eq!(original.scale(now), 1.0);
+        assert_eq!(original.scale(now + duration), 1.25);
         assert!(height > 16.0 && height < 20.0);
-        let reverse = FontMotion::new(PaneId(1), height, 16, mid, duration).unwrap();
+        let origin = original.origin(mid);
+        let reverse = FontMotion::new(
+            PaneId(1),
+            height,
+            16,
+            16,
+            [origin, [2.0, 5.0]],
+            mid,
+            duration,
+        )
+        .unwrap();
         assert_eq!(reverse.height(mid), height);
+        assert_eq!(reverse.origin(mid), origin);
+        assert_eq!(reverse.origin(mid + duration), [2.0, 5.0]);
         assert_eq!(reverse.scale(mid + duration), 1.0);
-        assert!(FontMotion::new(PaneId(1), 16.0, 20, now, Duration::ZERO).is_none());
+        assert!(
+            FontMotion::new(PaneId(1), 16.0, 20, 16, [[0.0; 2]; 2], now, Duration::ZERO).is_none()
+        );
     }
 
     #[test]

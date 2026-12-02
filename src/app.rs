@@ -297,6 +297,7 @@ struct App {
     motion_interval: Duration,
     presented_motion: Option<ContentLayout>,
     font_motion: Option<FontMotion>,
+    pending_font_zoom: Option<action::FontZoom>,
     wheel_zoom_remainder: f64,
     float_resize: Option<FloatResize>,
     /// Active border/corner drag for a client-side window frame.
@@ -410,6 +411,7 @@ impl App {
             motion_interval: Duration::from_millis(16),
             presented_motion: None,
             font_motion: None,
+            pending_font_zoom: None,
             wheel_zoom_remainder: 0.0,
             float_resize: None,
             window_resize: None,
@@ -892,7 +894,10 @@ impl App {
         };
         let session = workspace.focused_mut();
         let (cell_width, cell_height) = session.cell_size();
-        let padding = renderer.padding_insets();
+        let padding = renderer
+            .grid_fit(surface_rect(pane_rect), (cell_width, cell_height))
+            .place(session.grid_size(), 1.0)
+            .padding;
         let size = mouse_encode::Size {
             screen: mouse_encode::ScreenSize {
                 width: pane_rect.width,
@@ -1065,7 +1070,7 @@ impl App {
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
                 swapped: false,
-                zoomed: None,
+                zoomed: self.pending_font_zoom,
             };
 
             // `performable` bindings only fire when the action can actually do
@@ -1084,8 +1089,8 @@ impl App {
         if swapped {
             self.start_layout_motion();
         }
-        if let Some((id, previous, target)) = zoomed {
-            self.start_font_motion(id, previous, target);
+        if let Some(zoom) = zoomed.filter(|zoom| Some(*zoom) != self.pending_font_zoom) {
+            self.start_font_motion(zoom);
         }
         self.pane_focus_changed(focused_before);
 
@@ -1126,7 +1131,7 @@ impl App {
         self.layout_motion = None;
         self.presented_motion = None;
         self.motion_frame_at = None;
-        self.font_motion = None;
+        self.finish_font_motion();
         let (Some(workspace), Some(renderer), Some(window)) = (
             self.workspace.as_mut(),
             self.renderer.as_ref(),
@@ -1170,26 +1175,57 @@ impl App {
         }
     }
 
-    fn start_font_motion(&mut self, id: PaneId, previous: u32, target: u32) {
+    fn start_font_motion(&mut self, zoom: action::FontZoom) {
         let now = Instant::now();
+        if self
+            .pending_font_zoom
+            .is_some_and(|pending| pending.pane != zoom.pane)
+        {
+            self.finish_font_motion();
+        }
         self.scroller.cancel();
         self.last_mouse_cell = None;
-        let from = self
+        let previous = self
             .font_motion
             .as_ref()
-            .filter(|motion| motion.pane == id)
-            .map_or_else(|| previous.max(1) as f32, |motion| motion.height(now));
+            .filter(|motion| motion.pane == zoom.pane);
+        let from = previous.map_or(zoom.from_height as f32, |motion| motion.height(now));
+        let origin = previous.map_or(zoom.from_origin, |motion| motion.origin(now));
+        self.pending_font_zoom = Some(zoom);
         self.font_motion = if self.pressed_buttons.is_empty()
             && self.float_resize.is_none()
             && !crate::renderer::os_reduced_motion()
         {
             let duration = workspace::motion::zoom_duration(self.config.window.pane_zoom_duration);
-            FontMotion::new(id, from, target, now, duration)
+            FontMotion::new(
+                zoom.pane,
+                from,
+                zoom.to_height,
+                zoom.from_height,
+                [origin, zoom.to_origin],
+                now,
+                duration,
+            )
         } else {
             None
         };
         if self.font_motion.is_some() {
             self.schedule_pane_motion(now);
+        } else {
+            self.finish_font_motion();
+        }
+    }
+
+    fn finish_font_motion(&mut self) {
+        self.font_motion = None;
+        if let (Some(zoom), Some(workspace), Some(renderer), Some(window)) = (
+            self.pending_font_zoom.take(),
+            self.workspace.as_mut(),
+            self.renderer.as_mut(),
+            self.window.as_deref(),
+        ) && let Err(err) = action::commit_font_zoom(workspace, renderer, window, zoom)
+        {
+            eprintln!("mina: font zoom failed: {err:#}");
         }
     }
 
@@ -1273,11 +1309,14 @@ impl App {
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
                 swapped: false,
-                zoomed: None,
+                zoomed: self.pending_font_zoom,
             };
             context.adjust_font_size(delta);
-            if let Some((id, from, to)) = context.zoomed {
-                self.start_font_motion(id, from, to);
+            if let Some(zoom) = context
+                .zoomed
+                .filter(|zoom| Some(*zoom) != self.pending_font_zoom)
+            {
+                self.start_font_motion(zoom);
             }
         }
         true
@@ -1761,6 +1800,18 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(renderer) = self.renderer.as_mut()
+                    && let Err(err) = renderer.set_scale_factor(scale_factor as f32)
+                {
+                    eprintln!("mina: DPI change failed: {err:#}");
+                    return;
+                }
+                self.apply_layout();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 if std::env::var_os("MINA_KEY_DEBUG").is_some() {
                     eprintln!("mina: focus={focused}");
@@ -2058,9 +2109,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         || self.layout.as_ref() != Some(&motion.target)
                         || reduced_motion
                 }) {
-                    let font = self.font_motion.take();
                     self.apply_layout();
-                    self.font_motion = font;
                 }
                 if self.font_motion.as_ref().is_some_and(|motion| {
                     motion.finished(now)
@@ -2069,7 +2118,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             layout.panes.iter().any(|pane| pane.id == motion.pane)
                         })
                 }) {
-                    self.font_motion = None;
+                    self.finish_font_motion();
                 }
                 self.presented_motion =
                     self.layout_motion.as_ref().map(|motion| motion.sample(now));
@@ -2099,6 +2148,10 @@ impl ApplicationHandler<SessionEvent> for App {
                     let Some(session) = workspace.session(pane.id) else {
                         continue;
                     };
+                    let zoom = self
+                        .font_motion
+                        .as_ref()
+                        .filter(|motion| motion.pane == pane.id);
                     panes.push(PaneFrame {
                         id: pane.id.get(),
                         state: session.render_state(),
@@ -2116,11 +2169,8 @@ impl ApplicationHandler<SessionEvent> for App {
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         moving: self.layout_motion.is_some(),
                         font_size: session.font_size_override(),
-                        font_scale: self
-                            .font_motion
-                            .as_ref()
-                            .filter(|motion| motion.pane == pane.id)
-                            .map_or(1.0, |motion| motion.scale(now)),
+                        font_scale: zoom.map_or(1.0, |motion| motion.scale(now)),
+                        font_origin: zoom.map(|motion| motion.origin(now)),
                         focused: self.focused && pane.id == focused_id,
                     });
                 }

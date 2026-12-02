@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use winit::window::Window;
 
 use crate::renderer::{
-    BackdropOptions, CursorTrailOptions, Insets, PaneFrame, RendererConfig, ShellFrame,
+    BackdropOptions, CursorTrailOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
     SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
@@ -60,6 +60,10 @@ impl Renderer {
         Ok(())
     }
 
+    pub(crate) fn set_scale_factor(&mut self, _scale: f32) -> Result<()> {
+        Ok(())
+    }
+
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {
         self.grid_size_in(SurfaceRect {
             x: 0,
@@ -81,17 +85,17 @@ impl Renderer {
         Ok(())
     }
 
-    pub(crate) fn grid_size_with_cell(
-        &self,
-        rect: SurfaceRect,
-        (width, height): (u32, u32),
-    ) -> (u16, u16) {
-        let cols = (rect.width / width.max(1)).max(1);
-        let rows = (rect.height / height.max(1)).max(1);
-        (
-            cols.clamp(1, u32::from(u16::MAX)) as u16,
-            rows.clamp(1, u32::from(u16::MAX)) as u16,
-        )
+    pub(crate) fn grid_size_with_cell(&self, rect: SurfaceRect, cell: (u32, u32)) -> (u16, u16) {
+        self.grid_fit(rect, cell).grid_size()
+    }
+
+    pub(crate) fn grid_fit(&self, rect: SurfaceRect, cell: (u32, u32)) -> GridFit {
+        GridFit {
+            rect,
+            padding: self.padding_insets(),
+            balance: Default::default(),
+            cell,
+        }
     }
 
     pub fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {

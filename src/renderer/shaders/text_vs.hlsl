@@ -38,7 +38,7 @@ PSInput main(VSInput input)
     PSInput output;
     // Mode 3 fills the pane scissor (dim overlay). Mode 4 is a normal
     // instance quad sized to cols×rows cells so it stays grid-aligned.
-    float2 position = atlasMode == 3
+    float2 position = (atlasMode == 3 || atlasMode == 5)
         ? corner * float2(2.0, -2.0)
         : ((input.position + corner * input.size) * drawScale + drawOrigin) * positionScale;
     output.position = float4(position + float2(-1.0, 1.0), 0.0, 1.0);

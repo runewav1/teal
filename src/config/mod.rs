@@ -1102,7 +1102,7 @@ impl Config {
             "window-padding-balance" => {
                 self.window.padding_balance = or_default_some(
                     value,
-                    window::PaddingBalance::False,
+                    window::PaddingBalance::default(),
                     window::PaddingBalance::parse,
                 )?;
             }
@@ -2257,6 +2257,24 @@ mod tests {
             );
             assert_eq!(config.window.padding_x.top_left, 5);
         }
+    }
+
+    #[test]
+    fn padding_balance_defaults_to_equal_and_can_be_overridden() {
+        use window::PaddingBalance;
+
+        let mut config = Config::default();
+        assert_eq!(config.window.padding_balance, PaddingBalance::Equal);
+
+        config.load_str("window-padding-balance = false\n", None);
+        assert_eq!(config.window.padding_balance, PaddingBalance::False);
+
+        config.load_str("window-padding-balance = true\n", None);
+        assert_eq!(config.window.padding_balance, PaddingBalance::True);
+
+        config.load_str("window-padding-balance =\n", None);
+        assert_eq!(config.window.padding_balance, PaddingBalance::Equal);
+        assert!(config.diagnostics().is_empty());
     }
 
     #[test]

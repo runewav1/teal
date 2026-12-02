@@ -50,15 +50,15 @@ impl WindowPadding {
 
 /// How leftover space is distributed around the terminal grid.
 ///
-/// This mirrors `renderer.size.PaddingBalance`.
+/// This mirrors `renderer.size.PaddingBalance`, with `equal` as Mina's default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PaddingBalance {
     /// Apply the configured padding as-is.
-    #[default]
     False,
     /// Balance, but cap the top padding so the first row does not drift down.
     True,
     /// Center the grid by distributing leftover space equally.
+    #[default]
     Equal,
 }
 
@@ -491,7 +491,7 @@ impl Default for WindowConfig {
                 top_left: 2,
                 bottom_right: 2,
             },
-            padding_balance: PaddingBalance::False,
+            padding_balance: PaddingBalance::default(),
             padding_color: PaddingColor::Background,
             decorations: WindowDecoration::Auto,
             theme: WindowTheme::Auto,

@@ -66,6 +66,7 @@ notch (default `1.0`).
 Set `pane-swap-duration` (default `150ms`) and `pane-zoom-duration` (default
 `120ms`). `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` override the config
 (0–500 ms; `0` disables that transition). Windows reduced motion takes
-precedence. The PTY grid reflows once at the new font size; the remaining zoom
-frames apply only a visual scale. Keyboard input stays live; terminal pointer
-input pauses during the brief transition so it can't target a stale grid.
+precedence. Zoom previews the current grid with a uniform scale and interpolated
+origin; repeated input retargets that preview. When it settles, the PTY reflows
+once at the target size. Keyboard input stays live; terminal pointer input pauses
+during the brief transition so it can't target a stale grid.

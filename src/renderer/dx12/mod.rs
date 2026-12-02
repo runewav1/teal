@@ -58,8 +58,8 @@ use crate::renderer::cursor_trail::{
     CursorTrail, CursorTrailOptions, TrailFrame, TrailQuad, Wakeup,
 };
 use crate::renderer::{
-    BackdropOptions, Insets, PaneFrame, RendererConfig, ShellFrame, ShellLayer, ShellPanel,
-    SurfaceRect, TabBarFrame,
+    BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame, ShellLayer,
+    ShellPanel, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
@@ -481,21 +481,17 @@ impl Renderer {
         Ok(())
     }
 
-    pub(crate) fn grid_size_with_cell(
-        &self,
-        rect: SurfaceRect,
-        (cell_width, cell_height): (u32, u32),
-    ) -> (u16, u16) {
-        let usable_width =
-            (rect.width as f32 - (self.padding.left + self.padding.right) as f32).max(1.0);
-        let usable_height =
-            (rect.height as f32 - (self.padding.top + self.padding.bottom) as f32).max(1.0);
-        let cols = (usable_width / cell_width as f32).floor() as u32;
-        let rows = (usable_height / cell_height as f32).floor() as u32;
-        (
-            cols.clamp(1, u32::from(u16::MAX)) as u16,
-            rows.clamp(1, u32::from(u16::MAX)) as u16,
-        )
+    pub(crate) fn grid_size_with_cell(&self, rect: SurfaceRect, cell: (u32, u32)) -> (u16, u16) {
+        self.grid_fit(rect, cell).grid_size()
+    }
+
+    pub(crate) fn grid_fit(&self, rect: SurfaceRect, cell: (u32, u32)) -> GridFit {
+        GridFit {
+            rect,
+            padding: self.padding,
+            balance: self.config.padding_balance,
+            cell,
+        }
     }
 
     /// The configured font size in points.
@@ -553,6 +549,20 @@ impl Renderer {
         // Padding and colors change every pane's instances, and a font change
         // replaces the atlas, so no cached geometry survives.
         self.text.invalidate_geometry();
+        Ok(())
+    }
+
+    /// Fit existing panes with the font metrics and padding at the new DPI.
+    pub(crate) fn set_scale_factor(&mut self, scale: f32) -> Result<()> {
+        if scale != self.scale_factor {
+            self.glyph_cache
+                .select_size(super::raster_font_px(self.config.font_size, scale))?;
+            self.scale_factor = scale;
+            self.padding = self.config.padding.scaled(scale);
+            self.text.invalidate_geometry();
+            self.built_generation = None;
+            self.reset_cursor_trail();
+        }
         Ok(())
     }
 
@@ -742,14 +752,10 @@ impl Renderer {
         }
 
         if rebuild {
-            let margin_x = self.padding.left as f32;
-            let margin_y = self.padding.top as f32;
             self.text.build(
                 &mut self.glyph_cache,
                 state,
                 &self.config.colors,
-                margin_x,
-                margin_y,
                 opacity,
                 self.config.background_opacity_cells,
             )?;
@@ -765,12 +771,19 @@ impl Renderer {
 
         let now = Instant::now();
         let (cell_width, cell_height) = self.cell_size();
+        let rect = self.surface_rect();
+        let placement = self
+            .grid_fit(rect, (cell_width, cell_height))
+            .place((state.cols, state.rows), 1.0);
+        let origin = [placement.clip.x as f32, placement.clip.y as f32];
+        self.text.set_scissor(placement.clip);
+        self.text.set_draw_transform(origin, 1.0);
         let drawn = self.text.cursor();
         let foreground = state.colors.foreground;
         let trail_frame = TrailFrame {
             surface: [self.width as f32, self.height as f32],
             cell: [cell_width as f32, cell_height as f32],
-            cursor: drawn.map(|cursor| cursor.rect),
+            cursor: drawn.map(|cursor| offset_cursor(cursor.rect, origin)),
             cursor_color: drawn.map_or([foreground.r, foreground.g, foreground.b], |cursor| {
                 cursor.color
             }),
@@ -948,12 +961,22 @@ impl Renderer {
         if self.text.pane_draw_count() > 0 {
             let draw = self.text.pane_draw(0).clone();
             let cell_opacity = self.cell_background_opacity(opacity);
-            self.text
-                .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity)?;
+            self.text.draw_cell_backgrounds(
+                &self.command_list,
+                &draw,
+                cell_opacity,
+                padding_extension(
+                    self.config.padding_color,
+                    state,
+                    self.surface_rect(),
+                    self.text.scissor(),
+                ),
+            )?;
         }
         self.text.draw_background(&self.command_list);
         if let Some(quad) = trail_quad {
-            self.trail.draw(&self.command_list, quad, None)?;
+            self.trail
+                .draw(&self.command_list, quad, Some(self.text.scissor()))?;
         }
         self.text.draw_foreground(&self.command_list);
 
@@ -1057,7 +1080,7 @@ impl Renderer {
 
         let trail_pane = panes
             .iter()
-            .find(|pane| pane.focused && !pane.moving && pane.font_scale == 1.0)
+            .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none())
             .map(|pane| (pane.id, pane.rect));
         if trail_pane != self.trail_pane {
             self.reset_cursor_trail();
@@ -1120,38 +1143,41 @@ impl Renderer {
             } else if pane.floating || pane.moving || pane_tint != tint {
                 self.clear_rect(rtv, pane.rect, pane_tint, pane_opacity);
             }
-            let origin = [
-                pane.rect.x.saturating_add(self.padding.left) as f32,
-                pane.rect.y.saturating_add(self.padding.top) as f32,
-            ];
-            self.text
-                .set_scissor(pane.rect.x, pane.rect.y, pane.rect.width, pane.rect.height);
-            self.text.set_draw_transform(origin, pane.font_scale);
-
             let draw = self.text.pane_draw(index).clone();
+            let cell = (draw.cell_size[0] as u32, draw.cell_size[1] as u32);
+            let placement = self
+                .grid_fit(pane.rect, cell)
+                .place((draw.bg_cols, draw.bg_rows), pane.font_scale);
+            let mut clip = placement.clip;
+            let origin = if let Some([x, y]) = pane.font_origin {
+                let x = pane.rect.x as f32 + x;
+                let y = pane.rect.y as f32 + y;
+                clip.width = clip
+                    .x
+                    .saturating_add(clip.width)
+                    .saturating_sub(x.floor() as u32);
+                clip.height = clip
+                    .y
+                    .saturating_add(clip.height)
+                    .saturating_sub(y.floor() as u32);
+                clip.x = x.floor() as u32;
+                clip.y = y.floor() as u32;
+                [x, y]
+            } else {
+                [clip.x as f32, clip.y as f32]
+            };
+            self.text.set_scissor(clip);
+            self.text.set_draw_transform(origin, placement.scale);
             let focused_trail = if pane.focused
                 && !pane.moving
-                && pane.font_scale == 1.0
+                && pane.font_origin.is_none()
                 && self.cursor_trail.is_enabled()
             {
-                let (cell_width, cell_height) = if let Some(size) = pane.font_size {
-                    self.cell_size_for_font(size)?
-                } else {
-                    self.cell_size()
-                };
                 let foreground = pane.state.colors.foreground;
                 let trail_frame = TrailFrame {
                     surface: [self.width as f32, self.height as f32],
-                    cell: [cell_width as f32, cell_height as f32],
-                    cursor: draw.cursor.map(|cursor| {
-                        let [x, y, right, bottom] = cursor.rect;
-                        [
-                            x + origin[0],
-                            y + origin[1],
-                            right + origin[0],
-                            bottom + origin[1],
-                        ]
-                    }),
+                    cell: draw.cell_size,
+                    cursor: draw.cursor.map(|cursor| offset_cursor(cursor.rect, origin)),
                     cursor_color: draw
                         .cursor
                         .map_or([foreground.r, foreground.g, foreground.b], |cursor| {
@@ -1165,8 +1191,17 @@ impl Renderer {
             };
 
             let cell_opacity = self.cell_background_opacity(pane_opacity);
-            self.text
-                .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity)?;
+            self.text.draw_cell_backgrounds(
+                &self.command_list,
+                &draw,
+                cell_opacity,
+                padding_extension(
+                    self.config.padding_color,
+                    pane.state,
+                    pane.rect,
+                    self.text.scissor(),
+                ),
+            )?;
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
             if let Some(quad) = focused_trail.as_ref() {
@@ -1190,12 +1225,13 @@ impl Renderer {
                 }
                 compositor.draw(&self.command_list, back_buffer, rtv, &panel, true);
             } else if let Some(color) = dim {
+                self.text.set_scissor(pane.rect);
                 self.text.draw_pane_overlay(&self.command_list, color);
             }
         }
 
         // Restore full-surface scissor for any later draws.
-        self.text.set_scissor(0, 0, self.width, self.height);
+        self.text.set_scissor(self.surface_rect());
         self.text.set_draw_transform([0.0; 2], 1.0);
 
         self.transition(
@@ -1280,6 +1316,15 @@ impl Renderer {
         }
     }
 
+    fn surface_rect(&self) -> SurfaceRect {
+        SurfaceRect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
     fn swap_chain(&self) -> Result<&IDXGISwapChain3> {
         self.swap_chain
             .as_ref()
@@ -1299,6 +1344,47 @@ impl Renderer {
 fn premultiplied(rgb: [u8; 3], opacity: f32) -> [f32; 4] {
     let [r, g, b] = rgb.map(|channel| f32::from(channel) / 255.0 * opacity);
     [r, g, b, opacity]
+}
+
+fn offset_cursor([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 4] {
+    [left + x, top + y, right + x, bottom + y]
+}
+
+fn padding_extension(
+    mode: crate::config::window::PaddingColor,
+    state: &RenderState,
+    rect: SurfaceRect,
+    grid_clip: RECT,
+) -> Option<(SurfaceRect, u32)> {
+    use crate::config::window::PaddingColor;
+    use crate::terminal::{page::SemanticPrompt, screen_set::Key};
+
+    if mode == PaddingColor::Background
+        || state.rows == 0
+        || state.cols == 0
+        || grid_clip.left >= grid_clip.right
+        || grid_clip.top >= grid_clip.bottom
+    {
+        return None;
+    }
+    if mode == PaddingColor::ExtendAlways || state.screen == Key::Alternate {
+        return Some((rect, 3));
+    }
+
+    let start = state.viewport_start();
+    let extend_row = |index| {
+        state.row_data.get(index).is_some_and(|row: &crate::terminal::render::RenderRow| {
+            row.raw.semantic_prompt() == SemanticPrompt::None
+                && row.cells.iter().all(|cell| {
+                    !matches!(cell.raw.codepoint(), 0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4)
+                        && cell.style.bg(&cell.raw, &state.colors.palette)
+                            .is_some_and(|bg| bg != state.colors.background)
+                })
+        })
+    };
+    let top = extend_row(start);
+    let bottom = extend_row(start + usize::from(state.rows) - 1);
+    Some((rect, u32::from(top) | (u32::from(bottom) << 1)))
 }
 
 fn transition_resource(
