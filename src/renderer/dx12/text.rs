@@ -88,8 +88,16 @@ enum Layer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchKind {
-    Atlas { kind: AtlasKind, page: u32 },
+    Atlas {
+        kind: AtlasKind,
+        page: u32,
+    },
     Solid,
+    /// Premultiplied solid fill written with blending disabled.
+    ///
+    /// Used for block glyphs that must replace the cell background beneath
+    /// them so the glyph and background share one surface opacity.
+    OpaqueSolid,
 }
 
 #[derive(Clone, Copy)]
@@ -278,14 +286,16 @@ pub(super) struct TextPipeline {
     bg_srv_index: u32,
     bg_capacity: (u32, u32),
     bg_state: D3D12_RESOURCE_STATES,
-    /// Per-frame staging buffers for the cell-color bitmap.
+    /// Per-frame, per-pane staging buffers for the cell-color bitmap.
     ///
-    /// Each frame writes its own slot so a pending copy from an earlier frame
-    /// cannot observe the new contents.
-    bg_upload: Vec<Option<ID3D12Resource>>,
-    bg_upload_capacity: Vec<u64>,
-    /// Per-frame one-instance buffers for the cell-color quad.
-    bg_quad_upload: Vec<ID3D12Resource>,
+    /// Every pane in a frame records its own copy, but the copies execute
+    /// later. Sharing one staging buffer per frame makes each copy read the
+    /// last pane's bitmap, so a pane without backgrounds shows another pane's
+    /// animation.
+    bg_upload: Vec<Vec<Option<ID3D12Resource>>>,
+    bg_upload_capacity: Vec<Vec<u64>>,
+    /// Per-frame, per-pane one-instance buffers for the cell-color quad.
+    bg_quad_upload: Vec<Vec<ID3D12Resource>>,
     position_scale: [f32; 2],
     draw_origin: [f32; 2],
     draw_scale: f32,
@@ -343,9 +353,7 @@ impl TextPipeline {
 
         let (instance_buffer, instance_capacity) =
             create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY)?;
-        let bg_quad_upload = (0..super::FRAME_COUNT)
-            .map(|_| create_upload_buffer(device, size_of::<Instance>() as u64))
-            .collect::<Result<Vec<_>>>()?;
+        let bg_quad_upload = (0..super::FRAME_COUNT).map(|_| Vec::new()).collect();
         // Slot 0 is the null SRV; slot 1 is reserved for the cell-color bitmap.
         let bg_srv_index = 1u32;
 
@@ -379,8 +387,8 @@ impl TextPipeline {
             bg_srv_index,
             bg_capacity: (0, 0),
             bg_state: D3D12_RESOURCE_STATE_COPY_DEST,
-            bg_upload: (0..super::FRAME_COUNT).map(|_| None).collect(),
-            bg_upload_capacity: vec![0; super::FRAME_COUNT],
+            bg_upload: (0..super::FRAME_COUNT).map(|_| Vec::new()).collect(),
+            bg_upload_capacity: (0..super::FRAME_COUNT).map(|_| Vec::new()).collect(),
             bg_quad_upload,
             position_scale: [1.0, 1.0],
             draw_origin: [0.0; 2],
@@ -425,6 +433,7 @@ impl TextPipeline {
 
     /// Convert the terminal render state into background, glyph, decoration,
     /// and cursor instances.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         &mut self,
         cache: &mut GlyphCache,
@@ -432,11 +441,21 @@ impl TextPipeline {
         colors: &ColorConfig,
         origin_x: f32,
         origin_y: f32,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<()> {
         self.begin_frame();
         self.frame_draws.clear();
         self.frame_bgs.clear();
-        let draw = self.build_pane(cache, state, colors, origin_x, origin_y)?;
+        let draw = self.build_pane(
+            cache,
+            state,
+            colors,
+            origin_x,
+            origin_y,
+            surface_opacity,
+            background_opacity_cells,
+        )?;
         self.frame_draws.push(draw);
         self.finish_frame()
     }
@@ -493,6 +512,7 @@ impl TextPipeline {
     /// updates use [`RenderState::dirty`]: unchanged generations reuse the
     /// cache, partial dirt rebuilds only dirty rows, and full dirt rebuilds
     /// the pane. Draw origins and clips do not affect the cache.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_frame(
         &mut self,
         cache: &mut GlyphCache,
@@ -500,6 +520,8 @@ impl TextPipeline {
         colors: &ColorConfig,
         base_font_size: f32,
         dpi: f32,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<FrameBuild> {
         let key = |pane: &PaneFrame<'_>| {
             PaneKey::new(
@@ -577,6 +599,8 @@ impl TextPipeline {
                         pane.focused,
                         &mut geometry,
                         &mut self.pending_uploads,
+                        surface_opacity,
+                        background_opacity_cells,
                     )?;
                     geometry_ns += geometry_start.elapsed().as_nanos() as u64;
                     self.panes[index].geometry = geometry;
@@ -599,6 +623,8 @@ impl TextPipeline {
                 colors,
                 pane.focused,
                 &mut self.pending_uploads,
+                surface_opacity,
+                background_opacity_cells,
             )?;
             geometry_ns += geometry_start.elapsed().as_nanos() as u64;
             rows_rebuilt += rebuilt;
@@ -667,6 +693,7 @@ impl TextPipeline {
     ///
     /// Used by the single-pane [`Self::build`] path. The multi-pane path uses
     /// [`Self::build_frame`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_pane(
         &mut self,
         cache: &mut GlyphCache,
@@ -674,21 +701,33 @@ impl TextPipeline {
         colors: &ColorConfig,
         origin_x: f32,
         origin_y: f32,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<PaneDraw> {
         let _ = (origin_x, origin_y);
-        let (geometry, _) =
-            Self::build_pane_geometry(cache, state, colors, true, &mut self.pending_uploads)?;
+        let (geometry, _) = Self::build_pane_geometry(
+            cache,
+            state,
+            colors,
+            true,
+            &mut self.pending_uploads,
+            surface_opacity,
+            background_opacity_cells,
+        )?;
         self.cursor = geometry.cursor;
         Ok(self.append_geometry(geometry))
     }
 
     /// Build one pane's instances and batches, independent of frame position.
+    #[allow(clippy::too_many_arguments)]
     fn build_pane_geometry(
         cache: &mut GlyphCache,
         state: &RenderState,
         colors: &ColorConfig,
         focused: bool,
         pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<(PaneGeometry, usize)> {
         let cols = state.cols;
         let row_count = state.rows;
@@ -717,11 +756,14 @@ impl TextPipeline {
             &mut geometry,
             pending_uploads,
             true,
+            surface_opacity,
+            background_opacity_cells,
         )?;
         Ok((geometry, rebuilt))
     }
 
     /// Rebuild only dirty rows inside an existing pane geometry.
+    #[allow(clippy::too_many_arguments)]
     fn patch_pane_geometry(
         cache: &mut GlyphCache,
         state: &RenderState,
@@ -729,12 +771,22 @@ impl TextPipeline {
         focused: bool,
         geometry: &mut PaneGeometry,
         pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<usize> {
         let cols = state.cols;
         let row_count = state.rows;
         if geometry.cols != cols || geometry.row_count != row_count {
-            *geometry =
-                Self::build_pane_geometry(cache, state, colors, focused, pending_uploads)?.0;
+            *geometry = Self::build_pane_geometry(
+                cache,
+                state,
+                colors,
+                focused,
+                pending_uploads,
+                surface_opacity,
+                background_opacity_cells,
+            )?
+            .0;
             return Ok(usize::from(row_count));
         }
         Self::fill_pane_geometry(
@@ -745,11 +797,14 @@ impl TextPipeline {
             geometry,
             pending_uploads,
             false,
+            surface_opacity,
+            background_opacity_cells,
         )
     }
 
     /// Walk viewport rows into `geometry`. When `all_rows` is false, only dirty
     /// rows are rebuilt.
+    #[allow(clippy::too_many_arguments)]
     fn fill_pane_geometry(
         cache: &mut GlyphCache,
         state: &RenderState,
@@ -758,6 +813,8 @@ impl TextPipeline {
         geometry: &mut PaneGeometry,
         pending_uploads: &mut Vec<(AtlasKind, u32)>,
         all_rows: bool,
+        surface_opacity: f32,
+        background_opacity_cells: bool,
     ) -> Result<usize> {
         let metrics = *cache.metrics();
         let cell_width = metrics.cell_width.max(1) as f32;
@@ -891,6 +948,23 @@ impl TextPipeline {
                     }
                 }
 
+                // A block glyph is part of the same picture as the cell
+                // background behind it. Give both the same surface opacity so
+                // half-block art does not split into opaque and translucent
+                // halves. Normal text glyphs stay opaque.
+                let block_opacity = if selected || inverse || cursor_block {
+                    1.0
+                } else if explicit_bg.is_some() {
+                    if background_opacity_cells {
+                        surface_opacity.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    }
+                } else {
+                    surface_opacity.clamp(0.0, 1.0)
+                };
+                let block_alpha = (block_opacity * 255.0).round() as u16;
+
                 if wide == Wide::SpacerHead || cell.style.invisible() {
                     continue;
                 }
@@ -934,17 +1008,32 @@ impl TextPipeline {
                         [cell_width_px as u32, metrics.cell_height],
                         metrics.box_thickness,
                         |[left, top, right, bottom], coverage| {
-                            let mut color = fg;
-                            color[3] = ((u16::from(alpha) * u16::from(coverage) + 127) / 255) as u8;
-                            items.push((
-                                Layer::Text,
-                                BatchKind::Solid,
-                                solid_instance(
-                                    [cell_origin_x + left as f32, row_top + top as f32],
-                                    [(right - left) as f32, (bottom - top) as f32],
-                                    color,
-                                ),
-                            ));
+                            let position = [cell_origin_x + left as f32, row_top + top as f32];
+                            let size = [(right - left) as f32, (bottom - top) as f32];
+                            if coverage == 255 && alpha == 255 && block_alpha < 255 {
+                                // Premultiply so the background pipeline can
+                                // replace the cell fill at the surface opacity.
+                                let color = [
+                                    (u16::from(fg[0]) * block_alpha / 255) as u8,
+                                    (u16::from(fg[1]) * block_alpha / 255) as u8,
+                                    (u16::from(fg[2]) * block_alpha / 255) as u8,
+                                    block_alpha as u8,
+                                ];
+                                items.push((
+                                    Layer::Text,
+                                    BatchKind::OpaqueSolid,
+                                    solid_instance(position, size, color),
+                                ));
+                            } else {
+                                let mut color = fg;
+                                color[3] =
+                                    ((u16::from(alpha) * u16::from(coverage) + 127) / 255) as u8;
+                                items.push((
+                                    Layer::Text,
+                                    BatchKind::Solid,
+                                    solid_instance(position, size, color),
+                                ));
+                            }
                         },
                     );
                 if !builtin {
@@ -1274,7 +1363,7 @@ impl TextPipeline {
         if self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1 {
             bail!("cell-color bitmap was not prepared for the pane's {cols}x{rows} grid");
         }
-        self.upload_bg_cells(command_list, &cells, cols, rows)?;
+        self.upload_bg_cells(command_list, &cells, cols, rows, draw.bg_index)?;
 
         let uv_max = [
             cols as f32 / self.bg_capacity.0.max(1) as f32,
@@ -1289,7 +1378,12 @@ impl TextPipeline {
             uv: [0.0, 0.0, uv_max[0], uv_max[1]],
             color: [255, 255, 255, 255],
         };
-        let instance_upload = self.bg_quad_upload[self.frame_index].clone();
+        let frame = self.frame_index;
+        while self.bg_quad_upload[frame].len() <= draw.bg_index {
+            let buffer = create_upload_buffer(&self.device, size_of::<Instance>() as u64)?;
+            self.bg_quad_upload[frame].push(buffer);
+        }
+        let instance_upload = self.bg_quad_upload[frame][draw.bg_index].clone();
         let mut mapped = std::ptr::null_mut();
         unsafe {
             instance_upload.Map(
@@ -1404,6 +1498,7 @@ impl TextPipeline {
         cells: &[[u8; 4]],
         cols: u32,
         rows: u32,
+        pane: usize,
     ) -> Result<()> {
         let texture = self
             .bg_texture
@@ -1413,11 +1508,15 @@ impl TextPipeline {
         let row_pitch = align_to(cols as usize * 4, 256) as u32;
         let needed = u64::from(row_pitch) * u64::from(rows);
         let frame = self.frame_index;
-        if self.bg_upload[frame].is_none() || self.bg_upload_capacity[frame] < needed {
-            self.bg_upload[frame] = Some(create_upload_buffer(&self.device, needed)?);
-            self.bg_upload_capacity[frame] = needed;
+        if self.bg_upload[frame].len() <= pane {
+            self.bg_upload[frame].resize_with(pane + 1, || None);
+            self.bg_upload_capacity[frame].resize(pane + 1, 0);
         }
-        let upload = self.bg_upload[frame]
+        if self.bg_upload[frame][pane].is_none() || self.bg_upload_capacity[frame][pane] < needed {
+            self.bg_upload[frame][pane] = Some(create_upload_buffer(&self.device, needed)?);
+            self.bg_upload_capacity[frame][pane] = needed;
+        }
+        let upload = self.bg_upload[frame][pane]
             .as_ref()
             .context("cell-color upload buffer is missing")?
             .clone();
@@ -1511,7 +1610,7 @@ impl TextPipeline {
                 .iter()
                 .filter(|batch| include(batch.layer))
             {
-                let (mode, descriptor) = match batch.kind {
+                let (mode, descriptor, pipeline) = match batch.kind {
                     BatchKind::Atlas { kind, page } => {
                         let Some(page_entry) = self
                             .pages
@@ -1528,12 +1627,14 @@ impl TextPipeline {
                             ptr: self.srv_gpu_start.ptr
                                 + page_entry.srv_index as u64 * self.srv_descriptor_size as u64,
                         };
-                        (mode, Some(gpu_handle))
+                        (mode, Some(gpu_handle), &self.pipeline_state)
                     }
-                    BatchKind::Solid => (2u32, None),
+                    BatchKind::Solid => (2u32, None, &self.pipeline_state),
+                    BatchKind::OpaqueSolid => (2u32, None, &self.background_pipeline_state),
                 };
 
                 self.set_draw_constants(command_list, mode, 0);
+                command_list.SetPipelineState(pipeline);
                 if let Some(descriptor) = descriptor {
                     command_list.SetGraphicsRootDescriptorTable(0, descriptor);
                 }
@@ -1787,11 +1888,11 @@ fn assemble_pane_geometry(
                     AtlasKind::Alpha => 0u8,
                     AtlasKind::Color => 1u8,
                 },
-                BatchKind::Solid => 2u8,
+                BatchKind::Solid | BatchKind::OpaqueSolid => 2u8,
             },
             match builder.kind {
                 BatchKind::Atlas { page, .. } => page,
-                BatchKind::Solid => 0,
+                BatchKind::Solid | BatchKind::OpaqueSolid => 0,
             },
         )
     });
@@ -2143,9 +2244,16 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
     let mut cache = GlyphCache::new(FontStack::load(None, 12.0).unwrap());
     let colors = ColorConfig::default();
     let mut uploads = Vec::new();
-    let (mut geometry, _) =
-        TextPipeline::build_pane_geometry(&mut cache, &state, &colors, false, &mut uploads)
-            .unwrap();
+    let (mut geometry, _) = TextPipeline::build_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        false,
+        &mut uploads,
+        1.0,
+        false,
+    )
+    .unwrap();
     assert_eq!(geometry.bg_cells[9], [255, 0, 0, 1]);
 
     state.clean();
@@ -2162,6 +2270,8 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
         false,
         &mut geometry,
         &mut uploads,
+        1.0,
+        false,
     )
     .unwrap();
     assert_eq!(geometry.bg_cells[9], [0; 4]);

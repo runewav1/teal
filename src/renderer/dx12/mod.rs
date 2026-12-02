@@ -741,6 +741,8 @@ impl Renderer {
                 &self.config.colors,
                 margin_x,
                 margin_y,
+                opacity,
+                self.config.background_opacity_cells,
             )?;
         } else {
             // Cached geometry still has to move into this frame's instance
@@ -1004,6 +1006,8 @@ impl Renderer {
             &self.config.colors,
             self.config.font_size,
             self.scale_factor,
+            opacity,
+            self.config.background_opacity_cells,
         );
         self.glyph_cache.select_size(super::raster_font_px(
             self.config.font_size,

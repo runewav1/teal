@@ -38,15 +38,22 @@ D2D code.
 4. Cell backgrounds fill a cols×rows color bitmap (shader mode 4); glyphs,
    decorations, and the cursor become instances.
    The shared bitmap texture and SRV are sized once for the largest visible
-   grid on each axis. Each back buffer owns its own staging buffer and
-   one-instance quad buffer, so a frame can write them while earlier frames are
-   still on the GPU; the bitmap texture itself is rewritten in command order.
+   grid on each axis. Every back buffer and pane owns its own staging buffer
+   and one-instance quad buffer, so a frame can write them while earlier frames
+   are still on the GPU; the bitmap texture itself is rewritten in command
+   order, immediately before each pane's draw. Sharing one staging buffer
+   across panes in a frame makes every pane's copy read the last pane's
+   bitmap, which leaks another pane's animation into a blank pane.
    Single-codepoint ASCII cells take a zero-allocation path:
    `GlyphCache` caches the resolved face/glyph and a `SimpleGlyph` (atlas
    kind/page, UVs, pixel size, and left/top offsets) in fixed arrays, and plain
    `Style::DEFAULT` cells skip fg/bg resolution, selection, and decoration work.
    Each row reserves its instance vector for one instance per column, and the
    background row is memset once so only explicit fills are written.
+   Block glyphs on translucent backgrounds are emitted as
+   `BatchKind::OpaqueSolid`: a premultiplied fill drawn with the no-blend
+   background pipeline, so the glyph replaces the cell fill at the same alpha
+   instead of stacking a second translucent layer.
 5. Instances are grouped by layer (background/text/overlay) and atlas page.
 6. New glyphs mark atlas pages dirty; whole pages are uploaded to D3D12.
 7. One `DrawInstanced(6, count, 0, start)` per batch.
@@ -175,6 +182,13 @@ phase timings are the in-tree source of truth.
   Unstyled cells keep the pane clear. Explicit fills replace it with
   premultiplied color at `background-opacity` when `background-opacity-cells`
   is enabled; otherwise they are opaque. Selection and inverse stay opaque.
+- Block glyphs are part of the same picture as the cell fill behind them. When
+  that fill is translucent, the block rectangle uses the same alpha and replaces
+  the fill (premultiplied, blending disabled). Normal text glyphs remain opaque,
+  so text stays crisp while half-block art has no opaque/translucent seams.
+  Block alpha is opaque for selection/inverse, opaque for explicit backgrounds
+  when `background-opacity-cells` is disabled, and the surface opacity
+  otherwise (including default cells).
 - Single-codepoint cells use a cmap fast path (`GlyphCache::shape_simple`) and
   skip HarfBuzz. Multi-codepoint graphemes shape per cell with script inference
   and the same bold-face selection. Cross-cell runs and ligatures are a follow-up.
@@ -229,7 +243,7 @@ Configuration mapping:
 |---|---|
 | `background-blur` | Enables the backdrop (Windows acrylic). `false`/`0` disables it |
 | `background-opacity` | Tint/clear opacity, `0.0..=1.0`. `1.0` is opaque, so the material is only visible below `1.0` |
-| `background-opacity-cells` | Applies the same opacity to explicit terminal cell backgrounds; defaults to `false` |
+| `background-opacity-cells` | Applies the backdrop opacity to explicit cell backgrounds and their block glyphs; defaults to `false` |
 | `background` | Tint color, unless `MINA_ACRYLIC_TINT` overrides it |
 
 `MINA_ACRYLIC`, `MINA_BACKGROUND_OPACITY`, and `MINA_ACRYLIC_TINT` remain as
