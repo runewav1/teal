@@ -257,6 +257,10 @@ impl IoThread {
         self.writer.clone()
     }
 
+    pub(crate) fn write(&self, bytes: &[u8], linefeed: bool) -> io::Result<()> {
+        self.writer.write(bytes, linefeed)
+    }
+
     /// Attach the terminal state so the watchdog can clear synchronized output.
     pub(crate) fn install_termio(&self, termio: Arc<Mutex<Termio>>) -> io::Result<()> {
         self.writer.send(Message::InstallTermio(termio))

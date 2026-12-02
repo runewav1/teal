@@ -17,6 +17,7 @@ use crate::config::app::{Command as ConfigCommand, WorkingDirectory};
 use crate::config::terminal::XtChecksumExtension;
 use crate::config::{Config, CursorStyle};
 use crate::effects::HostEvent;
+use crate::input::{key, key_encode};
 use crate::io_thread::{IoEvent, IoThread};
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::color::{DynamicPalette, DynamicRGB};
@@ -852,8 +853,45 @@ impl Session {
     /// blocks on the PTY. DEC linefeed mode is read under the terminal lock
     /// and travels with the message.
     pub fn write_input(&mut self, data: &[u8]) -> io::Result<()> {
-        let linefeed = self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
-        self.io.writer().write(data, linefeed)
+        let linefeed = data.contains(&b'\r')
+            && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
+        self.io.write(data, linefeed)
+    }
+
+    /// Encode and queue a key using one snapshot of the terminal's input
+    /// modes. Return whether the selection and viewport changed.
+    pub(crate) fn write_key(
+        &mut self,
+        event: &key::KeyEvent<'_>,
+        bytes: &mut Vec<u8>,
+        clear_selection: bool,
+        scroll_to_bottom: bool,
+    ) -> io::Result<(bool, bool)> {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let terminal = termio.terminal_mut();
+        bytes.clear();
+        key_encode::encode(bytes, event, key_encode::Options::from_terminal(terminal));
+        if bytes.is_empty() {
+            return Ok((false, false));
+        }
+
+        // Let the IO thread start writing while we update the view.
+        self.io.write(bytes, terminal.modes.get(Mode::Linefeed))?;
+        let screen = terminal.screens.active_mut();
+        let selection_cleared = clear_selection && screen.selection.is_some();
+        if selection_cleared {
+            screen.clear_selection();
+        }
+        let scrolled = scroll_to_bottom && !screen.viewport_is_bottom();
+        if scrolled {
+            terminal.scroll_viewport(ScrollViewport::Bottom);
+        }
+        if selection_cleared || scrolled {
+            self.update_render_state_locked(&mut termio);
+            termio.clear_dirty();
+        }
+        Ok((selection_cleared, scrolled))
     }
 
     /// Scroll the viewport by `rows` (positive is toward newer output) and

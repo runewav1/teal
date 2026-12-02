@@ -5,7 +5,7 @@
 //! terminal, VT stream, render state, and PTY. PTY output arrives as a user
 //! event and is drained on the event-loop thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window, WindowId};
 
 use crate::action;
@@ -23,8 +23,8 @@ use crate::config::terminal::CopyOnSelect;
 use crate::config::watch::ConfigWatch;
 use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
-use crate::input::mouse;
-use crate::input::{cursor, ime, key_encode, mouse_encode, scroll, winit_bridge};
+use crate::input::binding::{Action, Value};
+use crate::input::{cursor, ime, key, mouse, mouse_encode, scroll, winit_bridge};
 use crate::renderer::{
     BackdropOptions, PaneFrame, Renderer, RendererConfig, ShellFrame, SurfaceRect,
 };
@@ -74,6 +74,38 @@ fn selection_click_interval() -> u32 {
 #[cfg(not(windows))]
 fn selection_click_interval() -> u32 {
     500
+}
+
+#[cfg(windows)]
+fn keyboard_modifiers(event: &winit::event::KeyEvent, reported: ModifiersState) -> ModifiersState {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
+    };
+
+    // Use the window thread's message-queue state. Async key state can already
+    // reflect the release of a key whose press we're still processing.
+    let mut state = [0u8; 256];
+    // SAFETY: GetKeyboardState writes exactly 256 bytes to this buffer.
+    if unsafe { GetKeyboardState(&mut state) }.is_err() {
+        return reported;
+    }
+    let down = |key: VIRTUAL_KEY| state[usize::from(key.0)] & 0x80 != 0;
+    // Winit knows which layouts translate right Alt into AltGr and filters
+    // the synthetic Ctrl+Alt pair. Keep that filtering for text and bindings.
+    let alt_graph = event.logical_key
+        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)
+        || (down(VK_RMENU) && !reported.alt_key());
+    let mut mods = ModifiersState::empty();
+    mods.set(ModifiersState::CONTROL, !alt_graph && down(VK_CONTROL));
+    mods.set(ModifiersState::ALT, !alt_graph && down(VK_MENU));
+    mods.set(ModifiersState::SHIFT, down(VK_SHIFT));
+    mods.set(ModifiersState::SUPER, down(VK_LWIN) || down(VK_RWIN));
+    mods
+}
+
+#[cfg(not(windows))]
+fn keyboard_modifiers(_: &winit::event::KeyEvent, reported: ModifiersState) -> ModifiersState {
+    reported
 }
 
 fn pane_pointer_point(position: PhysicalPosition<f64>) -> Option<(u32, u32)> {
@@ -351,13 +383,6 @@ struct App {
     client_side: bool,
     /// Whether the window has an invisible top drag band.
     client_chrome: bool,
-    /// Modifier state tracked from modifier key events.
-    ///
-    /// Winit normally reports this through `ModifiersChanged`; this fallback
-    /// covers input stacks that deliver the chord before the modifier update.
-    /// It is only used for binding lookup, never for text encoding, so AltGr
-    /// translation is unaffected.
-    physical_modifiers: ModifiersState,
     /// The loaded configuration, shared by the renderer and host.
     config: Config,
     config_watch: Option<ConfigWatch>,
@@ -382,8 +407,10 @@ struct App {
     cursor_icon: CursorIcon,
     /// IME enablement and preedit state.
     ime: ime::State,
-    /// Physical key whose release belongs to a swallowed paste shortcut.
-    paste_release: Option<KeyCode>,
+    /// Consumed presses, with a flag for one-shot clipboard shortcuts.
+    consumed_keys: HashMap<PhysicalKey, bool>,
+    key_bytes: Vec<u8>,
+    key_debug: bool,
     /// Wheel/touchpad accumulation and momentum.
     scroller: scroll::Scroller,
     scroll_route: ScrollRoute,
@@ -408,8 +435,9 @@ impl App {
         config: Config,
         initial_command: Option<Vec<String>>,
     ) -> Self {
-        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
-            use crate::input::binding::{Trigger, Value};
+        let key_debug = std::env::var_os("MINA_KEY_DEBUG").is_some();
+        if key_debug {
+            use crate::input::binding::Trigger;
             eprintln!(
                 "mina: keybinds loaded: {} bindings",
                 config.keybinds.set.bindings.len()
@@ -479,7 +507,6 @@ impl App {
             initial_command,
             proxy,
             modifiers: ModifiersState::empty(),
-            physical_modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
             selection_pane: None,
             selection_clock: Instant::now(),
@@ -493,7 +520,9 @@ impl App {
             cursor_inside: true,
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
-            paste_release: None,
+            consumed_keys: HashMap::new(),
+            key_bytes: Vec::new(),
+            key_debug,
             scroller,
             scroll_route: ScrollRoute::Viewport,
             reported_unsupported: HashSet::new(),
@@ -1097,7 +1126,7 @@ impl App {
         let cell = |pos: f64, padding: u32, size: u32, count: u16| {
             (((pos - f64::from(padding)) / f64::from(size)) as u16).min(count.saturating_sub(1))
         };
-        let mods = self.binding_modifiers();
+        let mods = self.modifiers;
         Some(AutoscrollTick {
             viewport: Coordinate {
                 x: cell(x, size.padding.left, size.cell.width, columns),
@@ -1207,48 +1236,6 @@ impl App {
         }
     }
 
-    /// Update the host modifier state from a modifier key event.
-    ///
-    /// This is a fallback for platforms that do not deliver
-    /// `ModifiersChanged` before the modified key.
-    fn track_modifier_key(&mut self, event: &winit::event::KeyEvent) {
-        use winit::keyboard::PhysicalKey;
-
-        let bit = match event.physical_key {
-            PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight) => {
-                ModifiersState::CONTROL
-            }
-            PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => ModifiersState::SHIFT,
-            PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight) => ModifiersState::ALT,
-            PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight) => ModifiersState::SUPER,
-            _ => return,
-        };
-
-        match event.state {
-            ElementState::Pressed => self.physical_modifiers.insert(bit),
-            ElementState::Released => self.physical_modifiers.remove(bit),
-        }
-    }
-
-    /// Modifiers used for binding lookup.
-    ///
-    /// This is the union of winit's state and the modifier keys physically held
-    /// according to their own key events.
-    fn binding_modifiers(&self) -> ModifiersState {
-        let mut result = self.modifiers;
-        for bit in [
-            ModifiersState::CONTROL,
-            ModifiersState::SHIFT,
-            ModifiersState::ALT,
-            ModifiersState::SUPER,
-        ] {
-            if self.physical_modifiers.contains(bit) {
-                result.insert(bit);
-            }
-        }
-        result
-    }
-
     /// Look up and execute a keybinding for a press or repeat.
     ///
     /// Returns true when the event was consumed and must not be encoded and
@@ -1257,46 +1244,42 @@ impl App {
     fn handle_binding(
         &mut self,
         event_loop: &ActiveEventLoop,
-        event: &winit::event::KeyEvent,
-        composing: bool,
-        mods: ModifiersState,
+        event: &key::KeyEvent<'_>,
+        physical_key: PhysicalKey,
+        interrupt: bool,
     ) -> bool {
-        if event.state == ElementState::Released {
+        if event.action == key::Action::Release {
             return false;
         }
 
-        let key_event = winit_bridge::key_event_from_winit_composing(event, mods, composing);
-        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
-            eprintln!("mina: key event {key_event:?}");
-        }
-        let (actions, flags, sequence) = {
-            let Some(value) = self.config.keybinds.set.get_event(&key_event) else {
-                return false;
-            };
-            match value {
-                crate::input::binding::Value::Leaf(leaf) => {
-                    (vec![leaf.action.clone()], leaf.flags, false)
+        let Some(value) = self.config.keybinds.set.get_event(event) else {
+            return false;
+        };
+        let single;
+        let chain;
+        let (actions, flags) = match value {
+            Value::Leaf(leaf) => {
+                single = leaf.action.clone();
+                (std::slice::from_ref(&single), leaf.flags)
+            }
+            Value::LeafChained(leaf) => {
+                chain = leaf.actions.clone();
+                (chain.as_slice(), leaf.flags)
+            }
+            Value::Leader(_) => {
+                if self.reported_unsupported.insert("key sequence") {
+                    eprintln!("mina: keybinding sequences are not supported yet");
                 }
-                crate::input::binding::Value::LeafChained(leaf) => {
-                    (leaf.actions.clone(), leaf.flags, false)
-                }
-                crate::input::binding::Value::Leader(_) => {
-                    (Vec::new(), crate::input::binding::Flags::default(), true)
-                }
+                return true;
             }
         };
 
-        if sequence {
-            if self.reported_unsupported.insert("key sequence") {
-                eprintln!("mina: keybinding sequences are not supported yet");
-            }
-            return true;
-        }
-
-        if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+        if self.key_debug {
             eprintln!("mina: keybinding -> {actions:?}");
         }
 
+        let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
+        let interrupt_copy = interrupt && actions.iter().any(is_copy);
         self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
@@ -1318,25 +1301,32 @@ impl App {
                 zoomed: self.pending_font_zoom,
             };
 
-            // Preserve terminal Ctrl+C even when a user bound it to copy
-            // without the `performable` prefix.
-            if mods == ModifiersState::CONTROL
-                && (event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
-                    || key_event.unshifted_codepoint == u32::from('c'))
-                && actions.iter().any(|action| {
-                    matches!(action, crate::input::binding::Action::CopyToClipboard(_))
-                        && !context.performable(action)
+            // `performable` bindings fall through when their action cannot run.
+            if flags.performable
+                && !actions.iter().all(|action| {
+                    (interrupt_copy && is_copy(action)) || context.performable(action)
                 })
             {
                 return false;
             }
-            // `performable` bindings fall through when their action cannot run.
-            if flags.performable && !actions.iter().all(|action| context.performable(action)) {
-                return false;
-            }
-
-            for action in &actions {
-                context.execute(action);
+            // Resolve Ctrl+C copy from a single selection read. The parser
+            // can replace the active screen between a check and a later copy.
+            let selected = if interrupt_copy {
+                let Some(text) = context.selected_text() else {
+                    return false;
+                };
+                Some(text)
+            } else {
+                None
+            };
+            for action in actions {
+                if let Some(text) = &selected
+                    && is_copy(action)
+                {
+                    context.copy_text(text);
+                } else {
+                    context.execute(action);
+                }
             }
             pasted = context.pasted;
             reload_requested = context.reload_requested;
@@ -1354,11 +1344,10 @@ impl App {
             self.reload_config();
         }
 
-        // Paste traffic must swallow its release and auto-repeats, even when
-        // the binding came from the user's configuration rather than the
-        // host's fallback shortcut.
-        if pasted && let PhysicalKey::Code(code) = event.physical_key {
-            self.paste_release = Some(code);
+        // Holding a copy shortcut must not turn it into an interrupt after
+        // selection-clear-on-copy removes the selection.
+        if pasted || (interrupt_copy && flags.consumed) {
+            self.consumed_keys.insert(physical_key, true);
         }
 
         flags.consumed
@@ -1533,8 +1522,7 @@ impl App {
         delta: MouseScrollDelta,
         phase: TouchPhase,
     ) -> bool {
-        if !self.config.mouse.scroll_to_zoom || self.binding_modifiers() != ModifiersState::CONTROL
-        {
+        if !self.config.mouse.scroll_to_zoom || self.modifiers != ModifiersState::CONTROL {
             self.wheel_zoom_remainder = 0.0;
             return false;
         }
@@ -1702,7 +1690,7 @@ impl App {
             {
                 return None;
             }
-            let mods = self.binding_modifiers();
+            let mods = self.modifiers;
             let layout = self.layout.as_ref()?;
             let (x, y) = pane_pointer_point(position)?;
             let point = [position.x, position.y];
@@ -1739,7 +1727,7 @@ impl App {
     }
 
     fn begin_pane_drag(&mut self, button: mouse::Button) -> bool {
-        let mods = self.binding_modifiers();
+        let mods = self.modifiers;
         if button != mouse::Button::Left
             || !self.pressed_buttons.is_empty()
             || (!mods.is_empty() && mods != ModifiersState::ALT)
@@ -2149,7 +2137,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                if self.key_debug {
                     eprintln!("mina: focus={focused}");
                 }
                 let changed = self.focused != focused;
@@ -2161,7 +2149,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // stale preedit does not suppress typing after refocus.
                 if !focused {
                     self.ime.reset();
-                    self.paste_release = None;
+                    self.consumed_keys.clear();
                     self.scroller.cancel();
                     self.wheel_zoom_remainder = 0.0;
                     self.pressed_buttons.clear();
@@ -2174,7 +2162,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.hover_resize = false;
                     self.last_mouse_cell = None;
                     self.modifiers = ModifiersState::empty();
-                    self.physical_modifiers = ModifiersState::empty();
                 }
                 if let Some(id) = self.workspace.as_ref().map(Workspace::focused_id) {
                     self.send_focus_event(
@@ -2268,7 +2255,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // Partty moves the window from anywhere in the client area
                 // with Alt+Shift + primary drag. Capture it before the
                 // terminal sees the press so it cannot start a selection.
-                let drag_mods = self.binding_modifiers();
+                let drag_mods = self.modifiers;
                 if state == ElementState::Pressed
                     && button == mouse::Button::Left
                     && drag_mods.alt_key()
@@ -2354,26 +2341,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 is_synthetic,
                 ..
             } => {
-                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
-                    eprintln!(
-                        "mina: key state={:?} logical={:?} physical={:?} mods={:?} text={:?}",
-                        event.state,
-                        event.logical_key,
-                        event.physical_key,
-                        self.modifiers,
-                        event.text
-                    );
-                }
                 if is_synthetic {
                     return;
                 }
-
-                // Winit normally reports modifier state through
-                // `ModifiersChanged`. Some Windows input stacks (IME, remote
-                // sessions, injected chords) occasionally deliver the chord's
-                // key before the modifier update. Track modifier key events
-                // directly as a fallback so bindings still see Ctrl/Shift/Alt.
-                self.track_modifier_key(&event);
 
                 // The child has exited and the window waits for any key.
                 if self.awaiting_close {
@@ -2384,72 +2354,81 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 self.clear_bell_title();
 
-                // Swallow the matching release and any auto-repeats. Otherwise
-                // Kitty keyboard reporting would see a release without the
-                // press, and legacy encoding could turn a held shortcut into
-                // a stream of control bytes. This runs before binding lookup so
-                // a paste binding's release is swallowed too.
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && self.paste_release == Some(code)
-                    && (event.state == ElementState::Released || event.repeat)
+                // Kitty must not see a release for a consumed press.
+                let physical = event.physical_key;
+                if (event.state == ElementState::Released
+                    && self.consumed_keys.remove(&physical).is_some())
+                    || (event.repeat && self.consumed_keys.get(&physical) == Some(&true))
                 {
-                    if event.state == ElementState::Released {
-                        self.paste_release = None;
-                    }
                     return;
                 }
+                if event.state == ElementState::Pressed && !event.repeat {
+                    self.consumed_keys.remove(&physical);
+                }
 
-                let composing = self.ime.composing();
-                let binding_mods = self.binding_modifiers();
+                let mods = keyboard_modifiers(&event, self.modifiers);
+                let mut key_event = winit_bridge::key_event_from_winit_composing(
+                    &event,
+                    mods,
+                    self.ime.composing(),
+                );
+                let interrupt = mods == ModifiersState::CONTROL
+                    && (key_event.key == key::Key::KeyC
+                        || key_event.unshifted_codepoint == u32::from('c'));
+                if interrupt {
+                    key_event.composing = false;
+                }
+                if self.key_debug {
+                    eprintln!(
+                        "mina: key event {key_event:?} (reported {:?})",
+                        self.modifiers
+                    );
+                }
 
                 // Configured keybindings take precedence over key encoding.
-                if self.handle_binding(event_loop, &event, composing, binding_mods) {
+                if self.handle_binding(event_loop, &key_event, physical, interrupt) {
+                    self.consumed_keys.entry(physical).or_insert(false);
                     return;
                 }
 
                 // Host-level clipboard binding fallback. Its bytes are paste
                 // traffic, so they never go through key encoding.
-                if let Some(code) = winit_bridge::paste_shortcut_key(&event, binding_mods) {
-                    if self.paste_clipboard() {
-                        self.paste_release = Some(code);
-                    }
+                if let Some(code) = winit_bridge::paste_shortcut_key(&event, mods) {
+                    self.paste_clipboard();
+                    self.consumed_keys.insert(PhysicalKey::Code(code), true);
                     return;
                 }
 
                 let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
-                let options = session.with_terminal(key_encode::Options::from_terminal);
-                let bytes =
-                    winit_bridge::encode_key_composing(&event, self.modifiers, options, composing);
-                if bytes.is_empty() {
+                let clear_selection = event.state == ElementState::Pressed
+                    && !key_event.key.modifier()
+                    && (self.config.terminal.selection_clear_on_typing
+                        || key_event.key == key::Key::Escape);
+                let (selection_cleared, scrolled) = match session.write_key(
+                    &key_event,
+                    &mut self.key_bytes,
+                    clear_selection,
+                    self.config.terminal.scroll_to_bottom.keystroke,
+                ) {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        eprintln!("mina: key write failed: {err}");
+                        return;
+                    }
+                };
+                if self.key_bytes.is_empty() {
                     return;
                 }
-                // `scroll-to-bottom = keystroke` (the default) returns typing
-                // to the live screen.
                 self.scroller.cancel();
-                let selection_cleared = event.state == ElementState::Pressed
-                    && !matches!(
-                        event.physical_key,
-                        PhysicalKey::Code(code) if winit_bridge::key_from_winit(code).modifier()
-                    )
-                    && (self.config.terminal.selection_clear_on_typing
-                        || event.physical_key == PhysicalKey::Code(KeyCode::Escape))
-                    && session.clear_selection_if_present();
-                if self.config.terminal.scroll_to_bottom.keystroke
-                    && session.scroll_to_bottom()
-                    && let Some(window) = &self.window
-                {
+                if scrolled && let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                if let Err(err) = session.write_input(&bytes) {
-                    eprintln!("mina: key write failed: {err}");
-                } else {
-                    if std::env::var_os("MINA_KEY_DEBUG").is_some() {
-                        eprintln!("mina: encoded {bytes:02x?}");
-                    }
-                    self.hide_cursor_for_typing();
+                if self.key_debug {
+                    eprintln!("mina: encoded {:02x?}", self.key_bytes);
                 }
+                self.hide_cursor_for_typing();
                 if selection_cleared {
                     self.reset_selection_gesture(
                         self.workspace.as_ref().map(Workspace::focused_id),
@@ -2458,7 +2437,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Ime(event) => {
-                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                if self.key_debug {
                     eprintln!("mina: ime {event:?}");
                 }
                 let Some(text) = self.ime.update(&event) else {
@@ -2474,11 +2453,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
-                let selection_cleared = self.config.terminal.selection_clear_on_typing
-                    && session.clear_selection_if_present();
                 if let Err(err) = session.write_input(text.as_bytes()) {
                     eprintln!("mina: IME commit write failed: {err}");
                 }
+                let selection_cleared = self.config.terminal.selection_clear_on_typing
+                    && session.clear_selection_if_present();
                 if selection_cleared {
                     self.reset_selection_gesture(
                         self.workspace.as_ref().map(Workspace::focused_id),

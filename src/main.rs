@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
 fn attach_parent_console() {
     use windows::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE, SetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
     };
 
     // SAFETY: These calls use standard-handle slots and borrowed process handles.
@@ -80,6 +80,9 @@ fn attach_parent_console() {
                 }
             }
         }
+        // A background launcher can leave an inheritable ignore-Ctrl+C flag
+        // set. Clear it so ConPTY clients can receive CTRL_C_EVENT.
+        let _ = SetConsoleCtrlHandler(None, false);
     }
 }
 

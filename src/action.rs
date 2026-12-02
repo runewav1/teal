@@ -782,20 +782,27 @@ impl Context<'_> {
     }
 
     fn copy_selection(&mut self) {
-        let Some(workspace) = self.workspace.as_deref_mut() else {
-            return;
-        };
+        if let Some(text) = self.selected_text() {
+            self.copy_text(&text);
+        }
+    }
+
+    pub(crate) fn selected_text(&mut self) -> Option<String> {
         let trim = self.config.terminal.clipboard_trim_trailing_spaces;
-        let Some(text) = workspace.focused_mut().selection_text(trim) else {
-            eprintln!("mina: copy_to_clipboard: no selection");
-            return;
-        };
+        self.workspace
+            .as_deref_mut()?
+            .focused_mut()
+            .selection_text(trim)
+    }
+
+    pub(crate) fn copy_text(&mut self, text: &str) {
         if text.is_empty() {
-            eprintln!("mina: copy_to_clipboard: the selection is empty");
             return;
         }
-        write_clipboard(&text);
-        if self.config.terminal.selection_clear_on_copy {
+        write_clipboard(text);
+        if self.config.terminal.selection_clear_on_copy
+            && let Some(workspace) = self.workspace.as_deref_mut()
+        {
             workspace.focused_mut().clear_selection();
             self.request_redraw();
         }
