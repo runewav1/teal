@@ -291,7 +291,11 @@ Wired:
   `focus-follows-mouse`, `scroll-to-zoom`, `scroll-zoom-step`,
   `clipboard-paste-protection` (refuses instead of prompting),
   `clipboard-paste-bracketed-safe`, `clipboard-trim-trailing-spaces`,
-  `selection-clear-on-copy`, `keybind`.
+  `selection-clear-on-copy`, `selection-clear-on-typing`, `click-repeat-interval`,
+  `selection-word-chars`, `copy-on-select`, `keybind`. Set
+  `copy-on-select = clipboard` to copy when a selection is completed, or
+  `none` to disable it (the Windows default). `primary` targets X11's primary
+  selection, and `both` also writes the system clipboard.
 - Window: `title`, `window-width`/`window-height` (cells), `window-position-x`
   /`-y`, `maximize`, `fullscreen` (borderless on Windows),
   `window-decoration` (`auto`/`client` are borderless with an invisible top
@@ -319,9 +323,7 @@ Not wired yet, roughly in priority order:
    `palette-generate`/`-harmonious`.
 2. Fonts: styled families, `font-style*`, `font-feature`, `font-variation*`,
    `font-codepoint-map`, `font-synthetic-style`, `font-thicken*`, `adjust-*`.
-3. Mouse and selection gestures (need selection input): `copy-on-select`,
-   `right-click-action`, `middle-click-action`, `click-repeat-interval`,
-   `selection-word-chars`, `selection-clear-on-typing`,
+3. Mouse gestures: `right-click-action`, `middle-click-action`,
    `cursor-click-to-move`.
 4. Links: `link-url`, `link-osc8`, `link-previews`.
 5. Notifications: `desktop-notifications`, `notify-on-command-finish*`,

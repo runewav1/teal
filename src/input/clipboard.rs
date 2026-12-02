@@ -41,3 +41,16 @@ pub fn write_text(text: &str) -> Result<(), arboard::Error> {
         clipboard.set_text(text)
     }
 }
+
+/// Replace the X11 primary selection with UTF-8 text.
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+))]
+pub fn write_primary_text(text: &str) -> Result<(), arboard::Error> {
+    use arboard::{LinuxClipboardKind, SetExtLinux};
+    arboard::Clipboard::new()?
+        .set()
+        .clipboard(LinuxClipboardKind::Primary)
+        .text(text)
+}

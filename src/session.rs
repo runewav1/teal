@@ -23,9 +23,14 @@ use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
 use crate::terminal::cursor;
 use crate::terminal::modes::Mode;
-use crate::terminal::point::Tag;
+use crate::terminal::point::{Coordinate, Point, Tag};
 use crate::terminal::render::RenderState;
 use crate::terminal::screen::SelectionString;
+use crate::terminal::selection::Selection;
+use crate::terminal::selection_gesture::{
+    Autoscroll, AutoscrollTick, Behavior, DEFAULT_BEHAVIORS, Drag, Press, Release,
+    SelectionGesture, Timestamp,
+};
 use crate::terminal::terminal::{
     CellSizePx, Colors as TerminalColors, Options as TerminalOptions, Resize as TerminalResize,
     ScrollViewport, Terminal,
@@ -78,6 +83,7 @@ pub struct Session {
     render_held: bool,
     /// Latest selection auto-scroll tick from the IO thread, if unread.
     selection_scroll_tick: Option<bool>,
+    selection_gesture: SelectionGesture,
 }
 
 impl Session {
@@ -309,6 +315,7 @@ impl Session {
             events: Vec::new(),
             render_held: false,
             selection_scroll_tick: None,
+            selection_gesture: SelectionGesture::init(),
         })
     }
 
@@ -496,6 +503,157 @@ impl Session {
         self.selection_scroll_tick.take()
     }
 
+    pub(crate) fn selection_press(
+        &mut self,
+        pointer: AutoscrollTick<'_>,
+        time: Timestamp,
+        repeat_interval: u64,
+    ) -> bool {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let terminal = termio.terminal_mut();
+        let Some(pin) = terminal
+            .screens
+            .active()
+            .pages
+            .pin(Point::Viewport(pointer.viewport))
+        else {
+            self.selection_gesture.reset(terminal);
+            return false;
+        };
+        let selection = self.selection_gesture.press(
+            terminal,
+            Press {
+                time: Some(time),
+                pin,
+                xpos: pointer.xpos,
+                ypos: pointer.ypos,
+                max_distance: f64::from(pointer.geometry.cell_width),
+                repeat_interval,
+                word_boundary_codepoints: pointer.word_boundary_codepoints,
+                behaviors: &DEFAULT_BEHAVIORS,
+            },
+        );
+        self.update_pointer_selection(&mut termio, selection, false)
+    }
+
+    pub(crate) fn selection_drag(&mut self, pointer: AutoscrollTick<'_>, tick: bool) -> bool {
+        let previous_scroll = self.selection_gesture.left_drag_autoscroll;
+        if tick && previous_scroll == Autoscroll::None {
+            return false;
+        }
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let terminal = termio.terminal_mut();
+        if self
+            .selection_gesture
+            .validated_left_click_pin(&terminal.screens)
+            .is_none()
+        {
+            self.selection_gesture.reset(terminal);
+            if previous_scroll != Autoscroll::None {
+                self.selection_scroll(false);
+            }
+            return false;
+        }
+        let before = terminal.screens.active().pages.get_top_left(Tag::Viewport);
+        let selection = if tick {
+            self.selection_gesture.autoscroll_tick(terminal, pointer)
+        } else {
+            let Some(pin) = terminal
+                .screens
+                .active()
+                .pages
+                .pin(Point::Viewport(pointer.viewport))
+            else {
+                return false;
+            };
+            self.selection_gesture.drag(
+                terminal,
+                Drag {
+                    pin,
+                    xpos: pointer.xpos,
+                    ypos: pointer.ypos,
+                    rectangle: pointer.rectangle,
+                    word_boundary_codepoints: pointer.word_boundary_codepoints,
+                    geometry: pointer.geometry,
+                },
+            )
+        };
+        let scrolled = !before.eql(terminal.screens.active().pages.get_top_left(Tag::Viewport));
+        let autoscroll = self.selection_gesture.left_drag_autoscroll;
+        if (previous_scroll == Autoscroll::None) != (autoscroll == Autoscroll::None) {
+            self.selection_scroll(autoscroll != Autoscroll::None);
+        }
+        // Word/line drags keep their selection if the endpoint has no word or line.
+        let selection = if self.selection_gesture.left_click_behavior == Behavior::Cell {
+            selection
+        } else {
+            selection.or(terminal.screens.active().selection)
+        };
+        self.update_pointer_selection(&mut termio, selection, scrolled)
+    }
+
+    fn update_pointer_selection(
+        &mut self,
+        termio: &mut Termio,
+        selection: Option<Selection>,
+        scrolled: bool,
+    ) -> bool {
+        let screen = termio.terminal_mut().screens.active_mut();
+        let changed = match (screen.selection, selection) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !old.eql(new, &screen.pages),
+            _ => true,
+        };
+        if changed {
+            screen.select(selection);
+        }
+        if changed || scrolled {
+            self.update_render_state_locked(termio);
+            termio.clear_dirty();
+        }
+        changed || scrolled
+    }
+
+    pub(crate) fn selection_release(
+        &mut self,
+        viewport: Coordinate,
+        copy_trim: Option<bool>,
+    ) -> Option<String> {
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        let terminal = termio.terminal_mut();
+        let scrolling = self.selection_gesture.left_drag_autoscroll != Autoscroll::None;
+        let valid = self
+            .selection_gesture
+            .validated_left_click_pin(&terminal.screens)
+            .is_some();
+        let pin = terminal
+            .screens
+            .active()
+            .pages
+            .pin(Point::Viewport(viewport));
+        self.selection_gesture.release(terminal, Release { pin });
+        if scrolling {
+            self.selection_scroll(false);
+        }
+        if !valid {
+            return None;
+        }
+        Self::read_selection(terminal, copy_trim?)
+    }
+
+    pub(crate) fn reset_selection_gesture(&mut self) {
+        let scrolling = self.selection_gesture.left_drag_autoscroll != Autoscroll::None;
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        self.selection_gesture.reset(termio.terminal_mut());
+        if scrolling {
+            self.selection_scroll(false);
+        }
+    }
+
     /// Resize the terminal, render state, and PTY together.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         self.resize_with_cell_size(cols, rows, self.cell_width, self.cell_height)
@@ -660,31 +818,30 @@ impl Session {
 
     /// The active screen's selected text, or `None` without a selection.
     pub fn selection_text(&mut self, trim: bool) -> Option<String> {
-        let handle = Arc::clone(&self.termio);
-        let mut termio = termio::lock(&handle);
-        let selection = termio.terminal().screens.active().selection?;
-        Some(
-            termio
-                .terminal_mut()
-                .screens
-                .active_mut()
-                .selection_string(SelectionString {
-                    sel: selection,
-                    trim,
-                }),
-        )
+        Self::read_selection(self.lock_termio().terminal_mut(), trim)
+    }
+
+    fn read_selection(terminal: &mut Terminal, trim: bool) -> Option<String> {
+        let screen = terminal.screens.active_mut();
+        let sel = screen.selection?;
+        Some(screen.selection_string(SelectionString { sel, trim }))
     }
 
     /// Clear the active screen's selection, if any.
     pub fn clear_selection(&mut self) {
+        self.clear_selection_if_present();
+    }
+
+    pub(crate) fn clear_selection_if_present(&mut self) -> bool {
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         if termio.terminal().screens.active().selection.is_none() {
-            return;
+            return false;
         }
         termio.terminal_mut().screens.active_mut().clear_selection();
         self.update_render_state_locked(&mut termio);
         termio.clear_dirty();
+        true
     }
 
     /// Queue user input or paste bytes for the child process.

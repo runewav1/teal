@@ -26,6 +26,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window};
 
 use crate::config::Config;
+use crate::config::terminal::CopyOnSelect;
 use crate::config::window::WindowNewTabPosition;
 use crate::input::binding::{Action, MonitorDirection};
 use crate::input::paste;
@@ -244,10 +245,19 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::SelectAll => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    workspace.focused_mut().select_all();
+                if let Some(workspace) = self.workspace.as_deref_mut()
+                    && workspace.focused_mut().select_all()
+                {
+                    let config = &self.config.terminal;
+                    if config.copy_on_select != CopyOnSelect::None
+                        && let Some(text) = workspace
+                            .focused_mut()
+                            .selection_text(config.clipboard_trim_trailing_spaces)
+                    {
+                        copy_selected_text(&text, config.copy_on_select);
+                    }
+                    self.request_redraw();
                 }
-                self.request_redraw();
             }
 
             Action::CopyToClipboard(_mode) => self.copy_selection(),
@@ -1012,8 +1022,25 @@ pub(crate) fn paste_from_clipboard(
 }
 
 fn write_clipboard(text: &str) {
-    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-        Ok(()) => {}
-        Err(err) => eprintln!("mina: clipboard write failed: {err}"),
+    if let Err(err) = clipboard::write_text(text) {
+        eprintln!("mina: clipboard write failed: {err}");
+    }
+}
+
+pub(crate) fn copy_selected_text(text: &str, target: CopyOnSelect) {
+    if text.is_empty() {
+        return;
+    }
+    if matches!(target, CopyOnSelect::Clipboard | CopyOnSelect::Both) {
+        write_clipboard(text);
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "android", target_os = "emscripten"))
+    ))]
+    if matches!(target, CopyOnSelect::Primary | CopyOnSelect::Both)
+        && let Err(err) = clipboard::write_primary_text(text)
+    {
+        eprintln!("mina: primary clipboard write failed: {err}");
     }
 }

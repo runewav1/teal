@@ -211,8 +211,8 @@ impl SelectionGesture {
     /// Return the tracked left-click pin only if it still belongs to the current
     /// active screen instance.
     ///
-    /// This validates both the screen key and generation so a pin from a
-    /// removed, recycled, or inactive screen is never exposed to callers. A
+    /// This validates the screen key, generation, and whether the anchor row
+    /// still exists, so a stale pin is never exposed to callers. A
     /// `None` result means callers should treat the in-progress gesture as
     /// temporarily or permanently unable to produce a selection.
     pub fn validated_left_click_pin(&self, screens: &ScreenSet) -> Option<Pin> {
@@ -224,7 +224,8 @@ impl SelectionGesture {
             return None;
         }
         let screen = screens.get(self.left_click_screen)?;
-        Some(screen.pages.pin_get(id))
+        let pin = screen.pages.pin_get(id);
+        (!pin.garbage).then_some(pin)
     }
 
     /// Record a press event and return the standard selection for this click.
@@ -473,14 +474,9 @@ impl SelectionGesture {
             return Err(PressRequiresReset);
         }
 
-        // If our prior click was on another screen then free and reset. "Another
-        // screen" doesn't just mean alt vs primary; it could mean an alt screen
-        // that was recycled since we free tracked pins on recycle.
-        if self.left_click_screen != t.screens.active_key()
-            || t.screens.generation(self.left_click_screen) != self.left_click_screen_generation
-        {
-            return Err(PressRequiresReset);
-        }
+        // An inactive, recycled, or erased anchor cannot continue a click sequence.
+        self.validated_left_click_pin(&t.screens)
+            .ok_or(PressRequiresReset)?;
 
         self.left_click_time = Some(time);
         self.left_click_dragged = false;
@@ -2056,6 +2052,23 @@ mod tests {
                 .pages
                 .count_tracked_pins()
         );
+    }
+
+    #[test]
+    fn selection_gesture_terminal_reset_discards_the_anchor() {
+        let mut t = test_term(5, 5, 0);
+        let mut gesture = SelectionGesture::init();
+        let time = Timestamp::from_millis(1);
+        let press = test_press(&t, 1, 1, Some(time));
+        gesture.press(&mut t, press);
+
+        t.full_reset();
+        assert!(gesture.validated_left_click_pin(&t.screens).is_none());
+
+        let press = test_press(&t, 1, 1, Some(time));
+        gesture.press(&mut t, press);
+        assert_eq!(1, gesture.left_click_count);
+        assert!(gesture.validated_left_click_pin(&t.screens).is_some());
     }
 
     #[test]

@@ -19,6 +19,7 @@ use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window, Wi
 
 use crate::action;
 use crate::config::Config;
+use crate::config::terminal::CopyOnSelect;
 use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
 use crate::input::mouse;
@@ -32,6 +33,7 @@ use crate::terminal::modes::Mode;
 use crate::terminal::mouse::Event as MouseEvent;
 use crate::terminal::point::Coordinate;
 use crate::terminal::screen_set::Key as ScreenKey;
+use crate::terminal::selection_gesture::{AutoscrollTick, Geometry, Timestamp};
 use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{FontMotion, LayoutMotion};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
@@ -59,6 +61,17 @@ const MIN_WINDOW_HEIGHT: u32 = 200;
 /// Maximum gap between two clicks in the drag band that counts as a
 /// double-click.
 const CHROME_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+#[cfg(windows)]
+fn selection_click_interval() -> u32 {
+    // SAFETY: GetDoubleClickTime reads a system setting and takes no arguments.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
+}
+
+#[cfg(not(windows))]
+fn selection_click_interval() -> u32 {
+    500
+}
 
 fn pane_pointer_point(position: PhysicalPosition<f64>) -> Option<(u32, u32)> {
     let valid = |axis: f64| (0.0..=f64::from(u32::MAX)).contains(&axis);
@@ -349,6 +362,9 @@ struct App {
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
+    /// The pane that owns the held left button during local text selection.
+    selection_pane: Option<PaneId>,
+    selection_clock: Instant,
     /// Buttons currently held, in press order.
     pressed_buttons: Vec<mouse::Button>,
     /// Last cell reported to the PTY, for motion de-duplication.
@@ -446,6 +462,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             physical_modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
+            selection_pane: None,
+            selection_clock: Instant::now(),
             pressed_buttons: Vec::new(),
             last_mouse_cell: None,
             last_mouse_context: None,
@@ -554,6 +572,7 @@ impl App {
         if before == after {
             return;
         }
+        self.reset_selection_gesture(before);
         self.update_layout();
         if self.focused {
             if let Some(id) = before {
@@ -751,7 +770,9 @@ impl App {
     }
 
     fn scroll_route(&self) -> ScrollRoute {
-        if self.mouse_reporting() {
+        if self.selection_pane.is_some() {
+            ScrollRoute::Viewport
+        } else if self.mouse_reporting() {
             ScrollRoute::Mouse
         } else if !self.modifiers.shift_key()
             && self.workspace.as_ref().is_some_and(|workspace| {
@@ -828,10 +849,9 @@ impl App {
             return;
         }
 
-        if session.scroll_viewport(steps.y as isize)
-            && let Some(window) = &self.window
-        {
-            window.request_redraw();
+        if session.scroll_viewport(steps.y as isize) {
+            self.drag_selection(false);
+            self.request_content_redraw();
         }
     }
 
@@ -901,41 +921,16 @@ impl App {
         action: mouse::Action,
         reports: &[(Option<mouse::Button>, usize)],
     ) {
-        let (Some(workspace), Some(renderer)) = (self.workspace.as_mut(), self.renderer.as_ref())
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        let Some((pane_rect, size)) =
+            self.mouse_geometry(workspace.focused(), workspace.focused_id())
         else {
             return;
         };
-        let focused_id = workspace.focused_id();
-        let Some(pane_rect) = self.layout.as_ref().and_then(|layout| {
-            layout
-                .panes
-                .iter()
-                .find(|pane| pane.id == focused_id)
-                .map(|pane| pane.rect)
-        }) else {
+        let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
             return;
-        };
-        let session = workspace.focused_mut();
-        let (cell_width, cell_height) = session.cell_size();
-        let padding = renderer
-            .grid_fit(surface_rect(pane_rect), (cell_width, cell_height))
-            .place(session.grid_size(), 1.0)
-            .padding;
-        let size = mouse_encode::Size {
-            screen: mouse_encode::ScreenSize {
-                width: pane_rect.width,
-                height: pane_rect.height,
-            },
-            cell: mouse_encode::CellSize {
-                width: cell_width,
-                height: cell_height,
-            },
-            padding: mouse_encode::Padding {
-                top: padding.top,
-                right: padding.right,
-                bottom: padding.bottom,
-                left: padding.left,
-            },
         };
         let pos = mouse_encode::Pos {
             x: (self.mouse_position.x - f64::from(pane_rect.x)) as f32,
@@ -985,6 +980,165 @@ impl App {
         {
             self.last_mouse_cell = None;
             eprintln!("mina: mouse write failed: {err}");
+        }
+    }
+
+    fn mouse_geometry(
+        &self,
+        session: &Session,
+        id: PaneId,
+    ) -> Option<(RectPx, mouse_encode::Size)> {
+        let renderer = self.renderer.as_ref()?;
+        let rect = self
+            .layout
+            .as_ref()?
+            .panes
+            .iter()
+            .find(|pane| pane.id == id)?
+            .rect;
+        let (width, height) = session.cell_size();
+        let padding = renderer
+            .grid_fit(surface_rect(rect), (width, height))
+            .place(session.grid_size(), 1.0)
+            .padding;
+        Some((
+            rect,
+            mouse_encode::Size {
+                screen: mouse_encode::ScreenSize {
+                    width: rect.width,
+                    height: rect.height,
+                },
+                cell: mouse_encode::CellSize { width, height },
+                padding: mouse_encode::Padding {
+                    top: padding.top,
+                    right: padding.right,
+                    bottom: padding.bottom,
+                    left: padding.left,
+                },
+            },
+        ))
+    }
+
+    fn selection_pointer<'a>(
+        &self,
+        id: PaneId,
+        word_boundary_codepoints: &'a [u32],
+    ) -> Option<AutoscrollTick<'a>> {
+        let session = self.workspace.as_ref()?.session(id)?;
+        let (rect, size) = self.mouse_geometry(session, id)?;
+        let (columns, rows) = session.grid_size();
+        let x = self.mouse_position.x - f64::from(rect.x);
+        let y = self.mouse_position.y - f64::from(rect.y);
+        let cell = |pos: f64, padding: u32, size: u32, count: u16| {
+            (((pos - f64::from(padding)) / f64::from(size)) as u16).min(count.saturating_sub(1))
+        };
+        let mods = self.binding_modifiers();
+        Some(AutoscrollTick {
+            viewport: Coordinate {
+                x: cell(x, size.padding.left, size.cell.width, columns),
+                y: u32::from(cell(y, size.padding.top, size.cell.height, rows)),
+            },
+            xpos: x,
+            ypos: y,
+            rectangle: mods.alt_key()
+                && (cfg!(target_os = "macos") || mods.control_key() || mods.super_key()),
+            word_boundary_codepoints,
+            geometry: Geometry {
+                columns: u32::from(columns),
+                cell_width: size.cell.width,
+                padding_left: size.padding.left,
+                screen_height: size.screen.height,
+            },
+        })
+    }
+
+    fn begin_selection(&mut self) {
+        let Some((x, y)) = pane_pointer_point(self.mouse_position) else {
+            return;
+        };
+        let Some(pane) = self
+            .workspace
+            .as_ref()
+            .zip(self.layout.as_ref())
+            .and_then(|(workspace, layout)| workspace.pane_at(layout, x, y))
+        else {
+            return;
+        };
+        let Some(pointer) =
+            self.selection_pointer(pane, &self.config.terminal.selection_word_chars.codepoints)
+        else {
+            return;
+        };
+        let time = Timestamp::from_millis(self.selection_clock.elapsed().as_millis() as u64);
+        let configured = self.config.terminal.click_repeat_interval;
+        let interval = if configured == 0 {
+            selection_click_interval()
+        } else {
+            configured
+        };
+        let Some(session) = self.workspace.as_mut().and_then(|w| w.session_mut(pane)) else {
+            return;
+        };
+        let changed = session.selection_press(pointer, time, u64::from(interval));
+        self.selection_pane = Some(pane);
+        self.scroller.cancel();
+        self.last_mouse_cell = None;
+        if changed {
+            self.request_content_redraw();
+        }
+    }
+
+    fn drag_selection(&mut self, tick: bool) {
+        let Some(pane) = self.selection_pane else {
+            return;
+        };
+        if tick
+            && self
+                .workspace
+                .as_mut()
+                .and_then(|w| w.session_mut(pane))
+                .and_then(Session::take_selection_scroll_tick)
+                != Some(true)
+        {
+            return;
+        }
+        let Some(pointer) =
+            self.selection_pointer(pane, &self.config.terminal.selection_word_chars.codepoints)
+        else {
+            self.reset_selection_gesture(Some(pane));
+            return;
+        };
+        let Some(session) = self.workspace.as_mut().and_then(|w| w.session_mut(pane)) else {
+            return;
+        };
+        if session.selection_drag(pointer, tick) {
+            self.request_content_redraw();
+        }
+    }
+
+    fn finish_selection(&mut self, pane: PaneId) {
+        self.scroller.cancel();
+        let Some(viewport) = self
+            .selection_pointer(pane, &[])
+            .map(|pointer| pointer.viewport)
+        else {
+            self.reset_selection_gesture(Some(pane));
+            return;
+        };
+        let config = &self.config.terminal;
+        let trim = (config.copy_on_select != CopyOnSelect::None)
+            .then_some(config.clipboard_trim_trailing_spaces);
+        if let Some(session) = self.workspace.as_mut().and_then(|w| w.session_mut(pane))
+            && let Some(text) = session.selection_release(viewport, trim)
+        {
+            action::copy_selected_text(&text, config.copy_on_select);
+        }
+    }
+
+    fn reset_selection_gesture(&mut self, pane: Option<PaneId>) {
+        self.selection_pane = None;
+        if let Some(session) = pane.and_then(|id| self.workspace.as_mut()?.session_mut(id)) {
+            session.reset_selection_gesture();
         }
     }
 
@@ -1322,6 +1476,7 @@ impl App {
         if phase == TouchPhase::Cancelled
             || self.layout_motion.is_some()
             || self.pane_drag.is_some()
+            || self.selection_pane.is_some()
             || !self.pressed_buttons.is_empty()
         {
             self.wheel_zoom_remainder = 0.0;
@@ -1839,7 +1994,10 @@ impl ApplicationHandler<SessionEvent> for App {
                 let mut changed = false;
                 if let Some(workspace) = self.workspace.as_mut() {
                     changed = workspace.drain_all();
-                    if changed && self.config.terminal.scroll_to_bottom.output {
+                    if changed
+                        && self.selection_pane.is_none()
+                        && self.config.terminal.scroll_to_bottom.output
+                    {
                         workspace.focused_mut().scroll_to_bottom();
                     }
                 }
@@ -1848,6 +2006,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     renderer.record_drain(drain_time);
                 }
                 self.handle_session_events();
+                self.drag_selection(true);
                 self.sync_cursor();
                 // Empty drains are common when multiple Wakeups race one
                 // coalesced drain; skip the redraw entirely. A synchronized
@@ -1933,6 +2092,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.scroller.cancel();
                     self.wheel_zoom_remainder = 0.0;
                     self.pressed_buttons.clear();
+                    self.reset_selection_gesture(
+                        self.workspace.as_ref().map(Workspace::focused_id),
+                    );
                     self.finish_pane_drag();
                     self.window_resize = None;
                     self.last_chrome_click = None;
@@ -1971,16 +2133,20 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.cursor_inside = false;
                 self.wheel_zoom_remainder = 0.0;
                 self.last_mouse_cell = None;
-                // Deliberately send no motion here. Motion while the pointer
-                // is outside the window is not terminal input, and some
-                // platforms keep delivering it during a drag. Button release
-                // events still arrive and are handled normally.
+                // Motion outside the window can still extend a captured
+                // selection, but is never reported to the PTY.
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
                 if self.drag_window_resize(position) {
+                    return;
+                }
+                if self.selection_pane.is_some() {
+                    if moved {
+                        self.drag_selection(false);
+                    }
                     return;
                 }
                 self.update_resize_cursor(position);
@@ -2001,12 +2167,19 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(mouse::Action::Motion, button);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.pane_motion_active() {
-                    return;
-                }
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
+                if let Some(pane) = self.selection_pane {
+                    if button == mouse::Button::Left && state == ElementState::Released {
+                        self.selection_pane = None;
+                        self.finish_selection(pane);
+                    }
+                    return;
+                }
+                if self.pane_motion_active() {
+                    return;
+                }
                 if self.window_resize.is_some() {
                     if button == mouse::Button::Left && state == ElementState::Released {
                         self.window_resize = None;
@@ -2044,6 +2217,21 @@ impl ApplicationHandler<SessionEvent> for App {
                     ElementState::Pressed => {
                         if self.pressed_buttons.is_empty() {
                             self.focus_pane_at_pointer();
+                        }
+                        if button == mouse::Button::Left {
+                            if !self.mouse_reporting() {
+                                if self.pressed_buttons.is_empty() {
+                                    self.begin_selection();
+                                }
+                                return;
+                            }
+                            let pane = self.workspace.as_ref().map(Workspace::focused_id);
+                            self.reset_selection_gesture(pane);
+                            if self.workspace.as_mut().is_some_and(|workspace| {
+                                workspace.focused_mut().clear_selection_if_present()
+                            }) {
+                                self.request_content_redraw();
+                            }
                         }
                         if !self.pressed_buttons.contains(&button) {
                             self.pressed_buttons.push(button);
@@ -2167,6 +2355,14 @@ impl ApplicationHandler<SessionEvent> for App {
                 // `scroll-to-bottom = keystroke` (the default) returns typing
                 // to the live screen.
                 self.scroller.cancel();
+                let selection_cleared = event.state == ElementState::Pressed
+                    && !matches!(
+                        event.physical_key,
+                        PhysicalKey::Code(code) if winit_bridge::key_from_winit(code).modifier()
+                    )
+                    && (self.config.terminal.selection_clear_on_typing
+                        || event.physical_key == PhysicalKey::Code(KeyCode::Escape))
+                    && session.clear_selection_if_present();
                 if self.config.terminal.scroll_to_bottom.keystroke
                     && session.scroll_to_bottom()
                     && let Some(window) = &self.window
@@ -2180,6 +2376,12 @@ impl ApplicationHandler<SessionEvent> for App {
                         eprintln!("mina: encoded {bytes:02x?}");
                     }
                     self.hide_cursor_for_typing();
+                }
+                if selection_cleared {
+                    self.reset_selection_gesture(
+                        self.workspace.as_ref().map(Workspace::focused_id),
+                    );
+                    self.request_content_redraw();
                 }
             }
             WindowEvent::Ime(event) => {
@@ -2199,8 +2401,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) else {
                     return;
                 };
+                let selection_cleared = self.config.terminal.selection_clear_on_typing
+                    && session.clear_selection_if_present();
                 if let Err(err) = session.write_input(text.as_bytes()) {
                     eprintln!("mina: IME commit write failed: {err}");
+                }
+                if selection_cleared {
+                    self.reset_selection_gesture(
+                        self.workspace.as_ref().map(Workspace::focused_id),
+                    );
+                    self.request_content_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
