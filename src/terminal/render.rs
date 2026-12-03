@@ -3703,6 +3703,54 @@ mod tests {
     }
 
     #[test]
+    fn kitty_streamed_image_disappears_after_complete_erase() {
+        let mut t = terminal(10, 5);
+        setup_kitty(&mut t);
+        let mut stream = t.vt_stream();
+        stream.next_slice(b"\x1b_Ga=T,t=d,f=24,s=1,v=1,i=1,c=2,r=2,C=1,q=2;/wAA\x1b\\");
+
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        assert_eq!(1, only_placement(&state).image_id);
+        assert_eq!(1, state.image_pixels().len());
+
+        stream.next_slice(b"\x1b[H\x1b[2J");
+        state.update(&mut t);
+        assert!(state.image_placement_iterator().next().is_none());
+        assert!(state.image_pixels().is_empty());
+
+        stream.next_slice(b"\x1b[?1049h");
+        state.update(&mut t);
+        stream.next_slice(b"\x1b[?1049l");
+        state.update(&mut t);
+        assert!(state.image_placement_iterator().next().is_none());
+    }
+
+    #[test]
+    fn kitty_scroll_clear_preserves_images_wholly_in_history() {
+        let mut t = terminal(10, 5);
+        setup_kitty(&mut t);
+        let mut stream = t.vt_stream();
+        // Only the first row has text. Both images start there, but the
+        // second extends below it and would still be visible after scrolling.
+        stream.next_slice(b"output\r");
+        stream.next_slice(b"\x1b_Ga=T,t=d,f=24,s=1,v=1,i=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
+        stream.next_slice(b"\x1b[3G\x1b_Ga=T,t=d,f=24,s=1,v=1,i=2,c=1,r=2,C=1,q=2;AP8A\x1b\\");
+
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        assert_eq!(2, state.image_placement_iterator().count());
+
+        stream.next_slice(b"\x1b[22J");
+        state.update(&mut t);
+        assert!(state.image_placement_iterator().next().is_none());
+
+        t.scroll_viewport(ScrollViewport::Top);
+        state.update(&mut t);
+        assert_eq!(1, only_placement(&state).image_id);
+    }
+
+    #[test]
     fn fixed_pin_placement_in_viewport() {
         let mut t = terminal(10, 10);
         t.width_px = 100;

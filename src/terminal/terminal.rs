@@ -2309,6 +2309,7 @@ impl Terminal {
                     return;
                 }
                 self.screens.active_mut().cursor.pending_wrap = false;
+                self.clear_kitty_images();
             }
 
             csi::EraseDisplay::Complete => {
@@ -2325,6 +2326,7 @@ impl Terminal {
                     protected,
                 );
                 self.screens.active_mut().cursor.pending_wrap = false;
+                self.clear_kitty_images();
                 self.flags.dirty.clear = true;
             }
 
@@ -2421,17 +2423,30 @@ impl Terminal {
     // Kitty graphics and Glyph Protocol
     // -----------------------------------------------------------------
 
+    fn kitty_cell_metrics(&self) -> kitty::graphics_storage::CellMetrics {
+        kitty::graphics_storage::CellMetrics::new(
+            self.cols,
+            self.rows,
+            self.width_px,
+            self.height_px,
+        )
+    }
+
+    fn clear_kitty_images(&mut self) {
+        // After a scroll-clear, keep placements wholly in history.
+        let metrics = self.kitty_cell_metrics();
+        let screen = self.screens.active_mut();
+        screen
+            .kitty_images
+            .clear_screen(&mut screen.pages, &metrics);
+    }
+
     /// Execute a Kitty graphics command.
     pub fn kitty_graphics(
         &mut self,
         cmd: &kitty::graphics_command::Command,
     ) -> Option<kitty::graphics_command::Response> {
-        let metrics = kitty::graphics_storage::CellMetrics {
-            cols: self.cols,
-            rows: self.rows,
-            width_px: self.width_px,
-            height_px: self.height_px,
-        };
+        let metrics = self.kitty_cell_metrics();
         let scroll = kitty::graphics_storage::ScrollRegion {
             top: i64::from(self.scrolling_region.top),
             bottom: i64::from(self.scrolling_region.bottom),
