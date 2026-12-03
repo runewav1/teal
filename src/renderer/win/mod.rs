@@ -168,6 +168,7 @@ pub struct Renderer {
     shell: ShellPipeline,
     compositor: Option<Compositor>,
     composite_pipeline: Option<Pipeline>,
+    blur_pipeline: Option<Pipeline>,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
@@ -359,6 +360,7 @@ impl Renderer {
             shell,
             compositor: None,
             composite_pipeline: None,
+            blur_pipeline: None,
             built_generation: None,
             render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
             render_stats: RenderStats::default(),
@@ -763,7 +765,7 @@ impl Renderer {
         if self.text.has_retired() {
             self.wait_for_all_frames()?;
         }
-        self.prepare_compositor(false, false)?;
+        self.prepare_compositor(false, None)?;
         self.text.set_frame(index);
         if self.trail_view.take().is_some() {
             self.reset_cursor_trail();
@@ -860,11 +862,24 @@ impl Renderer {
         let needs_isolation = panes
             .iter()
             .any(|pane| pane.is_composited(opacity) && !pane.rect.intersection(surface).is_empty());
-        let needs_blur = shell.items.iter().any(|item| {
-            matches!(item, ShellItem::Panel(panel)
-            if panel.backdrop_blur.enabled() && !panel.mask().visible_in(surface).is_empty())
-        });
-        self.prepare_compositor(needs_isolation, needs_blur)?;
+        let blur_scale = panes
+            .iter()
+            .filter_map(|pane| {
+                let blur = BackdropBlur::new(pane.backdrop_blur);
+                (pane.is_composited(opacity)
+                    && blur.enabled()
+                    && !pane.rect.intersection(surface).is_empty())
+                .then(|| composite::blur_scale(blur.radius()))
+            })
+            .chain(shell.items.iter().filter_map(|item| {
+                let ShellItem::Panel(panel) = item else {
+                    return None;
+                };
+                (panel.backdrop_blur.enabled() && !panel.mask().visible_in(surface).is_empty())
+                    .then(|| composite::blur_scale(panel.backdrop_blur.radius()))
+            }))
+            .min();
+        self.prepare_compositor(needs_isolation, blur_scale)?;
         self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
         self.text.set_frame(index);
         let state_before = self.buffer_states[index];
@@ -907,8 +922,8 @@ impl Renderer {
         submitted
     }
 
-    fn prepare_compositor(&mut self, needs_isolation: bool, needs_blur: bool) -> Result<()> {
-        if !needs_isolation && !needs_blur {
+    fn prepare_compositor(&mut self, needs_isolation: bool, blur_scale: Option<u32>) -> Result<()> {
+        if !needs_isolation && blur_scale.is_none() {
             if self.compositor.is_some() {
                 self.wait_for_all_frames()?;
                 self.compositor = None;
@@ -918,7 +933,12 @@ impl Renderer {
         if self.composite_pipeline.is_none() {
             self.composite_pipeline = Some(Compositor::create_pipeline(&self.device)?);
         }
-        if let Some(compositor) = &self.compositor {
+        if blur_scale.is_some() && self.blur_pipeline.is_none() {
+            self.blur_pipeline = Some(Compositor::create_blur_pipeline(&self.device)?);
+        }
+        if let Some(compositor) = &self.compositor
+            && compositor.supports_blur(blur_scale)
+        {
             if compositor.has_isolated_layer() != needs_isolation {
                 // Do not rewrite t1 while submitted frames can still read it.
                 self.wait_for_all_frames()?;
@@ -928,7 +948,11 @@ impl Renderer {
                     .set_isolated_layer(&self.device, needs_isolation)?;
             }
         } else {
-            let mut compositor = Compositor::new(&self.device, self.width, self.height)?;
+            if self.compositor.is_some() {
+                self.wait_for_all_frames()?;
+            }
+            let mut compositor =
+                Compositor::new(&self.device, self.width, self.height, blur_scale)?;
             if needs_isolation {
                 compositor.set_isolated_layer(&self.device, true)?;
             }
@@ -1215,6 +1239,7 @@ impl Renderer {
                             {
                                 compositor.draw(
                                     pipeline,
+                                    self.blur_pipeline.as_ref(),
                                     &self.command_list,
                                     back_buffer,
                                     rtv,
@@ -1355,6 +1380,7 @@ impl Renderer {
                     self.composite_pipeline
                         .as_ref()
                         .expect("compositor pipeline exists"),
+                    self.blur_pipeline.as_ref(),
                     &self.command_list,
                     back_buffer,
                     rtv,

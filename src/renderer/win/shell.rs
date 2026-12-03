@@ -43,6 +43,23 @@ use crate::renderer::{SurfaceRect, effects::RoundedMask};
 
 /// Root-constant count; see `shell_vs.hlsl`.
 pub(super) const CONSTANT_COUNT: u32 = 20;
+pub(super) const FILTER_CONSTANT_COUNT: u32 = 36;
+
+#[derive(Clone, Copy)]
+pub(super) enum Shader {
+    Panel,
+    Composite,
+    Blur,
+}
+
+impl Shader {
+    const fn constant_count(self) -> u32 {
+        match self {
+            Self::Blur => FILTER_CONSTANT_COUNT,
+            _ => CONSTANT_COUNT,
+        }
+    }
+}
 
 pub(super) struct Pipeline {
     pub(super) root_signature: ID3D12RootSignature,
@@ -106,7 +123,7 @@ impl ShellPipeline {
             return Ok(());
         }
         if self.pipeline.is_none() {
-            self.pipeline = Some(create_pipeline(&self.device, false)?);
+            self.pipeline = Some(create_pipeline(&self.device, Shader::Panel)?);
         }
         let Some(pipeline) = &self.pipeline else {
             return Ok(());
@@ -169,14 +186,14 @@ fn constants(panel: &ShellPanel, position_scale: [f32; 2]) -> [f32; CONSTANT_COU
     values
 }
 
-pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<Pipeline> {
+pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<Pipeline> {
     let vertex_shader = compile_shader(include_str!("shaders/shell_vs.hlsl"), s!("vs_5_1"))?;
-    let pixel_shader = compile_pixel_shader(composite)?;
-    let root_signature = create_root_signature(device, composite)?;
+    let pixel_shader = compile_pixel_shader(shader)?;
+    let root_signature = create_root_signature(device, shader)?;
 
     let mut blend = D3D12_BLEND_DESC::default();
     blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: (!composite).into(),
+        BlendEnable: matches!(shader, Shader::Panel).into(),
         LogicOpEnable: false.into(),
         SrcBlend: D3D12_BLEND_ONE,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
@@ -250,20 +267,21 @@ pub(super) fn create_pipeline(device: &ID3D12Device, composite: bool) -> Result<
     })
 }
 
-fn compile_pixel_shader(composite: bool) -> Result<Vec<u8>> {
+fn compile_pixel_shader(shader: Shader) -> Result<Vec<u8>> {
     const MASK: &str = include_str!("shaders/rounded_mask.hlsl");
-    let shader = if composite {
-        include_str!("shaders/composite_ps.hlsl")
-    } else {
-        include_str!("shaders/shell_ps.hlsl")
+    let shader = match shader {
+        Shader::Composite => include_str!("shaders/composite_ps.hlsl"),
+        Shader::Panel => include_str!("shaders/shell_ps.hlsl"),
+        Shader::Blur => include_str!("shaders/backdrop_blur_ps.hlsl"),
     };
     compile_shader(&format!("{MASK}\n{shader}"), s!("ps_5_1"))
 }
 
-fn create_root_signature(device: &ID3D12Device, composite: bool) -> Result<ID3D12RootSignature> {
+fn create_root_signature(device: &ID3D12Device, shader: Shader) -> Result<ID3D12RootSignature> {
+    let composite = !matches!(shader, Shader::Panel);
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 2,
+        NumDescriptors: if matches!(shader, Shader::Blur) { 1 } else { 3 },
         ..Default::default()
     };
     let sampler = D3D12_STATIC_SAMPLER_DESC {
@@ -285,7 +303,7 @@ fn create_root_signature(device: &ID3D12Device, composite: bool) -> Result<ID3D1
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: CONSTANT_COUNT,
+                    Num32BitValues: shader.constant_count(),
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -348,8 +366,9 @@ mod tests {
     fn shaders_compile() {
         compile_shader(include_str!("shaders/shell_vs.hlsl"), s!("vs_5_1"))
             .expect("shell vertex shader");
-        compile_pixel_shader(false).expect("shell pixel shader");
-        compile_pixel_shader(true).expect("compositor pixel shader");
+        compile_pixel_shader(Shader::Panel).expect("shell pixel shader");
+        compile_pixel_shader(Shader::Composite).expect("compositor pixel shader");
+        compile_pixel_shader(Shader::Blur).expect("backdrop blur pixel shader");
     }
 
     #[test]
