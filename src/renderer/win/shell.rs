@@ -378,26 +378,8 @@ mod tests {
 
     #[test]
     fn image_shaders_link_into_a_dx12_pipeline() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-        use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
-        };
-
-        // WARP checks the pipeline even without a physical GPU. Hosts without
-        // a DX12 runtime can still run the independent shader compilation test.
-        let Ok(factory) =
-            (unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) })
-        else {
-            return;
-        };
-        let Ok(adapter) = (unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }) else {
-            return;
-        };
-        let mut device = None;
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_ok() {
-            create_pipeline(&device.expect("WARP device"), Shader::Image)
-                .expect("Kitty image pipeline");
+        if let Some(device) = super::super::warp_device() {
+            create_pipeline(&device, Shader::Image).expect("Kitty image pipeline");
         }
     }
 

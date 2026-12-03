@@ -209,7 +209,7 @@ struct PaneGeometry {
     cell_size: [f32; 2],
     instances: Vec<Instance>,
     batches: Vec<Batch>,
-    cursor: Option<DrawnCursor>,
+    cursor: Option<CursorState>,
 }
 
 struct CachedPane {
@@ -465,7 +465,7 @@ impl TextPipeline {
             surface_opacity,
             background_opacity_cells,
         )?;
-        self.cursor = geometry.cursor;
+        self.cursor = geometry.cursor.map(CursorState::drawn);
         let draw = self.append_geometry(geometry);
         self.frame_draws.push(draw);
         self.finish_frame()
@@ -585,9 +585,21 @@ impl TextPipeline {
                 && let Some(index) = cached
                 && self.panes[index].key == key
             {
-                let same_generation = self.panes[index].generation == pane.generation;
+                let cached_pane = &self.panes[index];
+                let same_generation = cached_pane.generation == pane.generation;
                 let dirty = pane.state.dirty;
-                if same_generation || dirty == Dirty::False {
+                // Cursor movement and visibility changes can leave every
+                // cell clean, but still change the cached cursor and glyphs.
+                if same_generation
+                    || (dirty == Dirty::False
+                        && cached_pane.geometry.cursor
+                            == CursorState::new(
+                                pane.state,
+                                colors,
+                                cached_pane.geometry.cell_size,
+                                pane.focused,
+                            ))
+                {
                     self.panes[index].generation = pane.generation;
                     let assemble_start = Instant::now();
                     let draw = self.append_cached(index);
@@ -595,7 +607,7 @@ impl TextPipeline {
                     self.frame_draws.push(draw);
                     continue;
                 }
-                if dirty == Dirty::Partial {
+                if dirty != Dirty::Full {
                     cache.select_size(f32::from_bits(key.font_px_bits))?;
                     let mut geometry =
                         std::mem::replace(&mut self.panes[index].geometry, PaneGeometry::empty());
@@ -863,13 +875,15 @@ impl TextPipeline {
         let faint_alpha = unit_alpha(colors.faint_opacity);
         let cols = usize::from(state.cols);
 
-        let cursor = CursorState::new(
-            state,
-            colors,
-            [cell_width, cell_height],
-            [0.0, 0.0],
-            focused,
-        );
+        let cursor = CursorState::new(state, colors, [cell_width, cell_height], focused);
+        // A block cursor changes glyph colors. Refresh both the row it left
+        // and the row it moved onto, even if neither row changed in the grid.
+        let cursor_rows = if geometry.cursor != cursor {
+            [geometry.cursor, cursor]
+                .map(|cursor| cursor.filter(CursorState::is_block).map(|cursor| cursor.y))
+        } else {
+            [None; 2]
+        };
 
         let mut rows_rebuilt = 0;
         let range = state.row_data_range();
@@ -881,7 +895,7 @@ impl TextPipeline {
                 continue;
             }
             let y = y as u32;
-            if !all_rows && !row.dirty {
+            if !all_rows && !row.dirty && !cursor_rows.contains(&Some(y)) {
                 continue;
             }
             rows_rebuilt += 1;
@@ -1120,15 +1134,11 @@ impl TextPipeline {
             geometry.rows[y as usize] = RowGeometry { items };
         }
 
-        let drawn_cursor = cursor.as_ref().map(|cursor| DrawnCursor {
-            rect: cursor.rect(),
-            color: [cursor.color[0], cursor.color[1], cursor.color[2]],
-        });
         let mut cursor_items = Vec::new();
         if let Some(cursor) = cursor {
             cursor.push_items(&mut cursor_items);
         }
-        geometry.cursor = drawn_cursor;
+        geometry.cursor = cursor;
         assemble_pane_geometry(geometry, &cursor_items);
 
         collect_atlas_damage(pending_uploads, cache);
@@ -1144,7 +1154,7 @@ impl TextPipeline {
         let bg_cols = entry.geometry.cols;
         let bg_rows = entry.geometry.row_count;
         let cell_size = entry.geometry.cell_size;
-        let cursor = entry.geometry.cursor;
+        let cursor = entry.geometry.cursor.map(CursorState::drawn);
         let base = self.instances.len() as u32;
         let batch_start = self.batches.len();
         self.instances
@@ -1180,7 +1190,7 @@ impl TextPipeline {
         }
         PaneDraw {
             batch_range: batch_start..self.batches.len(),
-            cursor: geometry.cursor,
+            cursor: geometry.cursor.map(CursorState::drawn),
             bg_index,
             bg_cols: geometry.cols,
             bg_rows: geometry.row_count,
@@ -2323,14 +2333,13 @@ const BAR_WIDTH: f32 = 2.0;
 /// Underline cursor thickness in pixels.
 const UNDERLINE_THICKNESS: f32 = 2.0;
 
+#[derive(Clone, Copy, PartialEq)]
 struct CursorState {
     x: u32,
     y: u32,
     width_cells: u32,
     style: cursor::Style,
     color: [u8; 4],
-    origin_x: f32,
-    origin_y: f32,
     cell_width: f32,
     cell_height: f32,
 }
@@ -2340,7 +2349,6 @@ impl CursorState {
         state: &RenderState,
         colors: &ColorConfig,
         [cell_width, cell_height]: [f32; 2],
-        [origin_x, origin_y]: [f32; 2],
         focused: bool,
     ) -> Option<Self> {
         if !focused || !state.cursor.visible {
@@ -2373,8 +2381,6 @@ impl CursorState {
             width_cells,
             style: state.cursor.visual_style,
             color: rgba(color, unit_alpha(colors.cursor_opacity)),
-            origin_x,
-            origin_y,
             cell_width,
             cell_height,
         })
@@ -2388,27 +2394,29 @@ impl CursorState {
         y == self.y && x >= self.x && x < self.x + self.width_cells
     }
 
-    /// The bounding rectangle of what [`Self::push`] draws, as
-    /// `[left, top, right, bottom]`. Hollow blocks use the full cell, like
-    /// Kitty and Partty's outline cursor.
-    fn rect(&self) -> [f32; 4] {
-        let x = (self.x as f32).mul_add(self.cell_width, self.origin_x);
-        let y = (self.y as f32).mul_add(self.cell_height, self.origin_y);
+    /// The bounding rectangle of what [`Self::push_items`] draws.
+    fn drawn(self) -> DrawnCursor {
+        let x = self.x as f32 * self.cell_width;
+        let y = self.y as f32 * self.cell_height;
         let width = self.cell_width * self.width_cells as f32;
         let height = self.cell_height;
-        match self.style {
+        let rect = match self.style {
             cursor::Style::Block | cursor::Style::BlockHollow => [x, y, x + width, y + height],
             cursor::Style::Bar => [x, y, x + BAR_WIDTH.min(width), y + height],
             cursor::Style::Underline => {
                 let thickness = UNDERLINE_THICKNESS.min(height);
                 [x, y + height - thickness, x + width, y + height]
             }
+        };
+        DrawnCursor {
+            rect,
+            color: [self.color[0], self.color[1], self.color[2]],
         }
     }
 
     fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {
-        let x = (self.x as f32).mul_add(self.cell_width, self.origin_x);
-        let y = (self.y as f32).mul_add(self.cell_height, self.origin_y);
+        let x = self.x as f32 * self.cell_width;
+        let y = self.y as f32 * self.cell_height;
         let width = self.cell_width * self.width_cells as f32;
         let height = self.cell_height;
 
@@ -2475,11 +2483,79 @@ fn only_focused_panes_build_cursor_geometry() {
     });
     let colors = ColorConfig::default();
     for focused in [true, false, true] {
-        let cursor = CursorState::new(&state, &colors, [8.0, 16.0], [0.0, 0.0], focused);
+        let cursor = CursorState::new(&state, &colors, [8.0, 16.0], focused);
         assert_eq!(
             cursor.is_some_and(|c| c.is_block() && c.covers(1, 1)),
             focused
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
+    use crate::font::FontStack;
+    use crate::renderer::SurfaceRect;
+    use crate::terminal::terminal::{Options, Terminal};
+
+    let Some(device) = super::warp_device() else {
+        return;
+    };
+    let mut text = TextPipeline::new(&device).unwrap();
+    let mut cache = GlyphCache::new(FontStack::load(None, 16.0).unwrap());
+    let mut terminal = Terminal::init(Options {
+        cols: 10,
+        rows: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    let mut state = RenderState::new();
+    let colors = ColorConfig::default();
+    for (index, (row, col, dirty, rebuilt)) in [
+        (1, 1, Dirty::Full, 3),
+        (1, 3, Dirty::False, 1),
+        (2, 2, Dirty::Partial, 2),
+        (2, 2, Dirty::False, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        terminal.set_cursor_pos(row, col);
+        state.update(&mut terminal);
+        assert_eq!(state.dirty, dirty);
+        let pane = PaneFrame {
+            id: 1,
+            viewport_generation: 0,
+            state: &state,
+            generation: index as u64,
+            rect: SurfaceRect::default(),
+            z_index: 0,
+            floating: false,
+            floating_opacity: None,
+            backdrop_blur: 0.0,
+            moving: false,
+            font_size: None,
+            font_scale: 1.0,
+            font_origin: None,
+            focused: true,
+        };
+        let build = text
+            .build_frame(&mut cache, &[pane], &colors, 12.0, 1.0, 1.0, false)
+            .unwrap();
+        let draw = text.pane_draw(0);
+        let cursor = draw.cursor.unwrap();
+        let [width, height] = draw.cell_size;
+        assert_eq!(
+            cursor.rect,
+            [
+                (col - 1) as f32 * width,
+                (row - 1) as f32 * height,
+                col as f32 * width,
+                row as f32 * height,
+            ]
+        );
+        assert_eq!(build.rows_rebuilt, rebuilt);
+        state.clean();
     }
 }
 

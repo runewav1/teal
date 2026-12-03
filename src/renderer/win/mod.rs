@@ -1851,6 +1851,19 @@ pub fn os_reduced_motion() -> bool {
     queried.is_ok() && !animations.as_bool()
 }
 
+/// A software device for renderer tests, when the DX12 runtime is available.
+#[cfg(test)]
+fn warp_device() -> Option<ID3D12Device> {
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+
+    let factory: IDXGIFactory4 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let adapter: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.ok()?;
+    let mut device = None;
+    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.ok()?;
+    device
+}
+
 fn enable_debug_layer(enabled: bool) {
     if !enabled {
         return;
