@@ -68,9 +68,9 @@ config_enum! {
         /// Allow access.
         Allow = "allow",
         /// Deny access.
-        Deny = "deny",
-        /// Prompt the user.
         #[default]
+        Deny = "deny",
+        /// Legacy spelling, treated like `deny`.
         Ask = "ask",
     }
 }
@@ -381,7 +381,7 @@ impl Default for TerminalConfig {
             scrollback_compression: true,
             scrollbar: Scrollbar::default(),
             scroll_to_bottom: ScrollToBottom::default(),
-            clipboard_read: ClipboardAccess::Ask,
+            clipboard_read: ClipboardAccess::Deny,
             clipboard_write: ClipboardAccess::Allow,
             clipboard_write_limit_bytes: Limit::new(64 * 1024 * 1024),
             clipboard_trim_trailing_spaces: true,

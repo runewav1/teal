@@ -1402,7 +1402,7 @@ impl Config {
             "clipboard-read" => {
                 self.terminal.clipboard_read = or_default(
                     value,
-                    terminal::ClipboardAccess::Ask,
+                    terminal::ClipboardAccess::Deny,
                     terminal::ClipboardAccess::parse,
                 )?;
             }

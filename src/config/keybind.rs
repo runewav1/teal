@@ -153,6 +153,9 @@ const TAB_DEFAULTS: &[&str] = &[
 
 #[cfg(windows)]
 const WINDOW_DEFAULTS: &[&str] = &[
+    // Match Windows Terminal and Partty. Users can unbind this to send Ctrl+V
+    // to terminal programs (for example, Vim's visual block mode).
+    "ctrl+v=paste_from_clipboard",
     "performable:ctrl+shift+left=swap_split:left",
     "performable:ctrl+shift+right=swap_split:right",
     "performable:ctrl+shift+up=swap_split:up",
@@ -182,6 +185,20 @@ mod tests {
         let trigger = binding::Trigger::parse("super+v").unwrap();
 
         assert!(keybinds.set.bindings.contains_key(&trigger));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ctrl_v_pastes_and_can_be_unbound() {
+        let mut keybinds = Keybinds::with_defaults();
+        let trigger = binding::Trigger::parse("ctrl+v").unwrap();
+        assert_eq!(
+            keybinds.set.get(trigger).unwrap().as_leaf().unwrap().action,
+            binding::Action::PasteFromClipboard,
+        );
+
+        keybinds.parse("ctrl+v=unbind").unwrap();
+        assert!(!keybinds.set.bindings.contains_key(&trigger));
     }
 
     #[test]

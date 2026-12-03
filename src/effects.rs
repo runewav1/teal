@@ -14,8 +14,8 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - `clipboard-read`/`clipboard-write = ask` deny the request: Teal has no
-//!   permission prompt yet. The first denial is reported once on stderr.
+//! - Clipboard access is configured. The legacy value `ask` is treated as
+//!   `deny`.
 //! - Only the standard clipboard exists on Windows; OSC 52 requests for the
 //!   primary or selection clipboard are answered as unsupported.
 
@@ -49,7 +49,6 @@ struct SessionHost {
     clipboard_read: ClipboardAccess,
     clipboard_write: ClipboardAccess,
     events: Vec<HostEvent>,
-    reported_ask: bool,
 }
 
 /// Install the effect callbacks and configuration on `handler`.
@@ -59,7 +58,6 @@ pub fn install(handler: &mut Handler, config: &Config) {
         clipboard_read: ClipboardAccess::Deny,
         clipboard_write: ClipboardAccess::Deny,
         events: Vec::new(),
-        reported_ask: false,
     }));
     handler.effects.bell = Some(on_bell);
     handler.effects.title_changed = Some(on_title_changed);
@@ -125,7 +123,6 @@ pub fn install_render_hold(handler: &mut Handler) {
             clipboard_read: ClipboardAccess::Deny,
             clipboard_write: ClipboardAccess::Deny,
             events: Vec::new(),
-            reported_ask: false,
         }));
     }
     handler.effects.render_hold = Some(on_render_hold);
@@ -156,34 +153,18 @@ fn on_resize_window(handler: &mut Handler, request: &ResizeWindow) {
     );
 }
 
-/// Decide whether a clipboard request may proceed. `ask` denies until a
-/// prompt exists.
+/// Honor the configured clipboard policy or an existing protocol grant.
 fn permitted(
-    handler: &mut Handler,
+    handler: &Handler,
     access: impl Fn(&SessionHost) -> ClipboardAccess,
     granted: bool,
-    what: &str,
 ) -> bool {
-    if granted {
-        return true;
-    }
-    let Some(host) = host_mut(handler) else {
-        return false;
-    };
-    match access(host) {
-        ClipboardAccess::Allow => true,
-        ClipboardAccess::Deny => false,
-        ClipboardAccess::Ask => {
-            if !host.reported_ask {
-                host.reported_ask = true;
-                eprintln!(
-                    "teal: denied a clipboard {what} request: `ask` needs a prompt, which is not \
-                     implemented yet; set clipboard-read/clipboard-write = allow to permit it"
-                );
-            }
-            false
-        }
-    }
+    granted
+        || handler
+            .host
+            .as_ref()
+            .and_then(|host| host.downcast_ref::<SessionHost>())
+            .is_some_and(|host| access(host) == ClipboardAccess::Allow)
 }
 
 fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
@@ -191,12 +172,7 @@ fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
         request.reply(WriteResult::Unsupported);
         return;
     }
-    if !permitted(
-        handler,
-        |host| host.clipboard_write,
-        request.granted,
-        "write",
-    ) {
+    if !permitted(handler, |host| host.clipboard_write, request.granted) {
         request.reply(WriteResult::Denied);
         return;
     }
@@ -234,10 +210,9 @@ fn on_clipboard_read(handler: &mut Handler, request: clipboard::Read<'_>) {
         request.reply(ReadResult::Unsupported);
         return;
     }
-    // Listing the available types without reading data needs no prompt,
-    // matching the Kitty protocol's exemption.
+    // Kitty exempts listing available types from read permission.
     let listing_only = request.mimes.is_empty();
-    if !listing_only && !permitted(handler, |host| host.clipboard_read, request.granted, "read") {
+    if !listing_only && !permitted(handler, |host| host.clipboard_read, request.granted) {
         request.reply(ReadResult::Denied);
         return;
     }
@@ -266,4 +241,26 @@ fn on_clipboard_read(handler: &mut Handler, request: clipboard::Read<'_>) {
         available,
         remember: false,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::terminal::{Options, Terminal};
+
+    #[test]
+    fn clipboard_policy_defaults_to_write_only_and_honors_config() {
+        let mut terminal = Terminal::init(Options::default()).unwrap();
+        let mut handler = terminal.vt_handler();
+        let mut config = Config::default();
+        install(&mut handler, &config);
+        assert!(permitted(&handler, |host| host.clipboard_write, false));
+        assert!(!permitted(&handler, |host| host.clipboard_read, false));
+
+        config.terminal.clipboard_read = ClipboardAccess::Allow;
+        config.terminal.clipboard_write = ClipboardAccess::Ask;
+        apply_config(&mut handler, &config);
+        assert!(permitted(&handler, |host| host.clipboard_read, false));
+        assert!(!permitted(&handler, |host| host.clipboard_write, false));
+    }
 }
