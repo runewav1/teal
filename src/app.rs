@@ -5,6 +5,8 @@
 //! terminal, VT stream, render state, and PTY. PTY output arrives as a user
 //! event and is drained on the event-loop thread.
 
+mod palette;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -376,6 +378,7 @@ struct App {
     cursor_icon: CursorIcon,
     /// IME enablement and preedit state.
     ime: ime::State,
+    palette: Option<palette::Palette>,
     /// Consumed presses, with a flag for one-shot clipboard shortcuts.
     consumed_keys: HashMap<PhysicalKey, bool>,
     key_bytes: Vec<u8>,
@@ -490,6 +493,7 @@ impl App {
             cursor_inside: true,
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
+            palette: None,
             consumed_keys: HashMap::new(),
             key_bytes: Vec::new(),
             key_debug,
@@ -992,10 +996,15 @@ impl App {
         else {
             return;
         };
-        let icon = cursor::cursor_icon(
-            workspace
-                .focused()
-                .with_terminal(|terminal| terminal.mouse_shape),
+        let icon = self.palette.as_ref().map_or_else(
+            || {
+                cursor::cursor_icon(
+                    workspace
+                        .focused()
+                        .with_terminal(|terminal| terminal.mouse_shape),
+                )
+            },
+            |palette| palette.cursor(self.mouse_position),
         );
         if icon == self.cursor_icon {
             return;
@@ -1240,6 +1249,39 @@ impl App {
         }
     }
 
+    fn toggle_palette(&mut self) {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        if self.palette.take().is_some() {
+            window.set_ime_cursor_area(PhysicalPosition::new(0, 0), PhysicalSize::new(0, 0));
+        } else {
+            self.palette = Some(palette::Palette::default());
+            self.reset_selection_gesture(self.selection_pane);
+            self.window_resize = None;
+            self.hover_resize = false;
+            self.scroller.cancel();
+            self.wheel_zoom_remainder = 0.0;
+            self.ime.reset();
+            self.show_cursor_after_typing();
+        }
+        self.last_mouse_cell = None;
+        self.sync_cursor();
+        window.request_redraw();
+    }
+
+    fn palette_outcome(&mut self, event_loop: &ActiveEventLoop, outcome: palette::Outcome) {
+        match outcome {
+            palette::Outcome::Stay => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            palette::Outcome::Dismiss => self.toggle_palette(),
+            palette::Outcome::Quit => event_loop.exit(),
+        }
+    }
+
     /// Look up and execute a keybinding for a press or repeat.
     ///
     /// Returns true when the event was consumed and must not be encoded and
@@ -1292,6 +1334,7 @@ impl App {
         let layout_changed;
         let split_origins;
         let zoomed;
+        let mut toggle_palette = false;
         {
             let mut context = action::Context {
                 config: &mut self.config,
@@ -1327,7 +1370,9 @@ impl App {
                 None
             };
             for action in actions {
-                if let Some(text) = &selected
+                if *action == Action::ToggleCommandPalette {
+                    toggle_palette ^= true;
+                } else if let Some(text) = &selected
                     && is_copy(action)
                 {
                     context.copy_text(text);
@@ -1350,6 +1395,14 @@ impl App {
         self.pane_focus_changed(focused_before);
         if reload_requested {
             self.reload_config();
+        }
+        if toggle_palette {
+            // Leave a terminal composition with the terminal until it commits.
+            if !self.ime.composing() {
+                self.toggle_palette();
+            }
+            self.consumed_keys.insert(physical_key, true);
+            return true;
         }
 
         // Holding a copy shortcut must not turn it into an interrupt after
@@ -2117,7 +2170,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 if self.modifiers != ModifiersState::CONTROL {
                     self.wheel_zoom_remainder = 0.0;
                 }
-                self.update_resize_cursor(self.mouse_position);
+                if self.palette.is_none() {
+                    self.update_resize_cursor(self.mouse_position);
+                }
             }
             WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. }
@@ -2142,6 +2197,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 // stale preedit does not suppress typing after refocus.
                 if !focused {
                     self.ime.reset();
+                    if let Some(palette) = &mut self.palette {
+                        palette.blur();
+                    }
                     self.consumed_keys.clear();
                     self.scroller.cancel();
                     self.wheel_zoom_remainder = 0.0;
@@ -2193,6 +2251,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
+                if let Some(palette) = &mut self.palette {
+                    if moved
+                        && palette.pointer_move(position)
+                        && let Some(window) = &self.window
+                    {
+                        window.request_redraw();
+                    }
+                    self.sync_cursor();
+                    return;
+                }
                 if self.drag_window_resize(position) {
                     return;
                 }
@@ -2223,6 +2291,21 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
+                if let Some(palette) = &mut self.palette {
+                    if state == ElementState::Released && self.pressed_buttons.contains(&button) {
+                        // Balance a terminal press that preceded the palette.
+                        self.pressed_buttons.retain(|&pressed| pressed != button);
+                        self.write_mouse(mouse::Action::Release, Some(button));
+                    } else if button == mouse::Button::Left {
+                        let outcome = palette.pointer_button(
+                            self.mouse_position,
+                            state == ElementState::Pressed,
+                            self.modifiers.shift_key(),
+                        );
+                        self.palette_outcome(event_loop, outcome);
+                    }
+                    return;
+                }
                 if let Some(pane) = self.selection_pane {
                     if button == mouse::Button::Left && state == ElementState::Released {
                         self.selection_pane = None;
@@ -2300,6 +2383,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
+                if self.palette.is_some() {
+                    return;
+                }
                 if self.handle_wheel_zoom(event_loop, delta, phase) {
                     return;
                 }
@@ -2367,6 +2453,43 @@ impl ApplicationHandler<SessionEvent> for App {
                     mods,
                     self.ime.composing(),
                 );
+                if let Some(palette) = &mut self.palette {
+                    if event.state == ElementState::Pressed {
+                        // Only repeat keys whose press was also owned by the palette.
+                        if event.repeat && !self.consumed_keys.contains_key(&physical) {
+                            return;
+                        }
+                        let toggle =
+                            self.config
+                                .keybinds
+                                .set
+                                .get_event(&key_event)
+                                .is_some_and(|value| match value {
+                                    Value::Leaf(leaf) => {
+                                        leaf.action == Action::ToggleCommandPalette
+                                    }
+                                    Value::LeafChained(leaf) => {
+                                        leaf.actions.contains(&Action::ToggleCommandPalette)
+                                    }
+                                    Value::Leader(_) => false,
+                                });
+                        self.consumed_keys.insert(physical, toggle);
+                        if let Some(renderer) = &mut self.renderer {
+                            match palette.key(renderer, &event, mods, toggle) {
+                                Ok(outcome) => {
+                                    if outcome == palette::Outcome::Dismiss {
+                                        self.consumed_keys.insert(physical, true);
+                                    }
+                                    self.palette_outcome(event_loop, outcome);
+                                }
+                                Err(err) => eprintln!("teal: palette input failed: {err:#}"),
+                            }
+                        }
+                        return;
+                    }
+                    // A release still reaching here belongs to a key pressed
+                    // before the palette opened. Preserve its terminal pairing.
+                }
                 let interrupt = mods == ModifiersState::CONTROL
                     && (key_event.key == key::Key::KeyC
                         || key_event.unshifted_codepoint == u32::from('c'));
@@ -2429,6 +2552,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Ime(event) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.ime(&event);
+                    self.request_content_redraw();
+                    return;
+                }
                 if self.key_debug {
                     eprintln!("teal: ime {event:?}");
                 }
@@ -2585,9 +2713,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
-                // The terminal fills the window until a shell view submits UI items.
-                if let Err(err) = renderer.render_panes(&panes, None, ShellFrame::EMPTY, clear_rgb)
-                {
+                let draw = |renderer: &mut Renderer, shell: ShellFrame<'_>| {
+                    renderer.render_panes(&panes, None, shell, clear_rgb)
+                };
+                let result =
+                    if let (Some(palette), Some(window)) = (&mut self.palette, &self.window) {
+                        palette.draw(renderer, window, size, draw)
+                    } else {
+                        draw(renderer, ShellFrame::EMPTY)
+                    };
+                if let Err(err) = result {
                     eprintln!("teal: render failed: {err:#}");
                     return;
                 }
@@ -2601,6 +2736,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     {
                         session.render_state_mut().clean();
                     }
+                }
+                if self.palette.is_some() {
+                    self.sync_cursor();
                 }
             }
             _ => {}

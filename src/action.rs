@@ -184,6 +184,8 @@ impl Context<'_> {
             | Action::CloseTab(_)
             | Action::CloseSurface => self.workspace.is_some(),
 
+            Action::ToggleCommandPalette => self.window.is_some() && self.renderer.is_some(),
+
             Action::OpenConfig(_)
             | Action::ReloadConfig
             | Action::Quit
