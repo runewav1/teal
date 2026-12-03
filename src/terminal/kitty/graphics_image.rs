@@ -717,8 +717,7 @@ impl LoadingImage {
         let abs_path = validated_file_path(path, &file).map_err(|_| Error::InvalidData)?;
 
         // Temporary file logic.
-        let mut delete_path = None;
-        if medium == Medium::TemporaryFile {
+        let delete_path = if medium == Medium::TemporaryFile {
             let directory = self
                 .temporary_directory
                 .as_deref()
@@ -729,8 +728,10 @@ impl LoadingImage {
             if !contains_bytes(&abs_path, b"tty-graphics-protocol") {
                 return Err(Error::TemporaryFileNotNamedCorrectly);
             }
-            delete_path = Some(path_from_bytes(&abs_path).ok_or(Error::InvalidData)?);
-        }
+            Some(path_from_bytes(&abs_path).ok_or(Error::InvalidData)?)
+        } else {
+            None
+        };
 
         let data = read_file_data(&mut file, t);
 

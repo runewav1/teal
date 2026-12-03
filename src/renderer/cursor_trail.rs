@@ -435,13 +435,14 @@ impl CursorTrail {
         }
 
         let was_animating = self.needs_render;
-        let mut target_changed = false;
-        if let Some(cursor) = self.cursor
+        let target_changed = if let Some(cursor) = self.cursor
             && (self.normalize(cursor) == self.edges() || self.debounce_passed(now))
         {
             self.positioned_at = None;
-            target_changed = self.update_target(cursor);
-        }
+            self.update_target(cursor)
+        } else {
+            false
+        };
 
         if !was_animating && !target_changed {
             return;
@@ -464,18 +465,17 @@ impl CursorTrail {
     /// observation snaps the corners so no trail appears from the origin.
     fn update_target(&mut self, cursor: [f32; 4]) -> bool {
         let [left, top, right, bottom] = self.normalize(cursor);
-        let mut changed = false;
-        if self.edges() != [left, top, right, bottom] {
+        let edges_changed = self.edges() != [left, top, right, bottom];
+        if edges_changed {
             self.edge_x = [left, right];
             self.edge_y = [top, bottom];
-            changed = true;
         }
         if !self.has_geometry {
             self.snap_corners();
             self.has_geometry = true;
-            changed = true;
+            return true;
         }
-        changed
+        edges_changed
     }
 
     fn snap_corners(&mut self) {

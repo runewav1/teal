@@ -337,14 +337,14 @@ fn upload_texture(
         let dst = unsafe { mapped.cast::<u8>().add(row * row_pitch as usize) };
         // Filter already-premultiplied pixels so transparent texels do not
         // introduce color fringes in resized images.
-        for (x, pixel) in src.chunks_exact(4).enumerate() {
-            let alpha = u16::from(pixel[3]);
-            let premultiply = |c: u8| ((u16::from(c) * alpha + 127) / 255) as u8;
+        let (pixels, _) = src.as_chunks::<4>();
+        for (x, &[red, green, blue, alpha]) in pixels.iter().enumerate() {
+            let premultiply = |c: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
             let rgba = [
-                premultiply(pixel[0]),
-                premultiply(pixel[1]),
-                premultiply(pixel[2]),
-                pixel[3],
+                premultiply(red),
+                premultiply(green),
+                premultiply(blue),
+                alpha,
             ];
             unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst.add(x * 4), 4) };
         }

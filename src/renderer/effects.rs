@@ -44,13 +44,16 @@ impl BackdropBlur {
     pub const MAX_RADIUS: f32 = 64.0;
 
     /// A full-strength blur at the given radius.
-    pub fn new(radius: f32) -> Self {
+    pub const fn new(radius: f32) -> Self {
         Self::with_strength(radius, 1.0)
     }
 
     /// Construct a blur with independent radius and strength.
-    pub fn with_strength(radius: f32, strength: f32) -> Self {
-        // max() maps NaN to zero, keeping non-numeric input out of the shader.
+    #[allow(
+        clippy::manual_clamp,
+        reason = "max maps NaN to zero before upload to the shader"
+    )]
+    pub const fn with_strength(radius: f32, strength: f32) -> Self {
         Self {
             radius: radius.max(0.0).min(Self::MAX_RADIUS),
             strength: strength.max(0.0).min(1.0),

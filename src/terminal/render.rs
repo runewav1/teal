@@ -1062,7 +1062,7 @@ impl RenderState {
 
     /// Decoded pixels from the same snapshot as the placements. The keys are
     /// the globally unique image generations carried by `ImagePlacement`.
-    pub fn image_pixels(&self) -> &HashMap<u64, ImagePixels> {
+    pub const fn image_pixels(&self) -> &HashMap<u64, ImagePixels> {
         &self.kitty.pixels
     }
 

@@ -152,10 +152,7 @@ impl AtlasPage {
             width: glyph.width + 2 * PADDING,
             height: glyph.height + 2 * PADDING,
         };
-        self.dirty = Some(match self.dirty {
-            Some(dirty) => dirty.union(region),
-            None => region,
-        });
+        self.dirty = Some(self.dirty.map_or(region, |dirty| dirty.union(region)));
     }
 
     const fn take_dirty(&mut self) -> Option<DirtyRegion> {

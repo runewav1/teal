@@ -1673,7 +1673,7 @@ impl TextPipeline {
             },
         };
         let mut source = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(upload.clone())),
+            pResource: ManuallyDrop::new(Some(upload)),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {

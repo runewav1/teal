@@ -1659,6 +1659,10 @@ impl Page {
         unsafe { std::slice::from_raw_parts(self.rows.ptr(self.memory).add(start), len) }
     }
 
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "writes to the page's backing memory"
+    )]
     pub(crate) fn clear_row_dirty(&mut self, y: usize) {
         let row = self.get_row(y);
         // SAFETY: the index was checked and the page is exclusively borrowed.

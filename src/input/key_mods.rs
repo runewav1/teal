@@ -576,11 +576,7 @@ impl Eq for RemapSet {}
 /// Parses a single modifier in a single remapping string. E.g. `ctrl` or
 /// `left_shift`.
 fn parse_mod(input: &str) -> Result<(Mod, Option<ModSide>), ParseError> {
-    let (side_str, mod_str) = if let Some(idx) = input.find('_') {
-        (&input[..idx], &input[idx + 1..])
-    } else {
-        ("", input)
-    };
+    let (side_str, mod_str) = input.split_once('_').unwrap_or(("", input));
 
     let modifier = match mod_str {
         "shift" => Mod::Shift,

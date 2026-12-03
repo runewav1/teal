@@ -487,16 +487,14 @@ impl<'a> PageFormatter<'a> {
     }
 
     fn format_plain(&mut self, out: &mut String) -> TrailingState {
-        let mut blank_rows = 0usize;
-        let mut blank_cells = 0usize;
-
-        if let Some(state) = self.trailing_state
+        let (mut blank_rows, mut blank_cells) = if let Some(state) = self.trailing_state
             && self.start_y == 0
             && self.start_x == 0
         {
-            blank_rows = state.rows;
-            blank_cells = state.cells;
-        }
+            (state.rows, state.cells)
+        } else {
+            (0, 0)
+        };
 
         let cols = self.page.size.cols;
         let rows = self.page.size.rows;

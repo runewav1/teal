@@ -233,10 +233,10 @@ pub fn default_path() -> Option<PathBuf> {
         return Some(path);
     }
 
-    if let Some(legacy) = legacy_config_dir().map(|dir| dir.join("config")) {
-        if legacy.exists() {
-            return Some(legacy);
-        }
+    if let Some(legacy) = legacy_config_dir().map(|dir| dir.join("config"))
+        && legacy.exists()
+    {
+        return Some(legacy);
     }
 
     Some(path)
@@ -270,8 +270,7 @@ mod tests {
     // Mirrors "LineIterator end in newline".
     #[test]
     fn handles_trailing_newline() {
-        let parsed: Vec<_> = lines("a = 42\n").collect();
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(lines("a = 42\n").count(), 1);
     }
 
     // Mirrors "LineIterator spaces around '='".

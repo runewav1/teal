@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn safe_utf8() {
-        assert!(is_safe_utf8("Hello world!".as_bytes()));
+        assert!(is_safe_utf8(b"Hello world!"));
         assert!(is_safe_utf8("安全的ユニコード☀️".as_bytes()));
         assert!(!is_safe_utf8(b"No linebreaks\nallowed"));
         assert!(!is_safe_utf8(b"\x07no bells"));

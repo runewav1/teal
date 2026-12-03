@@ -2622,7 +2622,7 @@ impl Chunk {
 
     /// True if this chunk overlaps another.
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.node == other.node && self.end > other.start && self.start < other.end
+        self.node == other.node && self.start.max(other.start) < self.end.min(other.end)
     }
 
     /// The number of rows in the chunk.
@@ -5611,7 +5611,7 @@ impl PageList {
             if let Some(remap) = opts.tracked_pins.as_deref_mut() {
                 for &pin_id in &self.tracked_pins {
                     let pin = self.pin_get(pin_id);
-                    if pin.node != chunk.node || pin.y < chunk.start || pin.y >= chunk.end {
+                    if pin.node != chunk.node || !(chunk.start..chunk.end).contains(&pin.y) {
                         continue;
                     }
                     let mut new_pin = pin;
@@ -10291,6 +10291,34 @@ mod stage6_tests {
         assert!(s.total_pages() >= 1);
         assert!(s.first().is_some());
         s.deinit();
+    }
+
+    #[test]
+    fn chunk_overlap_requires_a_shared_row() {
+        let chunk = Chunk {
+            node: NodeId(0),
+            start: 1,
+            end: 4,
+        };
+        assert!(!chunk.overlaps(&Chunk {
+            start: 2,
+            end: 2,
+            ..chunk
+        }));
+        assert!(!chunk.overlaps(&Chunk {
+            start: 4,
+            end: 6,
+            ..chunk
+        }));
+        assert!(chunk.overlaps(&Chunk {
+            start: 3,
+            end: 6,
+            ..chunk
+        }));
+        assert!(!chunk.overlaps(&Chunk {
+            node: NodeId(1),
+            ..chunk
+        }));
     }
 
     #[test]

@@ -613,10 +613,11 @@ mod tests {
         ] {
             let kernel = BlurKernel::new(radius / blur_scale(radius) as f32);
             let mut total = kernel.center;
-            for pair in kernel.pairs.chunks_exact(2).take(kernel.count) {
-                assert!((1.0..=kernel.radius as f32).contains(&pair[0]));
-                assert!(pair[1] > 0.0);
-                total += 2.0 * pair[1];
+            let (pairs, _) = kernel.pairs.as_chunks::<2>();
+            for &[offset, weight] in pairs.iter().take(kernel.count) {
+                assert!((1.0..=kernel.radius as f32).contains(&offset));
+                assert!(weight > 0.0);
+                total += 2.0 * weight;
             }
             assert!((total - 1.0).abs() < 1e-6);
         }

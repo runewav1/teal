@@ -389,21 +389,17 @@ fn legacy(out: &mut Vec<u8>, event: &KeyEvent<'_>, opts: Options) {
         //   - Korean: escape commits the dead key state
         //   - Korean: backspace should delete a single preedit char
         //
-        let mut emit_sequence = true;
-        if !event.utf8.is_empty()
+        let has_committed_text = !event.utf8.is_empty()
             && matches!(event.key, Key::Backspace | Key::Enter | Key::Escape)
-            && !is_control_utf8(event.utf8)
-        {
+            && !is_control_utf8(event.utf8);
+        if has_committed_text {
             // Backspace encodes nothing because we modified IME.
             // Enter/escape don't encode the PC-style encoding
             // because we want to encode committed text.
             if event.key == Key::Backspace {
                 return;
             }
-            emit_sequence = false;
-        }
-
-        if emit_sequence {
+        } else {
             out.extend_from_slice(sequence);
             return;
         }

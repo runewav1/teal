@@ -643,7 +643,7 @@ impl Session {
         let selection = if self.selection_gesture.left_click_behavior == Behavior::Cell {
             selection
         } else {
-            selection.or(terminal.screens.active().selection)
+            selection.or_else(|| terminal.screens.active().selection)
         };
         self.update_pointer_selection(&mut termio, selection, scrolled)
     }
@@ -703,6 +703,7 @@ impl Session {
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         self.selection_gesture.reset(termio.terminal_mut());
+        drop(termio);
         if scrolling {
             self.selection_scroll(false);
         }

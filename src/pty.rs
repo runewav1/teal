@@ -177,7 +177,7 @@ impl Drop for Pty {
     fn drop(&mut self) {
         // The vendored children do not terminate the process on drop. A
         // terminal closing must not leave the shell running.
-        if let Ok(None) = self.child.try_wait() {
+        if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
     }

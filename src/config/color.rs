@@ -122,10 +122,9 @@ impl Theme {
     /// pair syntax. Whitespace around pair values is trimmed. Both `light` and
     /// `dark` are required in pair syntax, matching upstream.
     pub fn parse(input: &str) -> Result<Self, ValueError> {
-        let has_colon = match input.find(':') {
-            Some(idx) => !(cfg!(windows) && idx == 1),
-            None => false,
-        };
+        let has_colon = input
+            .find(':')
+            .is_some_and(|idx| !(cfg!(windows) && idx == 1));
 
         if !input.contains(',') && !input.contains('=') && !has_colon {
             let name = input.trim();

@@ -34,10 +34,7 @@ impl OSC {
 
     /// The action(s) to take when the notification is clicked.
     pub fn action(&self) -> Action {
-        match self.first_value(b"a") {
-            Some(value) => Action::init(value),
-            None => Action::DEFAULT,
-        }
+        self.first_value(b"a").map_or(Action::DEFAULT, Action::init)
     }
 
     /// Whether a notification is sent when the notification is closed.
@@ -77,18 +74,14 @@ impl OSC {
 
     /// When to honor the notification request.
     pub fn occasion(&self) -> Occasion {
-        match self.first_value(b"o") {
-            Some(value) => Occasion::init(value),
-            None => Occasion::DEFAULT,
-        }
+        self.first_value(b"o")
+            .map_or(Occasion::DEFAULT, Occasion::init)
     }
 
     /// The type of the payload.
     pub fn payload_type(&self) -> Payload {
-        match self.first_value(b"p") {
-            Some(value) => Payload::init(value),
-            None => Payload::DEFAULT,
-        }
+        self.first_value(b"p")
+            .map_or(Payload::DEFAULT, Payload::init)
     }
 
     /// The sound name to play with the notification.
@@ -103,10 +96,8 @@ impl OSC {
 
     /// The urgency of the notification.
     pub fn urgency(&self) -> Urgency {
-        match self.first_value(b"u") {
-            Some(value) => Urgency::init(value),
-            None => Urgency::DEFAULT,
-        }
+        self.first_value(b"u")
+            .map_or(Urgency::DEFAULT, Urgency::init)
     }
 
     /// When to auto-close the notification.

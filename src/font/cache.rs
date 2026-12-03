@@ -156,7 +156,7 @@ impl GlyphCache {
     }
 
     #[cfg(windows)]
-    pub(crate) fn has_terminal_features(&self) -> bool {
+    pub(crate) const fn has_terminal_features(&self) -> bool {
         !self.terminal_features.is_empty()
     }
 

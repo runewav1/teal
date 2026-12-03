@@ -2082,10 +2082,7 @@ impl ApplicationHandler<SessionEvent> for App {
             .into_iter()
             .flatten()
             .min();
-        event_loop.set_control_flow(match wakeup {
-            Some(at) => ControlFlow::WaitUntil(at),
-            None => ControlFlow::Wait,
-        });
+        event_loop.set_control_flow(wakeup.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {

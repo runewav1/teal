@@ -141,8 +141,7 @@ pub(crate) fn parse(parser: &mut Parser) -> Option<()> {
                     b'4' => crate::terminal::osc::ProgressState::Pause,
                     _ => break 'conemu,
                 };
-                let mut progress = None;
-                if matches!(
+                let progress = if matches!(
                     state,
                     crate::terminal::osc::ProgressState::Set
                         | crate::terminal::osc::ProgressState::Error
@@ -150,8 +149,10 @@ pub(crate) fn parse(parser: &mut Parser) -> Option<()> {
                 ) && data.len() >= 4
                     && data[3] == b';'
                 {
-                    progress = parse_uint(&data[4..], 10).map(|n| n.min(100) as u8);
-                }
+                    parse_uint(&data[4..], 10).map(|n| n.min(100) as u8)
+                } else {
+                    None
+                };
                 parser.command = Command::ConemuProgressReport(ProgressReport { state, progress });
                 return Some(());
             }
