@@ -77,10 +77,12 @@ inside the active window. It does not change focus during drags or animations.
 `scroll-to-zoom` toggles Ctrl+wheel zoom; `scroll-zoom-step` sets the change per
 notch (default `1.0`).
 
-`motion.rs` uses `renderer/animation.rs` for swap and font zoom timing and
-interpolation.
+`motion.rs` uses `renderer/animation.rs` for tiled layout and font zoom timing.
+New splits grow inward from the edge of the split pane. Closing a tile
+(including when its child exits) lets surviving tiles reclaim its space.
 `pane-animation-speed` scales `pane-swap-duration` (default `150ms`) and
-`pane-zoom-duration` (default `120ms`): `fast` uses two-thirds of the duration,
+`pane-zoom-duration` (default `120ms`). The swap duration also controls split
+creation and close. `fast` uses two-thirds of the duration,
 `smooth` (default) leaves it unchanged, `slow` uses 1.5×, and `off` disables
 both transitions. `MINA_PANE_SWAP_MS` and `MINA_PANE_ZOOM_MS` set exact durations
 in milliseconds unless the preset is `off`. Durations cap at `500ms`;

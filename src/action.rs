@@ -112,8 +112,9 @@ pub struct Context<'a> {
     pub pasted: bool,
     /// Set when the action requested a configuration reload.
     pub(crate) reload_requested: bool,
-    /// The host applies the final PTY layout after a pane swap transition.
-    pub swapped: bool,
+    /// The host presents a tiled layout transition and fits its PTYs.
+    pub(crate) layout_changed: bool,
+    pub(crate) split_origins: Vec<crate::workspace::motion::SplitOrigin>,
     /// Focused font zoom: pane id, old and new physical cell heights.
     pub(crate) zoomed: Option<FontZoom>,
 }
@@ -345,14 +346,14 @@ impl Context<'_> {
                 let Some(session) = self.spawn_session_for(InheritKind::Split) else {
                     return;
                 };
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let result = workspace.new_split(*direction, session);
-                    if std::env::var_os("MINA_KEY_DEBUG").is_some() {
-                        eprintln!("mina: new_split result={result:?}");
-                    }
+                if let Some(split) = self
+                    .workspace
+                    .as_deref_mut()
+                    .and_then(|workspace| workspace.insert_split(*direction, session))
+                {
+                    self.split_origins.push(split);
+                    self.layout_changed = true;
                 }
-                self.apply_layout();
-                self.request_redraw();
             }
             Action::GotoSplit(direction) => {
                 if let (Some(workspace), Some(window)) =
@@ -376,7 +377,7 @@ impl Context<'_> {
                     .as_deref_mut()
                     .is_some_and(|workspace| workspace.swap_split(*direction))
                 {
-                    self.swapped = true;
+                    self.layout_changed = true;
                 }
             }
             Action::ToggleSplitZoom => {
@@ -500,8 +501,7 @@ impl Context<'_> {
         match result {
             CloseResult::Empty => self.event_loop.exit(),
             CloseResult::Closed => {
-                self.apply_layout();
-                self.request_redraw();
+                self.layout_changed = true;
             }
             CloseResult::Unchanged => {}
         }
@@ -924,6 +924,9 @@ pub(crate) fn fit_workspace_layout(
     layout: &ContentLayout,
 ) {
     for pane in &layout.panes {
+        if pane.rect.width == 0 || pane.rect.height == 0 {
+            continue;
+        }
         let surface = SurfaceRect {
             x: pane.rect.x,
             y: pane.rect.y,

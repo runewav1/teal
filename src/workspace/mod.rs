@@ -257,19 +257,33 @@ impl Workspace {
     /// Returns `None` when focus is on a float (Partty refuses to split floats)
     /// or the focused leaf cannot be found.
     pub fn new_split(&mut self, direction: SplitDirection, session: Session) -> Option<PaneId> {
+        self.insert_split(direction, session)
+            .map(|split| split.pane)
+    }
+
+    pub(crate) fn insert_split(
+        &mut self,
+        direction: SplitDirection,
+        session: Session,
+    ) -> Option<motion::SplitOrigin> {
         if self.is_floating(self.focused) {
             return None;
         }
+        let source = self.focused;
         let dir = split_direction(direction, self.focused_slot_aspect());
+        let at = self.tabs.get(self.active_tab)?.tree.locate(&source)?;
         let new_id = self.alloc_pane(session);
-        let tab = self.tabs.get_mut(self.active_tab)?;
-        let at = tab.tree.locate(&self.focused)?;
+        let tab = &mut self.tabs[self.active_tab];
         // `split` clears zoom.
         let insert = SplitTree::new(new_id);
         tab.tree = tab.tree.split(at, dir, 0.5, &insert);
         tab.focused = new_id;
         self.focused = new_id;
-        Some(new_id)
+        Some(motion::SplitOrigin {
+            pane: new_id,
+            source,
+            direction: dir,
+        })
     }
 
     /// Create a new floating pane grafted beside a tiled anchor.

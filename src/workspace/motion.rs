@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::{ContentLayout, PaneId, RectPx};
 use crate::config::window::{MAX_PANE_MOTION_MS, PaneAnimationSpeed, WindowConfig};
+use crate::datastruct::split_tree::Direction;
 use crate::renderer::animation::{Timeline, Tween};
 
 pub fn swap_duration(config: &WindowConfig) -> Duration {
@@ -104,31 +105,52 @@ pub struct LayoutMotion {
     pub(crate) timeline: Timeline,
 }
 
+pub(crate) struct SplitOrigin {
+    pub(crate) pane: PaneId,
+    pub(crate) source: PaneId,
+    pub(crate) direction: Direction,
+}
+
 impl LayoutMotion {
     pub(crate) fn new(
         start: ContentLayout,
         target: ContentLayout,
         now: Instant,
         duration: Duration,
+        splits: &[SplitOrigin],
     ) -> Option<Self> {
         let timeline = Timeline::new(now, duration)?;
-        if start.content != target.content
-            || start.tab_bar != target.tab_bar
-            || start.panes.len() != target.panes.len()
-            || start == target
-        {
+        if start.content != target.content || start.tab_bar != target.tab_bar {
             return None;
         }
+        let mut start = start;
+        // A new tile starts at the outside edge of the tile being split.
+        // Its moving edge then shares the source's moving edge throughout.
+        for split in splits {
+            if let Some(source) = start
+                .panes
+                .iter()
+                .find(|pane| pane.id == split.source && !pane.floating)
+            {
+                let mut pane = *source;
+                pane.id = split.pane;
+                pane.rect = collapsed_edge(pane.rect, split.direction);
+                start.panes.push(pane);
+            }
+        }
         let mut bounds = Vec::with_capacity(target.panes.len());
+        let mut changed = false;
         // Pair endpoints once; each frame can walk the tracks in draw order.
         for to in &target.panes {
             let from = start
                 .panes
                 .iter()
-                .find(|from| from.id == to.id && from.floating == to.floating)?;
+                .find(|from| from.id == to.id && from.floating == to.floating)
+                .unwrap_or(to);
+            changed |= from.rect != to.rect;
             bounds.push(Tween::new(rect_edges(from.rect), rect_edges(to.rect)));
         }
-        Some(Self {
+        changed.then_some(Self {
             target,
             bounds,
             timeline,
@@ -150,6 +172,22 @@ impl LayoutMotion {
     }
 }
 
+fn collapsed_edge(mut rect: RectPx, direction: Direction) -> RectPx {
+    match direction {
+        Direction::Left => rect.width = 0,
+        Direction::Right => {
+            rect.x = rect.x.saturating_add(rect.width);
+            rect.width = 0;
+        }
+        Direction::Up => rect.height = 0,
+        Direction::Down => {
+            rect.y = rect.y.saturating_add(rect.height);
+            rect.height = 0;
+        }
+    }
+    rect
+}
+
 fn rect_edges(rect: RectPx) -> [f64; 4] {
     [
         rect.x,
@@ -165,8 +203,8 @@ fn rect_from_edges(edges: [f64; 4]) -> RectPx {
     RectPx {
         x,
         y,
-        width: right.saturating_sub(x).max(1),
-        height: bottom.saturating_sub(y).max(1),
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
     }
 }
 
@@ -298,15 +336,113 @@ mod tests {
             super::super::PaneRect { rect: left, ..b },
             super::super::PaneRect { rect: right, ..a },
         ];
-        let motion = LayoutMotion::new(from.clone(), to.clone(), now, duration).unwrap();
+        let motion = LayoutMotion::new(from.clone(), to.clone(), now, duration, &[]).unwrap();
         let mut sampled = motion.sample(now);
         assert_eq!(sampled.panes[0], b);
         assert_eq!(motion.sample(now + duration), to);
         let mid = now + duration / 2;
         motion.sample_bounds(mid, &mut sampled);
         assert_eq!(sampled, motion.sample(mid));
-        let reverse = LayoutMotion::new(sampled.clone(), from.clone(), mid, duration).unwrap();
+        let reverse = LayoutMotion::new(sampled.clone(), from.clone(), mid, duration, &[]).unwrap();
         assert_eq!(reverse.sample(mid).panes[0], sampled.panes[1]);
         assert_eq!(reverse.sample(mid + duration), from);
+    }
+
+    #[test]
+    fn split_edges_stay_joined_and_close_reclaims_the_sampled_space() {
+        use super::super::PaneRect;
+
+        let now = Instant::now();
+        let duration = Duration::from_millis(150);
+        let content = RectPx {
+            x: 10,
+            y: 20,
+            width: 161,
+            height: 141,
+        };
+        let source = PaneRect {
+            id: PaneId(1),
+            rect: content,
+            z: 0,
+            floating: false,
+        };
+        let from = ContentLayout {
+            content,
+            panes: vec![source],
+            tab_bar: None,
+            dividers: Vec::new(),
+        };
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let horizontal = matches!(direction, Direction::Left | Direction::Right);
+            let new_first = matches!(direction, Direction::Left | Direction::Up);
+            let split_id = PaneId(2);
+            let mut first = content;
+            let mut second = content;
+            if horizontal {
+                first.width = content.width / 2;
+                second.x += first.width;
+                second.width -= first.width;
+            } else {
+                first.height = content.height / 2;
+                second.y += first.height;
+                second.height -= first.height;
+            }
+            let mut to = from.clone();
+            let (old_rect, new_rect) = if new_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            to.panes[0].rect = old_rect;
+            to.panes.push(PaneRect {
+                id: split_id,
+                rect: new_rect,
+                ..source
+            });
+
+            let open = LayoutMotion::new(
+                from.clone(),
+                to.clone(),
+                now,
+                duration,
+                &[SplitOrigin {
+                    pane: split_id,
+                    source: source.id,
+                    direction,
+                }],
+            )
+            .unwrap();
+            assert_eq!(open.sample(now).panes[0].rect, content);
+            assert_eq!(
+                open.sample(now).panes[1].rect,
+                collapsed_edge(content, direction)
+            );
+            assert_eq!(open.sample(now + duration), to);
+
+            let mid = now + duration / 3;
+            let sampled = open.sample(mid);
+            let old = sampled.panes[0].rect;
+            let new = sampled.panes[1].rect;
+            let (leading, trailing) = if new_first { (new, old) } else { (old, new) };
+            if horizontal {
+                assert_eq!(leading.x + leading.width, trailing.x);
+            } else {
+                assert_eq!(leading.y + leading.height, trailing.y);
+            }
+            let close = LayoutMotion::new(sampled, from.clone(), mid, duration, &[]).unwrap();
+            assert_eq!(
+                close.sample(mid).panes,
+                vec![PaneRect {
+                    rect: old,
+                    ..source
+                }]
+            );
+            assert_eq!(close.sample(mid + duration), from);
+        }
     }
 }

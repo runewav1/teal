@@ -37,7 +37,7 @@ use crate::terminal::screen_set::Key as ScreenKey;
 use crate::terminal::selection_gesture::{AutoscrollTick, Geometry, Timestamp};
 use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{FontMotion, LayoutMotion};
-use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, Workspace};
+use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, Workspace};
 
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
@@ -1252,7 +1252,9 @@ impl App {
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
         let reload_requested;
-        let swapped;
+        let tab_before = self.active_tab_id();
+        let layout_changed;
+        let split_origins;
         let zoomed;
         {
             let mut context = action::Context {
@@ -1265,7 +1267,8 @@ impl App {
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
                 reload_requested: false,
-                swapped: false,
+                layout_changed: false,
+                split_origins: Vec::new(),
                 zoomed: self.pending_font_zoom,
             };
 
@@ -1298,11 +1301,12 @@ impl App {
             }
             pasted = context.pasted;
             reload_requested = context.reload_requested;
-            swapped = context.swapped;
+            layout_changed = context.layout_changed;
+            split_origins = context.split_origins;
             zoomed = context.zoomed;
         }
-        if swapped {
-            self.start_layout_motion();
+        if layout_changed {
+            self.start_layout_motion(tab_before, &split_origins);
         }
         if let Some(zoom) = zoomed.filter(|zoom| Some(*zoom) != self.pending_font_zoom) {
             self.start_font_motion(zoom);
@@ -1361,8 +1365,21 @@ impl App {
         self.update_layout();
     }
 
-    fn start_layout_motion(&mut self) {
+    fn active_tab_id(&self) -> Option<TabId> {
+        let workspace = self.workspace.as_ref()?;
+        workspace
+            .tabs()
+            .get(workspace.active_tab_index())
+            .map(|tab| tab.id)
+    }
+
+    fn start_layout_motion(
+        &mut self,
+        tab_before: Option<TabId>,
+        splits: &[workspace::motion::SplitOrigin],
+    ) {
         let now = Instant::now();
+        self.finish_font_motion();
         let previous = self
             .presented_motion
             .take()
@@ -1371,13 +1388,15 @@ impl App {
         self.update_layout();
         self.scroller.cancel();
         self.last_mouse_cell = None;
-        if self.pressed_buttons.is_empty()
+        if tab_before.is_some()
+            && tab_before == self.active_tab_id()
+            && self.pressed_buttons.is_empty()
             && self.pane_drag.is_none()
             && !crate::renderer::os_reduced_motion()
         {
             self.layout_motion = previous.zip(self.layout.clone()).and_then(|(from, to)| {
                 let duration = workspace::motion::swap_duration(&self.config.window);
-                LayoutMotion::new(from, to, now, duration)
+                LayoutMotion::new(from, to, now, duration, splits)
             });
         } else {
             self.layout_motion = None;
@@ -1529,7 +1548,8 @@ impl App {
                 reported_unsupported: &mut self.reported_unsupported,
                 pasted: false,
                 reload_requested: false,
-                swapped: false,
+                layout_changed: false,
+                split_origins: Vec::new(),
                 zoomed: self.pending_font_zoom,
             };
             context.adjust_font_size(delta);
@@ -1790,6 +1810,7 @@ impl App {
     /// Handle exited child processes: close panes in a multi-pane workspace, or
     /// keep the lone pane open with a prompt when configured.
     fn handle_exited_panes(&mut self, event_loop: &ActiveEventLoop) {
+        let tab_before = self.active_tab_id();
         let Some(workspace) = self.workspace.as_mut() else {
             event_loop.exit();
             return;
@@ -1822,11 +1843,8 @@ impl App {
             }
         }
         if closed {
-            self.apply_layout();
+            self.start_layout_motion(tab_before, &[]);
             self.pane_focus_changed(Some(focused_before));
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
         }
     }
 
@@ -2488,6 +2506,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 let mut panes = Vec::with_capacity(layout.panes.len());
                 let scale = self.window.as_deref().map_or(1.0, Window::scale_factor) as f32;
                 for (index, pane) in layout.panes.iter().enumerate() {
+                    if pane.rect.width == 0 || pane.rect.height == 0 {
+                        continue;
+                    }
                     let Some(session) = workspace.session(pane.id) else {
                         continue;
                     };
