@@ -7,6 +7,7 @@
 //! and value is trimmed, one layer of surrounding double quotes is removed, and
 //! a line without `=` has no value (a bare boolean flag, matching the CLI
 //! parser's `--key` form). Lines beginning with `#` are comments.
+//! A colon in a key, as in `pane:float-opacity`, is part of the name.
 //!
 //! # Divergence from Ghostty
 //!

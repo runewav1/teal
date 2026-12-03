@@ -465,13 +465,13 @@ pub struct WindowConfig {
     pub resize_overlay_position: ResizeOverlayPosition,
     /// `resize-overlay-duration`.
     pub resize_overlay_duration: Duration,
-    /// `focus-follows-mouse`.
+    /// `pane:focus-follows-mouse`.
     pub focus_follows_mouse: bool,
-    /// `pane-animation-speed`.
+    /// `pane:animation-speed`.
     pub pane_animation_speed: PaneAnimationSpeed,
-    /// `pane-swap-duration`.
+    /// `pane:swap-duration`.
     pub pane_swap_duration: Duration,
-    /// `pane-zoom-duration`.
+    /// `zoom:duration`.
     pub pane_zoom_duration: Duration,
     /// `maximize`.
     pub maximize: bool,

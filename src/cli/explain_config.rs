@@ -136,6 +136,7 @@ fn explain_option(target: &str) -> Result<u8> {
     }
 
     let formatted = crate::config::formatter::format_all(&config);
+    let key = crate::config::canonical_key(key);
     let key_prefix = format!("{key} =");
     let entries: Vec<&str> = formatted
         .lines()

@@ -86,17 +86,17 @@ pub struct BackgroundConfig {
     pub image_repeat: bool,
     /// `background-opacity-cells`.
     pub opacity_cells: bool,
-    /// `floating-pane-opacity`; unset uses the normal window background.
+    /// `pane:float-opacity`; unset uses the normal window background.
     pub floating_pane_opacity: Option<f64>,
-    /// `floating-pane-blur`, in logical pixels; zero disables in-window blur.
+    /// `pane:float-blur`, in logical pixels; zero disables in-window blur.
     pub floating_pane_blur: u32,
-    /// `unfocused-split-opacity`, clamped to `0.15..=1.0`.
+    /// `pane:unfocused-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
-    /// `unfocused-split-fill`.
+    /// `pane:unfocused-fill`.
     pub unfocused_split_fill: Option<Color>,
-    /// `split-divider-color`.
+    /// `pane:divider-color`.
     pub split_divider_color: Option<Color>,
-    /// `split-preserve-zoom`.
+    /// `pane:preserve-zoom`.
     pub split_preserve_zoom: SplitPreserveZoom,
 }
 

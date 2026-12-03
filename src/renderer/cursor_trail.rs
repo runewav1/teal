@@ -60,10 +60,10 @@ const EDGE_EPSILON: f32 = 5e-7;
 ///
 /// | Config key | Kitty option | Field | Parser |
 /// |---|---|---|---|
-/// | `cursor-trail` | `cursor_trail` (ms) | [`Self::stationary`] | duration or integer milliseconds |
-/// | `cursor-trail-decay` | `cursor_trail_decay` | [`Self::decay`] | [`parse_decay`] |
-/// | `cursor-trail-start-threshold` | `cursor_trail_start_threshold` | [`Self::start_threshold`] | [`parse_start_threshold`] |
-/// | `cursor-trail-color` | `cursor_trail_color` | [`Self::color`] | [`parse_color`] |
+/// | `cursor-trail:stationary` | `cursor_trail` (ms) | [`Self::stationary`] | duration or integer milliseconds |
+/// | `cursor-trail:decay` | `cursor_trail_decay` | [`Self::decay`] | [`parse_decay`] |
+/// | `cursor-trail:start-threshold` | `cursor_trail_start_threshold` | [`Self::start_threshold`] | [`parse_start_threshold`] |
+/// | `cursor-trail:color` | `cursor_trail_color` | [`Self::color`] | [`parse_color`] |
 ///
 /// The `TEAL_CURSOR_TRAIL*` environment variables read by [`Self::from_env`]
 /// use the same value syntax.

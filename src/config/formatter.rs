@@ -164,6 +164,14 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
+fn write_duration(out: &mut String, key: &str, duration: super::value::Duration) {
+    if duration.duration == 0 {
+        writeln!(out, "{key} = 0").ok();
+    } else {
+        writeln!(out, "{key} = {duration}").ok();
+    }
+}
+
 /// Write every public field, using an empty value for unset optionals.
 fn write_all(config: &Config) -> String {
     let mut out = String::new();
@@ -171,6 +179,7 @@ fn write_all(config: &Config) -> String {
     // ---- Colors -----------------------------------------------------------
     writeln!(out, "background = {}", hex(config.colors.background)).ok();
     writeln!(out, "foreground = {}", hex(config.colors.foreground)).ok();
+    writeln!(out, "faint-opacity = {}", config.faint_opacity).ok();
     if let Some(color) = config.colors.cursor_color {
         writeln!(out, "cursor-color = {}", terminal_color(color)).ok();
     } else {
@@ -519,42 +528,68 @@ fn write_all(config: &Config) -> String {
         config.window.resize_overlay_duration
     )
     .ok();
+    writeln!(out, "maximize = {}", config.window.maximize).ok();
+    writeln!(out, "fullscreen = {}", config.window.fullscreen).ok();
+
+    // ---- Panes ------------------------------------------------------------
     writeln!(
         out,
-        "focus-follows-mouse = {}",
+        "pane:focus-follows-mouse = {}",
         config.window.focus_follows_mouse
     )
     .ok();
-    writeln!(out, "maximize = {}", config.window.maximize).ok();
-    writeln!(out, "fullscreen = {}", config.window.fullscreen).ok();
     if let Some(opacity) = config.background.floating_pane_opacity {
-        writeln!(out, "floating-pane-opacity = {opacity}").ok();
+        writeln!(out, "pane:float-opacity = {opacity}").ok();
     } else {
-        writeln!(out, "floating-pane-opacity =").ok();
+        writeln!(out, "pane:float-opacity =").ok();
     }
     writeln!(
         out,
-        "floating-pane-blur = {}",
+        "pane:float-blur = {}",
         config.background.floating_pane_blur
     )
     .ok();
     writeln!(
         out,
-        "pane-animation-speed = {}",
+        "pane:animation-speed = {}",
         config.window.pane_animation_speed
     )
     .ok();
-    for (key, duration) in [
-        ("pane-swap-duration", config.window.pane_swap_duration),
-        ("pane-zoom-duration", config.window.pane_zoom_duration),
-        ("cursor-trail", config.cursor.trail.stationary),
-    ] {
-        if duration.duration == 0 {
-            writeln!(out, "{key} = 0").ok();
-        } else {
-            writeln!(out, "{key} = {duration}").ok();
-        }
+    write_duration(
+        &mut out,
+        "pane:swap-duration",
+        config.window.pane_swap_duration,
+    );
+    writeln!(
+        out,
+        "pane:unfocused-opacity = {}",
+        config.background.unfocused_split_opacity
+    )
+    .ok();
+    if let Some(color) = config.background.unfocused_split_fill {
+        writeln!(out, "pane:unfocused-fill = {}", hex(color)).ok();
+    } else {
+        writeln!(out, "pane:unfocused-fill =").ok();
     }
+    if let Some(color) = config.background.split_divider_color {
+        writeln!(out, "pane:divider-color = {}", hex(color)).ok();
+    } else {
+        writeln!(out, "pane:divider-color =").ok();
+    }
+    writeln!(
+        out,
+        "pane:preserve-zoom = {}",
+        flags(&[(
+            "navigation",
+            config.background.split_preserve_zoom.navigation
+        )])
+    )
+    .ok();
+
+    // ---- Zoom -------------------------------------------------------------
+    writeln!(out, "zoom:scroll-to-zoom = {}", config.mouse.scroll_to_zoom).ok();
+    writeln!(out, "zoom:step = {}", config.mouse.scroll_zoom_step).ok();
+    write_duration(&mut out, "zoom:duration", config.window.pane_zoom_duration);
 
     // ---- Terminal ---------------------------------------------------------
     writeln!(
@@ -753,7 +788,20 @@ fn write_all(config: &Config) -> String {
     )
     .ok();
 
-    // ---- Background image and splits -------------------------------------
+    // ---- Background -------------------------------------------------------
+    writeln!(out, "background-opacity = {}", config.background_opacity).ok();
+    writeln!(
+        out,
+        "background-blur = {}",
+        background_blur(config.background_blur)
+    )
+    .ok();
+    writeln!(
+        out,
+        "background-blur-unfocused = {}",
+        config.background_blur_unfocused
+    )
+    .ok();
     if let Some(image) = &config.background.image {
         writeln!(out, "background-image = {}", path_value(image)).ok();
     } else {
@@ -787,31 +835,6 @@ fn write_all(config: &Config) -> String {
         out,
         "background-opacity-cells = {}",
         config.background.opacity_cells
-    )
-    .ok();
-    writeln!(
-        out,
-        "unfocused-split-opacity = {}",
-        config.background.unfocused_split_opacity
-    )
-    .ok();
-    if let Some(color) = config.background.unfocused_split_fill {
-        writeln!(out, "unfocused-split-fill = {}", hex(color)).ok();
-    } else {
-        writeln!(out, "unfocused-split-fill =").ok();
-    }
-    if let Some(color) = config.background.split_divider_color {
-        writeln!(out, "split-divider-color = {}", hex(color)).ok();
-    } else {
-        writeln!(out, "split-divider-color =").ok();
-    }
-    writeln!(
-        out,
-        "split-preserve-zoom = {}",
-        flags(&[(
-            "navigation",
-            config.background.split_preserve_zoom.navigation
-        )])
     )
     .ok();
 
@@ -1173,22 +1196,6 @@ fn write_all(config: &Config) -> String {
     }
     writeln!(out, "async-backend = {}", config.platform.async_backend).ok();
 
-    // ---- Root appearance --------------------------------------------------
-    writeln!(out, "background-opacity = {}", config.background_opacity).ok();
-    writeln!(
-        out,
-        "background-blur = {}",
-        background_blur(config.background_blur)
-    )
-    .ok();
-    writeln!(
-        out,
-        "background-blur-unfocused = {}",
-        config.background_blur_unfocused
-    )
-    .ok();
-    writeln!(out, "faint-opacity = {}", config.faint_opacity).ok();
-
     // ---- Cursor -----------------------------------------------------------
     writeln!(out, "cursor-style = {}", cursor_style(config.cursor.style)).ok();
     if let Some(blink) = config.cursor.blink {
@@ -1205,33 +1212,32 @@ fn write_all(config: &Config) -> String {
     .ok();
 
     let trail = config.cursor.trail;
+    write_duration(&mut out, "cursor-trail:stationary", trail.stationary);
     writeln!(
         out,
-        "cursor-trail-decay = {} {}",
+        "cursor-trail:decay = {} {}",
         trail.decay.0, trail.decay.1
     )
     .ok();
     writeln!(
         out,
-        "cursor-trail-start-threshold = {} {}",
+        "cursor-trail:start-threshold = {} {}",
         trail.start_threshold.0, trail.start_threshold.1
     )
     .ok();
     if let Some([r, g, b]) = trail.color {
-        writeln!(out, "cursor-trail-color = {r:02x}{g:02x}{b:02x}").ok();
+        writeln!(out, "cursor-trail:color = {r:02x}{g:02x}{b:02x}").ok();
     } else {
-        writeln!(out, "cursor-trail-color = none").ok();
+        writeln!(out, "cursor-trail:color = none").ok();
     }
     writeln!(
         out,
-        "cursor-trail-terminal-hopping = {}",
+        "cursor-trail:terminal-hopping = {}",
         trail.terminal_hopping
     )
     .ok();
 
     // ---- Mouse ------------------------------------------------------------
-    writeln!(out, "scroll-to-zoom = {}", config.mouse.scroll_to_zoom).ok();
-    writeln!(out, "scroll-zoom-step = {}", config.mouse.scroll_zoom_step).ok();
     writeln!(
         out,
         "mouse-hide-while-typing = {}",

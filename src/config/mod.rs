@@ -88,6 +88,30 @@ use window::{BackgroundBlur, WindowConfig};
 
 use self::value::{Limit, ValueError};
 
+/// Resolve renamed keys before parsing or looking up formatted output.
+pub(crate) fn canonical_key(key: &str) -> &str {
+    match key {
+        "focus-follows-mouse" => "pane:focus-follows-mouse",
+        "pane-animation-speed" => "pane:animation-speed",
+        "pane-swap-duration" => "pane:swap-duration",
+        "floating-pane-opacity" => "pane:float-opacity",
+        "floating-pane-blur" => "pane:float-blur",
+        "unfocused-split-opacity" => "pane:unfocused-opacity",
+        "unfocused-split-fill" => "pane:unfocused-fill",
+        "split-divider-color" => "pane:divider-color",
+        "split-preserve-zoom" => "pane:preserve-zoom",
+        "pane-zoom-duration" => "zoom:duration",
+        "scroll-to-zoom" => "zoom:scroll-to-zoom",
+        "scroll-zoom-step" => "zoom:step",
+        "cursor-trail" => "cursor-trail:stationary",
+        "cursor-trail-decay" => "cursor-trail:decay",
+        "cursor-trail-start-threshold" => "cursor-trail:start-threshold",
+        "cursor-trail-color" => "cursor-trail:color",
+        "cursor-trail-terminal-hopping" => "cursor-trail:terminal-hopping",
+        _ => key,
+    }
+}
+
 #[test]
 fn pane_interaction_and_cursor_trail_settings_round_trip() {
     let mut config = Config::default();
@@ -96,7 +120,9 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
          pane-swap-duration = 2s\npane-zoom-duration = 0\n\
          scroll-to-zoom = false\nscroll-zoom-step = 0.25\ncursor-trail = 3\n\
          cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
-         cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n",
+         cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n\
+         floating-pane-opacity = 0.5\npane:float-opacity = 0.3\n\
+         split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n",
         None,
     );
     assert!(
@@ -118,12 +144,19 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.cursor.trail.start_threshold, (1, 3));
     assert_eq!(config.cursor.trail.color, Some([255, 0, 128]));
     assert!(config.cursor.trail.terminal_hopping);
+    assert_eq!(config.background.floating_pane_opacity, Some(0.3));
+    let formatted = formatter::format(&config);
+    assert!(formatted.contains("pane:float-opacity = 0.3"));
+    assert!(formatted.contains("zoom:step = 0.25"));
+    assert!(formatted.contains("cursor-trail:stationary = 3ms"));
+    assert!(!formatted.contains("floating-pane-opacity"));
     let mut copy = Config::default();
-    copy.load_str(&formatter::format(&config), None);
+    copy.load_str(&formatted, None);
     assert!(copy.diagnostics().is_empty(), "{:?}", copy.diagnostics());
     assert_eq!(copy.window, config.window);
     assert_eq!(copy.mouse, config.mouse);
     assert_eq!(copy.cursor, config.cursor);
+    assert_eq!(copy.background, config.background);
 }
 
 /// One location in a configuration source.
@@ -833,7 +866,7 @@ impl Config {
         let value = entry.value.as_deref();
         let origin = entry.origin.as_ref();
 
-        match entry.key.as_str() {
+        match canonical_key(&entry.key) {
             // ---- Includes -------------------------------------------------
             "config-file" => {
                 if !record {
@@ -1097,12 +1130,12 @@ impl Config {
             }
             "background-image-repeat" => self.background.image_repeat = bool_value(value, false)?,
             "background-opacity-cells" => self.background.opacity_cells = bool_value(value, false)?,
-            "unfocused-split-opacity" => {
+            "pane:unfocused-opacity" => {
                 self.background.unfocused_split_opacity = or_default(value, 0.7, value::parse_f64)?;
             }
-            "unfocused-split-fill" => self.background.unfocused_split_fill = optional_color(value)?,
-            "split-divider-color" => self.background.split_divider_color = optional_color(value)?,
-            "split-preserve-zoom" => {
+            "pane:unfocused-fill" => self.background.unfocused_split_fill = optional_color(value)?,
+            "pane:divider-color" => self.background.split_divider_color = optional_color(value)?,
+            "pane:preserve-zoom" => {
                 self.background.split_preserve_zoom = or_default(
                     value,
                     background::SplitPreserveZoom::default(),
@@ -1242,22 +1275,24 @@ impl Config {
                     value::Duration::parse,
                 )?;
             }
-            "focus-follows-mouse" => self.window.focus_follows_mouse = bool_value(value, false)?,
-            "pane-animation-speed" => {
+            "pane:focus-follows-mouse" => {
+                self.window.focus_follows_mouse = bool_value(value, false)?
+            }
+            "pane:animation-speed" => {
                 self.window.pane_animation_speed = or_default(
                     value,
                     window::PaneAnimationSpeed::default(),
                     window::PaneAnimationSpeed::parse,
                 )?;
             }
-            "pane-swap-duration" => {
+            "pane:swap-duration" => {
                 self.window.pane_swap_duration = or_default(
                     value,
                     window::PANE_SWAP_DURATION,
                     window::parse_pane_motion_duration,
                 )?;
             }
-            "pane-zoom-duration" => {
+            "zoom:duration" => {
                 self.window.pane_zoom_duration = or_default(
                     value,
                     window::PANE_ZOOM_DURATION,
@@ -1274,13 +1309,13 @@ impl Config {
             "background-opacity" => {
                 self.background_opacity = or_default(value, 1.0, window::parse_opacity)?;
             }
-            "floating-pane-opacity" => {
+            "pane:float-opacity" => {
                 self.background.floating_pane_opacity = match value {
                     Some("") => None,
                     _ => Some(window::parse_opacity(value::required(value)?)?),
                 };
             }
-            "floating-pane-blur" => {
+            "pane:float-blur" => {
                 self.background.floating_pane_blur =
                     or_default(value, 0, value::parse_u32)?.min(32);
             }
@@ -1304,7 +1339,7 @@ impl Config {
             }
             "cursor-style-blink" => self.cursor.blink = optional_bool(value)?,
             "cursor-click-to-move" => self.cursor.click_to_move = bool_value(value, true)?,
-            "cursor-trail" => {
+            "cursor-trail:stationary" => {
                 self.cursor.trail.stationary =
                     or_default(value, value::Duration::from_millis(0), |input| {
                         input
@@ -1313,28 +1348,28 @@ impl Config {
                             .or_else(|_| value::Duration::parse(input))
                     })?;
             }
-            "cursor-trail-decay" => {
+            "cursor-trail:decay" => {
                 self.cursor.trail.decay =
                     or_default(value, cursor_trail::DEFAULT_DECAY, |input| {
                         cursor_trail::parse_decay(input).ok_or(ValueError::InvalidValue)
                     })?;
             }
-            "cursor-trail-start-threshold" => {
+            "cursor-trail:start-threshold" => {
                 self.cursor.trail.start_threshold =
                     or_default(value, cursor_trail::DEFAULT_THRESHOLD, |input| {
                         cursor_trail::parse_start_threshold(input).ok_or(ValueError::InvalidValue)
                     })?;
             }
-            "cursor-trail-color" => {
+            "cursor-trail:color" => {
                 self.cursor.trail.color = or_default(value, None, |input| {
                     cursor_trail::parse_color(input).ok_or(ValueError::InvalidValue)
                 })?;
             }
-            "cursor-trail-terminal-hopping" => {
+            "cursor-trail:terminal-hopping" => {
                 self.cursor.trail.terminal_hopping = bool_value(value, false)?;
             }
-            "scroll-to-zoom" => self.mouse.scroll_to_zoom = bool_value(value, true)?,
-            "scroll-zoom-step" => {
+            "zoom:scroll-to-zoom" => self.mouse.scroll_to_zoom = bool_value(value, true)?,
+            "zoom:step" => {
                 self.mouse.scroll_zoom_step = or_default(value, 1.0, |input| {
                     let step = value::parse_f32(input)?;
                     if !(0.05..=4.0).contains(&step) {
