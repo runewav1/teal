@@ -1,36 +1,45 @@
 # Teal
 
-Teal is a terminal emulator that ports parts of Ghostty to Rust. Its Windows
-frontend uses Direct3D 12 and supports tiled and floating panes, tabs, and Kitty
-graphics.
+A fast, cross-platform, feature-rich, GPU accelerated terminal in pure Rust.
 
-## Build and run on Windows
+## Why?
+Originally, Teal was a quick, agent-driven port of Ghostty to Rust. For much of the
+terminal core, it still is. However, for sake of optimizing the Rust implementation
+and having day-one support of the Windows platform as well as the others,
+Teal is now more than just a Ghostty port. 
 
-```powershell
-cargo build --release
-.\target\release\teal.exe
-```
+Teal aims to introduce a greater feature set, compatibility and behavioral parity with
+the most mature and battle tested terminals on the market. It's predecessor, Partty,
+utilized the WebView2 rendering target (was a Tauri application), and supported only
+Windows.
 
-To enable Kitty graphics passthrough, install the pinned Windows Terminal
-ConPTY host next to `teal.exe`:
+There are some other reasons for rewriting in Rust (trying to minimize memory bugs via
+the compiler's checks), but the main benefit is language maturity (Zig is still sub-1.0),
+community support, and language *tooling*. 
 
-```powershell
-pwsh scripts/fetch-conpty.ps1 -Profile release
-$env:TEAL_CONPTY = 'openconsole'
-.\target\release\teal.exe
-```
+## Compatibility
 
-See the [ConPTY documentation](third_party/windows-terminal/README.md) for
-other architectures and packaging. To install Ghostty themes for the build,
-run `pwsh scripts/install-ghostty-themes.ps1`.
+The first thing you'll be happy to hear is that teal can read and load all of Ghostty's
+themes; so any custom ones you may have, or the hundreds you can easily find, can work
+seamlessly here.
 
-## Migrating from Mina
+As this is a work in progress, there are many basic or non-basic features not implemented
+yet, but an example of one often important feature is Kitty Image Protocol support.
 
-Use `teal` in commands and change Mina-specific environment overrides from
-`MINA_*` to `TEAL_*`. Shell profiles that check `TERM_PROGRAM` should look for
-`teal`.
+## Features
+One of the features I thought I would miss from Partty was floating terminals.
+So of course, the floating terminal had to be reimplemented. 
 
-The default config path is `$XDG_CONFIG_HOME/teal/config`, or
-`~/.config/teal/config` if `XDG_CONFIG_HOME` is unset. Teal still loads an
-existing `mina/config` from the same config root when the Teal file is absent.
-Use `TEAL_CONFIG` to specify a different file.
+You can pop it in or out (which means existing terminals can be set to float, or popped
+back in); you can resize them arbitrarily, the same being possible for tiled terminals.
+
+Tabs, with a numerical index for quick, intuitive switching. 
+
+Native cursor trail (we'll expand this to support custom shaders...) with configurable
+options.
+
+Window management bindings, binding configuration. 
+
+## Roadmap?
+
+A *whole* lot. Keep watching.
