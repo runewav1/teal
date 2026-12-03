@@ -11,8 +11,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Backing memory comes from [`super::page_alloc::PageAlloc`], which uses the
-//!   global allocator instead of calling `mmap`/`VirtualAlloc` directly.
+//! - Backing memory comes from [`super::page_alloc::PageAlloc`].
 //! - Calls that take raw row/cell pointers are marked `unsafe`, since the
 //!   caller must guarantee that they belong to the page.
 //! - Integrity checks are not run automatically on every operation; call

@@ -688,11 +688,40 @@ impl App {
         }
     }
 
-    /// Whether the focused pane is holding its frame for synchronized output.
-    fn focused_render_held(&self) -> bool {
-        self.workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.focused().render_held())
+    fn drain_session_wakeups(&mut self) {
+        let Some(workspace) = self.workspace.as_mut() else {
+            return;
+        };
+        let drain_start = Instant::now();
+        let focused = workspace.focused_id();
+        let scroll_on_output =
+            self.selection_pane.is_none() && self.config.terminal.scroll_to_bottom.output;
+        let mut focused_woke = false;
+        let mut redraw = false;
+        for (id, session) in workspace.sessions_mut() {
+            if !session.has_wakeup() {
+                continue;
+            }
+            let is_focused = id == focused;
+            focused_woke |= is_focused;
+            let (_, ready) = session.drain_events(is_focused && scroll_on_output);
+            redraw |= ready
+                && self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.panes.iter().any(|pane| pane.id == id));
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.record_drain(drain_start.elapsed());
+        }
+        self.handle_session_events();
+        self.drag_selection(true);
+        if focused_woke {
+            self.sync_cursor();
+        }
+        if redraw {
+            self.request_content_redraw();
+        }
     }
 
     /// `bell-features`: `attention` and `title` act only while unfocused,
@@ -1956,18 +1985,39 @@ impl App {
 }
 
 impl ApplicationHandler<SessionEvent> for App {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if std::env::var_os("MINA_SCROLLBACK_DEBUG").is_some()
+            && let Some(workspace) = self.workspace.as_mut()
+        {
+            let mut resident = 0;
+            let mut compressed = 0;
+            let mut panes = 0;
+            for (_, session) in workspace.sessions_mut() {
+                let usage = session.scrollback_memory();
+                // The PageList resident estimate includes the encoded data.
+                resident += usage.resident_bytes - usage.compressed_bytes;
+                compressed += usage.compressed_bytes;
+                panes += 1;
+            }
+            eprintln!(
+                "mina: scrollback stats: {panes} panes, {resident} bytes resident backing, \
+                 {compressed} bytes compressed"
+            );
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
 
         match self.initialize(event_loop) {
-            Ok((window, renderer, mut workspace)) => {
-                workspace.drain_all();
+            Ok((window, renderer, workspace)) => {
                 self.window = Some(window);
                 self.renderer = Some(renderer);
                 self.workspace = Some(workspace);
                 self.apply_layout();
+                self.drain_session_wakeups();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -2037,38 +2087,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.config_reload_at = Some(Instant::now() + CONFIG_SAVE_QUIET);
             }
             SessionEvent::Wakeup => {
-                let drain_start = Instant::now();
-                let mut changed = false;
-                if let Some(workspace) = self.workspace.as_mut() {
-                    changed = workspace.drain_all();
-                    if changed
-                        && self.selection_pane.is_none()
-                        && self.config.terminal.scroll_to_bottom.output
-                    {
-                        workspace.focused_mut().scroll_to_bottom();
-                    }
-                }
-                let drain_time = drain_start.elapsed();
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.record_drain(drain_time);
-                }
-                self.handle_session_events();
-                self.drag_selection(true);
-                self.sync_cursor();
-                // Empty drains are common when multiple Wakeups race one
-                // coalesced drain; skip the redraw entirely. A synchronized
-                // output hold on the focused pane also defers the frame until
-                // the program (or the IO-thread watchdog) releases it.
-                if changed && !self.focused_render_held() {
-                    self.request_content_redraw();
-                }
+                self.drain_session_wakeups();
             }
             SessionEvent::Closed => {
                 // Output can still be queued behind the EOF.
-                if let Some(workspace) = self.workspace.as_mut() {
-                    workspace.drain_all();
-                }
-                self.handle_session_events();
+                self.drain_session_wakeups();
                 self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {
@@ -2502,6 +2525,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 {
                     action::fit_workspace_layout(workspace, renderer, layout);
                 }
+                let capture_start = Instant::now();
+                for pane in &layout.panes {
+                    if pane.rect.width != 0
+                        && pane.rect.height != 0
+                        && let Some(session) = workspace.session_mut(pane.id)
+                    {
+                        session.capture_output();
+                    }
+                }
+                renderer.record_snapshot(capture_start.elapsed());
                 let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len());
                 let scale = self.window.as_deref().map_or(1.0, Window::scale_factor) as f32;
@@ -2542,7 +2575,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
-                let pane_ids: Vec<_> = layout.panes.iter().map(|pane| pane.id).collect();
                 // The terminal fills the window until a shell view submits UI items.
                 if let Err(err) = renderer.render_panes(&panes, None, ShellFrame::EMPTY, clear_rgb)
                 {
@@ -2552,11 +2584,12 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.content_redraw = false;
                 // Dirty flags were consumed by this Present; clear them so the
                 // next update only marks rows that change afterwards.
-                if let Some(workspace) = self.workspace.as_mut() {
-                    for id in pane_ids {
-                        if let Some(session) = workspace.session_mut(id) {
-                            session.render_state_mut().clean();
-                        }
+                for pane in &layout.panes {
+                    if pane.rect.width != 0
+                        && pane.rect.height != 0
+                        && let Some(session) = workspace.session_mut(pane.id)
+                    {
+                        session.render_state_mut().clean();
                     }
                 }
             }

@@ -24,6 +24,7 @@ use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
 use crate::terminal::cursor;
 use crate::terminal::modes::Mode;
+use crate::terminal::pagelist::MemoryUsage;
 use crate::terminal::point::{Coordinate, Point, Tag};
 use crate::terminal::render::RenderState;
 use crate::terminal::screen::SelectionString;
@@ -80,8 +81,10 @@ pub struct Session {
     viewport_scrolled: bool,
     /// When the child process was spawned.
     spawned_at: Instant,
-    /// Effect events collected from the handler by [`Self::drain`].
+    /// Effect events collected from the handler by the host drain.
     events: Vec<HostEvent>,
+    /// The host has observed output that has not reached a snapshot yet.
+    snapshot_pending: bool,
     /// True while synchronized output (mode 2026) holds rendering.
     render_held: bool,
     /// Latest selection auto-scroll tick from the IO thread, if unread.
@@ -316,6 +319,7 @@ impl Session {
             viewport_scrolled: false,
             spawned_at: Instant::now(),
             events: Vec::new(),
+            snapshot_pending: false,
             render_held: false,
             selection_scroll_tick: None,
             selection_gesture: SelectionGesture::init(),
@@ -364,18 +368,34 @@ impl Session {
         self.with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?))
     }
 
-    /// Refresh the render state from the terminal.
-    fn update_render_state(&mut self) {
+    /// Capture accumulated PTY output for a frame. Clean panes do not need
+    /// the terminal lock, and held panes keep their previous snapshot.
+    pub(crate) fn capture_output(&mut self) {
+        if !self.snapshot_pending {
+            return;
+        }
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
-        self.update_render_state_locked(&mut termio);
+        // A new hold may have arrived since the host drained the effects.
+        if termio.terminal().modes.get(Mode::SynchronizedOutput) {
+            return;
+        }
+        self.begin_render_update(&mut termio);
         termio.clear_dirty();
+        drop(termio);
+        self.render_state.end_update();
     }
 
     /// Refresh the render state while the caller already holds the lock.
     fn update_render_state_locked(&mut self, termio: &mut Termio) {
+        self.begin_render_update(termio);
+        self.render_state.end_update();
+    }
+
+    fn begin_render_update(&mut self, termio: &mut Termio) {
+        self.snapshot_pending = false;
         let previous_viewport = self.render_state.viewport_pin;
-        self.render_state.update(termio.terminal_mut());
+        self.render_state.begin_update(termio.terminal_mut());
         self.render_generation = self.render_generation.wrapping_add(1);
 
         // Output scrolling the live screen also moves the viewport; only
@@ -387,6 +407,12 @@ impl Session {
             self.viewport_generation = self.viewport_generation.wrapping_add(1);
         }
         self.viewport_scrolled = scrolled;
+        termio.schedule_scrollback_compression();
+    }
+
+    /// Estimated storage of the primary screen and its scrollback.
+    pub fn scrollback_memory(&self) -> MemoryUsage {
+        self.lock_termio().scrollback_memory()
     }
 
     /// A value that changes whenever the viewport scrolls into, within, or
@@ -403,29 +429,42 @@ impl Session {
         self.render_generation
     }
 
-    /// Take parsed output and IO-thread events, then update the render state.
-    ///
-    /// Parsing itself happens on the reader thread. This only observes the shared
-    /// terminal: handler effects queued by the parser, and the dirty flag that
-    /// says the render state is behind.
+    /// Take parsed output and IO-thread events and refresh the render state.
     pub fn drain(&mut self) -> bool {
+        let (changed, _) = self.drain_events(false);
+        self.capture_output();
+        changed
+    }
+
+    pub(crate) fn has_wakeup(&self) -> bool {
+        self.wakeup_pending.load(Ordering::SeqCst)
+    }
+
+    /// Drain host effects promptly, leaving output to be captured at redraw.
+    /// Returns whether anything changed and whether output is ready to draw.
+    pub(crate) fn drain_events(&mut self, scroll_on_output: bool) -> (bool, bool) {
         // Clear the coalescing flag before reading shared state. A parse that
         // lands after this point publishes a new wakeup; one that landed
         // before it is visible in `dirty`/`events` below.
         self.wakeup_pending.store(false, Ordering::SeqCst);
         let mut changed = self.poll_io();
-        let (events, dirty) = {
+        let (events, dirty, held) = {
             let handle = Arc::clone(&self.termio);
             let mut termio = termio::lock(&handle);
-            (termio.take_events(), termio.dirty())
+            let dirty = termio.dirty();
+            let terminal = termio.terminal_mut();
+            let held = terminal.modes.get(Mode::SynchronizedOutput);
+            if dirty && scroll_on_output && !terminal.screens.active().viewport_is_bottom() {
+                terminal.scroll_viewport(ScrollViewport::Bottom);
+            }
+            (termio.take_events(), dirty, held)
         };
 
         let mut host_changed = false;
         for event in events {
             match event {
-                HostEvent::RenderHold(held) => {
-                    self.render_held = held;
-                    if held {
+                HostEvent::RenderHold(started) => {
+                    if started && held {
                         // Upstream arms the watchdog from the surface when the
                         // mode is set; here the parser reports the transition.
                         let _ = self.io.writer().start_synchronized_output();
@@ -445,22 +484,9 @@ impl Session {
         // A hold event can be queued before the watchdog clears the mode but
         // processed after it. Trust the terminal's current mode so the frame
         // is not held for another watchdog interval.
-        if self.render_held
-            && !self.with_terminal(|terminal| terminal.modes.get(Mode::SynchronizedOutput))
-        {
-            self.render_held = false;
-        }
-
-        // Freeze the render snapshot while synchronized output holds the
-        // frame. The dirty flag stays set, so the update happens in one pass
-        // when the hold is released.
-        if dirty {
-            changed = true;
-            if !self.render_held {
-                self.update_render_state();
-            }
-        }
-        changed
+        self.render_held = held;
+        self.snapshot_pending |= dirty;
+        (changed || dirty, self.snapshot_pending && !held)
     }
 
     /// Process `bytes` as if the child had written them, for host messages

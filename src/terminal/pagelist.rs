@@ -225,6 +225,11 @@ impl Node {
             Data::Compressed(_)
         );
         if needs_restore {
+            if !self.prepare_backing_for_reuse() {
+                let layout = std::alloc::Layout::from_size_align(self.raw_len(), PAGE_SIZE_MIN)
+                    .expect("invalid page layout");
+                std::alloc::handle_alloc_error(layout);
+            }
             let Some(Data::Compressed(compressed)) = self.data.take() else {
                 unreachable!();
             };
@@ -233,7 +238,6 @@ impl Node {
             // allocate it.
             let len = Page::layout(compressed.page.capacity).total_size;
             let bytes = unsafe { std::slice::from_raw_parts_mut(compressed.page.memory, len) };
-            terminal_mem::recommit(bytes);
             lz4::decompress(&compressed.encoded, bytes)
                 .expect("failed to restore compressed terminal page");
             self.data = Some(Data::Resident(compressed.page));
@@ -261,6 +265,16 @@ impl Node {
                 page: &compressed.page,
             },
         }
+    }
+
+    /// Recommit the retained mapping before writing or recycling it.
+    fn prepare_backing_for_reuse(&mut self) -> bool {
+        let Some((page, _)) = self.compressed_parts() else {
+            return true;
+        };
+        let ptr = std::ptr::NonNull::new(page.memory).expect("missing page backing");
+        // SAFETY: the compressed node retains this discarded allocation.
+        unsafe { PageAlloc::restore(ptr, self.raw_len()) }
     }
 
     /// Move the page out of this node without decoding it.
@@ -1292,10 +1306,13 @@ impl PageList {
             });
         }
 
+        let keep_in_pool = node.owned == Owned::Pool
+            && self.pool.pages.len() < PAGE_PREHEAT
+            && node.prepare_backing_for_reuse();
         let mut page = node.take_page();
         match node.owned {
             Owned::Pool => {
-                if self.pool.pages.len() >= PAGE_PREHEAT {
+                if !keep_in_pool {
                     free_page_alloc(&mut page, Owned::Pool);
                 } else {
                     match mode {
@@ -2895,11 +2912,11 @@ impl PromptIterator {
     fn next_right_down(&mut self, list: &PageList) -> Option<Pin> {
         let start = self.current?;
         let mut current = Some(start);
+        let mut decoded = None;
 
         while let Some(pin) = current {
             let at_limit = self.limit.map(|l| l.eql(pin)).unwrap_or(false);
-            // SAFETY: pin belongs to this list.
-            let prompt = unsafe { (*list.pin_row_and_cell_ro(pin).row).semantic_prompt() };
+            let prompt = list.semantic_prompt_at(pin, &mut decoded);
             match prompt {
                 page::SemanticPrompt::None => {
                     if at_limit {
@@ -2915,8 +2932,7 @@ impl PromptIterator {
 
                     let mut end_pin = pin;
                     while let Some(next) = list.pin_down(end_pin, 1) {
-                        let prompt =
-                            unsafe { (*list.pin_row_and_cell_ro(next).row).semantic_prompt() };
+                        let prompt = list.semantic_prompt_at(next, &mut decoded);
                         match prompt {
                             page::SemanticPrompt::PromptContinuation => {
                                 if let Some(limit) = self.limit
@@ -2947,10 +2963,11 @@ impl PromptIterator {
     fn next_left_up(&mut self, list: &PageList) -> Option<Pin> {
         let start = self.current?;
         let mut current = Some(start);
+        let mut decoded = None;
 
         while let Some(pin) = current {
             let at_limit = self.limit.map(|l| l.eql(pin)).unwrap_or(false);
-            let prompt = unsafe { (*list.pin_row_and_cell_ro(pin).row).semantic_prompt() };
+            let prompt = list.semantic_prompt_at(pin, &mut decoded);
             match prompt {
                 page::SemanticPrompt::None => {
                     if at_limit {
@@ -2976,8 +2993,7 @@ impl PromptIterator {
                         {
                             break;
                         }
-                        let prompt =
-                            unsafe { (*list.pin_row_and_cell_ro(prior).row).semantic_prompt() };
+                        let prompt = list.semantic_prompt_at(prior, &mut decoded);
                         match prompt {
                             page::SemanticPrompt::None => {
                                 self.current = Some(prior);
@@ -3190,15 +3206,37 @@ impl PageList {
     ///
     /// # Safety
     ///
-    /// The pin must point at a live coordinate. The returned row pointer is
-    /// invalidated by page mutation.
+    /// The pin must point at a live coordinate on a resident page. The
+    /// returned row pointer is invalidated by page mutation.
     pub unsafe fn pin_row_and_cell_ro(&self, pin: Pin) -> page::RowAndCell {
-        // This only reads metadata that is available for compressed pages as
-        // well, so it avoids the mutable restore path. Callers must not
-        // dereference cell contents of a compressed page.
         let node = self.node(pin.node);
+        assert!(!node.is_compressed());
         let page = node.metadata().page;
         page.get_row_and_cell(usize::from(pin.x), usize::from(pin.y))
+    }
+
+    fn semantic_prompt_at(
+        &self,
+        pin: Pin,
+        decoded: &mut Option<(NodeId, PreservedPage)>,
+    ) -> page::SemanticPrompt {
+        let node = self.node(pin.node);
+        let page: &Page = if node.is_compressed() {
+            if decoded.as_ref().is_none_or(|(id, _)| *id != pin.node) {
+                *decoded = self
+                    .page_preserving_state(pin.node)
+                    .ok()
+                    .map(|page| (pin.node, page));
+            }
+            let Some((_, PreservedPage::Owned(page))) = decoded else {
+                return page::SemanticPrompt::None;
+            };
+            page
+        } else {
+            node.metadata().page
+        };
+        // SAFETY: the resident or decoded page owns the pinned row.
+        unsafe { (*page.get_row(usize::from(pin.y))).semantic_prompt() }
     }
 }
 
@@ -3273,7 +3311,10 @@ impl PageList {
                 self.pin_mut(self.viewport_pin).garbage = false;
 
                 let owned = self.node(first).owned;
-                if owned == Owned::Pool && pooled {
+                if owned == Owned::Pool
+                    && pooled
+                    && self.node_mut(first).prepare_backing_for_reuse()
+                {
                     // Reuse the removed item for the new last page.
                     let mut node = self.pool.nodes[first.0].take().expect("invalid node");
                     self.page_size = self.page_size.saturating_sub(std_size());
@@ -5875,6 +5916,22 @@ const fn compression_required_scratch(raw_len: usize) -> Option<usize> {
 }
 
 impl PageList {
+    /// Give the newest cold page one compression attempt as output advances.
+    /// The incremental sweep handles older pages and viewports in scrollback.
+    pub(crate) fn compress_newly_cold(&mut self, last_attempt: &mut Option<u64>) {
+        if self.viewport != Viewport::Active || self.first == self.last {
+            return;
+        }
+        let active = self.get_top_left(Tag::Active).node;
+        if let Some(cold) = self.node(active).prev {
+            let serial = self.node(cold).serial;
+            if *last_attempt != Some(serial) {
+                *last_attempt = Some(serial);
+                self.compress_page(cold);
+            }
+        }
+    }
+
     /// Compress eligible cold history pages.
     pub fn compress(&mut self, mode: CompressionMode) -> IncrementalCompressionResult {
         match mode {
@@ -5991,11 +6048,15 @@ impl PageList {
             if required == 0 {
                 return false;
             }
-            (raw_len, required, page.memory as *const u8)
+            (
+                raw_len,
+                required,
+                std::ptr::NonNull::new(page.memory).expect("missing page backing"),
+            )
         };
 
         // SAFETY: the resident page owns `raw_len` bytes at `ptr`.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, raw_len) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), raw_len) };
         let mut scratch = vec![0u8; required];
         let mut table: Box<lz4::HashTable> = Box::new([0u32; lz4::HASH_TABLE_SIZE]);
 
@@ -6014,19 +6075,16 @@ impl PageList {
             return false;
         }
 
-        let bytes_mut = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, raw_len) };
-        if !terminal_mem::decommit(
-            terminal_mem::DecommitMode::Strict,
-            bytes_mut,
-            bytes_mut.len(),
-        ) {
+        let encoded = scratch[..encoded_len].to_vec().into_boxed_slice();
+        // SAFETY: the node owns the entire page range. It will only be read
+        // after recommitting and decoding, or via a separate decoded page.
+        if !unsafe { PageAlloc::discard(ptr, raw_len) } {
             return false;
         }
 
         let Some(Data::Resident(page)) = self.node_mut(id).data.take() else {
             unreachable!();
         };
-        let encoded = scratch[..encoded_len].to_vec().into_boxed_slice();
         self.node_mut(id)
             .replace_data(Data::Compressed(CompressedPage { page, encoded }));
         true
@@ -6037,25 +6095,12 @@ impl PageList {
     /// Resident nodes are borrowed directly. Compressed nodes decode into an
     /// independently owned, page-aligned page; the compressed node remains
     /// compressed and its discarded mapping is not modified.
-    pub fn page_preserving_state(&mut self, id: NodeId) -> Result<PreservedPage, PageError> {
-        if !self.node(id).is_compressed() {
+    pub fn page_preserving_state(&self, id: NodeId) -> Result<PreservedPage, PageError> {
+        let Some((original, encoded)) = self.node(id).compressed_parts() else {
             return Ok(PreservedPage::Borrowed(id));
-        }
-
-        let (cap, page_size, dirty, raw_len, encoded_ptr, encoded_len) = {
-            let (page, encoded) = self
-                .node(id)
-                .compressed_parts()
-                .expect("compressed node missing data");
-            (
-                page.capacity,
-                page.size,
-                page.dirty,
-                Page::layout(page.capacity).total_size,
-                encoded.as_ptr(),
-                encoded.len(),
-            )
         };
+        let layout = Page::layout(original.capacity);
+        let raw_len = layout.total_size;
 
         let Some(memory) = PageAlloc::alloc(raw_len, PAGE_SIZE_MIN) else {
             return Err(PageError::OutOfMemory);
@@ -6065,16 +6110,14 @@ impl PageList {
         // aligned to `PAGE_SIZE_MIN`. `init_buf` lays out the same capacity as
         // the compressed page.
         unsafe {
-            let mut page =
-                Page::init_buf(size::OffsetBuf::init(memory.as_ptr()), Page::layout(cap));
+            let mut page = Page::init_buf(size::OffsetBuf::init(memory.as_ptr()), layout);
             let output = std::slice::from_raw_parts_mut(memory.as_ptr(), raw_len);
-            let encoded = std::slice::from_raw_parts(encoded_ptr, encoded_len);
             if lz4::decompress(encoded, output).is_err() {
                 page.deinit();
                 return Err(PageError::OutOfSpace);
             }
-            page.size = page_size;
-            page.dirty = dirty;
+            page.size = original.size;
+            page.dirty = original.dirty;
             Ok(PreservedPage::Owned(Box::new(page)))
         }
     }
@@ -6822,6 +6865,30 @@ mod stage1_tests {
     }
 
     #[test]
+    fn prompt_iterator_reads_compressed_history_without_restoring_it() {
+        let mut list = init(20, 3);
+        list.grow_rows(6000).unwrap();
+        let first = list.get_top_left(Tag::Screen);
+        let prompt = list.pin_down(first, 1).unwrap();
+        let continuation = list.pin_down(prompt, 1).unwrap();
+        for (pin, kind) in [
+            (prompt, page::SemanticPrompt::Prompt),
+            (continuation, page::SemanticPrompt::PromptContinuation),
+        ] {
+            unsafe {
+                (*list.page(pin.node).get_row(usize::from(pin.y))).set_semantic_prompt(kind);
+            }
+        }
+        list.compress(CompressionMode::Full);
+        assert!(list.node(first.node).is_compressed());
+        let mut forward = list.pin_prompt_iterator(first, Direction::RightDown, None);
+        let mut backward = list.pin_prompt_iterator(continuation, Direction::LeftUp, None);
+        assert_eq!(forward.next(&list), Some(prompt));
+        assert_eq!(backward.next(&list), Some(prompt));
+        assert!(list.node(first.node).is_compressed());
+    }
+
+    #[test]
     fn erase_row_shifts_rows() {
         let mut s = init(10, 5);
         for y in 0..5 {
@@ -7223,6 +7290,30 @@ mod stage1_tests {
         let viewport = s.get_top_left(Tag::Viewport).node;
         assert_eq!(s.node(viewport).storage(), Storage::Resident);
         s.deinit();
+    }
+
+    #[test]
+    fn output_compression_only_attempts_newly_cold_pages_at_the_live_viewport() {
+        let mut list = init(20, 3);
+        list.grow_rows(6000).unwrap();
+        let active = list.get_top_left(Tag::Active).node;
+        let cold = list.node(active).prev.unwrap();
+        let mut attempted = None;
+
+        list.scroll(Scroll::Top);
+        list.compress_newly_cold(&mut attempted);
+        assert!(attempted.is_none());
+        assert!(!list.node(cold).is_compressed());
+
+        list.scroll(Scroll::Active);
+        list.compress_newly_cold(&mut attempted);
+        assert_eq!(attempted, Some(list.node(cold).serial));
+        assert!(list.node(cold).is_compressed());
+        assert!(!list.node(active).is_compressed());
+
+        let _ = list.page(cold);
+        list.compress_newly_cold(&mut attempted);
+        assert!(!list.node(cold).is_compressed());
     }
 
     #[test]

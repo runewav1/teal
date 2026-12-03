@@ -154,6 +154,8 @@ impl Renderer {
     /// API parity: the unsupported backend has no frame loop to instrument.
     pub fn record_drain(&mut self, _duration: Duration) {}
 
+    pub(crate) fn record_snapshot(&mut self, _duration: Duration) {}
+
     pub fn frame_interval(&self) -> Duration {
         Duration::from_micros(16_667)
     }

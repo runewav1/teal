@@ -107,8 +107,10 @@ struct RenderStats {
     submit_ns: u64,
     /// Whole `present_panes` call, including the wait.
     total_ns: u64,
-    /// Time the host spent draining PTY output and rebuilding `RenderState`.
+    /// Time the host spent draining PTY and IO events.
     drain_ns: u64,
+    /// Time the host spent capturing terminal snapshots at redraw.
+    snapshot_ns: u64,
 }
 
 /// Per-back-buffer resources for one frame in flight.
@@ -409,10 +411,14 @@ impl Renderer {
         self.frame_interval
     }
 
-    /// Record the host's PTY drain and `RenderState` update time for
-    /// `MINA_RENDER_DEBUG`.
+    /// Record the host's PTY drain time for `MINA_RENDER_DEBUG`.
     pub fn record_drain(&mut self, duration: Duration) {
         self.render_stats.drain_ns += duration.as_nanos() as u64;
+    }
+
+    /// Record the host's frame-time snapshot cost for `MINA_RENDER_DEBUG`.
+    pub(crate) fn record_snapshot(&mut self, duration: Duration) {
+        self.render_stats.snapshot_ns += duration.as_nanos() as u64;
     }
 
     /// Earliest time a content frame should present after the last Present.
@@ -1406,7 +1412,7 @@ impl Renderer {
              {} rows rebuilt, {} instances uploaded ({:.1} KiB); \
              wait {:.2} ms, build {:.2} ms (geom {:.2}, assemble {:.2}, \
              upload {:.2}), bg {:.2} ms, draw {:.2} ms, submit {:.2} ms, \
-             total {:.2} ms, drain {:.2} ms",
+              total {:.2} ms, drain {:.2} ms, snapshot {:.2} ms",
             self.render_stats.frames,
             self.render_stats.rebuilt_frames,
             self.render_stats.panes_rebuilt,
@@ -1423,6 +1429,7 @@ impl Renderer {
             ms(self.render_stats.submit_ns),
             ms(self.render_stats.total_ns),
             ms(self.render_stats.drain_ns),
+            ms(self.render_stats.snapshot_ns),
         );
         self.render_stats = RenderStats::default();
         self.render_stats_at = Some(now);

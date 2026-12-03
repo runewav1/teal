@@ -19,6 +19,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::config::Config;
 use crate::effects::{self, HostEvent};
 use crate::io_thread::IoWriter;
+use crate::terminal::mem::{self, DecommitMode};
+use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
+use crate::terminal::screen_set::Key;
 use crate::terminal::stream;
 use crate::terminal::stream_terminal;
 use crate::terminal::terminal::Terminal;
@@ -30,6 +33,11 @@ pub(crate) struct Termio {
     terminal: Box<Terminal>,
     /// Set when bytes were parsed since the last render-state update.
     dirty: bool,
+    writer: IoWriter,
+    scrollback_compression: bool,
+    compression_started_at: Option<u64>,
+    compressed_activity: Option<u64>,
+    last_cold_page: Option<u64>,
 }
 
 // SAFETY: every raw pointer inside `Terminal` is an owning pointer into memory
@@ -52,10 +60,11 @@ impl Termio {
         config: Option<&Config>,
     ) -> Self {
         let mut handler = terminal.vt_handler();
+        let reply_writer = writer.clone();
         handler.set_write_pty_hook(move |data| {
             // Effect replies (DSR, DA, clipboard) are never linefeed
             // translated, matching Ghostty's queueWrite(..., false).
-            let _ = writer.write_raw(data);
+            let _ = reply_writer.write_raw(data);
         });
         handler.terminfo_name = terminfo_name;
         match config {
@@ -72,6 +81,12 @@ impl Termio {
             stream,
             terminal,
             dirty: false,
+            writer,
+            scrollback_compression: config
+                .is_none_or(|config| config.terminal.scrollback_compression),
+            compression_started_at: None,
+            compressed_activity: None,
+            last_cold_page: None,
         }
     }
 
@@ -79,6 +94,16 @@ impl Termio {
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
         self.stream.next_slice(bytes);
         self.dirty = true;
+        if self.scrollback_compression && mem::can_reclaim(DecommitMode::Strict) {
+            let pages = &mut self
+                .terminal
+                .screens
+                .get_mut(Key::Primary)
+                .expect("primary screen")
+                .pages;
+            pages.compress_newly_cold(&mut self.last_cold_page);
+        }
+        self.schedule_scrollback_compression();
     }
 
     /// Whether parsed bytes have not reached the render state yet.
@@ -109,6 +134,61 @@ impl Termio {
     /// Apply handler-side configuration after a reload.
     pub(crate) fn apply_config(&mut self, config: &Config) {
         effects::apply_config(&mut self.stream.handler, config);
+        self.scrollback_compression = config.terminal.scrollback_compression;
+    }
+
+    pub(crate) fn schedule_scrollback_compression(&mut self) {
+        if !self.scrollback_compression
+            || self.compression_started_at.is_some()
+            || !mem::can_reclaim(DecommitMode::Strict)
+        {
+            return;
+        }
+        let pages = &self
+            .terminal
+            .screens
+            .get(Key::Primary)
+            .expect("primary screen")
+            .pages;
+        let activity = pages.compression_activity();
+        if pages.total_rows() > usize::from(pages.rows)
+            && self.compressed_activity != Some(activity)
+            && self.writer.compress_scrollback().is_ok()
+        {
+            self.compression_started_at = Some(activity);
+        }
+    }
+
+    /// Runs on the IO thread, compressing at most one page per timer tick.
+    pub(crate) fn compress_scrollback_step(&mut self) -> bool {
+        if self.scrollback_compression {
+            let pages = &mut self
+                .terminal
+                .screens
+                .get_mut(Key::Primary)
+                .expect("primary screen")
+                .pages;
+            if pages.compress(CompressionMode::Incremental) == IncrementalCompressionResult::Pending
+            {
+                return true;
+            }
+            // A viewport move during a sweep may expose pages the sweep
+            // already skipped. Check again if activity changed.
+            self.compressed_activity = self.compression_started_at.take();
+            self.schedule_scrollback_compression();
+        } else {
+            self.compression_started_at = None;
+        }
+        false
+    }
+
+    pub(crate) fn scrollback_memory(&self) -> MemoryUsage {
+        self.terminal
+            .screens
+            .get(Key::Primary)
+            .expect("primary screen")
+            .pages
+            .memory_usage()
     }
 
     /// Clear synchronized output (mode 2026) after the watchdog expires.

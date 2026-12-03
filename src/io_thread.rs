@@ -61,6 +61,9 @@ const SYNC_RESET: Duration = Duration::from_millis(1000);
 /// Upstream `selection_scroll_ms`: auto-scroll cadence during a drag.
 const SELECTION_SCROLL: Duration = Duration::from_millis(15);
 
+/// Leave time for input and parsing between individual page compression steps.
+const SCROLLBACK_COMPRESSION_INTERVAL: Duration = Duration::from_millis(2);
+
 /// Timer intervals, overridable so unit tests do not sleep for seconds.
 #[derive(Debug, Clone, Copy)]
 struct Timings {
@@ -149,6 +152,8 @@ enum Message {
     StartSynchronizedOutput,
     /// Start or stop the selection auto-scroll timer.
     SelectionScroll(bool),
+    /// Schedule incremental compression of cold scrollback.
+    CompressScrollback,
     /// Stop the loop and join.
     Shutdown,
 }
@@ -190,6 +195,10 @@ impl IoWriter {
     /// Start (`true`) or stop (`false`) selection auto-scrolling.
     pub fn selection_scroll(&self, active: bool) -> io::Result<()> {
         self.send(Message::SelectionScroll(active))
+    }
+
+    pub(crate) fn compress_scrollback(&self) -> io::Result<()> {
+        self.send(Message::CompressScrollback)
     }
 
     /// Stop the thread. The caller should join through [`IoThread`].
@@ -297,6 +306,7 @@ fn run(
     let mut sync_at: Option<Instant> = None;
     let mut scroll_active = false;
     let mut scroll_at: Option<Instant> = None;
+    let mut compression_at: Option<Instant> = None;
 
     loop {
         // Fire every timer that is due. The loop re-reads the clock so a long
@@ -325,9 +335,24 @@ fn run(
             emit(&events, &wake, IoEvent::SelectionScrollTick(scroll_active));
             scroll_at = scroll_active.then(|| Instant::now() + timings.selection_scroll);
         }
+        if compression_at.is_some_and(|at| at <= now) {
+            let pending = termio
+                .as_ref()
+                .is_some_and(|termio| match termio.try_lock() {
+                    Ok(mut guard) => guard.compress_scrollback_step(),
+                    Err(std::sync::TryLockError::Poisoned(err)) => {
+                        err.into_inner().compress_scrollback_step()
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                });
+            compression_at = pending.then(|| Instant::now() + SCROLLBACK_COMPRESSION_INTERVAL);
+        }
 
         // Sleep until the next timer or a message, whichever comes first.
-        let next = [resize_at, sync_at, scroll_at].into_iter().flatten().min();
+        let next = [resize_at, sync_at, scroll_at, compression_at]
+            .into_iter()
+            .flatten()
+            .min();
         let message = match next {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(message) => message,
@@ -373,6 +398,10 @@ fn run(
                     if scroll_at.is_none() {
                         scroll_at = Some(Instant::now() + timings.selection_scroll);
                     }
+                }
+                Message::CompressScrollback => {
+                    compression_at
+                        .get_or_insert_with(|| Instant::now() + SCROLLBACK_COMPRESSION_INTERVAL);
                 }
                 Message::Shutdown => {
                     if wrote {
