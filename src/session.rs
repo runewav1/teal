@@ -734,7 +734,6 @@ impl Session {
             let handle = Arc::clone(&self.termio);
             let mut termio = termio::lock(&handle);
             termio
-                .terminal_mut()
                 .resize(TerminalResize {
                     cols,
                     rows,

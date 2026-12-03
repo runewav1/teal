@@ -384,7 +384,6 @@ impl Context<'_> {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.toggle_split_zoom();
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
             Action::ResizeSplit(param) => {
@@ -393,7 +392,6 @@ impl Context<'_> {
                     .as_deref_mut()
                     .is_some_and(|workspace| workspace.resize_split(*param))
                 {
-                    self.apply_layout();
                     self.request_redraw();
                 }
             }
@@ -401,14 +399,12 @@ impl Context<'_> {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.equalize_splits();
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
             Action::ToggleFloat => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.toggle_float();
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
             Action::NewFloatingPane => {
@@ -418,14 +414,12 @@ impl Context<'_> {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.new_floating_pane(session);
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
             Action::ToggleFloatFollow => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.toggle_float_follow();
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
 
@@ -438,7 +432,6 @@ impl Context<'_> {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.new_tab(session, after_current);
                 }
-                self.apply_layout();
                 self.request_redraw();
             }
             Action::PreviousTab
@@ -458,7 +451,6 @@ impl Context<'_> {
                         _ => unreachable!(),
                     })
                 {
-                    self.apply_layout();
                     self.request_redraw();
                 }
             }
@@ -479,7 +471,6 @@ impl Context<'_> {
                 match result {
                     CloseResult::Empty => self.event_loop.exit(),
                     CloseResult::Closed => {
-                        self.apply_layout();
                         self.request_redraw();
                     }
                     CloseResult::Unchanged => {}
@@ -605,18 +596,6 @@ impl Context<'_> {
         }
         let cwd = self.workspace.as_ref()?.focused().cwd()?;
         pwd::is_spawnable_cwd(&cwd).then_some(cwd)
-    }
-
-    /// Resize every visible pane to match the current window layout.
-    pub fn apply_layout(&mut self) {
-        let (Some(workspace), Some(renderer), Some(window)) = (
-            self.workspace.as_deref_mut(),
-            self.renderer.as_deref(),
-            self.window,
-        ) else {
-            return;
-        };
-        apply_workspace_layout(workspace, renderer, window);
     }
 
     /// Scroll a fraction of one page (positive values scroll toward newer
@@ -849,19 +828,9 @@ pub(crate) struct FontZoom {
 pub(crate) fn commit_font_zoom(
     workspace: &mut Workspace,
     renderer: &mut Renderer,
-    window: &Window,
+    layout: &ContentLayout,
     zoom: FontZoom,
 ) -> anyhow::Result<()> {
-    let size = window.inner_size();
-    let layout = workspace.layout(
-        RectPx {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        },
-        false,
-    );
     let Some(pane) = layout.panes.iter().find(|pane| pane.id == zoom.pane) else {
         return Ok(());
     };
@@ -886,35 +855,10 @@ pub(crate) fn commit_font_zoom(
         cell,
         renderer.padding_insets().available(surface),
     ) {
-        let (cols, rows) = renderer.grid_size_with_cell(surface, cell);
         renderer.prepare_pane_font_change()?;
-        session.resize_with_cell_size(cols, rows, cell.0, cell.1)?;
         session.set_font_size_override(zoom.size);
     }
     Ok(())
-}
-
-/// Resize every visible pane to match the current window layout.
-pub(crate) fn apply_workspace_layout(
-    workspace: &mut Workspace,
-    renderer: &Renderer,
-    window: &Window,
-) {
-    let size = window.inner_size();
-    if size.width == 0 || size.height == 0 {
-        return;
-    }
-    // The terminal is the only surface: no tab bar or chrome strip is laid out.
-    let layout = workspace.layout(
-        RectPx {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        },
-        false,
-    );
-    fit_workspace_layout(workspace, renderer, &layout);
 }
 
 /// Fit terminal grids to the pane bounds being presented this frame.

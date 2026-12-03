@@ -770,12 +770,17 @@ impl App {
         let (current_cols, current_rows) = workspace.focused().grid_size();
         let columns = if columns == 0 { current_cols } else { columns };
         let rows = if rows == 0 { current_rows } else { rows };
-        let _ = window.request_inner_size(grid_inner_size(
-            workspace.focused().cell_size(),
-            renderer.padding_insets(),
-            columns,
-            rows,
-        ));
+        if window
+            .request_inner_size(grid_inner_size(
+                workspace.focused().cell_size(),
+                renderer.padding_insets(),
+                columns,
+                rows,
+            ))
+            .is_some()
+        {
+            window.request_redraw();
+        }
     }
 
     /// The child process exited: close the window, or keep it open with a
@@ -1358,42 +1363,41 @@ impl App {
 
     /// Recompute and store the pane layout for the current window size.
     fn update_layout(&mut self) {
-        let (Some(workspace), Some(window)) = (&self.workspace, self.window.as_deref()) else {
-            self.layout = None;
-            return;
-        };
-        let size = window.inner_size();
+        if let Some(window) = self.window.as_deref() {
+            self.update_layout_for_size(window.inner_size());
+        }
+    }
+
+    fn update_layout_for_size(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
         }
         // The terminal is the only surface: no tab bar or chrome strip.
-        self.layout = Some(workspace.layout(
-            RectPx {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            },
-            false,
-        ));
+        self.layout = self.workspace.as_ref().map(|workspace| {
+            workspace.layout(
+                RectPx {
+                    x: 0,
+                    y: 0,
+                    width: size.width,
+                    height: size.height,
+                },
+                false,
+            )
+        });
     }
 
-    /// Resize every pane to match the window and refresh the stored layout.
+    /// Settle transitions and refresh hit testing before the next frame.
     fn apply_layout(&mut self) {
+        self.update_layout();
+        self.finish_layout_motion();
+    }
+
+    fn finish_layout_motion(&mut self) {
         self.pane_drag = None;
         self.layout_motion = None;
         self.presented_motion = None;
         self.motion_frame_at = None;
         self.finish_font_motion();
-        let (Some(workspace), Some(renderer), Some(window)) = (
-            self.workspace.as_mut(),
-            self.renderer.as_ref(),
-            self.window.as_deref(),
-        ) else {
-            return;
-        };
-        action::apply_workspace_layout(workspace, renderer, window);
-        self.update_layout();
     }
 
     fn active_tab_id(&self) -> Option<TabId> {
@@ -1488,12 +1492,12 @@ impl App {
 
     fn finish_font_motion(&mut self) {
         self.font_motion = None;
-        if let (Some(zoom), Some(workspace), Some(renderer), Some(window)) = (
+        if let (Some(zoom), Some(workspace), Some(renderer), Some(layout)) = (
             self.pending_font_zoom.take(),
             self.workspace.as_mut(),
             self.renderer.as_mut(),
-            self.window.as_deref(),
-        ) && let Err(err) = action::commit_font_zoom(workspace, renderer, window, zoom)
+            self.layout.as_ref(),
+        ) && let Err(err) = action::commit_font_zoom(workspace, renderer, layout, zoom)
         {
             eprintln!("mina: font zoom failed: {err:#}");
         }
@@ -1686,7 +1690,9 @@ impl App {
         let (outer, size) = resize.sample(position);
         if let Some(window) = &self.window {
             window.set_outer_position(outer);
-            let _ = window.request_inner_size(size);
+            if window.request_inner_size(size).is_some() {
+                window.request_redraw();
+            }
         }
         true
     }
@@ -1960,14 +1966,12 @@ impl App {
         if sized_in_cells {
             let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
             let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
-            if let Some(size) = window.request_inner_size(grid_inner_size(
+            let _ = window.request_inner_size(grid_inner_size(
                 renderer.cell_size(),
                 renderer.padding_insets(),
                 columns,
                 rows,
-            )) {
-                let _ = renderer.resize(size.width, size.height);
-            }
+            ));
             window.set_visible(true);
         }
         let size = window.inner_size();
@@ -2009,7 +2013,8 @@ impl ApplicationHandler<SessionEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
+            window.request_redraw();
             return;
         }
 
@@ -2117,32 +2122,12 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 self.update_resize_cursor(self.mouse_position);
             }
-            WindowEvent::Resized(size) => {
-                // Minimizing reports 0x0; resizing the grid then would
-                // shrink the terminal and the shell to a single cell.
-                if size.width == 0 || size.height == 0 {
-                    return;
-                }
-                let Some(renderer) = self.renderer.as_mut() else {
-                    return;
-                };
-                if let Err(err) = renderer.resize(size.width, size.height) {
-                    eprintln!("mina: resize failed: {err:#}");
-                    return;
-                }
-                self.apply_layout();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(renderer) = self.renderer.as_mut()
-                    && let Err(err) = renderer.set_scale_factor(scale_factor as f32)
-                {
-                    eprintln!("mina: DPI change failed: {err:#}");
-                    return;
-                }
-                self.apply_layout();
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Moved(_)
+            | WindowEvent::Occluded(false) => {
+                // A DPI event can arrive before Windows applies the new
+                // client size. Read both together at redraw.
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -2476,16 +2461,38 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.update_layout();
+                let (Some(window), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut())
+                else {
+                    return;
+                };
+                let size = window.inner_size();
+                if window.is_minimized() == Some(true) || size.width == 0 || size.height == 0 {
+                    self.motion_frame_at = None;
+                    self.image_frame_at = None;
+                    self.content_redraw = false;
+                    return;
+                }
+                let scale = window.scale_factor() as f32;
+                let dpi_changed = match renderer.set_scale_factor(scale) {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        eprintln!("mina: DPI change failed: {err:#}");
+                        return;
+                    }
+                };
+                let surface_resize = renderer.resize(size.width, size.height);
+                self.update_layout_for_size(size);
                 let now = Instant::now();
                 let reduced_motion =
                     self.pane_motion_active() && crate::renderer::os_reduced_motion();
-                if self.layout_motion.as_ref().is_some_and(|motion| {
-                    motion.timeline.finished(now)
-                        || self.layout.as_ref() != Some(&motion.target)
-                        || reduced_motion
-                }) {
-                    self.apply_layout();
+                if dpi_changed
+                    || self.layout_motion.as_ref().is_some_and(|motion| {
+                        motion.timeline.finished(now)
+                            || self.layout.as_ref() != Some(&motion.target)
+                            || reduced_motion
+                    })
+                {
+                    self.finish_layout_motion();
                 }
                 if self.font_motion.as_ref().is_some_and(|motion| {
                     motion.timeline.finished(now)
@@ -2521,12 +2528,12 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(layout) = self.presented_motion.as_ref().or(self.layout.as_ref()) else {
                     return;
                 };
-                // Reflow to the sampled bounds before borrowing render state.
-                // Pointer bursts share one frame, and unchanged grids are skipped by Session.
-                if self.layout_motion.is_some()
-                    || self.pane_drag.as_ref().is_some_and(PaneDrag::resizes)
-                {
-                    action::fit_workspace_layout(workspace, renderer, layout);
+                // Fit the exact bounds being drawn, even when an action only
+                // changed layout or this pane wasn't visible on the last frame.
+                action::fit_workspace_layout(workspace, renderer, layout);
+                if let Err(err) = surface_resize {
+                    eprintln!("mina: resize failed: {err:#}");
+                    return;
                 }
                 let capture_start = Instant::now();
                 for pane in &layout.panes {
@@ -2544,7 +2551,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 renderer.record_snapshot(capture_start.elapsed());
                 let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len());
-                let scale = self.window.as_deref().map_or(1.0, Window::scale_factor) as f32;
                 for (index, pane) in layout.panes.iter().enumerate() {
                     if pane.rect.width == 0 || pane.rect.height == 0 {
                         continue;

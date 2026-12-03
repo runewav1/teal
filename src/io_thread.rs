@@ -303,6 +303,7 @@ fn run(
     let mut exited = false;
     let mut pending_resize: Option<PtySize> = None;
     let mut resize_at: Option<Instant> = None;
+    let mut resize_retry = false;
     let mut sync_at: Option<Instant> = None;
     let mut scroll_active = false;
     let mut scroll_at: Option<Instant> = None;
@@ -317,7 +318,15 @@ fn run(
             if let Some(size) = pending_resize.take()
                 && let Err(err) = resize.resize(size)
             {
-                emit(&events, &wake, IoEvent::ResizeFailed(err.to_string()));
+                if resize_retry {
+                    emit(&events, &wake, IoEvent::ResizeFailed(err.to_string()));
+                } else {
+                    // The grid in Mina has already changed. Give a transient
+                    // PTY failure another chance even if the window stops moving.
+                    pending_resize = Some(size);
+                    resize_at = Some(Instant::now() + timings.resize_coalesce);
+                    resize_retry = true;
+                }
             }
         }
         if sync_at.is_some_and(|at| at <= now) {
@@ -386,6 +395,7 @@ fn run(
                 }
                 Message::Resize(size) => {
                     pending_resize = Some(size);
+                    resize_retry = false;
                     if resize_at.is_none() {
                         resize_at = Some(Instant::now() + timings.resize_coalesce);
                     }
@@ -595,6 +605,76 @@ mod tests {
         let applied = sizes.lock().unwrap().clone();
         assert_eq!(applied, [size(5)]);
         drop(thread);
+    }
+
+    #[test]
+    fn failed_resize_is_retried_without_another_window_event() {
+        struct FailOnce(Mutex<bool>, Sender<PtySize>);
+
+        impl ResizeSink for FailOnce {
+            fn resize(&self, size: PtySize) -> anyhow::Result<()> {
+                let mut failed = self.0.lock().unwrap();
+                if !*failed {
+                    *failed = true;
+                    anyhow::bail!("temporary resize failure");
+                }
+                self.1.send(size).unwrap();
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let thread = IoThread::spawn(
+            Box::new(SharedBuffer::default()),
+            FailOnce(Mutex::new(false), tx),
+            || {},
+        )
+        .unwrap();
+        thread.writer().resize(size(90)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), size(90));
+        assert!(thread.try_recv().is_none());
+    }
+
+    #[test]
+    fn terminal_resize_reports_grid_and_pixel_only_changes() {
+        use crate::terminal::terminal::{CellSizePx, Options, Resize, Terminal};
+
+        let buffer = SharedBuffer::default();
+        let io = IoThread::spawn(
+            Box::new(buffer.clone()),
+            SharedResize(Arc::default()),
+            || {},
+        )
+        .unwrap();
+        let terminal = Terminal::init(Options::default()).unwrap();
+        let mut termio = Termio::new(Box::new(terminal), io.writer(), None, None);
+        termio.feed(b"\x1b[?2048h");
+        for cell in [
+            CellSizePx {
+                width: 7,
+                height: 14,
+            },
+            CellSizePx {
+                width: 9,
+                height: 18,
+            },
+        ] {
+            termio
+                .resize(Resize {
+                    cols: 60,
+                    rows: 20,
+                    cell_size_px: Some(cell),
+                })
+                .unwrap();
+        }
+        termio.feed(b"\x1b[18t\x1b[16t");
+        drop(io);
+        let bytes = buffer.take();
+        assert!(
+            bytes.ends_with(
+                b"\x1b[48;20;60;280;420t\x1b[48;20;60;360;540t\x1b[8;20;60t\x1b[6;18;9t"
+            )
+        );
     }
 
     #[test]

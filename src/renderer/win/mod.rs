@@ -164,6 +164,9 @@ pub struct Renderer {
     text: TextPipeline,
     images: ImagePipeline,
     glyph_cache: GlyphCache,
+    /// Grid metrics for the configured font, independent of whichever pane
+    /// font size was last selected in the shared shaping cache.
+    default_cell: (u32, u32),
     cursor_trail: CursorTrail,
     trail_view: Option<TrailView>,
     hopping_trail: bool,
@@ -320,6 +323,8 @@ impl Renderer {
             .context("failed to load a terminal font")?;
         let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
         glyph_cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
+        let metrics = glyph_cache.metrics();
+        let default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
@@ -360,6 +365,7 @@ impl Renderer {
             text,
             images: ImagePipeline::default(),
             glyph_cache,
+            default_cell,
             cursor_trail,
             trail_view: None,
             hopping_trail: false,
@@ -452,9 +458,8 @@ impl Renderer {
     }
 
     /// Cell dimensions in physical pixels.
-    pub fn cell_size(&self) -> (u32, u32) {
-        let metrics = self.glyph_cache.metrics();
-        (metrics.cell_width.max(1), metrics.cell_height.max(1))
+    pub const fn cell_size(&self) -> (u32, u32) {
+        self.default_cell
     }
 
     /// Padding between the surface edge and the grid, in whole physical
@@ -539,6 +544,8 @@ impl Renderer {
         self.glyph_cache
             .set_size(px)
             .context("failed to change the font size")?;
+        let metrics = self.glyph_cache.metrics();
+        self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         self.config.font_size = size;
         self.built_generation = None;
         self.text.invalidate_atlas_geometry();
@@ -561,6 +568,8 @@ impl Renderer {
                 .context("failed to reload the terminal font")?;
             self.wait_for_all_frames()?;
             self.glyph_cache = GlyphCache::with_hinting(stack, config.font_hinting);
+            let metrics = self.glyph_cache.metrics();
+            self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
             self.text.invalidate_atlas_geometry();
         } else if config.font_hinting != self.config.font_hinting {
             self.wait_for_all_frames()?;
@@ -580,17 +589,21 @@ impl Renderer {
     }
 
     /// Fit existing panes with the font metrics and padding at the new DPI.
-    pub(crate) fn set_scale_factor(&mut self, scale: f32) -> Result<()> {
-        if scale != self.scale_factor {
-            self.glyph_cache
-                .select_size(super::raster_font_px(self.config.font_size, scale))?;
-            self.scale_factor = scale;
-            self.padding = self.config.padding.scaled(scale);
-            self.text.invalidate_geometry();
-            self.built_generation = None;
-            self.reset_cursor_trail();
+    pub(crate) fn set_scale_factor(&mut self, scale: f32) -> Result<bool> {
+        if scale == self.scale_factor {
+            return Ok(false);
         }
-        Ok(())
+        self.prepare_pane_font_change()?;
+        self.glyph_cache
+            .select_size(super::raster_font_px(self.config.font_size, scale))?;
+        let metrics = self.glyph_cache.metrics();
+        self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
+        self.scale_factor = scale;
+        self.padding = self.config.padding.scaled(scale);
+        self.text.invalidate_geometry();
+        self.built_generation = None;
+        self.reset_cursor_trail();
+        Ok(true)
     }
 
     /// Replace the window backdrop configuration.
@@ -655,7 +668,8 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (width == self.width && height == self.height) {
+        let changed = (width, height) != (self.width, self.height);
+        if width == 0 || height == 0 || (!changed && !self.back_buffers.is_empty()) {
             return Ok(());
         }
 
@@ -669,16 +683,20 @@ impl Renderer {
         // DirectComposition visual and the backdrop material stay attached,
         // and the next `Present` + `Commit` shows the new size.
         let swap_chain = self.swap_chain()?.clone();
-        unsafe {
-            swap_chain.ResizeBuffers(
-                FRAME_COUNT as u32,
-                width,
-                height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )
+        if changed {
+            unsafe {
+                swap_chain.ResizeBuffers(
+                    FRAME_COUNT as u32,
+                    width,
+                    height,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            }
+            .context("failed to resize the swap chain")?;
+            self.width = width;
+            self.height = height;
         }
-        .context("failed to resize the swap chain")?;
 
         if std::env::var_os("MINA_DX12_DEBUG").is_some() {
             let bounds = match unsafe { swap_chain.GetBuffer::<ID3D12Resource>(0) } {
@@ -700,8 +718,6 @@ impl Renderer {
         self.back_buffers = back_buffers;
         self.rtv_handles = rtv_handles;
         self.buffer_states = vec![D3D12_RESOURCE_STATE_COMMON; FRAME_COUNT];
-        self.width = width;
-        self.height = height;
         self.text.set_viewport(width, height);
         self.trail.set_viewport(width, height);
         self.shell.set_viewport(width, height);
@@ -789,6 +805,10 @@ impl Renderer {
         }
 
         if rebuild {
+            self.glyph_cache.select_size(super::raster_font_px(
+                self.config.font_size,
+                self.scale_factor,
+            ))?;
             self.text.build(
                 &mut self.glyph_cache,
                 state,

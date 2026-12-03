@@ -66,8 +66,8 @@ impl Renderer {
         Ok(())
     }
 
-    pub(crate) fn set_scale_factor(&mut self, _scale: f32) -> Result<()> {
-        Ok(())
+    pub(crate) fn set_scale_factor(&mut self, _scale: f32) -> Result<bool> {
+        Ok(false)
     }
 
     pub fn grid_size(&self, width: u32, height: u32) -> (u16, u16) {

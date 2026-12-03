@@ -22,9 +22,10 @@ use crate::io_thread::IoWriter;
 use crate::terminal::mem::{self, DecommitMode};
 use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
 use crate::terminal::screen_set::Key;
+use crate::terminal::size_report;
 use crate::terminal::stream;
 use crate::terminal::stream_terminal;
-use crate::terminal::terminal::Terminal;
+use crate::terminal::terminal::{Resize, ResizeError, Terminal};
 
 /// The VT parser and terminal state shared by the reader, IO and application threads.
 pub(crate) struct Termio {
@@ -67,6 +68,15 @@ impl Termio {
             let _ = reply_writer.write_raw(data);
         });
         handler.terminfo_name = terminfo_name;
+        handler.effects.size = Some(|handler| {
+            let terminal = handler.terminal();
+            Some(size_report::Size {
+                rows: terminal.rows,
+                columns: terminal.cols,
+                cell_width: terminal.width_px / u32::from(terminal.cols),
+                cell_height: terminal.height_px / u32::from(terminal.rows),
+            })
+        });
         match config {
             Some(config) => effects::install(&mut handler, config),
             // Even a bare session must report synchronized-output holds so
@@ -104,6 +114,12 @@ impl Termio {
             pages.compress_newly_cold(&mut self.last_cold_page);
         }
         self.schedule_scrollback_compression();
+    }
+
+    /// Resize through the handler so negotiated size reports and the release
+    /// of synchronized output follow the same path as other terminal effects.
+    pub(crate) fn resize(&mut self, size: Resize) -> Result<(), ResizeError> {
+        self.stream.handler.resize(size)
     }
 
     /// Whether parsed bytes have not reached the render state yet.
