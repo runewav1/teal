@@ -713,6 +713,7 @@ impl TextPipeline {
             &runs,
             label.bold,
             [x, baseline],
+            None,
             label.color,
             |kind, instance| {
                 // Merge neighboring glyphs on the same page without reordering
@@ -873,6 +874,7 @@ impl TextPipeline {
         let mut rows_rebuilt = 0;
         let range = state.row_data_range();
         let bg_cells = Arc::make_mut(&mut geometry.bg_cells);
+        let mut ligature_run = cache.terminal_ligatures().then(CellGlyphRun::default);
         for (row_index, row) in state.row_data[range.start..range.end].iter().enumerate() {
             let y = state.viewport_y(range.start + row_index);
             if y < 0 || y >= i32::from(state.rows) as isize {
@@ -918,12 +920,17 @@ impl TextPipeline {
                     && wide != Wide::SpacerHead
                     && !((0x2500..=0x259F).contains(&codepoint) && cell.grapheme.is_empty());
                 if plain {
-                    push_cell_glyphs(
+                    push_terminal_glyphs(
                         cache,
+                        ligature_run.as_mut(),
                         cell,
-                        x as f32 * cell_width,
-                        baseline,
-                        plain_fg,
+                        x,
+                        [cell_width, baseline],
+                        CellGlyphPaint {
+                            fg: plain_fg,
+                            selected: false,
+                            cursor_block: false,
+                        },
                         &mut items,
                     );
                     continue;
@@ -1076,7 +1083,19 @@ impl TextPipeline {
                         },
                     );
                 if !builtin {
-                    push_cell_glyphs(cache, cell, cell_origin_x, baseline, fg, &mut items);
+                    push_terminal_glyphs(
+                        cache,
+                        ligature_run.as_mut(),
+                        cell,
+                        x,
+                        [cell_width, baseline],
+                        CellGlyphPaint {
+                            fg,
+                            selected,
+                            cursor_block,
+                        },
+                        &mut items,
+                    );
                 }
 
                 if cell.style.strikethrough() {
@@ -1093,6 +1112,9 @@ impl TextPipeline {
                         ),
                     ));
                 }
+            }
+            if let Some(run) = &mut ligature_run {
+                run.flush(cache, [cell_width, baseline], &mut items);
             }
 
             geometry.rows[y as usize] = RowGeometry { items };
@@ -2005,6 +2027,104 @@ const fn solid_instance(position: [f32; 2], size: [f32; 2], color: [u8; 4]) -> I
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CellGlyphPaint {
+    fg: [u8; 4],
+    selected: bool,
+    cursor_block: bool,
+}
+
+#[derive(Default)]
+struct CellGlyphRun {
+    text: String,
+    start: usize,
+    style: Style,
+    paint: CellGlyphPaint,
+}
+
+impl CellGlyphRun {
+    fn flush(
+        &mut self,
+        cache: &mut GlyphCache,
+        [cell_width, baseline]: [f32; 2],
+        items: &mut Vec<(Layer, BatchKind, Instance)>,
+    ) {
+        if self.text.is_empty() {
+            return;
+        }
+        let bold = self.style.bold();
+        if self.text.len() == 1
+            && !cache.has_terminal_features()
+            && let Some(glyph) =
+                cache.simple_glyph_region(char::from(self.text.as_bytes()[0]), bold)
+        {
+            push_simple_glyph(
+                glyph,
+                self.start as f32 * cell_width,
+                baseline,
+                self.paint.fg,
+                items,
+            );
+            self.text.clear();
+            return;
+        }
+        let anchor = [self.start as f32 * cell_width, baseline];
+        // Printable ASCII is the common case. Cached runs skip face parsing
+        // and shaping for text that has already been drawn.
+        if let Some(runs) = cache.shape_ascii_cached(&self.text, bold) {
+            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+        } else {
+            let runs = cache.shape_terminal(&self.text, bold);
+            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+        }
+        self.text.clear();
+    }
+}
+
+fn push_terminal_glyphs(
+    cache: &mut GlyphCache,
+    run: Option<&mut CellGlyphRun>,
+    cell: &RenderCell,
+    x: usize,
+    [cell_width, baseline]: [f32; 2],
+    paint: CellGlyphPaint,
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    if let Some(run) = run {
+        // One byte per cell keeps HarfBuzz's cluster indices directly mapped
+        // to grid columns. Wide cells and graphemes keep their cell shaper.
+        let codepoint = cell.raw.codepoint();
+        if (0x21..=0x7e).contains(&codepoint)
+            && cell.raw.wide() == Wide::Narrow
+            && cell.grapheme.is_empty()
+        {
+            if !run.text.is_empty()
+                && (x != run.start + run.text.len()
+                    || run.style != cell.style
+                    || run.paint != paint)
+            {
+                run.flush(cache, [cell_width, baseline], items);
+            }
+            if run.text.is_empty() {
+                run.start = x;
+                run.style = cell.style;
+                run.paint = paint;
+            }
+            run.text.push(char::from(codepoint as u8));
+            return;
+        }
+        run.flush(cache, [cell_width, baseline], items);
+    }
+    push_cell_glyphs(
+        cache,
+        cell,
+        x as f32 * cell_width,
+        baseline,
+        paint.fg,
+        items,
+    );
+}
+
 fn push_cell_glyphs(
     cache: &mut GlyphCache,
     cell: &RenderCell,
@@ -2018,28 +2138,14 @@ fn push_cell_glyphs(
     // Fast path: one codepoint and no combining marks. The generic path below
     // builds a `Vec<ShapedRun>` and a `Vec<ShapedGlyph>` per cell; at 60 rows
     // by 200 columns that dominates a full repaint.
-    if cell.grapheme.is_empty()
+    if !cache.has_terminal_features()
+        && cell.grapheme.is_empty()
         && let Some(ch) = char::from_u32(cell.raw.codepoint())
         && ch != '\0'
         && ch != ' '
         && let Some(glyph) = cache.simple_glyph_region(ch, bold)
     {
-        items.push((
-            Layer::Text,
-            BatchKind::Atlas {
-                kind: glyph.kind,
-                page: glyph.page,
-            },
-            Instance {
-                position: [
-                    cell_origin_x.round() + glyph.left,
-                    baseline.round() - glyph.top,
-                ],
-                size: glyph.size,
-                uv: glyph.uv,
-                color: fg,
-            },
-        ));
+        push_simple_glyph(glyph, cell_origin_x, baseline, fg, items);
         return;
     }
 
@@ -2049,10 +2155,54 @@ fn push_cell_glyphs(
         &runs,
         bold,
         [cell_origin_x, baseline],
+        None,
         fg,
         |kind, instance| {
             items.push((Layer::Text, kind, instance));
         },
+    );
+}
+
+fn push_simple_glyph(
+    glyph: crate::font::SimpleGlyph,
+    x: f32,
+    baseline: f32,
+    color: [u8; 4],
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    items.push((
+        Layer::Text,
+        BatchKind::Atlas {
+            kind: glyph.kind,
+            page: glyph.page,
+        },
+        Instance {
+            position: [x.round() + glyph.left, baseline.round() - glyph.top],
+            size: glyph.size,
+            uv: glyph.uv,
+            color,
+        },
+    ));
+}
+
+/// Position a shaped terminal run whose cluster indices are cell offsets.
+fn position_cell_run(
+    cache: &mut GlyphCache,
+    runs: &[ShapedRun],
+    bold: bool,
+    anchor: [f32; 2],
+    cell_width: f32,
+    color: [u8; 4],
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    position_glyph_runs(
+        cache,
+        runs,
+        bold,
+        anchor,
+        Some(cell_width),
+        color,
+        |kind, instance| items.push((Layer::Text, kind, instance)),
     );
 }
 
@@ -2061,12 +2211,20 @@ fn position_glyph_runs(
     runs: &[ShapedRun],
     bold: bool,
     anchor: [f32; 2],
+    grid_width: Option<f32>,
     color: [u8; 4],
     mut push: impl FnMut(BatchKind, Instance),
 ) {
     let [mut pen_x, baseline] = anchor;
+    let mut cluster = None;
     for run in runs {
         for glyph in &run.glyphs {
+            if let Some(cell_width) = grid_width
+                && cluster != Some(glyph.cluster)
+            {
+                cluster = Some(glyph.cluster);
+                pen_x = anchor[0] + glyph.cluster as f32 * cell_width;
+            }
             if let Some(region) = cache.glyph(run.face, glyph.glyph_id, bold) {
                 push(
                     BatchKind::Atlas {
@@ -2099,26 +2257,29 @@ fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun>
         if ch == '\0' || ch == ' ' {
             return Vec::new();
         }
-        if let Some(run) = cache.shape_simple_style(ch, bold) {
+        if !cache.has_terminal_features()
+            && let Some(run) = cache.shape_simple_style(ch, bold)
+        {
             return vec![run];
         }
         let mut tmp = [0u8; 4];
         let text = ch.encode_utf8(&mut tmp);
-        return cache.shape_style(text, bold);
+        return cache.shape_terminal(text, bold);
     }
 
     let text = cell_text(cell);
     if text.is_empty() || text == " " {
         return Vec::new();
     }
-    if bold
+    if !cache.has_terminal_features()
+        && bold
         && text.chars().count() == 1
         && let Some(ch) = text.chars().next()
         && let Some(run) = cache.shape_simple_style(ch, true)
     {
         return vec![run];
     }
-    cache.shape_style(&text, bold)
+    cache.shape_terminal(&text, bold)
 }
 
 fn cell_text(cell: &RenderCell) -> String {

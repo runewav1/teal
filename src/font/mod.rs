@@ -412,7 +412,7 @@ impl FontStack {
 
     /// Shape complete graphemes with the same face preference as simple cells.
     pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
-        shape::shape_text(self, text, bold)
+        shape::shape_text(self, text, bold, &[])
     }
 }
 

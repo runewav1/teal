@@ -636,6 +636,10 @@ pub struct RendererConfig {
     pub font_size: f32,
     /// Whether Swash hints glyph outlines.
     pub font_hinting: bool,
+    /// Whether the terminal may shape across cell boundaries.
+    pub font_ligatures: bool,
+    /// OpenType feature overrides for terminal text.
+    pub font_features: Vec<String>,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
     /// Distribution of leftover pixels around the grid.
@@ -660,6 +664,8 @@ impl Default for RendererConfig {
             font_family: None,
             font_size: 16.0,
             font_hinting: true,
+            font_ligatures: false,
+            font_features: Vec::new(),
             padding: Insets {
                 top: 8,
                 right: 8,
@@ -686,6 +692,8 @@ impl RendererConfig {
             font_family: config.font.family.0.first().cloned(),
             font_size: config.font.size,
             font_hinting: config.font.freetype_load_flags.hinting,
+            font_ligatures: config.font.ligatures,
+            font_features: config.font.feature.0.clone(),
             padding: Insets {
                 top: config.window.padding_y.top_left,
                 right: config.window.padding_x.bottom_right,

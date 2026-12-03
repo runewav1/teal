@@ -10,6 +10,17 @@ use super::{
     Rasterizer, ShapedGlyph, ShapedRun,
 };
 
+/// Parse `font-feature` entries, which may hold several comma-separated
+/// features. Entries the shaper does not understand are ignored.
+#[cfg(windows)]
+fn parse_terminal_features(features: &[String]) -> Vec<rustybuzz::Feature> {
+    features
+        .iter()
+        .flat_map(|entry| entry.split(','))
+        .filter_map(|feature| feature.trim().parse().ok())
+        .collect()
+}
+
 /// Precomputed instance fields for a single-codepoint ASCII glyph.
 ///
 /// The UV rectangle, pixel size, and baseline/pen offsets depend only on the
@@ -48,7 +59,23 @@ pub struct GlyphCache {
     /// the shaping size changes or the atlas is reset.
     ascii_region: [[Option<SimpleGlyph>; 128]; 2],
     ascii_region_px: f32,
+    #[cfg(windows)]
+    terminal_ligatures: bool,
+    #[cfg(windows)]
+    terminal_features: Vec<rustybuzz::Feature>,
+    /// One reusable ASCII shape plan per face. Plans are costly to build and
+    /// depend only on the face and the terminal features.
+    #[cfg(windows)]
+    ascii_plans: std::collections::HashMap<FaceId, rustybuzz::ShapePlan>,
+    /// Recently shaped ASCII runs, keyed by their text. Terminal output often
+    /// repeats whole words or lines; a hit skips face parsing and shaping.
+    #[cfg(windows)]
+    shaped_ascii: std::collections::HashMap<Box<str>, (bool, std::sync::Arc<[ShapedRun]>)>,
 }
+
+/// Maximum shaped ASCII runs retained per surface.
+#[cfg(windows)]
+const SHAPED_ASCII_CACHE_LIMIT: usize = 2048;
 
 impl GlyphCache {
     /// Create a cache around an already-loaded font stack.
@@ -64,6 +91,14 @@ impl GlyphCache {
             simple_ascii: [[None; 128]; 2],
             ascii_region: [[None; 128]; 2],
             ascii_region_px: 0.0,
+            #[cfg(windows)]
+            terminal_ligatures: false,
+            #[cfg(windows)]
+            terminal_features: Vec::new(),
+            #[cfg(windows)]
+            ascii_plans: std::collections::HashMap::new(),
+            #[cfg(windows)]
+            shaped_ascii: std::collections::HashMap::new(),
         }
     }
 
@@ -105,6 +140,82 @@ impl GlyphCache {
     /// Shape styled text with per-cluster fallback.
     pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
         self.stack.shape_style(text, bold)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_terminal_shaping(&mut self, ligatures: bool, features: &[String]) {
+        self.terminal_ligatures = ligatures;
+        self.terminal_features = parse_terminal_features(features);
+        self.ascii_plans.clear();
+        self.shaped_ascii.clear();
+    }
+
+    #[cfg(windows)]
+    pub(crate) const fn terminal_ligatures(&self) -> bool {
+        self.terminal_ligatures
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn has_terminal_features(&self) -> bool {
+        !self.terminal_features.is_empty()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn shape_terminal(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
+        super::shape::shape_text(&mut self.stack, text, bold, &self.terminal_features)
+    }
+
+    /// Shape a run of printable ASCII, reusing a previous result for the same
+    /// text. Returns `None` when the chosen face does not cover every
+    /// character, so the caller can use per-cluster fallback shaping instead.
+    #[cfg(windows)]
+    pub(crate) fn shape_ascii_cached(
+        &mut self,
+        text: &str,
+        bold: bool,
+    ) -> Option<std::sync::Arc<[ShapedRun]>> {
+        if let Some((cached_bold, runs)) = self.shaped_ascii.get(text)
+            && *cached_bold == bold
+        {
+            return Some(std::sync::Arc::clone(runs));
+        }
+        let run = self.shape_ascii_run(text, bold)?;
+        let runs: std::sync::Arc<[ShapedRun]> = std::sync::Arc::from([run]);
+        if self.shaped_ascii.len() >= SHAPED_ASCII_CACHE_LIMIT {
+            self.shaped_ascii.clear();
+        }
+        self.shaped_ascii
+            .insert(text.into(), (bold, std::sync::Arc::clone(&runs)));
+        Some(runs)
+    }
+
+    /// Shape a run of printable ASCII with one face and a cached plan.
+    ///
+    /// Returns `None` when the chosen face does not cover every character, so
+    /// the caller can use per-cluster fallback shaping instead.
+    #[cfg(windows)]
+    fn shape_ascii_run(&mut self, text: &str, bold: bool) -> Option<ShapedRun> {
+        let face = self.stack.face_for_cluster_style(text, bold);
+        let data = self.stack.face(face);
+        let rb_face = rustybuzz::Face::from_slice(&data.data, data.index)?;
+        // Reuse the parsed face for coverage; parsing it per character would
+        // dominate a row repaint.
+        if !text.chars().all(|ch| rb_face.glyph_index(ch).is_some()) {
+            return None;
+        }
+        let plan = match self.ascii_plans.entry(face) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(super::shape::ascii_plan(&rb_face, &self.terminal_features))
+            }
+        };
+        Some(super::shape::shape_ascii(
+            self.stack.size_px(),
+            face,
+            &rb_face,
+            plan,
+            text,
+        ))
     }
 
     /// Fast path for a single cell codepoint with no combining marks.
@@ -227,6 +338,8 @@ impl GlyphCache {
         if (size_px - self.ascii_region_px).abs() > f32::EPSILON {
             self.ascii_region = [[None; 128]; 2];
             self.ascii_region_px = size_px;
+            #[cfg(windows)]
+            self.shaped_ascii.clear();
         }
         self.stack.set_size(size_px)
     }
@@ -238,6 +351,8 @@ impl GlyphCache {
         self.simple_ascii = [[None; 128]; 2];
         self.ascii_region = [[None; 128]; 2];
         self.ascii_region_px = 0.0;
+        #[cfg(windows)]
+        self.shaped_ascii.clear();
     }
 
     /// Change the font size, dropping every dependent cache entry.
@@ -245,5 +360,21 @@ impl GlyphCache {
         self.stack.set_size(size_px)?;
         self.clear_glyphs();
         Ok(())
+    }
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::parse_terminal_features;
+
+    #[test]
+    fn parses_comma_separated_feature_entries() {
+        let entries = ["calt".to_owned(), "-liga, ss01=2, toolong".to_owned()];
+        let features = parse_terminal_features(&entries);
+        assert_eq!(features.len(), 3);
+        assert_eq!(features[0].value, 1);
+        assert_eq!(features[1].value, 0);
+        assert_eq!(features[2].value, 2);
+        assert!(parse_terminal_features(&["".to_owned()]).is_empty());
     }
 }

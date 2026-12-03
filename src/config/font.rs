@@ -13,8 +13,8 @@
 //!   keyword `false`.
 //! - Codepoint maps live in [`super::codepoint_map`]; the family is stored as a
 //!   plain name rather than a font descriptor.
-//! - `font-feature` keeps its raw entries; Ghostty parses them into feature
-//!   settings in the font layer.
+//! - `font-feature` keeps its raw entries here; the renderer parses them into
+//!   shaper features when it builds terminal text.
 
 use std::fmt;
 
@@ -280,7 +280,9 @@ pub struct FontConfig {
     pub style_bold_italic: FontStyle,
     /// `font-size`, in points.
     pub size: f32,
-    /// `font-feature`, in fallback order.
+    /// `font-ligatures`: enable shaping across terminal cells.
+    pub ligatures: bool,
+    /// `font-feature`, in application order.
     pub feature: RepeatableString,
     /// `font-variation`.
     pub variation: Vec<FontVariation>,
@@ -352,6 +354,7 @@ impl Default for FontConfig {
             } else {
                 12.0
             },
+            ligatures: false,
             feature: RepeatableString::default(),
             variation: Vec::new(),
             variation_bold: Vec::new(),

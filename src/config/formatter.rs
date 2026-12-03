@@ -229,6 +229,7 @@ fn write_all(config: &Config) -> String {
     )
     .ok();
     writeln!(out, "font-size = {}", config.font.size).ok();
+    writeln!(out, "font-ligatures = {}", config.font.ligatures).ok();
     for feature in &config.font.feature.0 {
         writeln!(out, "font-feature = {}", quote(feature)).ok();
     }

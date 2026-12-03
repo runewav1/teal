@@ -955,6 +955,7 @@ impl Config {
             "font-size" => {
                 self.font.size = or_default(value, FontConfig::default().size, value::parse_f32)?;
             }
+            "font-ligatures" => self.font.ligatures = bool_value(value, false)?,
             "font-feature" => self.font.feature.parse(value)?,
             "font-variation" => {
                 if value == Some("") {
@@ -2369,6 +2370,29 @@ palette = 0=#112233
         config.load_str("not-a-real-option = 1\n", None);
         assert_eq!(config.diagnostics().len(), 1);
         assert_eq!(config.diagnostics()[0].message, "unknown field");
+    }
+
+    #[test]
+    fn ligatures_are_opt_in_and_features_keep_their_entries() {
+        let mut config = Config::default();
+        config.load_str("", None);
+        assert!(!config.font.ligatures, "ligatures must default to off");
+
+        let mut config = Config::default();
+        config.load_str(
+            "font-ligatures\nfont-feature = calt\nfont-feature = -liga,ss01\n",
+            None,
+        );
+        config.finalize();
+        assert!(config.font.ligatures, "a bare key enables ligatures");
+        assert_eq!(config.font.feature.0, ["calt", "-liga,ss01"]);
+        let formatted = config.format_config();
+        assert!(formatted.contains("font-ligatures = true"));
+        assert!(formatted.contains("font-feature = -liga,ss01"));
+
+        let mut config = Config::default();
+        config.load_str("font-ligatures =\n", None);
+        assert!(!config.font.ligatures, "an empty value resets the default");
     }
 
     #[test]

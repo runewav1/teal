@@ -313,7 +313,8 @@ impl Renderer {
         let font_px = super::raster_font_px(config.font_size, scale_factor);
         let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
             .context("failed to load a terminal font")?;
-        let glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
+        let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
+        glyph_cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
         let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
@@ -560,6 +561,8 @@ impl Renderer {
             self.glyph_cache.set_hinting(config.font_hinting);
             self.text.invalidate_atlas_geometry();
         }
+        self.glyph_cache
+            .set_terminal_shaping(config.font_ligatures, &config.font_features);
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail.with_env_overrides());
         self.config = config;

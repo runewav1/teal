@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use rustybuzz::{Direction, Face as RustybuzzFace, UnicodeBuffer};
+use rustybuzz::{Direction, Face as RustybuzzFace, Feature, UnicodeBuffer};
 
 use crate::terminal::unicode::{self, BreakState};
 
@@ -46,7 +46,12 @@ pub struct ShapedRun {
 }
 
 /// Shape `text` into face-homogeneous runs.
-pub(super) fn shape_text(stack: &mut FontStack, text: &str, bold: bool) -> Vec<ShapedRun> {
+pub(super) fn shape_text(
+    stack: &mut FontStack,
+    text: &str,
+    bold: bool,
+    features: &[Feature],
+) -> Vec<ShapedRun> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -66,7 +71,7 @@ pub(super) fn shape_text(stack: &mut FontStack, text: &str, bold: bool) -> Vec<S
 
     let mut result = Vec::with_capacity(runs.len());
     for (face, start, end) in runs {
-        if let Some(run) = shape_run(stack, face, &text[start..end], start) {
+        if let Some(run) = shape_run(stack, face, &text[start..end], start, features) {
             result.push(run);
         }
     }
@@ -78,6 +83,7 @@ fn shape_run(
     face_id: FaceId,
     run: &str,
     byte_offset: usize,
+    features: &[Feature],
 ) -> Option<ShapedRun> {
     let face = stack.face(face_id);
     let rb_face = RustybuzzFace::from_slice(&face.data, face.index)?;
@@ -89,10 +95,67 @@ fn shape_run(
     // substitution and mark-positioning tables.
     buffer.guess_segment_properties();
 
-    let glyph_buffer = rustybuzz::shape(&rb_face, &[], buffer);
-    let units_per_em = rb_face.units_per_em() as f32;
+    let glyph_buffer = rustybuzz::shape(&rb_face, features, buffer);
+    Some(shaped_run(
+        stack.size_px(),
+        face_id,
+        rb_face.units_per_em(),
+        glyph_buffer,
+        byte_offset,
+        run.len(),
+    ))
+}
+
+/// A shape plan for printable ASCII terminal text.
+///
+/// Building a plan is much slower than shaping with one, so the cache builds
+/// this once per face and reuses it for every row.
+#[cfg(windows)]
+pub(super) fn ascii_plan(face: &RustybuzzFace<'_>, features: &[Feature]) -> rustybuzz::ShapePlan {
+    rustybuzz::ShapePlan::new(
+        face,
+        Direction::LeftToRight,
+        Some(rustybuzz::script::LATIN),
+        None,
+        features,
+    )
+}
+
+/// Shape printable ASCII with a cached plan.
+#[cfg(windows)]
+pub(super) fn shape_ascii(
+    size_px: f32,
+    face_id: FaceId,
+    face: &RustybuzzFace<'_>,
+    plan: &rustybuzz::ShapePlan,
+    run: &str,
+) -> ShapedRun {
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(run);
+    buffer.set_direction(Direction::LeftToRight);
+    buffer.set_script(rustybuzz::script::LATIN);
+    let glyph_buffer = rustybuzz::shape_with_plan(face, plan, buffer);
+    shaped_run(
+        size_px,
+        face_id,
+        face.units_per_em(),
+        glyph_buffer,
+        0,
+        run.len(),
+    )
+}
+
+fn shaped_run(
+    size_px: f32,
+    face_id: FaceId,
+    units_per_em: i32,
+    glyph_buffer: rustybuzz::GlyphBuffer,
+    byte_offset: usize,
+    run_len: usize,
+) -> ShapedRun {
+    let units_per_em = units_per_em as f32;
     let scale = if units_per_em > 0.0 {
-        stack.size_px() / units_per_em
+        size_px / units_per_em
     } else {
         1.0
     };
@@ -110,11 +173,11 @@ fn shape_run(
         });
     }
 
-    Some(ShapedRun {
+    ShapedRun {
         face: face_id,
-        byte_range: byte_offset..byte_offset + run.len(),
+        byte_range: byte_offset..byte_offset + run_len,
         glyphs,
-    })
+    }
 }
 
 fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
