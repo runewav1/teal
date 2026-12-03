@@ -937,6 +937,7 @@ impl Renderer {
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
         }
+        self.text.atlas_uploads_submitted();
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
         let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
         // Even if Present or DirectComposition fails, the command list was

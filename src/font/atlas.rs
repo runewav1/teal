@@ -44,7 +44,7 @@ pub struct DirtyRegion {
 }
 
 impl DirtyRegion {
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
         let right = (self.x + self.width).max(other.x + other.width);

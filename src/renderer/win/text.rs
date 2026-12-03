@@ -59,7 +59,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::{PCSTR, s};
 
-use crate::font::{AtlasKind, GlyphCache, PAGE_SIZE, ShapedRun};
+use std::sync::Arc;
+
+use crate::font::{AtlasKind, DirtyRegion, GlyphCache, PAGE_SIZE, ShapedRun};
 use crate::renderer::{ColorConfig, PaneFrame, ShellText, TextAlign};
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
@@ -201,7 +203,7 @@ struct RowGeometry {
 /// new position in the shared instance buffer without rewriting its batches.
 struct PaneGeometry {
     rows: Vec<RowGeometry>,
-    bg_cells: Vec<[u8; 4]>,
+    bg_cells: Arc<Vec<[u8; 4]>>,
     cols: u16,
     row_count: u16,
     cell_size: [f32; 2],
@@ -256,7 +258,7 @@ pub(super) struct TextPipeline {
     srv_descriptor_size: u32,
     next_srv: u32,
     pages: Vec<AtlasPageTexture>,
-    pending_uploads: Vec<(AtlasKind, u32)>,
+    pending_uploads: Vec<(AtlasKind, u32, DirtyRegion)>,
     instance_buffer: ID3D12Resource,
     /// Per-frame instance capacity; the buffer holds `FRAME_COUNT` slots.
     instance_capacity: usize,
@@ -277,7 +279,7 @@ pub(super) struct TextPipeline {
     /// Draws of the last assembled frame; valid while [`Self::frame_valid`].
     frame_draws: Vec<PaneDraw>,
     /// Cell-color bitmaps for the current frame, indexed by [`PaneDraw::bg_index`].
-    frame_bgs: Vec<Vec<[u8; 4]>>,
+    frame_bgs: Vec<Arc<Vec<[u8; 4]>>>,
     /// End of the cached pane data, before any temporary shell labels.
     pane_geometry_end: (usize, usize),
     /// Whether the cached pane geometry matches `frame_keys`.
@@ -735,11 +737,7 @@ impl TextPipeline {
                 self.instances.push(instance);
             },
         );
-        for (kind, page, _) in cache.take_dirty() {
-            if !self.pending_uploads.contains(&(kind, page)) {
-                self.pending_uploads.push((kind, page));
-            }
-        }
+        collect_atlas_damage(&mut self.pending_uploads, cache);
         Ok(start..self.batches.len())
     }
 
@@ -762,7 +760,7 @@ impl TextPipeline {
         state: &RenderState,
         colors: &ColorConfig,
         focused: bool,
-        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        pending_uploads: &mut Vec<(AtlasKind, u32, DirtyRegion)>,
         surface_opacity: f32,
         background_opacity_cells: bool,
     ) -> Result<(PaneGeometry, usize)> {
@@ -774,7 +772,10 @@ impl TextPipeline {
                 .map(|_| RowGeometry { items: Vec::new() })
                 .collect(),
             // Default cells keep the pane clear; encoded fills replace it.
-            bg_cells: vec![[0, 0, 0, 0]; usize::from(cols) * usize::from(row_count)],
+            bg_cells: Arc::new(vec![
+                [0, 0, 0, 0];
+                usize::from(cols) * usize::from(row_count)
+            ]),
             cols,
             row_count,
             cell_size: [
@@ -807,7 +808,7 @@ impl TextPipeline {
         colors: &ColorConfig,
         focused: bool,
         geometry: &mut PaneGeometry,
-        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        pending_uploads: &mut Vec<(AtlasKind, u32, DirtyRegion)>,
         surface_opacity: f32,
         background_opacity_cells: bool,
     ) -> Result<usize> {
@@ -848,7 +849,7 @@ impl TextPipeline {
         colors: &ColorConfig,
         focused: bool,
         geometry: &mut PaneGeometry,
-        pending_uploads: &mut Vec<(AtlasKind, u32)>,
+        pending_uploads: &mut Vec<(AtlasKind, u32, DirtyRegion)>,
         all_rows: bool,
         surface_opacity: f32,
         background_opacity_cells: bool,
@@ -871,6 +872,7 @@ impl TextPipeline {
 
         let mut rows_rebuilt = 0;
         let range = state.row_data_range();
+        let bg_cells = Arc::make_mut(&mut geometry.bg_cells);
         for (row_index, row) in state.row_data[range.start..range.end].iter().enumerate() {
             let y = state.viewport_y(range.start + row_index);
             if y < 0 || y >= i32::from(state.rows) as isize {
@@ -887,7 +889,7 @@ impl TextPipeline {
             // plus a few decoration slots so a row does not grow its vector
             // several times per repaint.
             let mut items = Vec::with_capacity(cols.saturating_add(8));
-            let bg_row = &mut geometry.bg_cells[y as usize * cols..][..cols];
+            let bg_row = &mut bg_cells[y as usize * cols..][..cols];
             // Default cells keep the pane clear. Memset once and only write
             // the cells that actually carry an explicit background.
             bg_row.fill([0; 4]);
@@ -1107,11 +1109,7 @@ impl TextPipeline {
         geometry.cursor = drawn_cursor;
         assemble_pane_geometry(geometry, &cursor_items);
 
-        for (kind, page, _region) in cache.take_dirty() {
-            if !pending_uploads.contains(&(kind, page)) {
-                pending_uploads.push((kind, page));
-            }
-        }
+        collect_atlas_damage(pending_uploads, cache);
 
         Ok(rows_rebuilt)
     }
@@ -1217,9 +1215,8 @@ impl TextPipeline {
         cache: &GlyphCache,
     ) -> Result<Vec<ID3D12Resource>> {
         let mut keepalive = Vec::new();
-        let pending = std::mem::take(&mut self.pending_uploads);
-
-        for (kind, page) in pending {
+        for i in 0..self.pending_uploads.len() {
+            let (kind, page, dirty) = self.pending_uploads[i];
             let page_index = self.ensure_page_texture(kind, page)?;
             let atlas_page = match kind {
                 AtlasKind::Alpha => cache
@@ -1236,9 +1233,25 @@ impl TextPipeline {
                     .context("missing color atlas page")?,
             };
 
+            let previous_state = self.pages[page_index].state;
+            // Initialize the whole texture on first use, including glyph gutters.
+            let region = if previous_state == D3D12_RESOURCE_STATE_COPY_DEST {
+                DirtyRegion {
+                    x: 0,
+                    y: 0,
+                    width: PAGE_SIZE,
+                    height: PAGE_SIZE,
+                }
+            } else {
+                dirty
+            };
             let bpp = kind.bytes_per_pixel();
-            let row_pitch = align_to(PAGE_SIZE as usize * bpp, 256) as u32;
-            let upload = create_upload_buffer(&self.device, row_pitch as u64 * PAGE_SIZE as u64)?;
+            let row_bytes = region.width as usize * bpp;
+            let row_pitch = align_to(row_bytes, 256) as u32;
+            let upload = create_upload_buffer(
+                &self.device,
+                u64::from(row_pitch) * u64::from(region.height),
+            )?;
 
             let mut mapped = std::ptr::null_mut();
             unsafe {
@@ -1249,10 +1262,10 @@ impl TextPipeline {
                 )
             }
             .context("failed to map the atlas upload buffer")?;
-            for row in 0..PAGE_SIZE as usize {
-                let source_start = row * PAGE_SIZE as usize * bpp;
-                let source =
-                    &atlas_page.pixels()[source_start..source_start + PAGE_SIZE as usize * bpp];
+            for row in 0..region.height as usize {
+                let source_start =
+                    ((row + region.y as usize) * PAGE_SIZE as usize + region.x as usize) * bpp;
+                let source = &atlas_page.pixels()[source_start..][..row_bytes];
                 let destination = unsafe { (mapped as *mut u8).add(row * row_pitch as usize) };
                 unsafe {
                     std::ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len())
@@ -1261,7 +1274,6 @@ impl TextPipeline {
             unsafe { upload.Unmap(0, None) };
 
             let texture = self.pages[page_index].texture.clone();
-            let previous_state = self.pages[page_index].state;
             if previous_state != D3D12_RESOURCE_STATE_COPY_DEST {
                 transition_resource(
                     command_list,
@@ -1289,8 +1301,8 @@ impl TextPipeline {
                                 AtlasKind::Alpha => DXGI_FORMAT_R8_UNORM,
                                 AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM,
                             },
-                            Width: PAGE_SIZE,
-                            Height: PAGE_SIZE,
+                            Width: region.width,
+                            Height: region.height,
                             Depth: 1,
                             RowPitch: row_pitch,
                         },
@@ -1298,7 +1310,7 @@ impl TextPipeline {
                 },
             };
             unsafe {
-                command_list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+                command_list.CopyTextureRegion(&destination, region.x, region.y, 0, &source, None);
                 ManuallyDrop::drop(&mut destination.pResource);
                 ManuallyDrop::drop(&mut source.pResource);
             }
@@ -1309,13 +1321,24 @@ impl TextPipeline {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             );
-            self.pages[page_index].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             keepalive.push(upload);
         }
 
         Ok(keepalive)
     }
 
+    pub(super) fn atlas_uploads_submitted(&mut self) {
+        // Recording can fail later in the frame. Consume damage only once
+        // the copies and their resource transitions are on the queue.
+        for (kind, page, _) in self.pending_uploads.drain(..) {
+            let texture = self
+                .pages
+                .iter_mut()
+                .find(|entry| entry.kind == kind && entry.page == page)
+                .expect("a submitted atlas upload has a texture");
+            texture.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+    }
     /// The cursor drawn by the last [`Self::build`], if it was visible.
     pub(super) const fn cursor(&self) -> Option<DrawnCursor> {
         self.cursor
@@ -1401,7 +1424,7 @@ impl TextPipeline {
         if self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1 {
             bail!("cell-color bitmap was not prepared for the pane's {cols}x{rows} grid");
         }
-        self.upload_bg_cells(command_list, &cells, cols, rows, draw.bg_index)?;
+        self.upload_bg_cells(command_list, cells.as_slice(), cols, rows, draw.bg_index)?;
 
         let uv_max = [
             cols as f32 / self.bg_capacity.0.max(1) as f32,
@@ -1909,10 +1932,10 @@ const fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
 }
 
 impl PaneGeometry {
-    const fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             rows: Vec::new(),
-            bg_cells: Vec::new(),
+            bg_cells: Arc::default(),
             cols: 0,
             row_count: 0,
             cell_size: [1.0, 1.0],
@@ -2727,6 +2750,19 @@ fn transition_resource(
     unsafe {
         command_list.ResourceBarrier(std::slice::from_ref(&barrier));
         ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+    }
+}
+
+fn collect_atlas_damage(pending: &mut Vec<(AtlasKind, u32, DirtyRegion)>, cache: &mut GlyphCache) {
+    for (kind, page, region) in cache.take_dirty() {
+        if let Some((_, _, dirty)) = pending
+            .iter_mut()
+            .find(|(k, p, _)| *k == kind && *p == page)
+        {
+            *dirty = dirty.union(region);
+        } else {
+            pending.push((kind, page, region));
+        }
     }
 }
 

@@ -796,12 +796,9 @@ impl RenderState {
                 }
             }
 
-            let page_dirty = {
-                let page = s.pages.page(node);
-                let dirty = page.dirty;
-                page.dirty = false;
-                dirty
-            };
+            let page = s.pages.page(node);
+            let rebuild = redraw || page.dirty;
+            page.dirty = false;
 
             for i in 0..take {
                 let row = &mut self.row_data[y + i];
@@ -809,30 +806,22 @@ impl RenderState {
                 row.serial = node_serial;
             }
 
-            if !redraw && !page_dirty {
-                for i in 0..take {
-                    let py = chunk.start + i as CellCountInt;
-                    let page = s.pages.page(node);
-                    let row_ptr = page.get_row(usize::from(py));
-                    // SAFETY: `row_ptr` belongs to this page and row.
-                    let page_row = unsafe { *row_ptr };
-                    if !page_row.dirty() {
-                        continue;
-                    }
-                    any_dirty = true;
-                    build_row(self, page, row_ptr, y + i);
-                    // SAFETY: `row_ptr` belongs to this page and row.
-                    unsafe { (*row_ptr).set_dirty(false) };
+            const GROUP: usize = 8;
+            const DIRTY: page::Mask<page::Row, GROUP> = page::Mask::new(page::Row::MASK_DIRTY);
+            for i in (0..take).step_by(GROUP) {
+                let len = GROUP.min(take - i);
+                let start = usize::from(chunk.start) + i;
+                if !rebuild && len == GROUP && DIRTY.matches(page.rows_at(start, len), 0) {
+                    continue;
                 }
-            } else {
-                any_dirty = true;
-                for i in 0..take {
-                    let py = chunk.start + i as CellCountInt;
-                    let page = s.pages.page(node);
-                    let row_ptr = page.get_row(usize::from(py));
-                    build_row(self, page, row_ptr, y + i);
-                    // SAFETY: `row_ptr` belongs to this page and row.
-                    unsafe { (*row_ptr).set_dirty(false) };
+                for j in 0..len {
+                    let py = start + j;
+                    let raw = page.rows_at(py, 1)[0];
+                    if rebuild || raw.dirty() {
+                        build_row(self, page, raw, py, y + i + j);
+                        page.clear_row_dirty(py);
+                        any_dirty = true;
+                    }
                 }
             }
 
@@ -1222,9 +1211,13 @@ impl RenderState {
 }
 
 /// Build one render row from a page row.
-fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row, vy: usize) {
-    // SAFETY: `row_ptr` belongs to `page`.
-    let page_row = unsafe { *row_ptr };
+fn build_row(
+    state: &mut RenderState,
+    page: &page::Page,
+    page_row: page::Row,
+    py: usize,
+    vy: usize,
+) {
     let prev_populated = !state.row_data[vy].cells.is_empty();
 
     if prev_populated
@@ -1260,9 +1253,9 @@ fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row
     }
 
     {
-        // SAFETY: `row_ptr` belongs to `page`.
-        let page_cells = unsafe { page.get_cells(row_ptr) };
-        let n = page_cells.len().min(cols);
+        let page_cells = page.get_cells_at(py);
+        let page_cells = &page_cells[..page_cells.len().min(cols)];
+        let n = page_cells.len();
         for (cell, raw) in row.cells.iter_mut().zip(page_cells.iter()) {
             cell.raw = *raw;
             cell.grapheme.clear();
@@ -1276,24 +1269,37 @@ fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row
         let runs_before = state.pending_styles.len();
         let mut stale = false;
         let mut decoder = PlaceholderDecoder::default();
+        let mask = page::Mask::<PageCell, 8>::new(
+            PageCell::MASK_STYLE_ID
+                | if grapheme_row || placeholder_row {
+                    PageCell::MASK_CONTENT_TAG
+                } else {
+                    0
+                },
+        );
         let mut x = 0;
         while x < n {
             let raw = page_cells[x];
-            if raw.style_id() != style::DEFAULT_ID {
-                let style_id = raw.style_id();
+            if !placeholder_row && mask.match_scalar(raw) {
+                x = mask.eql_end(page_cells, x, 0);
+                continue;
+            }
+            let start = x;
+            x = mask.eql_end(page_cells, x + 1, mask.pattern(raw));
+            let style_val = if raw.style_id() != style::DEFAULT_ID {
                 // SAFETY: the style id came from this page's style set.
-                let style_val = unsafe { *page.styles.get(page.memory, style_id) };
-                let start = x;
-                x += 1;
-                while x < n && page_cells[x].style_id() == style_id {
-                    x += 1;
-                }
+                let style_val = unsafe { *page.styles.get(page.memory, raw.style_id()) };
                 state.pending_styles.push(StyleRun {
                     y: vy as CellCountInt,
                     start: start as CellCountInt,
                     end: x as CellCountInt,
                     style: style_val,
                 });
+                style_val
+            } else {
+                Style::DEFAULT
+            };
+            if (grapheme_row && raw.has_grapheme()) || placeholder_row {
                 for cx in start..x {
                     process_cell(
                         page,
@@ -1307,19 +1313,6 @@ fn build_row(state: &mut RenderState, page: &page::Page, row_ptr: *mut page::Row
                         &mut decoder,
                     );
                 }
-            } else {
-                process_cell(
-                    page,
-                    page_cells,
-                    x,
-                    Style::DEFAULT,
-                    grapheme_row,
-                    placeholder_row,
-                    &mut row.cells[x],
-                    &mut row.placeholders,
-                    &mut decoder,
-                );
-                x += 1;
             }
         }
 
@@ -2427,6 +2420,28 @@ mod tests {
         assert_eq!(Dirty::Partial, state.dirty);
         assert!(state.row_data[0].dirty);
         assert!(!state.row_data[1].dirty);
+    }
+
+    #[test]
+    fn dirty_row_groups_skip_clean_rows_and_visit_the_tail() {
+        let mut t = terminal(33, 19);
+        t.set_cursor_pos(19, 32);
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        state.clean();
+
+        for y in [2, 19] {
+            t.set_cursor_pos(y, 32);
+            print(&mut t, "X");
+        }
+        state.update(&mut t);
+        assert_eq!(state.dirty, Dirty::Partial);
+        for (y, row) in state.row_data.iter().enumerate() {
+            assert_eq!(row.dirty, matches!(y, 1 | 18), "row {y}");
+        }
+        state.clean();
+        state.update(&mut t);
+        assert_eq!(state.dirty, Dirty::False);
     }
 
     #[test]

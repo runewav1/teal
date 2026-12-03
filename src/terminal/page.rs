@@ -409,6 +409,8 @@ impl SemanticPrompt {
 }
 
 impl Row {
+    pub(crate) const MASK_DIRTY: u64 = 1 << ROW_DIRTY_SHIFT;
+
     /// The backing integer of this row.
     pub const fn bits(self) -> u64 {
         self.0
@@ -1649,6 +1651,19 @@ impl Page {
         assert!(y < usize::from(self.size.rows));
         // SAFETY: `y` is in bounds and the layout reserved a row per row.
         unsafe { self.rows.ptr(self.memory).add(y) }
+    }
+
+    pub(crate) fn rows_at(&self, start: usize, len: usize) -> &[Row] {
+        let rows = usize::from(self.size.rows);
+        assert!(start <= rows && len <= rows - start);
+        // SAFETY: the checked range is inside the initialized row table.
+        unsafe { std::slice::from_raw_parts(self.rows.ptr(self.memory).add(start), len) }
+    }
+
+    pub(crate) fn clear_row_dirty(&mut self, y: usize) {
+        let row = self.get_row(y);
+        // SAFETY: the index was checked and the page is exclusively borrowed.
+        unsafe { (*row).set_dirty(false) };
     }
 
     /// Get the cells for a row.
