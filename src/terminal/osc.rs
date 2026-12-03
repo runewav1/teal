@@ -1101,9 +1101,8 @@ impl Parser {
 
 /// Parse ASCII digits in the given base, rejecting digit separators and signs.
 ///
-/// This mirrors Ghostty's `lib.parseInt` for unsigned types: it exists because
-/// `str::parse` accepts forms that terminal protocols do not, such as `_` digit
-/// separators and a leading `+`.
+/// Terminal protocol parameters use a stricter grammar than general-purpose
+/// integer parsers.
 pub fn parse_uint(value: &[u8], base: u32) -> Option<u64> {
     if value.is_empty() || !(2..=36).contains(&base) {
         return None;

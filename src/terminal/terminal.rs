@@ -760,7 +760,6 @@ impl Terminal {
 
     /// Whether the slice printer may use the batched narrow-cell writer.
     ///
-    /// This mirrors the up-front eligibility check in Ghostty's `printSliceOf`.
     /// The writer assumes the full-width scrolling region, no insert mode, and
     /// wraparound, and requires a charset that leaves printable ASCII
     /// unchanged. Single shifts are per-codepoint state. Grapheme clustering
@@ -4501,7 +4500,6 @@ mod tests_scrolling {
         assert_eq!(5, t.screens.active().cursor.x);
     }
 
-    /// Port of Ghostty's "Terminal: printSliceAscii matches printSlice".
     #[test]
     fn print_slice_ascii_matches_print_slice() {
         // Printable ASCII including DEL, long enough to wrap and scroll.
@@ -4564,8 +4562,6 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice charset matches scalar
-    /// printing".
     #[test]
     fn print_slice_charset_matches_scalar_printing() {
         for set in [charsets::Charset::DecSpecial, charsets::Charset::British] {
@@ -4617,8 +4613,6 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice charset single shift and
-    /// repeat".
     #[test]
     fn print_slice_charset_single_shift_and_repeat() {
         let mut t = term(10, 2);
@@ -4635,7 +4629,6 @@ mod tests_scrolling {
         assert_eq!("£───qq", t.plain_string());
     }
 
-    /// Port of Ghostty's "Terminal: printSlice wraps and scrolls".
     #[test]
     fn print_slice_wraps_and_scrolls() {
         let mut t = term(5, 2);
@@ -4661,7 +4654,6 @@ mod tests_scrolling {
         assert!(!t.screens.active().cursor.pending_wrap);
     }
 
-    /// Port of Ghostty's "Terminal: printSlice pending wrap state".
     #[test]
     fn print_slice_pending_wrap_state() {
         let mut t = term(5, 2);
@@ -4678,7 +4670,6 @@ mod tests_scrolling {
         assert_eq!("abcde", t.plain_string());
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink matches print".
     #[test]
     fn print_slice_with_hyperlink_matches_print() {
         let narrow: [u32; 15] = b"hello world!abc".map(u32::from);
@@ -4736,8 +4727,7 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink takes the fast
-    /// path": one map entry and one reference per cell, plus the cursor's.
+    /// One map entry and one reference per cell, plus the cursor's.
     #[test]
     fn print_slice_with_hyperlink_takes_fast_path() {
         let mut t = term(20, 3);
@@ -4758,8 +4748,7 @@ mod tests_scrolling {
         page.verify_integrity().unwrap();
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink map full
-    /// mid-run": the fast path writes what fits, `print` grows the page, and
+    /// The fast path writes what fits, `print` grows the page, and
     /// the rest is linked on the grown page.
     fn test_print_slice_hyperlink_map_full(
         free: usize,
@@ -4810,8 +4799,6 @@ mod tests_scrolling {
         assert_same_screen(&mut a, &mut b);
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink map full
-    /// mid-run".
     #[test]
     fn print_slice_with_hyperlink_map_full_mid_run() {
         let mut narrow = [0u32; 100];
@@ -4838,8 +4825,7 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink onto a new page
-    /// mid-slice": the new page re-interns the cursor's style and hyperlink,
+    /// The new page re-interns the cursor's style and hyperlink,
     /// and rows after the page change must use the new IDs.
     fn test_print_slice_hyperlink_new_page(max_scrollback: Option<usize>, cps: &[u32]) {
         let cols = 200;
@@ -4894,8 +4880,6 @@ mod tests_scrolling {
         assert_same_screen(&mut a, &mut b);
     }
 
-    /// Port of Ghostty's "Terminal: printSlice with hyperlink onto a new page
-    /// mid-slice".
     #[test]
     fn print_slice_with_hyperlink_onto_a_new_page_mid_slice() {
         let cols = 200usize;
@@ -4919,8 +4903,8 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice over linked cells matches
-    /// print" for same-link, other-link, and no-link overwrites.
+    /// Compare scalar and batched printing for same-link, other-link, and
+    /// no-link overwrites.
     fn test_print_slice_over_linked(mode: u8, cps: &[u32]) {
         let mut a = term(15, 3);
         let mut b = term(15, 3);
@@ -4962,8 +4946,6 @@ mod tests_scrolling {
         assert_same_screen(&mut a, &mut b);
     }
 
-    /// Port of Ghostty's "Terminal: printSlice over linked cells matches
-    /// print".
     #[test]
     fn print_slice_over_linked_cells_matches_print() {
         let narrow: [u32; 17] = b"abcdefghijklmnopq".map(u32::from);
@@ -5078,8 +5060,8 @@ mod tests_scrolling {
         0x1F1E6, 0x1F1E7, 0xFE0F, 0x1F600, 0x261D, 0x1F3FB, 0x0903, 0x0600,
     ];
 
-    /// Port of Ghostty's `testPrintSliceDifferential`: apply the same logical
-    /// print operations to two terminals, one using per-codepoint `print` and
+    /// Apply the same logical print operations to two terminals, one using
+    /// per-codepoint `print` and
     /// the other `printSlice` with random chunking, and require identical
     /// cursor, cells, row flags, and hyperlink state after every operation.
     fn test_print_slice_differential(
@@ -5290,7 +5272,6 @@ mod tests_scrolling {
         }
     }
 
-    /// Port of Ghostty's "Terminal: printSlice differential fuzz vs print".
     #[test]
     fn print_slice_differential_fuzz_vs_print() {
         let mut rng = TestRng(0xC0FFEE);
@@ -5301,8 +5282,6 @@ mod tests_scrolling {
         test_print_slice_differential(&mut rng, alphabet, 200, 2, 2);
     }
 
-    /// Port of Ghostty's "Terminal: printSlice differential fuzz vs print, CJK
-    /// with spaces".
     #[test]
     fn print_slice_differential_fuzz_vs_print_cjk_with_spaces() {
         let mut rng = TestRng(0xC1C1);

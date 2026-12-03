@@ -64,9 +64,8 @@ pub struct Entry {
 
 /// A map from W3C DOM code to a key.
 ///
-/// This mirrors Ghostty's private `code_to_key` comptime map, which is used
-/// only to populate [`Entry::key`]. Codes that Ghostty does not map (for
-/// example `Hyper`, `Abort`, or the empty code) return `None`; callers that
+/// Used to populate [`Entry::key`]. Unmapped codes (for example `Hyper`,
+/// `Abort`, or the empty code) return `None`; callers that
 /// are building entries substitute [`Key::Unidentified`], exactly like the
 /// upstream `orelse .unidentified`.
 pub fn key_from_code(code: &str) -> Option<Key> {

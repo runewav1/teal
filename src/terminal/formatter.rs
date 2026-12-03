@@ -157,7 +157,7 @@ impl PinMap {
         nodes: Vec::new(),
     };
 
-    /// Release the map. Provided for parity with Ghostty.
+    /// Release the map.
     pub fn deinit(self) {}
 
     /// Clear the map while retaining allocation capacity.

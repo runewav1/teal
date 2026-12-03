@@ -43,8 +43,7 @@ pub const MAX_SIZE: usize = 400 * 1024 * 1024; // 400MB
 
 /// An image loading error.
 ///
-/// This is the Rust equivalent of `Image.Error` in Ghostty. `OutOfMemory` is
-/// included here because Rust has no separate allocator error set.
+/// Includes `OutOfMemory` for allocation failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// A frame transmission provided fewer bytes than its declared size.
@@ -101,7 +100,7 @@ pub type ImageError = Error;
 /// A `Result` using the image [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A byte limit equivalent to Ghostty's `LimitedAllocator`.
+/// A byte limit for image data.
 ///
 /// The Rust global allocator cannot fail gracefully, so the decoder checks
 /// this limit before allocating and reports [`Error::InvalidData`] when the

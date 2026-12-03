@@ -149,8 +149,7 @@ impl SemanticContent {
 
 /// The RGB payload used by background-color cells.
 ///
-/// This mirrors `Cell.RGB` in Ghostty, which is a packed 24-bit struct stored
-/// directly in the cell's content bits.
+/// The packed 24-bit color is stored directly in the cell's content bits.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellRgb {
@@ -579,13 +578,8 @@ impl PackedBits for Row {
 /// of such constants, and so on). The masks are still derived from the same
 /// bit-position constants as the accessors, so there is one source of truth.
 ///
-/// The group operations process `GROUP` values at a time in Ghostty using
-/// SIMD. This port keeps the same semantics with scalar loops. Ghostty needs
-/// explicit vectors because its Zig toolchain disables the LLVM
-/// auto-vectorizer; Rust's LLVM still auto-vectorizes these small,
-/// constant-sized loops. An explicit `std::simd` path is possible later but
-/// requires a crate-root `#![feature(portable_simd)]` and a benchmark to
-/// justify it, so it is deliberately deferred.
+/// Group operations use small, constant-sized loops suitable for
+/// auto-vectorization.
 #[derive(Debug, Clone, Copy)]
 pub struct Mask<T, const GROUP: usize> {
     mask: u64,
@@ -711,9 +705,7 @@ pub struct Size {
 
 /// The comptime-known minimum page size of the target.
 ///
-/// This mirrors Zig's `std.heap.page_size_min`, which Ghostty uses for page
-/// alignment and rounding. Rust has no stable equivalent, so the values are
-/// spelled out per target rather than assumed to be 4 KiB.
+/// Used for page alignment and rounding. The values are specified per target.
 #[cfg(target_os = "wasi")]
 pub const PAGE_SIZE_MIN: usize = 64 * 1024;
 
@@ -728,8 +720,7 @@ pub const PAGE_SIZE_MIN: usize = 4 * 1024;
 
 /// The cache line size used for cell-array alignment.
 ///
-/// This mirrors Zig's `std.atomic.cache_line`, which Ghostty uses. Note that
-/// Zig uses 128 bytes for x86_64 and aarch64 (Intel's spatial prefetcher pulls
+/// Use 128 bytes for x86_64 and aarch64 (Intel's spatial prefetcher pulls
 /// pairs of 64-byte lines, and some ARM cores have 128-byte lines).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub const CACHE_LINE: usize = 128;

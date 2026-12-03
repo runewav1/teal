@@ -28,8 +28,7 @@ use crate::terminal::size::CellCountInt;
 
 /// A circular buffer of `T`.
 ///
-/// This mirrors the small subset of Ghostty's `CircBuf` used by the sliding
-/// window: appending at the back, deleting from the front, and exposing the
+/// Supports appending at the back, deleting from the front, and exposing the
 /// two physical slices that cover a logical range. `VecDeque` keeps a head
 /// offset across `drain`, so deleting old bytes and appending new ones produces
 /// the same wrapped layout the upstream circular-buffer tests assert on.

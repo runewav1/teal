@@ -1,11 +1,8 @@
 //! Cell and decoration metrics derived from a font face.
 //!
-//! This follows Ghostty's `src/font/Metrics.zig` calculation: the line gap is
-//! split evenly above and below the face, the cell dimensions are rounded to
-//! whole pixels, and decoration positions are derived from the rounded cell.
-//! The values are intentionally kept in the same units (pixels, +Y up for
-//! font-relative positions) so a later port of the remaining Ghostty metric
-//! heuristics can slot in without changing callers.
+//! The line gap is split evenly above and below the face, cell dimensions are
+//! rounded to whole pixels, and decoration positions are derived from the
+//! rounded cell. Font-relative positions use pixels with positive Y up.
 
 use swash::FontRef;
 

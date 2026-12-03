@@ -273,7 +273,7 @@ pub(crate) use flags_struct;
 
 /// A time duration with nanosecond precision.
 ///
-/// This ports `Config.Duration`. Durations are written as one or more
+/// Durations are written as one or more
 /// `number`/`unit` pairs, such as `1h30m` or `750ms`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Duration {
@@ -413,9 +413,8 @@ impl fmt::Display for Duration {
 
 /// An integer limit with an `unlimited` sentinel.
 ///
-/// This ports `config/limit.zig`. Ghostty parameterizes the type with its
-/// default; Mina stores only the value, so callers construct the field default
-/// explicitly. `u64::MAX` is the `unlimited` sentinel.
+/// Callers construct the field default explicitly. `u64::MAX` is the
+/// `unlimited` sentinel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limit {
     /// The configured limit in bytes (or lines), or [`u64::MAX`] for unlimited.

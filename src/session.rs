@@ -1021,9 +1021,8 @@ const DEFAULT_TERM: &str = "xterm-256color";
 /// Ghostty's default `term`, replaced by [`DEFAULT_TERM`].
 const GHOSTTY_TERM: &str = "xterm-ghostty";
 
-/// Build the child process from the configuration, mirroring Ghostty's
-/// `termio/Exec.zig` launch: the `-e` tail, else `initial-command` (this is
-/// the first and only surface), else `command`, else the platform default
+/// Build the child process from the configuration. Prefer the `-e` tail,
+/// else `initial-command` for the first surface, else `command`, else the platform default
 /// shell; then `working-directory`, `env`, and `term`.
 ///
 /// `cwd_override` wins over `config.app.working_directory` when set (Ghostty

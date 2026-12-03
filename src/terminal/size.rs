@@ -114,8 +114,6 @@ impl<T> std::fmt::Debug for Offset<T> {
 }
 
 /// A slice stored as a base offset and a length.
-///
-/// This is the Rust equivalent of `Offset(T).Slice` in Ghostty.
 #[repr(C)]
 pub struct OffsetSlice<T> {
     pub offset: Offset<T>,

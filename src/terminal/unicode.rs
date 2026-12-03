@@ -515,8 +515,7 @@ pub fn width_standalone(cp: u32) -> usize {
 
 /// The width in terminal cells of a code point standing alone.
 ///
-/// This mirrors Ghostty's `WidthComponent` in
-/// `src/build/uucode_config.zig`, not uucode's raw `wcwidth_standalone`:
+/// Terminal layout adjusts the raw Unicode width as follows:
 ///
 /// - most zero-width-in-grapheme code points are width 0,
 /// - emoji modifiers and prepend code points keep their standalone width,

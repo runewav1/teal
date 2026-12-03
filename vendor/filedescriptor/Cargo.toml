@@ -7,7 +7,6 @@ repository = "https://github.com/wezterm/wezterm"
 description = "More ergonomic wrappers around RawFd and RawHandle"
 license = "MIT"
 documentation = "https://docs.rs/filedescriptor"
-readme = "README.md"
 keywords = ["socketpair", "pipe", "poll", "filedescriptor"]
 
 [dependencies]

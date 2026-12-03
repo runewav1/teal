@@ -140,7 +140,7 @@ pub struct ScreenSearch {
     rows: CellCountInt,
     cols: CellCountInt,
 
-    /// Test-only injection mirroring Ghostty's tripwire allocation failures.
+    /// Test-only injection of an allocation failure.
     #[cfg(test)]
     fail_history_append: Option<usize>,
     #[cfg(test)]

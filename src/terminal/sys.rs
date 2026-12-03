@@ -62,8 +62,6 @@ pub enum RandomSecureError {
 pub type RandomSecureFn = fn(&mut [u8]) -> Result<(), RandomSecureError>;
 
 /// A source of secure random bytes, used when no override is installed.
-///
-/// This is the Rust equivalent of the `std.Io` parameter in Ghostty.
 pub trait RandomIo {
     fn random_secure(&self, buffer: &mut [u8]) -> Result<(), RandomSecureError>;
 }

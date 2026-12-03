@@ -1,8 +1,7 @@
 //! Scroll accumulation and kinetic (inertial) scrolling.
 //!
-//! This is host glue rather than a Ghostty port. It turns raw wheel and
-//! touchpad deltas into whole-line scroll steps, and continues a precise
-//! (touchpad) gesture with momentum after the fingers lift.
+//! Turns raw wheel and touchpad deltas into whole-line scroll steps and
+//! continues a precise (touchpad) gesture with momentum after release.
 //!
 //! The momentum model is a port of xterm.js's touch inertia
 //! (`Gesture._inertia` in `src/browser/scrollable/touch.ts`): the release

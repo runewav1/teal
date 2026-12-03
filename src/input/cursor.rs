@@ -1,6 +1,5 @@
 //! Terminal mouse shape to winit cursor icon mapping.
 //!
-//! This is host glue, not a port of an upstream file. Ghostty's
 //! [`crate::terminal::mouse::Shape`] follows the W3C cursor names, and winit's
 //! [`CursorIcon`] uses the same vocabulary, so the mapping is almost
 //! one-to-one. Shapes that a platform cannot draw are still mapped to the

@@ -1,16 +1,14 @@
 //! Adapter from `winit` 0.30 input events to the ported input encoders.
 //!
-//! This module is host glue rather than a port of an upstream file. It maps
-//! winit's [`KeyCode`], `ModifiersState`,
+//! This module maps winit's [`KeyCode`], `ModifiersState`,
 //! `KeyEvent`, `MouseButton`, and `MouseScrollDelta` types onto Mina's
 //! [`crate::input::key`], [`crate::input::key_mods`], and
 //! [`crate::input::mouse`] models so the existing encoders can be called
 //! without leaking winit types into the input layer.
 //!
-//! # Divergence from Ghostty
+//! # Event data and platform limitations
 //!
-//! Ghostty's native apprts receive a richer event than winit exposes. The
-//! helpers here preserve as much information as winit provides and leave
+//! The helpers preserve the information winit provides and leave
 //! fields empty or defaulted where it does not:
 //!
 //! - **Modifier sides.** [`Mods::sides`] always keeps its default value
@@ -104,7 +102,7 @@ use crate::input::scroll;
 /// the delta themselves and use [`scroll_buttons`] with line deltas instead.
 pub const PIXELS_PER_SCROLL_LINE: f64 = 20.0;
 
-/// One wheel step: the Ghostty button and the number of times to send it.
+/// One wheel step: the button and the number of times to send it.
 pub type ScrollStep = (mouse::Button, u32);
 
 /// Vertical and horizontal wheel steps from one scroll event.
@@ -112,10 +110,10 @@ pub type ScrollStep = (mouse::Button, u32);
 /// Either axis may be absent when its delta is zero.
 pub type ScrollSteps = (Option<ScrollStep>, Option<ScrollStep>);
 
-/// Converts a winit physical key code to a Ghostty [`Key`].
+/// Converts a winit physical key code to a terminal [`Key`].
 ///
-/// The mapping is layout-independent, matching Ghostty's physical-key model.
-/// Keys without an exact Ghostty counterpart (and unknown future winit keys)
+/// The mapping is layout-independent.
+/// Keys without a terminal counterpart (and unknown future winit keys)
 /// map to [`Key::Unidentified`]; see the module documentation for the list.
 pub const fn key_from_winit(code: KeyCode) -> Key {
     use KeyCode as C;
@@ -308,7 +306,7 @@ pub const fn key_from_winit(code: KeyCode) -> Key {
     }
 }
 
-/// Converts winit's modifier bitmask to Ghostty [`Mods`].
+/// Converts winit's modifier bitmask to terminal [`Mods`].
 ///
 /// Lock state and modifier sides are not available from
 /// [`ModifiersState`]; see the module
@@ -336,7 +334,7 @@ pub const fn action_from_winit(state: ElementState, repeat: bool) -> Action {
     }
 }
 
-/// Builds a Ghostty [`KeyEvent`] borrowing text from a winit key event.
+/// Builds a terminal [`KeyEvent`] borrowing text from a winit key event.
 ///
 /// The `action` comes from `event.state`/`event.repeat`, the key comes from
 /// `event.physical_key`, and `utf8` borrows `event.text`. Because the result
@@ -376,7 +374,7 @@ pub fn key_event_from_winit_composing<'a>(
     }
 }
 
-/// Extracts Ghostty's unshifted codepoint approximation from a winit event.
+/// Approximates the unshifted codepoint from a winit event.
 ///
 /// Prefers `key_without_modifiers()` when it yields a single character. When
 /// that is missing (common for Ctrl/Alt chords on Windows), falls back to the
@@ -507,7 +505,7 @@ pub fn paste_shortcut_key(event: &WinitKeyEvent, mods: ModifiersState) -> Option
     }
 }
 
-/// Maps a winit mouse button to a Ghostty [`mouse::Button`].
+/// Maps a winit mouse button to a terminal [`mouse::Button`].
 ///
 /// Returns `None` for buttons the terminal mouse protocols cannot represent.
 /// winit's `Other(n)` is platform-native; only the X11 extra-button numbers
@@ -540,7 +538,7 @@ pub const fn mouse_action_from_winit(state: ElementState) -> mouse::Action {
 
 /// Converts a winit scroll delta into vertical and horizontal wheel buttons.
 ///
-/// Returns `(vertical, horizontal)`, where each component is the Ghostty
+/// Returns `(vertical, horizontal)`, where each component is the terminal
 /// button plus a repeat count. Vertical scrolling uses [`mouse::Button::Four`]
 /// (up) and [`mouse::Button::Five`] (down); horizontal scrolling uses
 /// [`mouse::Button::Six`] (left) and [`mouse::Button::Seven`] (right). A zero

@@ -21,8 +21,6 @@ use super::value::{ValueError, split_comma};
 pub use crate::terminal::color::RGB as Color;
 
 /// A color that can also reference the cell foreground or background.
-///
-/// This mirrors Ghostty's `Config.TerminalColor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalColor {
     /// A direct RGB color.
@@ -53,8 +51,6 @@ impl TerminalColor {
 }
 
 /// A color that can be the literal `bright` for bold text.
-///
-/// This mirrors Ghostty's `Config.BoldColor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoldColor {
     /// A direct RGB color.
@@ -79,8 +75,6 @@ pub fn parse_color(value: &str) -> Result<Color, ValueError> {
 }
 
 /// The 256-color palette plus the set of indexes the user changed.
-///
-/// This mirrors Ghostty's `Config.Palette`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// The effective palette.
@@ -113,8 +107,6 @@ impl Palette {
 }
 
 /// A theme name, path, or light/dark pair.
-///
-/// This mirrors Ghostty's `Config.Theme`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     /// Theme used for light mode.

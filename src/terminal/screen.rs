@@ -1518,8 +1518,7 @@ impl Screen {
 
     /// Write a run of narrow codepoints starting at the cursor.
     ///
-    /// This is the row-level core of the batched printer fast path, the
-    /// counterpart of `printSliceFill` in Ghostty. It computes the row and
+    /// The batched printer fast path computes the row and
     /// cell pointer once, writes the cells in a tight loop, and updates the
     /// row flags and refcounts once per run. The cursor does not move: the
     /// caller advances it after the whole row chunk, exactly like `print`.

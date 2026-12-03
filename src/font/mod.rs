@@ -5,11 +5,6 @@
 //! shapes it into glyphs with `rustybuzz`, and rasterizes glyphs with `swash`.
 //! The resulting masks are packed into CPU atlases that a platform backend can
 //! upload to a texture.
-//!
-//! The public types follow the shape of Ghostty's font layer where it matters
-//! for the terminal (cell metrics, per-cluster fallback, face identity), but
-//! discovery and rasterization are implemented with Rust font crates rather
-//! than ported FreeType/CoreText code.
 
 mod atlas;
 mod cache;

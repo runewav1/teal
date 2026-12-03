@@ -106,7 +106,7 @@ pub struct Write<'a> {
     pub can_remember: bool,
 
     /// Terminal-owned reply state, only valid during the callback. This is
-    /// Ghostty's `reply_ctx` and `reply_fn` folded into one closure.
+    /// Callback that sends the reply.
     pub reply_fn: &'a mut dyn FnMut(WriteResult),
 }
 
@@ -200,7 +200,7 @@ pub struct Read<'a> {
     pub can_remember: bool,
 
     /// Terminal-owned reply state, only valid during the callback. This is
-    /// Ghostty's `reply_ctx` and `reply_fn` folded into one closure.
+    /// Callback that sends the reply.
     pub reply_fn: &'a mut dyn FnMut(ReadResult<'_>),
 }
 

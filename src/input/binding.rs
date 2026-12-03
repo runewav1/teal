@@ -96,8 +96,7 @@ impl std::error::Error for Error {}
 
 /// Boolean flags that can be set per binding.
 ///
-/// This mirrors Ghostty's `packed struct`, but is a plain Rust struct so the
-/// fields can be read and written directly. [`Flags::cval`] preserves the
+/// Fields can be read and written directly. [`Flags::cval`] preserves the
 /// packed C bit layout: `consumed` is bit 0, `all` bit 1, `global` bit 2, and
 /// `performable` bit 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

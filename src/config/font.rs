@@ -25,8 +25,7 @@ use super::value::{
 
 /// A repeatable string list.
 ///
-/// This mirrors Ghostty's `Config.RepeatableString`: an empty value clears the
-/// list, any other value appends.
+/// An empty value clears the list; any other value appends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepeatableString(pub Vec<String>);
 
@@ -44,8 +43,6 @@ impl RepeatableString {
 }
 
 /// The named font style to select for a terminal style.
-///
-/// This mirrors Ghostty's `Config.FontStyle`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum FontStyle {
     /// Use whatever style font discovery finds.
@@ -88,8 +85,6 @@ impl fmt::Display for FontStyle {
 }
 
 /// Which missing styles may be synthesized.
-///
-/// This mirrors Ghostty's `Config.FontSyntheticStyle` packed struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontSyntheticStyle {
     pub bold: bool,

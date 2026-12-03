@@ -584,9 +584,8 @@ impl Config {
 
     /// Apply clamping and load the theme overlay.
     ///
-    /// This mirrors Ghostty's `Config.finalize`: the configured theme is
-    /// loaded first and the user's entries are replayed on top, then values are
-    /// clamped. Entries loaded from the theme are tagged with the appearance
+    /// The configured theme is loaded first, then the user's entries are
+    /// replayed and values clamped. Theme entries are tagged with the appearance
     /// that selected it so [`Self::change_conditional_state`] can rebuild the
     /// configuration.
     pub fn finalize(&mut self) {
@@ -757,9 +756,8 @@ impl Config {
 
     /// Reload the configuration from disk, preserving CLI overrides.
     ///
-    /// This mirrors Ghostty's reload behavior: files and themes are re-read,
-    /// then the original `--key[=value]` arguments are applied again so they
-    /// keep winning over file values.
+    /// After re-reading files and themes, apply the original `--key[=value]`
+    /// arguments again so they take precedence over file values.
     pub fn reload(&mut self) {
         *self = self.reloaded();
     }

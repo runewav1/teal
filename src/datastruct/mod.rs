@@ -1,5 +1,3 @@
-//! Data structures ported from Ghostty's `src/datastruct/`.
-//!
-//! Each submodule names the upstream file it ports.
+//! Shared data structures.
 
 pub mod split_tree;

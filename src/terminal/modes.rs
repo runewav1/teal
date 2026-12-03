@@ -652,8 +652,6 @@ impl ReportTag {
 }
 
 /// The state of a mode as reported in a DECRPM response.
-///
-/// This is `Report.State` in Ghostty. The C API integer type is not ported.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportState {
