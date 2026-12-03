@@ -28,7 +28,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +show-config: unexpected argument `{arg}`");
+            eprintln!("teal: +show-config: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -36,39 +36,39 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "default" => match args::bool_value(value) {
                 Some(value) => default = value,
                 None => {
-                    eprintln!("mina: +show-config: invalid value for --{name}");
+                    eprintln!("teal: +show-config: invalid value for --{name}");
                     return Ok(1);
                 }
             },
             "changes-only" => match args::bool_value(value) {
                 Some(value) => changes_only = value,
                 None => {
-                    eprintln!("mina: +show-config: invalid value for --{name}");
+                    eprintln!("teal: +show-config: invalid value for --{name}");
                     return Ok(1);
                 }
             },
             "no-pager" => {
                 if args::bool_value(value).is_none() {
-                    eprintln!("mina: +show-config: invalid value for --{name}");
+                    eprintln!("teal: +show-config: invalid value for --{name}");
                     return Ok(1);
                 }
             }
             "docs" => {
                 if args::bool_value(value).is_none() {
-                    eprintln!("mina: +show-config: invalid value for --{name}");
+                    eprintln!("teal: +show-config: invalid value for --{name}");
                     return Ok(1);
                 }
                 docs = true;
             }
             _ => {
-                eprintln!("mina: +show-config: unknown option `--{name}`");
+                eprintln!("teal: +show-config: unknown option `--{name}`");
                 return Ok(1);
             }
         }
     }
 
     if docs {
-        eprintln!("mina: +show-config: --docs is not implemented; omitting documentation");
+        eprintln!("teal: +show-config: --docs is not implemented; omitting documentation");
     }
 
     let mut defaults = Config::default();

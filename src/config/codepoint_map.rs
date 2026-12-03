@@ -13,7 +13,7 @@
 //! - `font-codepoint-map` stores the family name directly; Ghostty stores a
 //!   font descriptor with an implicit `monospace = false`.
 //! - Clipboard replacements are an enum rather than a tagged union matching the
-//!   terminal formatter, because Mina's formatter does not consume them yet.
+//!   terminal formatter, because Teal's formatter does not consume them yet.
 
 use super::value::ValueError;
 

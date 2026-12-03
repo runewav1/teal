@@ -23,7 +23,7 @@
 //!
 //! # Divergence from Kitty and Partty
 //!
-//! - **Retarget delay.** Kitty waits after the last positioning command. Mina
+//! - **Retarget delay.** Kitty waits after the last positioning command. Teal
 //!   starts the delay on the first observed explicit move and does not restart
 //!   it for subsequent commands in the same window.
 //! - **Wide cursors.** Like Partty, the target uses the real cursor width, so
@@ -55,7 +55,7 @@ const EDGE_EPSILON: f32 = 5e-7;
 
 /// Cursor trail configuration.
 ///
-/// The fields mirror Kitty's options one to one. Mina config keys and the
+/// The fields mirror Kitty's options one to one. Teal config keys and the
 /// helpers that parse their values:
 ///
 /// | Config key | Kitty option | Field | Parser |
@@ -65,7 +65,7 @@ const EDGE_EPSILON: f32 = 5e-7;
 /// | `cursor-trail-start-threshold` | `cursor_trail_start_threshold` | [`Self::start_threshold`] | [`parse_start_threshold`] |
 /// | `cursor-trail-color` | `cursor_trail_color` | [`Self::color`] | [`parse_color`] |
 ///
-/// The `MINA_CURSOR_TRAIL*` environment variables read by [`Self::from_env`]
+/// The `TEAL_CURSOR_TRAIL*` environment variables read by [`Self::from_env`]
 /// use the same value syntax.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorTrailOptions {
@@ -124,43 +124,43 @@ impl CursorTrailOptions {
     }
 
     /// Read the development environment overrides on top of `self`:
-    /// `MINA_CURSOR_TRAIL` (milliseconds), `MINA_CURSOR_TRAIL_DECAY`,
-    /// `MINA_CURSOR_TRAIL_START_THRESHOLD`, and `MINA_CURSOR_TRAIL_COLOR`.
+    /// `TEAL_CURSOR_TRAIL` (milliseconds), `TEAL_CURSOR_TRAIL_DECAY`,
+    /// `TEAL_CURSOR_TRAIL_START_THRESHOLD`, and `TEAL_CURSOR_TRAIL_COLOR`.
     /// Invalid values are reported and ignored.
     pub fn with_env_overrides(mut self) -> Self {
         fn var(name: &str) -> Option<String> {
             std::env::var_os(name).map(|value| value.to_string_lossy().trim().to_owned())
         }
         fn invalid(name: &str, value: &str, expected: &str) {
-            eprintln!("mina: ignoring invalid {name}={value:?} (expected {expected})");
+            eprintln!("teal: ignoring invalid {name}={value:?} (expected {expected})");
         }
 
-        if let Some(value) = var("MINA_CURSOR_TRAIL") {
+        if let Some(value) = var("TEAL_CURSOR_TRAIL") {
             match value.parse::<u64>() {
                 Ok(ms) => self.stationary = Duration::from_millis(ms),
-                Err(_) => invalid("MINA_CURSOR_TRAIL", &value, "milliseconds"),
+                Err(_) => invalid("TEAL_CURSOR_TRAIL", &value, "milliseconds"),
             }
         }
-        if let Some(value) = var("MINA_CURSOR_TRAIL_DECAY") {
+        if let Some(value) = var("TEAL_CURSOR_TRAIL_DECAY") {
             match parse_decay(&value) {
                 Some(decay) => self.decay = decay,
-                None => invalid("MINA_CURSOR_TRAIL_DECAY", &value, "FAST SLOW seconds"),
+                None => invalid("TEAL_CURSOR_TRAIL_DECAY", &value, "FAST SLOW seconds"),
             }
         }
-        if let Some(value) = var("MINA_CURSOR_TRAIL_START_THRESHOLD") {
+        if let Some(value) = var("TEAL_CURSOR_TRAIL_START_THRESHOLD") {
             match parse_start_threshold(&value) {
                 Some(threshold) => self.start_threshold = threshold,
                 None => invalid(
-                    "MINA_CURSOR_TRAIL_START_THRESHOLD",
+                    "TEAL_CURSOR_TRAIL_START_THRESHOLD",
                     &value,
                     "N or X Y cells",
                 ),
             }
         }
-        if let Some(value) = var("MINA_CURSOR_TRAIL_COLOR") {
+        if let Some(value) = var("TEAL_CURSOR_TRAIL_COLOR") {
             match parse_color(&value) {
                 Some(color) => self.color = color,
-                None => invalid("MINA_CURSOR_TRAIL_COLOR", &value, "none or RRGGBB"),
+                None => invalid("TEAL_CURSOR_TRAIL_COLOR", &value, "none or RRGGBB"),
             }
         }
         self.normalized()

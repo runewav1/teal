@@ -1,11 +1,11 @@
 //! `+list-fonts`.
 //!
 //! Ports `src/cli/list_fonts.zig` using the same `fontdb` database that
-//! `mina::font` uses for discovery.
+//! `teal::font` uses for discovery.
 //!
 //! # Divergence from Ghostty
 //!
-//! - `mina::font` has no general enumeration API yet (it loads only the primary
+//! - `teal::font` has no general enumeration API yet (it loads only the primary
 //!   face and its fallbacks), so this command queries `fontdb` directly. The
 //!   crate is already a dependency of the font layer.
 //! - `--family` is a case-insensitive substring match for convenience. The
@@ -31,7 +31,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +list-fonts: unexpected argument `{arg}`");
+            eprintln!("teal: +list-fonts: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -39,14 +39,14 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "family" => match value {
                 Some(value) if !value.is_empty() => family = Some(value.to_owned()),
                 _ => {
-                    eprintln!("mina: +list-fonts: --family requires a value");
+                    eprintln!("teal: +list-fonts: --family requires a value");
                     return Ok(1);
                 }
             },
             "style" => match value {
                 Some(value) => style = Some(value.to_lowercase()),
                 None => {
-                    eprintln!("mina: +list-fonts: --style requires a value");
+                    eprintln!("teal: +list-fonts: --style requires a value");
                     return Ok(1);
                 }
             },
@@ -54,7 +54,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
                 let flag = match args::bool_value(value) {
                     Some(flag) => flag,
                     None => {
-                        eprintln!("mina: +list-fonts: invalid value for --{name}");
+                        eprintln!("teal: +list-fonts: invalid value for --{name}");
                         return Ok(1);
                     }
                 };
@@ -65,7 +65,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
                 }
             }
             _ => {
-                eprintln!("mina: +list-fonts: unknown option `--{name}`");
+                eprintln!("teal: +list-fonts: unknown option `--{name}`");
                 return Ok(1);
             }
         }

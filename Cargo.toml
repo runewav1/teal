@@ -1,16 +1,16 @@
 [package]
-name = "mina"
+name = "teal"
 version = "0.1.0"
 edition = "2024"
-description = "Mina terminal emulator"
+description = "Teal terminal emulator"
 license = "MIT"
 
 [lib]
-name = "mina"
+name = "teal"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mina"
+name = "teal"
 path = "src/main.rs"
 
 [dependencies]

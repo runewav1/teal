@@ -7,7 +7,7 @@
 //! * The parser and [`Command`] own their payload bytes in a [`Vec`], so
 //!   there is no allocator parameter and no explicit `deinit`; dropping the
 //!   value frees the payload.
-//! * Base64 uses Mina's shared SSSE3/NEON decoder and preserves the permissive
+//! * Base64 uses Teal's shared SSSE3/NEON decoder and preserves the permissive
 //!   padding behavior of Ghostty's scalar fallback.
 //! * [`Usage`] and [`Background`] keep their raw 32-bit bit patterns so the
 //!   wire representation is preserved.

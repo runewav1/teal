@@ -22,7 +22,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +validate-config: unexpected argument `{arg}`");
+            eprintln!("teal: +validate-config: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -30,12 +30,12 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "config-file" => match value {
                 Some(value) if !value.is_empty() => config_file = Some(value.to_owned()),
                 _ => {
-                    eprintln!("mina: +validate-config: --config-file requires a value");
+                    eprintln!("teal: +validate-config: --config-file requires a value");
                     return Ok(1);
                 }
             },
             _ => {
-                eprintln!("mina: +validate-config: unknown option `--{name}`");
+                eprintln!("teal: +validate-config: unknown option `--{name}`");
                 return Ok(1);
             }
         }
@@ -45,7 +45,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
         Some(path) => {
             let mut config = Config::default();
             if let Err(err) = config.load_file(Path::new(&path)) {
-                eprintln!("mina: error opening {path}: {err}");
+                eprintln!("teal: error opening {path}: {err}");
                 return Ok(1);
             }
             config.load_pending_includes();

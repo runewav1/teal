@@ -1,6 +1,6 @@
 //! `+list-colors`.
 //!
-//! Ports the plain-output path of `src/cli/list_colors.zig` using Mina's X11
+//! Ports the plain-output path of `src/cli/list_colors.zig` using Teal's X11
 //! color table in [`crate::terminal::x11_color`].
 //!
 //! # Divergence from Ghostty
@@ -19,19 +19,19 @@ use super::args;
 pub fn run(argv: &[String]) -> Result<u8> {
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +list-colors: unexpected argument `{arg}`");
+            eprintln!("teal: +list-colors: unexpected argument `{arg}`");
             return Ok(1);
         };
 
         match name {
             "plain" => {
                 if args::bool_value(value).is_none() {
-                    eprintln!("mina: +list-colors: invalid value for --plain");
+                    eprintln!("teal: +list-colors: invalid value for --plain");
                     return Ok(1);
                 }
             }
             _ => {
-                eprintln!("mina: +list-colors: unknown option `--{name}`");
+                eprintln!("teal: +list-colors: unknown option `--{name}`");
                 return Ok(1);
             }
         }

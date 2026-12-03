@@ -1,20 +1,20 @@
 #Requires -Version 7.3
 
 param(
-    [string]$ResourcesDir = $env:MINA_RESOURCES_DIR
+    [string]$ResourcesDir = $env:TEAL_RESOURCES_DIR
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$ResourcesDir) {
     # Cargo's debug and release binaries share this resource directory.
-    $ResourcesDir = Join-Path $PSScriptRoot '../target/share/mina'
+    $ResourcesDir = Join-Path $PSScriptRoot '../target/share/teal'
 }
 $ResourcesDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResourcesDir)
 
 # The iTerm2-Color-Schemes release pinned in Ghostty's build.zig.zon.
 $url = 'https://deps.files.ghostty.org/ghostty-themes-release-20261123-150633-c7fd7a8.tgz'
 $sha256 = '47D536E04F96A2063D34390D3D0A8F09AD5A579AA89ACFB7B41B331A7967C9BF'
-$temp = [IO.Directory]::CreateTempSubdirectory('mina-themes-').FullName
+$temp = [IO.Directory]::CreateTempSubdirectory('teal-themes-').FullName
 
 try {
     $archive = Join-Path $temp 'themes.tgz'
@@ -36,7 +36,7 @@ try {
                 $entry.Name -cnotmatch '^ghostty/([^/\\<>\"|?*\x00-\x1f]+)$') {
                 throw "Unexpected theme archive entry: $($entry.Name)"
             }
-            # ':' is reserved in Windows filenames and in Mina's theme syntax.
+            # ':' is reserved in Windows filenames and in Teal's theme syntax.
             $name = $Matches[1].Replace(':', [char]0xFF1A)
             $entry.ExtractToFile((Join-Path $staged.FullName $name), $false)
         }

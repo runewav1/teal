@@ -45,7 +45,7 @@ impl TabId {
 
 /// Geometry of a floating pane, normalized to the content area (`0..=1`).
 ///
-/// Partty stores pixels; Mina uses fractions so a resize keeps relative size
+/// Partty stores pixels; Teal uses fractions so a resize keeps relative size
 /// and position without an extra remap pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatingState {
@@ -948,7 +948,7 @@ impl Workspace {
 
 /// Minimum floating pane width as a fraction of the content area.
 ///
-/// Partty enforces 220x160 pixels; normalized Mina geometry approximates that
+/// Partty enforces 220x160 pixels; normalized Teal geometry approximates that
 /// with a floor so keyboard resizing cannot collapse a float.
 const FLOAT_MIN_WIDTH: f32 = 0.1;
 
@@ -957,7 +957,7 @@ const FLOAT_MIN_HEIGHT: f32 = 0.1;
 
 /// Fraction of the content area to move per resize action.
 ///
-/// Ghostty expresses `resize_split` amounts in pixels. Mina has no window size
+/// Ghostty expresses `resize_split` amounts in pixels. Teal has no window size
 /// in the workspace, so the amount is treated as pixels against a 1000-unit
 /// content dimension, matching the tiled approximation.
 fn resize_delta(param: SplitResizeParameter) -> f32 {

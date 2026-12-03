@@ -6,7 +6,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Ghostty prints the doc comment for an option or keybind action. Mina does
+//! - Ghostty prints the doc comment for an option or keybind action. Teal does
 //!   not embed those comments, so a config option is explained by loading the
 //!   effective configuration and printing the matching formatted entry. A
 //!   `key=value` argument applies the override first, so the printed value is
@@ -34,20 +34,20 @@ pub fn run(argv: &[String]) -> Result<u8> {
                 "option" => match value {
                     Some(value) if !value.is_empty() => option_name = Some(value.to_owned()),
                     _ => {
-                        eprintln!("mina: +explain-config: --option requires a value");
+                        eprintln!("teal: +explain-config: --option requires a value");
                         return Ok(1);
                     }
                 },
                 "keybind" => match value {
                     Some(value) if !value.is_empty() => keybind_name = Some(value.to_owned()),
                     _ => {
-                        eprintln!("mina: +explain-config: --keybind requires a value");
+                        eprintln!("teal: +explain-config: --keybind requires a value");
                         return Ok(1);
                     }
                 },
                 "no-pager" => {
                     if args::bool_value(value).is_none() {
-                        eprintln!("mina: +explain-config: invalid value for --no-pager");
+                        eprintln!("teal: +explain-config: invalid value for --no-pager");
                         return Ok(1);
                     }
                 }
@@ -56,7 +56,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
                 _ => match value {
                     Some(value) => target = Some(format!("{name}={value}")),
                     None => {
-                        eprintln!("mina: +explain-config: unknown option `--{name}`");
+                        eprintln!("teal: +explain-config: unknown option `--{name}`");
                         return Ok(1);
                     }
                 },
@@ -65,7 +65,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
         }
 
         if arg.starts_with('-') {
-            eprintln!("mina: +explain-config: unknown option `{arg}`");
+            eprintln!("teal: +explain-config: unknown option `{arg}`");
             return Ok(1);
         }
 
@@ -78,9 +78,9 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     let explicit_option = option_name.is_some();
     let Some(target) = option_name.or(target) else {
-        eprintln!("Usage: mina +explain-config <option>");
-        eprintln!("       mina +explain-config --option=<option>");
-        eprintln!("       mina +explain-config --keybind=<action>");
+        eprintln!("Usage: teal +explain-config <option>");
+        eprintln!("       teal +explain-config --option=<option>");
+        eprintln!("       teal +explain-config --keybind=<action>");
         return Ok(1);
     };
 

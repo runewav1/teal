@@ -291,7 +291,7 @@ impl Session {
         if let Some(pid) = pty.process_id() {
             let exit_proxy = proxy.clone();
             std::thread::Builder::new()
-                .name("mina-child-watch".into())
+                .name("teal-child-watch".into())
                 .spawn(move || watch_child_exit(pid, exit_proxy))
                 .context("failed to start the child exit watcher")?;
         }
@@ -300,7 +300,7 @@ impl Session {
         // after the session and its IO thread are gone.
         let reader_termio = Arc::downgrade(&termio);
         std::thread::Builder::new()
-            .name("mina-pty-reader".into())
+            .name("teal-pty-reader".into())
             .spawn(move || read_pty(reader, reader_termio, wake, proxy))
             .context("failed to start the PTY reader thread")?;
 
@@ -535,8 +535,8 @@ impl Session {
                 IoEvent::SelectionScrollTick(active) => {
                     self.selection_scroll_tick = Some(active);
                 }
-                IoEvent::ResizeFailed(err) => eprintln!("mina: PTY resize failed: {err}"),
-                IoEvent::WriteFailed(err) => eprintln!("mina: PTY write failed: {err}"),
+                IoEvent::ResizeFailed(err) => eprintln!("teal: PTY resize failed: {err}"),
+                IoEvent::WriteFailed(err) => eprintln!("teal: PTY write failed: {err}"),
             }
         }
         changed
@@ -1063,7 +1063,7 @@ const fn xt_checksum_flags(extension: XtChecksumExtension) -> xt_checksum::Flags
     }
 }
 
-/// `TERM` used when the configured `term` is Ghostty's default. Mina does not
+/// `TERM` used when the configured `term` is Ghostty's default. Teal does not
 /// ship the `xterm-ghostty` terminfo entry, so advertising it would break
 /// curses programs, WSL, and ssh sessions that cannot find it.
 const DEFAULT_TERM: &str = "xterm-256color";
@@ -1111,7 +1111,7 @@ fn launch_command(
     };
     builder.env("TERM", term);
     builder.env("COLORTERM", "truecolor");
-    builder.env("TERM_PROGRAM", "mina");
+    builder.env("TERM_PROGRAM", "teal");
     builder.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
 
     for (key, value) in &config.app.env.entries {
@@ -1354,7 +1354,7 @@ mod tests {
                 .get_env("TERM_PROGRAM")
                 .map(|v| v.to_string_lossy().into_owned())
                 .as_deref(),
-            Some("mina")
+            Some("teal")
         );
     }
 

@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use mina::font::{AtlasKind, FontStack, GlyphCache};
+use teal::font::{AtlasKind, FontStack, GlyphCache};
 
 const BACKGROUND: [u8; 4] = [18, 20, 26, 255];
 const GRID: [u8; 4] = [34, 37, 47, 255];

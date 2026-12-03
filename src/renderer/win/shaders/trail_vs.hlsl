@@ -1,4 +1,4 @@
-// Mina cursor trail vertex shader.
+// Teal cursor trail vertex shader.
 //
 // The trail is one arbitrary quadrilateral (it may be sheared or concave) in
 // Kitty's corner order: 0 = (right, top), 1 = (right, bottom),

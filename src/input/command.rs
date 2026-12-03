@@ -9,7 +9,7 @@
 //!   strings are stored directly and [`Command::translated`] is an identity
 //!   clone.
 //! - The libghostty C ABI mirror (`Command.C`, `comptimeCval`, and `cval`) is
-//!   omitted. There is no C API in Mina's input layer.
+//!   omitted. There is no C API in Teal's input layer.
 //! - Upstream builds `defaults` at comptime by iterating the action tag enum
 //!   and calling a per-action switch. Rust has no equivalent reflection, so
 //!   [`defaults`] is built once at runtime with [`std::sync::OnceLock`] from a

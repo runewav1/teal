@@ -5,7 +5,7 @@
 //! parser stays data-only and testable.
 //!
 //! The executor borrows the app's live pieces instead of owning them, so the
-//! host can keep its event loop and state layout unchanged. Actions Mina
+//! host can keep its event loop and state layout unchanged. Actions Teal
 //! cannot perform yet are logged once per action kind and never panic.
 //!
 //! # Reload behavior
@@ -44,7 +44,7 @@ enum InheritKind {
 
 fn zoom_limits() -> (f32, f32) {
     #[cfg(debug_assertions)]
-    if std::env::var("MINA_WIDE_ZOOM").is_ok_and(|value| value == "1") {
+    if std::env::var("TEAL_WIDE_ZOOM").is_ok_and(|value| value == "1") {
         return (2.0, 128.0);
     }
     (6.0, 32.0)
@@ -337,9 +337,9 @@ impl Context<'_> {
             Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
             Action::NewSplit(direction) => {
-                if std::env::var_os("MINA_KEY_DEBUG").is_some() {
+                if std::env::var_os("TEAL_KEY_DEBUG").is_some() {
                     eprintln!(
-                        "mina: new_split {direction:?} workspace={}",
+                        "teal: new_split {direction:?} workspace={}",
                         self.workspace.is_some()
                     );
                 }
@@ -577,7 +577,7 @@ impl Context<'_> {
         ) {
             Ok(session) => Some(session),
             Err(err) => {
-                eprintln!("mina: failed to spawn pane: {err:#}");
+                eprintln!("teal: failed to spawn pane: {err:#}");
                 None
             }
         }
@@ -693,7 +693,7 @@ impl Context<'_> {
                 match renderer.cell_size_for_font(size) {
                     Ok(cell) => cell,
                     Err(err) => {
-                        eprintln!("mina: font size change failed: {err:#}");
+                        eprintln!("teal: font size change failed: {err:#}");
                         return;
                     }
                 }
@@ -722,10 +722,10 @@ impl Context<'_> {
 
     fn open_config(&self) {
         let Some(path) = crate::config::file::default_path() else {
-            eprintln!("mina: cannot locate the configuration file");
+            eprintln!("teal: cannot locate the configuration file");
             return;
         };
-        eprintln!("mina: opening configuration {}", path.display());
+        eprintln!("teal: opening configuration {}", path.display());
 
         let result = if cfg!(windows) {
             Command::new("cmd")
@@ -740,7 +740,7 @@ impl Context<'_> {
             Command::new("xdg-open").arg(&path).spawn()
         };
         if let Err(err) = result {
-            eprintln!("mina: failed to open the configuration: {err}");
+            eprintln!("teal: failed to open the configuration: {err}");
         }
     }
 
@@ -749,7 +749,7 @@ impl Context<'_> {
             return;
         };
         if let Err(err) = workspace.focused_mut().write_input(bytes) {
-            eprintln!("mina: action write failed: {err}");
+            eprintln!("teal: action write failed: {err}");
         }
     }
 
@@ -795,7 +795,7 @@ impl Context<'_> {
             .focused()
             .with_terminal(|terminal| String::from_utf8_lossy(&terminal.title).into_owned());
         if title.is_empty() {
-            eprintln!("mina: copy_title_to_clipboard: the terminal has no title");
+            eprintln!("teal: copy_title_to_clipboard: the terminal has no title");
             return;
         }
         write_clipboard(&title);
@@ -810,7 +810,7 @@ impl Context<'_> {
     fn unsupported(&mut self, action: &Action) {
         let name = action.name();
         if self.reported_unsupported.insert(name) {
-            eprintln!("mina: action not supported yet: {name}");
+            eprintln!("teal: action not supported yet: {name}");
         }
     }
 }
@@ -882,7 +882,7 @@ pub(crate) fn fit_workspace_layout(
                 match renderer.cell_size_for_font(size) {
                     Ok(cell) => cell,
                     Err(err) => {
-                        eprintln!("mina: pane font metrics unavailable: {err:#}");
+                        eprintln!("teal: pane font metrics unavailable: {err:#}");
                         continue;
                     }
                 }
@@ -891,7 +891,7 @@ pub(crate) fn fit_workspace_layout(
             };
             let (cols, rows) = renderer.grid_size_with_cell(surface, (cell_width, cell_height));
             if let Err(err) = session.resize_with_cell_size(cols, rows, cell_width, cell_height) {
-                eprintln!("mina: terminal resize failed: {err:#}");
+                eprintln!("teal: terminal resize failed: {err:#}");
             }
         }
     }
@@ -903,7 +903,7 @@ pub(crate) fn fit_workspace_layout(
 /// press release and auto-repeats.
 ///
 /// `clipboard-paste-protection` refuses a paste that could run commands
-/// (Ghostty prompts; Mina has no prompt yet), and `clipboard-paste-bracketed-safe`
+/// (Ghostty prompts; Teal has no prompt yet), and `clipboard-paste-bracketed-safe`
 /// decides whether bracketed paste mode alone makes multi-line text safe.
 pub(crate) fn paste_from_clipboard(
     session: &mut Session,
@@ -912,7 +912,7 @@ pub(crate) fn paste_from_clipboard(
     let text = match clipboard::read_text() {
         Ok(text) => text,
         Err(err) => {
-            eprintln!("mina: clipboard read failed: {err}");
+            eprintln!("teal: clipboard read failed: {err}");
             return false;
         }
     };
@@ -926,7 +926,7 @@ pub(crate) fn paste_from_clipboard(
     };
     if config.clipboard_paste_protection && !safe {
         eprintln!(
-            "mina: refusing an unsafe clipboard paste (it could run commands); set \
+            "teal: refusing an unsafe clipboard paste (it could run commands); set \
              clipboard-paste-protection = false to allow it"
         );
         return false;
@@ -937,7 +937,7 @@ pub(crate) fn paste_from_clipboard(
         return false;
     }
     if let Err(err) = session.write_input(&bytes) {
-        eprintln!("mina: paste write failed: {err}");
+        eprintln!("teal: paste write failed: {err}");
         return false;
     }
     true
@@ -945,7 +945,7 @@ pub(crate) fn paste_from_clipboard(
 
 fn write_clipboard(text: &str) {
     if let Err(err) = clipboard::write_text(text) {
-        eprintln!("mina: clipboard write failed: {err}");
+        eprintln!("teal: clipboard write failed: {err}");
     }
 }
 
@@ -963,6 +963,6 @@ pub(crate) fn copy_selected_text(text: &str, target: CopyOnSelect) {
     if matches!(target, CopyOnSelect::Primary | CopyOnSelect::Both)
         && let Err(err) = clipboard::write_primary_text(text)
     {
-        eprintln!("mina: primary clipboard write failed: {err}");
+        eprintln!("teal: primary clipboard write failed: {err}");
     }
 }

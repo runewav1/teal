@@ -12,12 +12,15 @@
 //!
 //! - Lines are yielded from a `&str` instead of a streaming `std.Io.Reader`.
 //!   The 4096-byte line cap is not enforced; see [`MAX_LINE_SIZE`].
-//! - The default config path is `$MINA_CONFIG`, then `$XDG_CONFIG_HOME/mina/config`
-//!   or `~/.config/mina/config` on every platform, including Windows. Ghostty
-//!   uses `ghostty/config.ghostty` and its legacy paths.
-//! - Theme lookup searches the user theme directory and then the installed
-//!   resources directory (`MINA_RESOURCES_DIR`, or `<prefix>/share/mina`).
-//!   Ghostty's theme collection can be installed as resources with
+//! - The default config path is `$TEAL_CONFIG`, then `$XDG_CONFIG_HOME/teal/config`
+//!   or `~/.config/teal/config` on every platform, including Windows. When the
+//!   canonical file is absent, an existing `mina/config` from the pre-rebrand
+//!   layout is read as a fallback; files are never moved automatically.
+//!   Ghostty uses `ghostty/config.ghostty` and its legacy paths.
+//! - Theme lookup searches the user theme directory, the pre-rebrand user
+//!   theme directory, and then the installed resources directory
+//!   (`TEAL_RESOURCES_DIR`, or `<prefix>/share/teal`). Ghostty's theme
+//!   collection can be installed as resources with
 //!   `scripts/install-ghostty-themes.ps1`.
 
 use std::fs;
@@ -25,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Ghostty's maximum config line length. Mina does not reject longer lines
+/// Ghostty's maximum config line length. Teal does not reject longer lines
 /// because it reads whole files, but the constant documents the upstream
 /// expectation.
 pub const MAX_LINE_SIZE: usize = 4096;
@@ -133,18 +136,30 @@ impl SourceStamp {
 
 /// The user configuration directory.
 ///
-/// The same `mina` directory under the XDG config root is used on every
-/// platform so a config file is portable between them: `$XDG_CONFIG_HOME/mina`
-/// when set, otherwise `~/.config/mina`. On Windows `~` is the user profile.
+/// The same `teal` directory under the XDG config root is used on every
+/// platform so a config file is portable between them: `$XDG_CONFIG_HOME/teal`
+/// when set, otherwise `~/.config/teal`. On Windows `~` is the user profile.
 pub fn config_dir() -> Option<PathBuf> {
+    config_dir_named("teal")
+}
+
+/// The pre-rebrand Mina configuration directory.
+///
+/// This is a fallback for existing configuration and themes so those files
+/// keep working without being moved.
+fn legacy_config_dir() -> Option<PathBuf> {
+    config_dir_named("mina")
+}
+
+fn config_dir_named(name: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let xdg = PathBuf::from(xdg);
         if xdg.is_absolute() {
-            return Some(xdg.join("mina"));
+            return Some(xdg.join(name));
         }
     }
 
-    super::path::home_dir().map(|home| home.join(".config").join("mina"))
+    super::path::home_dir().map(|home| home.join(".config").join(name))
 }
 
 /// The directory searched for `theme = name` entries.
@@ -154,22 +169,34 @@ pub fn theme_dir() -> Option<PathBuf> {
 
 /// The installed resources directory, used for bundled themes and assets.
 ///
-/// `MINA_RESOURCES_DIR` overrides the location. Otherwise the conventional
-/// `<prefix>/share/mina` layout is assumed relative to the executable.
+/// `TEAL_RESOURCES_DIR` overrides the location. Otherwise the conventional
+/// `<prefix>/share/teal` layout is assumed relative to the executable.
 pub fn resources_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MINA_RESOURCES_DIR") {
+    if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {
         return Some(PathBuf::from(dir));
     }
 
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("..").join("share").join("mina"))
+    let canonical = exe.parent()?.join("..").join("share").join("teal");
+    if canonical.exists() {
+        return Some(canonical);
+    }
+
+    // An existing pre-rebrand installation keeps its bundled resources.
+    let legacy = exe.parent()?.join("..").join("share").join("mina");
+    if legacy.exists() {
+        return Some(legacy);
+    }
+
+    Some(canonical)
 }
 
 /// All directories searched for themes, in priority order.
 ///
-/// The user theme directory comes first, then the installed resources
-/// directory. Directories that do not exist are still returned; callers check
-/// for the file itself.
+/// The user theme directory comes first, then the legacy user theme directory
+/// from the pre-rebrand location, then the installed resources directory.
+/// Directories that do not exist are still returned; callers check for the
+/// file itself.
 pub fn theme_dirs() -> Vec<PathBuf> {
     theme_sources().map(|(dir, _)| dir).collect()
 }
@@ -179,17 +206,39 @@ pub(crate) fn theme_sources() -> impl Iterator<Item = (PathBuf, &'static str)> {
     theme_dir()
         .into_iter()
         .map(|dir| (dir, "user"))
+        .chain(
+            legacy_config_dir()
+                .map(|dir| dir.join("themes"))
+                .into_iter()
+                .map(|dir| (dir, "legacy user")),
+        )
         .chain(resources_dir().map(|dir| (dir.join("themes"), "resources")))
 }
 
 /// The preferred configuration file path.
 ///
-/// `MINA_CONFIG` overrides the default. The path is not required to exist.
+/// `TEAL_CONFIG` overrides the default. The canonical path is
+/// `$XDG_CONFIG_HOME/teal/config` (or `~/.config/teal/config`); when it does
+/// not exist, an existing `mina/config` file from the pre-rebrand layout is
+/// used instead. The path is not required to exist, so `+edit-config` creates
+/// the canonical file when neither location has one.
 pub fn default_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("MINA_CONFIG") {
+    if let Some(path) = std::env::var_os("TEAL_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    config_dir().map(|dir| dir.join("config"))
+
+    let path = config_dir()?.join("config");
+    if path.exists() {
+        return Some(path);
+    }
+
+    if let Some(legacy) = legacy_config_dir().map(|dir| dir.join("config")) {
+        if legacy.exists() {
+            return Some(legacy);
+        }
+    }
+
+    Some(path)
 }
 
 #[cfg(test)]

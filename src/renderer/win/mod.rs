@@ -67,7 +67,7 @@ pub(super) use acrylic::apply_env_overrides as apply_backdrop_env_overrides;
 const FRAME_COUNT: usize = 3;
 /// Animation frame interval until the host reports the display refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-/// How often `MINA_RENDER_DEBUG` prints a render summary.
+/// How often `TEAL_RENDER_DEBUG` prints a render summary.
 const RENDER_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Per-frame values shared by every pane in a frame.
@@ -78,7 +78,7 @@ struct FrameParams {
     now: Instant,
 }
 
-/// Counters printed periodically by `MINA_RENDER_DEBUG`.
+/// Counters printed periodically by `TEAL_RENDER_DEBUG`.
 ///
 /// Per-frame printing would dominate the cost being measured, so values are
 /// accumulated and summarized at [`RENDER_STATS_INTERVAL`] while frames are
@@ -179,7 +179,7 @@ pub struct Renderer {
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
-    /// Print periodic render statistics (`MINA_RENDER_DEBUG=1`).
+    /// Print periodic render statistics (`TEAL_RENDER_DEBUG=1`).
     render_debug: bool,
     render_stats: RenderStats,
     render_stats_at: Option<Instant>,
@@ -226,7 +226,7 @@ impl Renderer {
         options: BackdropOptions,
         config: RendererConfig,
     ) -> Result<Self> {
-        let debug = std::env::var_os("MINA_DX12_DEBUG").is_some();
+        let debug = std::env::var_os("TEAL_DX12_DEBUG").is_some();
         enable_debug_layer(debug);
 
         let factory_flags = if debug {
@@ -259,7 +259,7 @@ impl Renderer {
         let options = options.normalized();
         if debug {
             eprintln!(
-                "mina: initial surface {width}x{height} (scale factor {})",
+                "teal: initial surface {width}x{height} (scale factor {})",
                 window.scale_factor()
             );
         }
@@ -329,7 +329,7 @@ impl Renderer {
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
         // Development override: compare against an uncached frame.
-        let cache_enabled = std::env::var_os("MINA_RENDER_CACHE").is_none_or(|value| {
+        let cache_enabled = std::env::var_os("TEAL_RENDER_CACHE").is_none_or(|value| {
             !matches!(
                 value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no"
@@ -375,7 +375,7 @@ impl Renderer {
             composite_pipeline: None,
             blur_pipeline: None,
             built_generation: None,
-            render_debug: std::env::var_os("MINA_RENDER_DEBUG").is_some(),
+            render_debug: std::env::var_os("TEAL_RENDER_DEBUG").is_some(),
             render_stats: RenderStats::default(),
             render_stats_at: None,
             last_frame_at: None,
@@ -426,12 +426,12 @@ impl Renderer {
         self.frame_interval
     }
 
-    /// Record the host's PTY drain time for `MINA_RENDER_DEBUG`.
+    /// Record the host's PTY drain time for `TEAL_RENDER_DEBUG`.
     pub fn record_drain(&mut self, duration: Duration) {
         self.render_stats.drain_ns += duration.as_nanos() as u64;
     }
 
-    /// Record the host's frame-time snapshot cost for `MINA_RENDER_DEBUG`.
+    /// Record the host's frame-time snapshot cost for `TEAL_RENDER_DEBUG`.
     pub(crate) fn record_snapshot(&mut self, duration: Duration) {
         self.render_stats.snapshot_ns += duration.as_nanos() as u64;
     }
@@ -698,7 +698,7 @@ impl Renderer {
             self.height = height;
         }
 
-        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
             let bounds = match unsafe { swap_chain.GetBuffer::<ID3D12Resource>(0) } {
                 Ok(buffer) => {
                     let desc = unsafe { buffer.GetDesc() };
@@ -706,7 +706,7 @@ impl Renderer {
                 }
                 Err(_) => None,
             };
-            eprintln!("mina: resize {width}x{height} (back buffer {bounds:?})");
+            eprintln!("teal: resize {width}x{height} (back buffer {bounds:?})");
         }
 
         let (back_buffers, rtv_handles) = create_back_buffers(
@@ -796,9 +796,9 @@ impl Renderer {
             self.reset_cursor_trail();
         }
         let state_before = self.buffer_states[index];
-        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
             eprintln!(
-                "mina: render {width}x{height} index {index} opacity {opacity:.2}",
+                "teal: render {width}x{height} index {index} opacity {opacity:.2}",
                 width = self.width,
                 height = self.height
             );
@@ -1170,10 +1170,10 @@ impl Renderer {
             }
         }
 
-        if std::env::var_os("MINA_DX12_DEBUG").is_some() {
+        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
             for pane in panes {
                 eprintln!(
-                    "mina: pane {}x{} at {},{} focused={}",
+                    "teal: pane {}x{} at {},{} focused={}",
                     pane.rect.width, pane.rect.height, pane.rect.x, pane.rect.y, pane.focused
                 );
             }
@@ -1499,7 +1499,7 @@ impl Renderer {
         Ok(atlas_keepalive)
     }
 
-    /// Accumulate `MINA_RENDER_DEBUG` counters and print a periodic summary.
+    /// Accumulate `TEAL_RENDER_DEBUG` counters and print a periodic summary.
     fn record_render_stats(&mut self, now: Instant, build: &FrameBuild) {
         self.render_stats.frames += 1;
         if build.panes_rebuilt > 0 {
@@ -1523,7 +1523,7 @@ impl Renderer {
         let frames = self.render_stats.frames as f64;
         let ms = |ns: u64| ns as f64 / frames / 1.0e6;
         eprintln!(
-            "mina: render stats: {} frames, {} rebuilt, {} panes rebuilt, \
+            "teal: render stats: {} frames, {} rebuilt, {} panes rebuilt, \
              {} rows rebuilt, {} instances uploaded ({:.1} KiB); \
              wait {:.2} ms, build {:.2} ms (geom {:.2}, assemble {:.2}, \
              upload {:.2}), bg {:.2} ms, draw {:.2} ms, submit {:.2} ms, \
@@ -1732,7 +1732,7 @@ fn create_surface(
                         None => "terminal background".to_owned(),
                     };
                     eprintln!(
-                        "mina: backdrop enabled: {} (opacity {:.2}, tint {tint})",
+                        "teal: backdrop enabled: {} (opacity {:.2}, tint {tint})",
                         backdrop.kind().name(),
                         options.opacity
                     );
@@ -1744,7 +1744,7 @@ fn create_surface(
                     // background through it. `frame_opacity` is 1.0 without a
                     // backdrop, and the clear color is premultiplied.
                     eprintln!(
-                        "mina: acrylic backdrop unavailable; continuing with an \
+                        "teal: acrylic backdrop unavailable; continuing with an \
                          opaque composition surface: {err:#}"
                     );
                     return Ok((swap_chain, None));
@@ -1752,9 +1752,9 @@ fn create_surface(
             },
             Err(err) => {
                 eprintln!(
-                    "mina: composition swap chain unavailable ({err:#}); \
+                    "teal: composition swap chain unavailable ({err:#}); \
                      falling back to an opaque window. Restart without \
-                     MINA_ACRYLIC to use a normally redirected window."
+                     TEAL_ACRYLIC to use a normally redirected window."
                 );
             }
         }

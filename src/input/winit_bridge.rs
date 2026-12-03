@@ -1,7 +1,7 @@
 //! Adapter from `winit` 0.30 input events to the ported input encoders.
 //!
 //! This module maps winit's [`KeyCode`], `ModifiersState`,
-//! `KeyEvent`, `MouseButton`, and `MouseScrollDelta` types onto Mina's
+//! `KeyEvent`, `MouseButton`, and `MouseScrollDelta` types onto Teal's
 //! [`crate::input::key`], [`crate::input::key_mods`], and
 //! [`crate::input::mouse`] models so the existing encoders can be called
 //! without leaking winit types into the input layer.

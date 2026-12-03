@@ -5,8 +5,8 @@
 //! OSC 7 / OSC 133) so default ConPTY shells report cwd for
 //! `*-inherit-working-directory`.
 //!
-//! Ghostty bash scripts keep their `GHOSTTY_*` env names. Mina also sets
-//! `MINA_SHELL_FEATURES` / `MINA_SHELL_INTEGRATION` for branding and the
+//! Ghostty bash scripts keep their `GHOSTTY_*` env names. Teal also sets
+//! `TEAL_SHELL_FEATURES` / `TEAL_SHELL_INTEGRATION` for branding and the
 //! PowerShell script.
 
 mod scripts;
@@ -20,7 +20,7 @@ use crate::pty::CommandBuilder;
 
 use scripts::ScriptKind;
 
-/// Shells Mina can inject integration for.
+/// Shells Teal can inject integration for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
     Bash,
@@ -28,7 +28,7 @@ pub enum Shell {
     Fish,
     Nushell,
     Zsh,
-    /// Windows PowerShell / pwsh (Mina extension; Ghostty has no pwsh).
+    /// Windows PowerShell / pwsh (Teal extension; Ghostty has no pwsh).
     Pwsh,
 }
 
@@ -48,7 +48,7 @@ pub fn default_command_builder() -> CommandBuilder {
 
 /// Apply shell-integration env and argv wrapping to `builder`.
 ///
-/// Always sets `GHOSTTY_SHELL_FEATURES` / `MINA_SHELL_FEATURES` when any
+/// Always sets `GHOSTTY_SHELL_FEATURES` / `TEAL_SHELL_FEATURES` when any
 /// feature is enabled (Ghostty sets features even for `shell-integration =
 /// none`). Injection is skipped when the mode is `none` or the shell cannot
 /// be detected / wrapped.
@@ -57,9 +57,9 @@ pub fn apply(builder: &mut CommandBuilder, config: &Config) {
     let cursor_blink = config.cursor.blink.unwrap_or(true);
     if let Some(value) = features_env_value(&features, cursor_blink) {
         builder.env("GHOSTTY_SHELL_FEATURES", &value);
-        builder.env("MINA_SHELL_FEATURES", &value);
+        builder.env("TEAL_SHELL_FEATURES", &value);
     }
-    builder.env("MINA_SHELL_INTEGRATION", "1");
+    builder.env("TEAL_SHELL_INTEGRATION", "1");
 
     if config.app.shell_integration == ShellIntegration::None {
         return;
@@ -131,7 +131,7 @@ fn resolve_shell(mode: ShellIntegration, builder: &CommandBuilder) -> Option<She
 
 fn detect_shell(builder: &CommandBuilder) -> Option<Shell> {
     let exe = if builder.is_default_prog() {
-        // portable-pty empty argv → ComSpec / $SHELL. Mina's
+        // portable-pty empty argv → ComSpec / $SHELL. Teal's
         // [`default_command_builder`] usually supplies a real argv instead.
         PathBuf::from(builder.get_shell())
     } else {
@@ -251,7 +251,7 @@ fn inject_pwsh(builder: &mut CommandBuilder) {
     if argv_has_pwsh_script_flag(argv) {
         return;
     }
-    let Ok(script) = scripts::ensure_script(ScriptKind::MinaPs1) else {
+    let Ok(script) = scripts::ensure_script(ScriptKind::TealPs1) else {
         return;
     };
     let path = script.to_string_lossy().replace('\'', "''");
@@ -465,10 +465,10 @@ mod tests {
         assert!(argv.iter().any(|a| a.eq_ignore_ascii_case("-NoExit")));
         let command = argv.iter().position(|a| a.eq_ignore_ascii_case("-Command"));
         let command = command.expect("-Command");
-        assert!(argv[command + 1].contains("mina.ps1"));
+        assert!(argv[command + 1].contains("teal.ps1"));
         assert_eq!(
             builder
-                .get_env("MINA_SHELL_INTEGRATION")
+                .get_env("TEAL_SHELL_INTEGRATION")
                 .and_then(|v| v.to_str()),
             Some("1")
         );

@@ -11,7 +11,7 @@ pub fn swap_duration(config: &WindowConfig) -> Duration {
     motion_duration(
         config.pane_animation_speed,
         Duration::from_nanos(config.pane_swap_duration.duration),
-        "MINA_PANE_SWAP_MS",
+        "TEAL_PANE_SWAP_MS",
     )
 }
 
@@ -19,7 +19,7 @@ pub fn zoom_duration(config: &WindowConfig) -> Duration {
     motion_duration(
         config.pane_animation_speed,
         Duration::from_nanos(config.pane_zoom_duration.duration),
-        "MINA_PANE_ZOOM_MS",
+        "TEAL_PANE_ZOOM_MS",
     )
 }
 

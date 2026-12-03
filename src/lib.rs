@@ -1,4 +1,4 @@
-//! Mina terminal emulator.
+//! Teal terminal emulator.
 //!
 //! The terminal VT core lives in [`terminal`]. The application, renderer,
 //! font, PTY, and windowing layers will be added on top of it.

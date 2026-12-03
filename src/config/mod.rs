@@ -29,12 +29,13 @@
 //!   `config-file` includes are replayed by recording every effective entry,
 //!   which keeps the theme-overlay ordering correct without a replay step list.
 //! - Light/dark theme selection uses [`conditional::State`], initialized from
-//!   `MINA_THEME=light|dark`; the default is dark because Mina has no system
+//!   `TEAL_THEME=light|dark`; the default is dark because Teal has no system
 //!   appearance integration yet. [`Config::change_conditional_state`] rebuilds
 //!   the configuration and re-reads the variant's theme file.
-//! - Theme lookup searches [`file::theme_dirs`]: the user theme directory and
-//!   then `MINA_RESOURCES_DIR/themes` (or `<prefix>/share/mina/themes`).
-//!   Ghostty ships built-in themes; Mina does not.
+//! - Theme lookup searches [`file::theme_dirs`]: the user theme directory, the
+//!   pre-rebrand user theme directory, and then `TEAL_RESOURCES_DIR/themes` (or
+//!   `<prefix>/share/teal/themes`). Ghostty ships built-in themes; Teal does
+//!   not.
 //! - Diagnostics are recoverable: a bad entry is recorded and loading
 //!   continues. `Config::load_file` still returns I/O errors, like upstream.
 //! - An empty value resets repeatable lists, optional values, and most scalar
@@ -480,7 +481,8 @@ impl Config {
     /// Load the file at [`file::default_path`], if it exists.
     ///
     /// A missing file is not an error; other I/O errors are recorded as
-    /// diagnostics. `MINA_CONFIG` overrides the location.
+    /// diagnostics. `TEAL_CONFIG` overrides the location. When the canonical
+    /// `teal` config is absent, an existing pre-rebrand `mina` config is used.
     pub fn load_default_files(&mut self) {
         let Some(path) = file::default_path() else {
             return;
@@ -2289,7 +2291,7 @@ mod tests {
     fn handles_utf8_bom() {
         for source in ["\u{feff}window-padding-x = 5\n", "window-padding-x = 5\n"] {
             let mut config = Config::default();
-            config.load_str(source, Some(Path::new("/tmp/mina-config/config")));
+            config.load_str(source, Some(Path::new("/tmp/teal-config/config")));
             config.finalize();
             assert!(
                 config.diagnostics().is_empty(),

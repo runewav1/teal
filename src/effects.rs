@@ -7,14 +7,14 @@
 //! on after each PTY drain. Callback state lives in [`Handler::host`].
 //!
 //! This mirrors the effect handling in Ghostty's `Surface.zig` /
-//! `termio/stream_handler.zig` for the options Mina supports so far:
+//! `termio/stream_handler.zig` for the options Teal supports so far:
 //! `enquiry-response`, `title-report`, `clipboard-read`, `clipboard-write`,
 //! `clipboard-write-limit-bytes`, `vt-xt-checksum-report`, and
 //! `vt-window-resize-allowed`.
 //!
 //! # Divergence from Ghostty
 //!
-//! - `clipboard-read`/`clipboard-write = ask` deny the request: Mina has no
+//! - `clipboard-read`/`clipboard-write = ask` deny the request: Teal has no
 //!   permission prompt yet. The first denial is reported once on stderr.
 //! - Only the standard clipboard exists on Windows; OSC 52 requests for the
 //!   primary or selection clipboard are answered as unsupported.
@@ -177,7 +177,7 @@ fn permitted(
             if !host.reported_ask {
                 host.reported_ask = true;
                 eprintln!(
-                    "mina: denied a clipboard {what} request: `ask` needs a prompt, which is not \
+                    "teal: denied a clipboard {what} request: `ask` needs a prompt, which is not \
                      implemented yet; set clipboard-read/clipboard-write = allow to permit it"
                 );
             }
@@ -223,7 +223,7 @@ fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
     match result {
         Ok(()) => request.reply(WriteResult::Success(WriteSuccess::default())),
         Err(err) => {
-            eprintln!("mina: clipboard write failed: {err}");
+            eprintln!("teal: clipboard write failed: {err}");
             request.reply(WriteResult::IoError);
         }
     }
@@ -245,7 +245,7 @@ fn on_clipboard_read(handler: &mut Handler, request: clipboard::Read<'_>) {
     let text = match system_clipboard::read_text() {
         Ok(text) => text,
         Err(err) => {
-            eprintln!("mina: clipboard read failed: {err}");
+            eprintln!("teal: clipboard read failed: {err}");
             request.reply(ReadResult::IoError);
             return;
         }

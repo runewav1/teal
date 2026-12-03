@@ -1,18 +1,18 @@
 //! SIMD helpers for the terminal hot paths.
 //!
 //! The terminal stream uses these scans to keep regular input off the
-//! per-byte state machine. Ghostty uses Zig vectors and Highway; Mina uses
+//! per-byte state machine. Ghostty uses Zig vectors and Highway; Teal uses
 //! `std::arch` with a scalar fallback.
 
 use std::sync::OnceLock;
 
 pub(crate) mod base64;
 
-/// Runtime switch for benchmarking: `MINA_SIMD=0` forces scalar scans.
+/// Runtime switch for benchmarking: `TEAL_SIMD=0` forces scalar scans.
 pub(crate) fn simd_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("MINA_SIMD").map_or(true, |value| {
+        std::env::var("TEAL_SIMD").map_or(true, |value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no"

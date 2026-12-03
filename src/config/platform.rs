@@ -10,7 +10,7 @@
 //! - `gtk-opengl-debug` defaults to `true` in debug builds, matching upstream's
 //!   `builtin.mode == .debug`.
 //! - `gtk-custom-css` paths are recorded but not loaded.
-//! - `macos-option-as-alt` is the `input.OptionAsAlt` enum from Ghostty; Mina
+//! - `macos-option-as-alt` is the `input.OptionAsAlt` enum from Ghostty; Teal
 //!   does not consume it yet.
 
 use super::color::{Color, parse_color};

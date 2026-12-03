@@ -2,11 +2,11 @@
 //!
 //! Ports `src/cli/help.zig` and the per-action help dispatch in
 //! `src/cli/ghostty.zig`. The upstream help strings are generated from Zig doc
-//! comments; Mina keeps a small hand-written table instead.
+//! comments; Teal keeps a small hand-written table instead.
 //!
 //! # Divergence from Ghostty
 //!
-//! - Help text is hand-written and only covers options Mina implements.
+//! - Help text is hand-written and only covers options Teal implements.
 //! - There is no `help_strings` comptime table; [`run_action`] matches on
 //!   [`Action`].
 
@@ -18,18 +18,18 @@ use super::Action;
 pub fn run() -> Result<u8> {
     println!(
         "\
-Usage: mina [+action] [options]
+Usage: teal [+action] [options]
 
-Run the Mina terminal emulator or a specific helper action.
+Run the Teal terminal emulator or a specific helper action.
 
-If no `+action` is specified, run the Mina terminal emulator.
+If no `+action` is specified, run the Teal terminal emulator.
 All configuration keys are available as command line options.
 To specify a configuration key, use the `--<key>=<value>` syntax
 where key and value are the same format you'd put into a configuration
 file. For example, `--font-size=12` or `--font-family=\"Fira Code\"`.
 
 A special command line argument `-e <command>` is reserved for running
-the given command inside the terminal. Mina currently records this
+the given command inside the terminal. Teal currently records this
 argument but does not spawn the command yet.
 
 Available actions:
@@ -56,23 +56,23 @@ pub const fn help_text(action: Action) -> &'static str {
     match action {
         Action::Version => {
             "\
-Usage: mina +version
+Usage: teal +version
 
-Show the version and build information for Mina.
+Show the version and build information for Teal.
 Recognized as either `+version` or `--version`."
         }
         Action::Help => {
             "\
-Usage: mina +help
+Usage: teal +help
 
-Show general help about Mina and list the available actions.
+Show general help about Teal and list the available actions.
 Recognized as either `+help`, `--help`, or `-h`."
         }
         Action::ListFonts => {
             "\
-Usage: mina +list-fonts [options]
+Usage: teal +list-fonts [options]
 
-List the fonts available through Mina's system font discovery.
+List the fonts available through Teal's system font discovery.
 
 When executed with no options, monospaced fonts are listed, sorted by
 family name and then face name. With `--family`, matching families are
@@ -86,7 +86,7 @@ Options:
         }
         Action::ListKeybinds => {
             "\
-Usage: mina +list-keybinds [options]
+Usage: teal +list-keybinds [options]
 
 List the effective keybindings in `keybind = trigger=action` form.
 
@@ -100,9 +100,9 @@ Options:
         }
         Action::ListThemes => {
             "\
-Usage: mina +list-themes [options]
+Usage: teal +list-themes [options]
 
-List themes from the user theme directory and MINA_RESOURCES_DIR/themes.
+List themes from the user theme directory and TEAL_RESOURCES_DIR/themes.
 
 Options:
   --path                 Show the full path to each theme
@@ -112,7 +112,7 @@ Options:
         }
         Action::ListColors => {
             "\
-Usage: mina +list-colors [options]
+Usage: teal +list-colors [options]
 
 List the X11 named RGB colors.
 
@@ -121,7 +121,7 @@ Options:
         }
         Action::ListActions => {
             "\
-Usage: mina +list-actions [options]
+Usage: teal +list-actions [options]
 
 List the actions available to the command palette and keybindings.
 
@@ -130,17 +130,17 @@ Options:
         }
         Action::EditConfig => {
             "\
-Usage: mina +edit-config
+Usage: teal +edit-config
 
 Open the default configuration file with $VISUAL, $EDITOR, or the OS
 default editor. The file and its parent directory are created when
 missing.
 
-This command does not reload a running Mina instance."
+This command does not reload a running Teal instance."
         }
         Action::ShowConfig => {
             "\
-Usage: mina +show-config [options]
+Usage: teal +show-config [options]
 
 Print the effective configuration in a valid configuration file format.
 
@@ -152,9 +152,9 @@ Options:
         }
         Action::ExplainConfig => {
             "\
-Usage: mina +explain-config <option>[=<value>]
-       mina +explain-config --option=<option>
-       mina +explain-config --keybind=<action>
+Usage: teal +explain-config <option>[=<value>]
+       teal +explain-config --option=<option>
+       teal +explain-config --keybind=<action>
 
 Report the effective value of a configuration option. When a value is
 given (`font-size=14`), it is applied first, so the resulting value is
@@ -167,7 +167,7 @@ Options:
         }
         Action::ValidateConfig => {
             "\
-Usage: mina +validate-config [options]
+Usage: teal +validate-config [options]
 
 Load and finalize the configuration and print any diagnostics. Exits
 with status 1 when at least one diagnostic was produced.
@@ -177,53 +177,53 @@ Options:
         }
         Action::ShowFace => {
             "\
-Usage: mina +show-face <codepoint>
+Usage: teal +show-face <codepoint>
 
 Not implemented yet. The font layer does not expose codepoint-to-face
 diagnostics through the CLI."
         }
         Action::Ssh => {
             "\
-Usage: mina +ssh [options]
+Usage: teal +ssh [options]
 
-Not implemented yet. Mina has no SSH integration or remote terminfo
+Not implemented yet. Teal has no SSH integration or remote terminfo
 installation."
         }
         Action::SshCache => {
             "\
-Usage: mina +ssh-cache [options]
+Usage: teal +ssh-cache [options]
 
-Not implemented yet. Mina has no SSH terminfo cache."
+Not implemented yet. Teal has no SSH terminfo cache."
         }
         Action::CrashReport => {
             "\
-Usage: mina +crash-report [options]
+Usage: teal +crash-report [options]
 
-Not implemented yet. Mina has no crash reporter."
+Not implemented yet. Teal has no crash reporter."
         }
         Action::Boo => {
             "\
-Usage: mina +boo
+Usage: teal +boo
 
 Not implemented yet."
         }
         Action::NewWindow => {
             "\
-Usage: mina +new-window
+Usage: teal +new-window
 
-Not implemented yet. Mina has no app IPC."
+Not implemented yet. Teal has no app IPC."
         }
         Action::NewTab => {
             "\
-Usage: mina +new-tab
+Usage: teal +new-tab
 
-Not implemented yet. Mina has no app IPC."
+Not implemented yet. Teal has no app IPC."
         }
         Action::ToggleQuickTerminal => {
             "\
-Usage: mina +toggle-quick-terminal
+Usage: teal +toggle-quick-terminal
 
-Not implemented yet. Mina has no quick terminal or app IPC."
+Not implemented yet. Teal has no quick terminal or app IPC."
         }
     }
 }

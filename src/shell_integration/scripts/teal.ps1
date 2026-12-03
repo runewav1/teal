@@ -1,16 +1,16 @@
 ﻿# ============================================================================
-# Mina Shell Integration for PowerShell (pwsh 7+ / Windows PowerShell 5.1+)
+# Teal Shell Integration for PowerShell (pwsh 7+ / Windows PowerShell 5.1+)
 #
-# Emits OSC 7 (cwd) and OSC 133 (prompt marks) so Mina can inherit the
+# Emits OSC 7 (cwd) and OSC 133 (prompt marks) so Teal can inherit the
 # working directory on new splits/tabs. Based on Partty's PowerShell
 # integration shape, adapted for Ghostty-style OSC 133 / OSC 7.
 # ============================================================================
 
-if ($Global:__MinaState -and $Global:__MinaState.Initialized) {
+if ($Global:__TealState -and $Global:__TealState.Initialized) {
     return
 }
 
-$Global:__MinaState = @{
+$Global:__TealState = @{
     Initialized = $true
     OriginalPrompt = $null
     LastHistoryId = -1
@@ -19,7 +19,7 @@ $Global:__MinaState = @{
     OriginalPSConsoleHostReadLine = $null
 }
 
-function __Mina-UriEncode-Path {
+function __Teal-UriEncode-Path {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return "" }
     $result = [System.Text.StringBuilder]::new($Path.Length * 2)
@@ -40,11 +40,11 @@ function __Mina-UriEncode-Path {
     return $result.ToString()
 }
 
-function __Mina-Path-To-FileUri {
+function __Teal-Path-To-FileUri {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return "" }
     $normalizedPath = $Path.Replace('\', '/')
-    $encoded = __Mina-UriEncode-Path $normalizedPath
+    $encoded = __Teal-UriEncode-Path $normalizedPath
     if ($encoded.StartsWith('//')) {
         return "file:" + $encoded
     }
@@ -54,7 +54,7 @@ function __Mina-Path-To-FileUri {
     return "file:///" + $encoded.TrimStart('/')
 }
 
-function __Mina-Get-SafeCwd {
+function __Teal-Get-SafeCwd {
     try {
         $location = Get-Location
         if ($location.Provider.Name -eq 'FileSystem') {
@@ -71,7 +71,7 @@ function __Mina-Get-SafeCwd {
     }
 }
 
-function __Mina-Emit-OSC {
+function __Teal-Emit-OSC {
     param(
         [string]$Code,
         [string[]]$Params
@@ -85,7 +85,7 @@ function __Mina-Emit-OSC {
     [Console]::Write("${esc}]${payload}${bel}")
 }
 
-$Global:__MinaState.OriginalPrompt = $function:Prompt
+$Global:__TealState.OriginalPrompt = $function:Prompt
 
 function Global:Prompt {
     $realExitCode = $LASTEXITCODE
@@ -101,31 +101,31 @@ function Global:Prompt {
     $currentHistoryId = if ($lastHistory) { $lastHistory.Id } else { -1 }
 
     # OSC 133;D — command finished
-    if ($Global:__MinaState.LastHistoryId -ne -1) {
-        $wasExecuted = $Global:__MinaState.IsInExecution -or (-not $Global:__MinaState.HasPSReadLine)
+    if ($Global:__TealState.LastHistoryId -ne -1) {
+        $wasExecuted = $Global:__TealState.IsInExecution -or (-not $Global:__TealState.HasPSReadLine)
         if ($wasExecuted) {
-            $Global:__MinaState.IsInExecution = $false
-            if ($currentHistoryId -eq $Global:__MinaState.LastHistoryId) {
-                __Mina-Emit-OSC "133" @("D")
+            $Global:__TealState.IsInExecution = $false
+            if ($currentHistoryId -eq $Global:__TealState.LastHistoryId) {
+                __Teal-Emit-OSC "133" @("D")
             }
             else {
-                __Mina-Emit-OSC "133" @("D", "$reportedExitCode")
+                __Teal-Emit-OSC "133" @("D", "$reportedExitCode")
             }
         }
     }
 
     # OSC 133;A — prompt start
-    __Mina-Emit-OSC "133" @("A")
+    __Teal-Emit-OSC "133" @("A")
 
     if (-not $successState) {
-        try { Write-Error "mina-internal" -ErrorAction SilentlyContinue 2>$null } catch {}
+        try { Write-Error "teal-internal" -ErrorAction SilentlyContinue 2>$null } catch {}
     }
     $global:LASTEXITCODE = $realExitCode
 
     $originalOutput = ""
     try {
-        if ($Global:__MinaState.OriginalPrompt) {
-            $originalOutput = & $Global:__MinaState.OriginalPrompt
+        if ($Global:__TealState.OriginalPrompt) {
+            $originalOutput = & $Global:__TealState.OriginalPrompt
         }
         else {
             $originalOutput = "PS $($executionContext.SessionState.Path.CurrentLocation)> "
@@ -135,34 +135,34 @@ function Global:Prompt {
         $originalOutput = "PS> "
     }
 
-    $cwd = __Mina-Get-SafeCwd
+    $cwd = __Teal-Get-SafeCwd
     $esc = [char]0x1b
     $bel = [char]0x07
     $result = $originalOutput
     if ($cwd) {
-        $result += "${esc}]7;$(__Mina-Path-To-FileUri $cwd)${bel}"
+        $result += "${esc}]7;$(__Teal-Path-To-FileUri $cwd)${bel}"
     }
     $result += "${esc}]133;B${bel}"
 
-    $Global:__MinaState.LastHistoryId = $currentHistoryId
+    $Global:__TealState.LastHistoryId = $currentHistoryId
     return $result
 }
 
 if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
-    $Global:__MinaState.HasPSReadLine = $true
-    $Global:__MinaState.OriginalPSConsoleHostReadLine = $function:PSConsoleHostReadLine
+    $Global:__TealState.HasPSReadLine = $true
+    $Global:__TealState.OriginalPSConsoleHostReadLine = $function:PSConsoleHostReadLine
 
     function Global:PSConsoleHostReadLine {
-        $commandLine = $Global:__MinaState.OriginalPSConsoleHostReadLine.Invoke()
-        $Global:__MinaState.IsInExecution = $true
-        __Mina-Emit-OSC "133" @("C")
+        $commandLine = $Global:__TealState.OriginalPSConsoleHostReadLine.Invoke()
+        $Global:__TealState.IsInExecution = $true
+        __Teal-Emit-OSC "133" @("C")
         return $commandLine
     }
 }
 
-$initialCwd = __Mina-Get-SafeCwd
+$initialCwd = __Teal-Get-SafeCwd
 if ($initialCwd) {
-    __Mina-Emit-OSC "7" @("$(__Mina-Path-To-FileUri $initialCwd)")
+    __Teal-Emit-OSC "7" @("$(__Teal-Path-To-FileUri $initialCwd)")
 }
 
-$env:MINA_SHELL_INTEGRATION = "1"
+$env:TEAL_SHELL_INTEGRATION = "1"

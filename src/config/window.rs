@@ -50,7 +50,7 @@ impl WindowPadding {
 
 /// How leftover space is distributed around the terminal grid.
 ///
-/// This mirrors `renderer.size.PaddingBalance`, with `equal` as Mina's default.
+/// This mirrors `renderer.size.PaddingBalance`, with `equal` as Teal's default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PaddingBalance {
     /// Apply the configured padding as-is.
@@ -138,9 +138,9 @@ impl WindowDecoration {
         }
     }
 
-    /// Whether Mina draws the window frame instead of the platform.
+    /// Whether Teal draws the window frame instead of the platform.
     ///
-    /// On Windows the default (`auto`) is client-side: Mina removes the native
+    /// On Windows the default (`auto`) is client-side: Teal removes the native
     /// caption and hosts the drag region and controls itself. `server` keeps
     /// the native frame, and `none` is always borderless.
     #[must_use]
@@ -152,7 +152,7 @@ impl WindowDecoration {
         }
     }
 
-    /// Whether Mina provides an invisible top drag band for a borderless
+    /// Whether Teal provides an invisible top drag band for a borderless
     /// window.
     ///
     /// Nothing is drawn in this band; the terminal remains the only visible

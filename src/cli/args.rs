@@ -91,7 +91,7 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
     let mut help = false;
 
     for arg in args {
-        // Allow `mina -e ghostty +action`: a `-e` before any action means the
+        // Allow `teal -e ghostty +action`: a `-e` before any action means the
         // rest is a command, not an action selection.
         if arg == "-e" && pending.is_none() {
             return Ok(Detection {

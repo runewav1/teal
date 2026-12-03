@@ -6,7 +6,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - `Os` is an enum of the target families Mina builds for rather than Zig's
+//! - `Os` is an enum of the target families Teal builds for rather than Zig's
 //!   full `std.Target.Os.Tag` list. Unknown targets map to [`Os::Other`].
 //! - Only the `theme` key influences configuration loading today. `os` is
 //!   recorded so future app state can use it.
@@ -45,12 +45,12 @@ impl Theme {
         }
     }
 
-    /// Choose the theme from `MINA_THEME`.
+    /// Choose the theme from `TEAL_THEME`.
     ///
-    /// Mina has no system appearance integration yet, so anything other than
-    /// `MINA_THEME=light` selects dark, preserving the previous behavior.
+    /// Teal has no system appearance integration yet, so anything other than
+    /// `TEAL_THEME=light` selects dark, preserving the previous behavior.
     pub fn from_env() -> Self {
-        match std::env::var("MINA_THEME") {
+        match std::env::var("TEAL_THEME") {
             Ok(value) if value.eq_ignore_ascii_case("light") => Self::Light,
             _ => Self::Dark,
         }

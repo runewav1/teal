@@ -4,7 +4,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Mina opens the file with `$VISUAL`/`$EDITOR` when either is set and falls
+//! - Teal opens the file with `$VISUAL`/`$EDITOR` when either is set and falls
 //!   back to the OS opener otherwise. Upstream requires an editor on Unix and
 //!   rejects Windows because it uses `execve`.
 //! - The process is spawned as a child instead of replacing the CLI process.
@@ -23,17 +23,17 @@ use crate::config::file;
 
 /// The template written when the default config file does not exist.
 const TEMPLATE: &str = "\
-# Mina configuration file
+# Teal configuration file
 #
 # Each non-empty line is `key = value`.
-# Run `mina +show-config --default` to see every option, or
-# `mina +explain-config <option>` for the effective value.
+# Run `teal +show-config --default` to see every option, or
+# `teal +explain-config <option>` for the effective value.
 ";
 
 /// Open the configuration file in an editor.
 pub fn run(_argv: &[String]) -> Result<u8> {
     let Some(path) = file::default_path() else {
-        eprintln!("mina: +edit-config: could not determine the configuration path");
+        eprintln!("teal: +edit-config: could not determine the configuration path");
         return Ok(1);
     };
 
@@ -46,7 +46,7 @@ pub fn run(_argv: &[String]) -> Result<u8> {
                 Ok(()) => {}
                 Err(err) => {
                     eprintln!(
-                        "mina: +edit-config: failed to create {}: {err}",
+                        "teal: +edit-config: failed to create {}: {err}",
                         parent.display()
                     );
                     return Ok(1);
@@ -56,7 +56,7 @@ pub fn run(_argv: &[String]) -> Result<u8> {
 
         if let Err(err) = fs::write(&path, TEMPLATE) {
             eprintln!(
-                "mina: +edit-config: failed to create {}: {err}",
+                "teal: +edit-config: failed to create {}: {err}",
                 path.display()
             );
             return Ok(1);
@@ -69,7 +69,7 @@ pub fn run(_argv: &[String]) -> Result<u8> {
         Ok(()) => Ok(0),
         Err(err) => {
             eprintln!(
-                "mina: +edit-config: failed to open {}: {err}",
+                "teal: +edit-config: failed to open {}: {err}",
                 path.display()
             );
             eprintln!("Edit the file manually at the path above.");

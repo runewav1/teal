@@ -5,7 +5,7 @@
 //! This module turns those payloads into a spawnable [`PathBuf`].
 //!
 //! Ghostty validates the OSC 7 hostname on Unix and leaves Windows
-//! unimplemented; Mina follows Partty's Windows-aware `file://` decode so
+//! unimplemented; Teal follows Partty's Windows-aware `file://` decode so
 //! split/tab inheritance works with ConPTY shells.
 
 use std::path::{Path, PathBuf};

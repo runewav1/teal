@@ -7,7 +7,7 @@
 //!
 //! - Inspector, quick-terminal, and macOS-menu bindings are omitted until the
 //!   corresponding actions exist. Tab and split bindings match Ghostty's
-//!   defaults where Mina implements the action.
+//!   defaults where Teal implements the action.
 //! - Windows adds pane swaps and Partty's window move/maximize bindings.
 //! - Ctrl+1 through Ctrl+0 select tabs by position, and Ctrl+Tab switches to
 //!   the last accessed tab.
@@ -40,7 +40,7 @@ impl Keybinds {
             // expression only in debug builds, so never put the call inside it.
             if let Err(err) = set.parse_and_put(entry) {
                 debug_assert!(false, "invalid default keybind {entry}: {err:?}");
-                eprintln!("mina: ignoring invalid default keybind {entry}: {err:?}");
+                eprintln!("teal: ignoring invalid default keybind {entry}: {err:?}");
             }
         }
         Self { set }

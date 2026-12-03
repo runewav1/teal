@@ -1,11 +1,11 @@
 //! `+version` / `--version`.
 //!
-//! Ports the shape of `src/cli/version.zig` for the information Mina actually
+//! Ports the shape of `src/cli/version.zig` for the information Teal actually
 //! has at compile time.
 //!
 //! # Divergence from Ghostty
 //!
-//! - Mina has no build configuration object, commit hash, libxev backend, or
+//! - Teal has no build configuration object, commit hash, libxev backend, or
 //!   GTK/libadwaita versions. Those sections are replaced with the Cargo
 //!   package version, the Rust target, and the enabled backend names.
 //! - No terminal hyperlink is emitted for a commit hash.
@@ -16,7 +16,7 @@ use anyhow::Result;
 pub fn run() -> Result<u8> {
     let version = env!("CARGO_PKG_VERSION");
 
-    println!("Mina {version}");
+    println!("Teal {version}");
     println!();
     println!("Version");
     println!("  - version: {version}");
@@ -34,7 +34,7 @@ pub fn run() -> Result<u8> {
 }
 
 fn channel() -> &'static str {
-    option_env!("MINA_CHANNEL").unwrap_or("local")
+    option_env!("TEAL_CHANNEL").unwrap_or("local")
 }
 
 const fn build_mode() -> &'static str {

@@ -2422,7 +2422,7 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(unique_name("mina-graphics-image-test"));
+            let path = std::env::temp_dir().join(unique_name("teal-graphics-image-test"));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -2430,7 +2430,7 @@ mod tests {
         fn new_in_current_dir() -> Self {
             let path = std::env::current_dir()
                 .unwrap()
-                .join(unique_name("mina-graphics-image-test"));
+                .join(unique_name("teal-graphics-image-test"));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }

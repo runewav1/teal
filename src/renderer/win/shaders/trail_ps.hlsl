@@ -1,4 +1,4 @@
-// Mina cursor trail pixel shader.
+// Teal cursor trail pixel shader.
 //
 // Kitty's `trail.slang`: the trail is masked inside the current cursor
 // rectangle so the live cursor stays crisp, and the output is premultiplied.

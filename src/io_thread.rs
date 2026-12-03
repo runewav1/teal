@@ -252,7 +252,7 @@ impl IoThread {
         let (tx, rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let handle = thread::Builder::new()
-            .name("mina-io".into())
+            .name("teal-io".into())
             .spawn(move || run(writer, resize, wake, event_tx, rx, timings, None))?;
         Ok(Self {
             writer: IoWriter { tx },
@@ -321,7 +321,7 @@ fn run(
                 if resize_retry {
                     emit(&events, &wake, IoEvent::ResizeFailed(err.to_string()));
                 } else {
-                    // The grid in Mina has already changed. Give a transient
+                    // The grid in Teal has already changed. Give a transient
                     // PTY failure another chance even if the window stops moving.
                     pending_resize = Some(size);
                     resize_at = Some(Instant::now() + timings.resize_coalesce);

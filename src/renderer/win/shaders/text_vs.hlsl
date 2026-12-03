@@ -1,4 +1,4 @@
-// Mina text vertex shader.
+// Teal text vertex shader.
 //
 // One instance is one glyph or solid-color quad. The six vertices of the quad
 // are generated from SV_VertexID, so no vertex or index buffer is needed.

@@ -714,13 +714,13 @@ pub enum Action {
     /// Equalize all splits.
     EqualizeSplits,
 
-    /// Toggle whether the focused pane is floating (Mina / Partty).
+    /// Toggle whether the focused pane is floating (Teal / Partty).
     ToggleFloat,
 
-    /// Create a new floating pane (Mina / Partty).
+    /// Create a new floating pane (Teal / Partty).
     NewFloatingPane,
 
-    /// Toggle whether a floating pane follows across tabs (Mina / Partty).
+    /// Toggle whether a floating pane follows across tabs (Teal / Partty).
     ToggleFloatFollow,
 
     /// Reset the window to its default size.

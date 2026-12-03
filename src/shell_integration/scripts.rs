@@ -4,13 +4,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const MINA_PS1: &str = include_str!("scripts/mina.ps1");
+const TEAL_PS1: &str = include_str!("scripts/teal.ps1");
 const GHOSTTY_BASH: &str = include_str!("scripts/ghostty.bash");
 const BASH_PREEXEC: &str = include_str!("scripts/bash-preexec.sh");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptKind {
-    MinaPs1,
+    TealPs1,
     GhosttyBash,
     BashPreexec,
 }
@@ -18,7 +18,7 @@ pub enum ScriptKind {
 impl ScriptKind {
     const fn file_name(self) -> &'static str {
         match self {
-            Self::MinaPs1 => "mina.ps1",
+            Self::TealPs1 => "teal.ps1",
             Self::GhosttyBash => "ghostty.bash",
             Self::BashPreexec => "bash-preexec.sh",
         }
@@ -26,18 +26,18 @@ impl ScriptKind {
 
     const fn contents(self) -> &'static str {
         match self {
-            Self::MinaPs1 => MINA_PS1,
+            Self::TealPs1 => TEAL_PS1,
             Self::GhosttyBash => GHOSTTY_BASH,
             Self::BashPreexec => BASH_PREEXEC,
         }
     }
 }
 
-/// Directory for extracted scripts (`%LOCALAPPDATA%/mina/shell-integration`
-/// on Windows, `~/.local/share/mina/shell-integration` elsewhere), or
-/// `MINA_RESOURCES_DIR/shell-integration` when that env is set and writable.
+/// Directory for extracted scripts (`%LOCALAPPDATA%/teal/shell-integration`
+/// on Windows, `~/.local/share/teal/shell-integration` elsewhere), or
+/// `TEAL_RESOURCES_DIR/shell-integration` when that env is set and writable.
 pub fn cache_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MINA_RESOURCES_DIR") {
+    if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {
         let dir = PathBuf::from(dir).join("shell-integration");
         if ensure_dir(&dir).is_ok() {
             return Some(dir);
@@ -53,7 +53,7 @@ pub fn cache_dir() -> Option<PathBuf> {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
     }?;
-    let dir = base.join("mina").join("shell-integration");
+    let dir = base.join("teal").join("shell-integration");
     ensure_dir(&dir).ok()?;
     Some(dir)
 }
@@ -91,11 +91,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writes_mina_ps1_once() {
-        let path = ensure_script(ScriptKind::MinaPs1).expect("write mina.ps1");
-        assert!(path.ends_with("mina.ps1"));
+    fn writes_teal_ps1_once() {
+        let path = ensure_script(ScriptKind::TealPs1).expect("write teal.ps1");
+        assert!(path.ends_with("teal.ps1"));
         assert!(path.is_file());
-        let again = ensure_script(ScriptKind::MinaPs1).expect("reuse mina.ps1");
+        let again = ensure_script(ScriptKind::TealPs1).expect("reuse teal.ps1");
         assert_eq!(path, again);
     }
 }

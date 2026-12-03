@@ -24,13 +24,13 @@ impl Renderer {
     pub(crate) const SUPPORTS_PANE_SWAP: bool = false;
 
     pub fn new(_window: &Window) -> Result<Self> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     /// API parity with the Direct3D 12 backend. Backdrop options are accepted
     /// and ignored; there is no surface to composite yet.
     pub fn new_with(_window: &Window, _options: BackdropOptions) -> Result<Self> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     /// API parity with the Direct3D 12 backend.
@@ -39,7 +39,7 @@ impl Renderer {
         _options: BackdropOptions,
         _config: RendererConfig,
     ) -> Result<Self> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     pub fn cell_size(&self) -> (u32, u32) {
@@ -105,7 +105,7 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     /// Backdrop support is optional; this backend has no surface at all.
@@ -116,11 +116,11 @@ impl Renderer {
     pub(crate) fn update_backdrop_material(&mut self, _options: BackdropOptions) {}
 
     pub fn render(&mut self, _state: &RenderState) -> Result<()> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     pub fn render_frame(&mut self, _state: &RenderState, _generation: u64) -> Result<()> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     pub fn render_panes(
@@ -130,7 +130,7 @@ impl Renderer {
         _shell: ShellFrame<'_>,
         _clear_rgb: [u8; 3],
     ) -> Result<()> {
-        bail!("mina: no renderer backend for this platform yet")
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     /// Cursor trail options are accepted and ignored.

@@ -1,4 +1,4 @@
-// Mina shell vertex shader.
+// Teal shell vertex shader.
 //
 // One panel is one quad generated from SV_VertexID. Panel geometry and colors
 // arrive as root constants, so the shell needs no vertex or instance buffer.

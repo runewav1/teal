@@ -1,4 +1,4 @@
-//! Mina entry point.
+//! Teal entry point.
 //!
 //! Special actions (`+command`, `--help`, `--version`) run through the CLI
 //! layer and exit. Otherwise the terminal launches with the default
@@ -20,48 +20,48 @@ fn main() -> anyhow::Result<()> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
 
-    let parsed = match mina::cli::args::parse(&args) {
+    let parsed = match teal::cli::args::parse(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!("mina: {err}");
+            eprintln!("teal: {err}");
             std::process::exit(1);
         }
     };
 
     if let Some(action) = parsed.action {
-        let code = mina::cli::run_action(action, &args, parsed.help)?;
+        let code = teal::cli::run_action(action, &args, parsed.help)?;
         flush();
         std::process::exit(code.into());
     }
 
     // In the GUI path these are recoverable: report them and keep starting.
     for diagnostic in &parsed.diagnostics {
-        eprintln!("mina: {diagnostic}");
+        eprintln!("teal: {diagnostic}");
     }
 
     let command = match &parsed.command {
         Some(command) if command.is_empty() => {
-            eprintln!("mina: -e requires a command; ignoring");
+            eprintln!("teal: -e requires a command; ignoring");
             None
         }
         Some(command) => Some(command.clone()),
         None => None,
     };
 
-    let config = mina::config::Config::load_with_cli_args(&parsed.config_args);
+    let config = teal::config::Config::load_with_cli_args(&parsed.config_args);
     match command {
-        Some(command) => mina::app::run_with_config_command(config, Some(command)),
-        None => mina::app::run_with_config(config),
+        Some(command) => teal::app::run_with_config_command(config, Some(command)),
+        None => teal::app::run_with_config(config),
     }
 }
 
 /// Prefer a sideloaded Windows Terminal `conpty.dll` + `OpenConsole.exe` when
-/// `MINA_CONPTY=openconsole`. The host forwards DCS/APC sequences that the
+/// `TEAL_CONPTY=openconsole`. The host forwards DCS/APC sequences that the
 /// inbox conhost drops, which Kitty graphics and Sixel need. Without the
 /// variable, or when the DLL is missing, the inbox ConPTY is used.
 #[cfg(windows)]
 fn configure_conpty() {
-    let sideload = std::env::var("MINA_CONPTY").is_ok_and(|value| {
+    let sideload = std::env::var("TEAL_CONPTY").is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "openconsole" | "sideload"

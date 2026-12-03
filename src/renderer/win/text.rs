@@ -284,7 +284,7 @@ pub(super) struct TextPipeline {
     pane_geometry_end: (usize, usize),
     /// Whether the cached pane geometry matches `frame_keys`.
     frame_valid: bool,
-    /// Per-pane geometry reuse; `MINA_RENDER_CACHE=0` rebuilds every frame.
+    /// Per-pane geometry reuse; `TEAL_RENDER_CACHE=0` rebuilds every frame.
     cache_enabled: bool,
     /// GPU cell-color bitmap and its SRV (slot reserved after the null SRV).
     bg_texture: Option<ID3D12Resource>,
@@ -508,7 +508,7 @@ impl TextPipeline {
 
     /// Enable or disable per-pane geometry caching.
     ///
-    /// Disabling is a development aid (`MINA_RENDER_CACHE=0`) for comparing
+    /// Disabling is a development aid (`TEAL_RENDER_CACHE=0`) for comparing
     /// renderer cost against an uncached frame.
     pub(super) fn set_cache_enabled(&mut self, enabled: bool) {
         self.cache_enabled = enabled;
@@ -2636,7 +2636,7 @@ pub(super) fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
         D3DCompile(
             source.as_ptr() as *const c_void,
             source.len(),
-            s!("mina_text.hlsl"),
+            s!("teal_text.hlsl"),
             None,
             None::<&ID3DInclude>,
             s!("main"),

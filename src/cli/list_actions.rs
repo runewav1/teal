@@ -1,12 +1,12 @@
 //! `+list-actions`.
 //!
-//! Ports the plain-output path of `src/cli/list_actions.zig`, using Mina's
+//! Ports the plain-output path of `src/cli/list_actions.zig`, using Teal's
 //! default command table from [`crate::input::command`].
 //!
 //! # Divergence from Ghostty
 //!
 //! - Upstream generates the list from `input/helpgen_actions.zig`, which
-//!   reflects every variant of the keybind action enum. Mina has no equivalent
+//!   reflects every variant of the keybind action enum. Teal has no equivalent
 //!   runtime reflection, so this command lists the actions that appear in
 //!   [`crate::input::command::defaults`]. That table covers the actions exposed
 //!   through the command palette but not every parseable action.
@@ -27,7 +27,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +list-actions: unexpected argument `{arg}`");
+            eprintln!("teal: +list-actions: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -35,12 +35,12 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "docs" => match args::bool_value(value) {
                 Some(value) => docs = value,
                 None => {
-                    eprintln!("mina: +list-actions: invalid value for --docs");
+                    eprintln!("teal: +list-actions: invalid value for --docs");
                     return Ok(1);
                 }
             },
             _ => {
-                eprintln!("mina: +list-actions: unknown option `--{name}`");
+                eprintln!("teal: +list-actions: unknown option `--{name}`");
                 return Ok(1);
             }
         }

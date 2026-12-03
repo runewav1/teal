@@ -9,7 +9,7 @@
 //! # Chosen Windows APIs
 //!
 //! A swap chain created with `CreateSwapChainForHwnd` must use
-//! `DXGI_ALPHA_MODE_IGNORE`; DWM then treats the surface as opaque. Mina
+//! `DXGI_ALPHA_MODE_IGNORE`; DWM then treats the surface as opaque. Teal
 //! therefore switches to a composition swap chain
 //! (`CreateSwapChainForComposition`, `DXGI_ALPHA_MODE_PREMULTIPLIED`) hosted by
 //! a DirectComposition visual on the same HWND whenever acrylic is enabled.
@@ -21,7 +21,7 @@
 //! paints behind the whole window, including the client area, so the frame is
 //! deliberately not extended: `DwmExtendFrameIntoClientArea` with `-1` margins
 //! makes DWM draw the native caption buttons over a borderless client area,
-//! which Mina has no titlebar to host.
+//! which Teal has no titlebar to host.
 //!
 //! Windows 10 (and Windows 11 before 22H2) reject that attribute; there the
 //! undocumented acrylic accent (`SetWindowCompositionAttribute` with
@@ -72,31 +72,31 @@ pub(in crate::renderer) fn apply_env_overrides(options: &mut BackdropOptions) {
             "1" | "true" | "yes" | "on"
         )
     };
-    if let Some(value) = std::env::var_os("MINA_ACRYLIC") {
+    if let Some(value) = std::env::var_os("TEAL_ACRYLIC") {
         options.enabled = enabled(&value);
     }
-    if let Some(value) = std::env::var_os("MINA_ACRYLIC_KEEP_UNFOCUSED") {
+    if let Some(value) = std::env::var_os("TEAL_ACRYLIC_KEEP_UNFOCUSED") {
         options.keep_unfocused = enabled(&value);
     }
-    if let Some(value) = std::env::var_os("MINA_BACKGROUND_OPACITY") {
+    if let Some(value) = std::env::var_os("TEAL_BACKGROUND_OPACITY") {
         let value = value.to_string_lossy();
         match value.trim().parse::<f32>() {
             Ok(opacity) if opacity.is_finite() => {
                 options.opacity = opacity.clamp(0.0, 1.0);
             }
             _ => eprintln!(
-                "mina: ignoring invalid MINA_BACKGROUND_OPACITY={value:?} \
+                "teal: ignoring invalid TEAL_BACKGROUND_OPACITY={value:?} \
                  (expected 0.0..=1.0); using {}",
                 options.opacity
             ),
         }
     }
-    if let Some(value) = std::env::var_os("MINA_ACRYLIC_TINT") {
+    if let Some(value) = std::env::var_os("TEAL_ACRYLIC_TINT") {
         let value = value.to_string_lossy();
         match parse_hex_color(value.trim()) {
             Some(tint) => options.tint = Some(tint),
             None => eprintln!(
-                "mina: ignoring invalid MINA_ACRYLIC_TINT={value:?} \
+                "teal: ignoring invalid TEAL_ACRYLIC_TINT={value:?} \
                  (expected RRGGBB); using the configured background"
             ),
         }
@@ -132,7 +132,7 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 /// acrylic samples to request a gradient-compatible blur.
 const ACCENT_DEFAULT_FLAGS: u32 = 2;
 /// The blur is untinted; the renderer draws the terminal background tint into
-/// the swap chain so it tracks `RenderState` colors and `MINA_ACRYLIC_TINT`.
+/// the swap chain so it tracks `RenderState` colors and `TEAL_ACRYLIC_TINT`.
 const ACCENT_TRANSPARENT_TINT: u32 = 0x0000_0000;
 
 /// Which Windows composition path ended up providing the blur.

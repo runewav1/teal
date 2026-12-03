@@ -27,7 +27,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +list-themes: unexpected argument `{arg}`");
+            eprintln!("teal: +list-themes: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -35,13 +35,13 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "path" => match args::bool_value(value) {
                 Some(value) => path_names = value,
                 None => {
-                    eprintln!("mina: +list-themes: invalid value for --path");
+                    eprintln!("teal: +list-themes: invalid value for --path");
                     return Ok(1);
                 }
             },
             "plain" => {
                 if args::bool_value(value).is_none() {
-                    eprintln!("mina: +list-themes: invalid value for --plain");
+                    eprintln!("teal: +list-themes: invalid value for --plain");
                     return Ok(1);
                 }
             }
@@ -51,13 +51,13 @@ pub fn run(argv: &[String]) -> Result<u8> {
                     Some("dark") => ColorFilter::Dark,
                     Some("light") => ColorFilter::Light,
                     _ => {
-                        eprintln!("mina: +list-themes: --color must be all, dark, or light");
+                        eprintln!("teal: +list-themes: --color must be all, dark, or light");
                         return Ok(1);
                     }
                 };
             }
             _ => {
-                eprintln!("mina: +list-themes: unknown option `--{name}`");
+                eprintln!("teal: +list-themes: unknown option `--{name}`");
                 return Ok(1);
             }
         }

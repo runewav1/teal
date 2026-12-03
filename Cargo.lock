@@ -699,21 +699,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mina"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "fontdb",
- "notify",
- "portable-pty",
- "rustybuzz",
- "swash",
- "windows",
- "winit",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1568,6 +1553,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "teal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "fontdb",
+ "notify",
+ "portable-pty",
+ "rustybuzz",
+ "swash",
+ "windows",
+ "winit",
 ]
 
 [[package]]

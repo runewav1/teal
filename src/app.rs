@@ -310,7 +310,7 @@ pub fn run_with_config(config: Config) -> Result<()> {
 /// absent, the platform default shell is spawned.
 pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> Result<()> {
     for diagnostic in config.diagnostics() {
-        eprintln!("mina: config: {diagnostic}");
+        eprintln!("teal: config: {diagnostic}");
     }
 
     let event_loop = EventLoop::<SessionEvent>::with_user_event()
@@ -348,7 +348,7 @@ struct App {
     /// Whether the pointer is currently over a window-resize edge, so leaving
     /// the edge can restore the terminal's cursor icon.
     hover_resize: bool,
-    /// Whether the window has no native frame, so Mina must resize it.
+    /// Whether the window has no native frame, so Teal must resize it.
     client_side: bool,
     /// Whether the window has an invisible top drag band.
     client_chrome: bool,
@@ -404,11 +404,11 @@ impl App {
         config: Config,
         initial_command: Option<Vec<String>>,
     ) -> Self {
-        let key_debug = std::env::var_os("MINA_KEY_DEBUG").is_some();
+        let key_debug = std::env::var_os("TEAL_KEY_DEBUG").is_some();
         if key_debug {
             use crate::input::binding::Trigger;
             eprintln!(
-                "mina: keybinds loaded: {} bindings",
+                "teal: keybinds loaded: {} bindings",
                 config.keybinds.set.bindings.len()
             );
             for probe in [
@@ -419,7 +419,7 @@ impl App {
                 "ctrl+tab",
             ] {
                 let Ok(trigger) = Trigger::parse(probe) else {
-                    eprintln!("mina: keybind probe {probe}: parse failed");
+                    eprintln!("teal: keybind probe {probe}: parse failed");
                     continue;
                 };
                 let action = config
@@ -429,7 +429,7 @@ impl App {
                     .get(&trigger)
                     .and_then(Value::as_leaf)
                     .map(|leaf| format!("{:?}", leaf.action));
-                eprintln!("mina: keybind probe {probe}: {action:?}");
+                eprintln!("teal: keybind probe {probe}: {action:?}");
             }
         }
 
@@ -444,7 +444,7 @@ impl App {
         let config_watch = ConfigWatch::new(move || {
             let _ = config_proxy.send_event(SessionEvent::ConfigChanged);
         })
-        .inspect_err(|error| eprintln!("mina: cannot start the config watcher: {error}"))
+        .inspect_err(|error| eprintln!("teal: cannot start the config watcher: {error}"))
         .ok()
         .map(|mut watcher| {
             watcher.update(config.source_paths());
@@ -517,14 +517,14 @@ impl App {
         }
         if !next.diagnostics().is_empty() {
             for diagnostic in next.diagnostics() {
-                eprintln!("mina: config reload rejected: {diagnostic}");
+                eprintln!("teal: config reload rejected: {diagnostic}");
             }
             return;
         }
 
         if let Some(renderer) = &mut self.renderer {
             if let Err(error) = renderer.apply_config(RendererConfig::from_config(&next)) {
-                eprintln!("mina: config reload rejected: {error:#}");
+                eprintln!("teal: config reload rejected: {error:#}");
                 return;
             }
             renderer.update_backdrop_material(BackdropOptions::from_config(&next));
@@ -599,7 +599,7 @@ impl App {
     }
 
     /// The window title: the configured `title`, else the program's title
-    /// (OSC 0/2), else "Mina"; with a bell mark while `bell_in_title`.
+    /// (OSC 0/2), else "Teal"; with a bell mark while `bell_in_title`.
     fn refresh_title(&self) {
         let Some(window) = &self.window else {
             return;
@@ -610,7 +610,7 @@ impl App {
             .title
             .clone()
             .or_else(|| self.workspace.as_ref().and_then(|w| w.focused().title()))
-            .unwrap_or_else(|| "Mina".to_owned());
+            .unwrap_or_else(|| "Teal".to_owned());
         if self.bell_in_title {
             window.set_title(&format!("\u{1F514} {title}"));
         } else {
@@ -626,7 +626,7 @@ impl App {
             let mut bytes = Vec::with_capacity(3);
             focus::encode(event, &mut bytes);
             if let Err(err) = session.write_input(&bytes) {
-                eprintln!("mina: focus write failed: {err}");
+                eprintln!("teal: focus write failed: {err}");
             }
         }
     }
@@ -748,7 +748,7 @@ impl App {
         }
         if (features.audio || features.border) && self.reported_unsupported.insert("bell-features")
         {
-            eprintln!("mina: bell-features audio and border are not supported yet");
+            eprintln!("teal: bell-features audio and border are not supported yet");
         }
     }
 
@@ -942,7 +942,7 @@ impl App {
                 }
             }
             if let Err(err) = session.write_input(&bytes) {
-                eprintln!("mina: scroll write failed: {err}");
+                eprintln!("teal: scroll write failed: {err}");
             }
             return;
         }
@@ -1077,7 +1077,7 @@ impl App {
             && let Err(err) = session.write_input(bytes)
         {
             self.last_mouse_cell = None;
-            eprintln!("mina: mouse write failed: {err}");
+            eprintln!("teal: mouse write failed: {err}");
         }
     }
 
@@ -1272,14 +1272,14 @@ impl App {
             }
             Value::Leader(_) => {
                 if self.reported_unsupported.insert("key sequence") {
-                    eprintln!("mina: keybinding sequences are not supported yet");
+                    eprintln!("teal: keybinding sequences are not supported yet");
                 }
                 return true;
             }
         };
 
         if self.key_debug {
-            eprintln!("mina: keybinding -> {actions:?}");
+            eprintln!("teal: keybinding -> {actions:?}");
         }
 
         let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
@@ -1499,7 +1499,7 @@ impl App {
             self.layout.as_ref(),
         ) && let Err(err) = action::commit_font_zoom(workspace, renderer, layout, zoom)
         {
-            eprintln!("mina: font zoom failed: {err:#}");
+            eprintln!("teal: font zoom failed: {err:#}");
         }
     }
 
@@ -1892,7 +1892,7 @@ impl App {
         // Resolve the backdrop before creating the window: the no-redirection
         // style can only be requested at creation time.
         let backdrop = BackdropOptions::from_config(&self.config);
-        let title = self.config.window.title.as_deref().unwrap_or("Mina");
+        let title = self.config.window.title.as_deref().unwrap_or("Teal");
         let window_config = &self.config.window;
         // `window-width`/`window-height` are in cells, which needs the
         // renderer's cell size: start hidden, size the window, then show it.
@@ -1944,9 +1944,9 @@ impl App {
         // the key path while a composition is active.
         //
         // Some Windows IMEs route ordinary key input through composition and
-        // can swallow chords before winit reports KeyboardInput. `MINA_IME=0`
+        // can swallow chords before winit reports KeyboardInput. `TEAL_IME=0`
         // disables IME for debugging or for users who do not need it.
-        let ime_allowed = std::env::var("MINA_IME").map_or(true, |value| {
+        let ime_allowed = std::env::var("TEAL_IME").map_or(true, |value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no"
@@ -1992,7 +1992,7 @@ impl App {
 
 impl ApplicationHandler<SessionEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if std::env::var_os("MINA_SCROLLBACK_DEBUG").is_some()
+        if std::env::var_os("TEAL_SCROLLBACK_DEBUG").is_some()
             && let Some(workspace) = self.workspace.as_mut()
         {
             let mut resident = 0;
@@ -2006,7 +2006,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 panes += 1;
             }
             eprintln!(
-                "mina: scrollback stats: {panes} panes, {resident} bytes resident backing, \
+                "teal: scrollback stats: {panes} panes, {resident} bytes resident backing, \
                  {compressed} bytes compressed"
             );
         }
@@ -2031,7 +2031,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.sync_cursor();
             }
             Err(err) => {
-                eprintln!("mina: startup failed: {err:#}");
+                eprintln!("teal: startup failed: {err:#}");
                 event_loop.exit();
             }
         }
@@ -2102,7 +2102,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {
-                eprintln!("mina: PTY error: {err}");
+                eprintln!("teal: PTY error: {err}");
             }
         }
     }
@@ -2134,7 +2134,7 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 if self.key_debug {
-                    eprintln!("mina: focus={focused}");
+                    eprintln!("teal: focus={focused}");
                 }
                 let changed = self.focused != focused;
                 self.focused = focused;
@@ -2377,7 +2377,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     key_event.composing = false;
                 }
                 if self.key_debug {
-                    eprintln!("mina: key event {key_event:?}");
+                    eprintln!("teal: key event {key_event:?}");
                 }
 
                 // Configured keybindings take precedence over key encoding.
@@ -2409,7 +2409,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 ) {
                     Ok(changed) => changed,
                     Err(err) => {
-                        eprintln!("mina: key write failed: {err}");
+                        eprintln!("teal: key write failed: {err}");
                         return;
                     }
                 };
@@ -2421,7 +2421,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.request_redraw();
                 }
                 if self.key_debug {
-                    eprintln!("mina: encoded {:02x?}", self.key_bytes);
+                    eprintln!("teal: encoded {:02x?}", self.key_bytes);
                 }
                 self.hide_cursor_for_typing();
                 if selection_cleared {
@@ -2433,7 +2433,7 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             WindowEvent::Ime(event) => {
                 if self.key_debug {
-                    eprintln!("mina: ime {event:?}");
+                    eprintln!("teal: ime {event:?}");
                 }
                 let Some(text) = self.ime.update(&event) else {
                     return;
@@ -2449,7 +2449,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 };
                 if let Err(err) = session.write_input(text.as_bytes()) {
-                    eprintln!("mina: IME commit write failed: {err}");
+                    eprintln!("teal: IME commit write failed: {err}");
                 }
                 let selection_cleared = self.config.terminal.selection_clear_on_typing
                     && session.clear_selection_if_present();
@@ -2476,7 +2476,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let dpi_changed = match renderer.set_scale_factor(scale) {
                     Ok(changed) => changed,
                     Err(err) => {
-                        eprintln!("mina: DPI change failed: {err:#}");
+                        eprintln!("teal: DPI change failed: {err:#}");
                         return;
                     }
                 };
@@ -2532,7 +2532,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // changed layout or this pane wasn't visible on the last frame.
                 action::fit_workspace_layout(workspace, renderer, layout);
                 if let Err(err) = surface_resize {
-                    eprintln!("mina: resize failed: {err:#}");
+                    eprintln!("teal: resize failed: {err:#}");
                     return;
                 }
                 let capture_start = Instant::now();
@@ -2591,7 +2591,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // The terminal fills the window until a shell view submits UI items.
                 if let Err(err) = renderer.render_panes(&panes, None, ShellFrame::EMPTY, clear_rgb)
                 {
-                    eprintln!("mina: render failed: {err:#}");
+                    eprintln!("teal: render failed: {err:#}");
                     return;
                 }
                 self.content_redraw = false;

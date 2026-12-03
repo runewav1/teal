@@ -2,7 +2,7 @@
 #
 # The package is built and signed by the Windows Terminal release pipeline.
 # We verify the package hash before extracting conpty.dll and OpenConsole.exe
-# for one architecture and copying them next to a Mina build.
+# for one architecture and copying them next to a Teal build.
 [CmdletBinding()]
 param(
     [ValidateSet('x86', 'x64', 'arm64')]

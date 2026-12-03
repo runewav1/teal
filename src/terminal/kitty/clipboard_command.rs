@@ -16,7 +16,7 @@
 //!   failure aborts in this port.
 //! - [`base64`] handles strict framing (required padding, no whitespace,
 //!   padding only as a terminal suffix) and reset-at-terminal-padding
-//!   behavior. Complete payloads use Mina's shared base64 decoder.
+//!   behavior. Complete payloads use Teal's shared base64 decoder.
 //! - [`Payload`] stores only the decoded data; the Zig `buf`/`data` split
 //!   exists to free the allocation and is not needed for an owning `Vec`.
 //! - `mimeIterator` becomes [`Payload::mime_iterator`], which yields

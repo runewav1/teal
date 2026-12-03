@@ -11,7 +11,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - Ghostty's `Termio` also owns the backend process and the reader. Mina's
+//! - Ghostty's `Termio` also owns the backend process and the reader. Teal's
 //!   session owns the process and runs PTY reads and writes on separate threads.
 
 use std::sync::{Mutex, PoisonError};

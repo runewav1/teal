@@ -1,4 +1,4 @@
-// Mina text pixel shader.
+// Teal text pixel shader.
 //
 // atlasMode 0 samples an R8 coverage atlas; atlasMode 1 samples an RGBA color
 // atlas (color emoji). The output is straight alpha blended by the pipeline.

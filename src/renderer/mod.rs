@@ -169,12 +169,12 @@ pub const DEFAULT_BACKDROP_OPACITY: f32 = 0.85;
 /// - `background` — the tint color. The terminal background is still used by
 ///   the renderer if a caller leaves [`BackdropOptions::tint`] as `None`.
 ///
-/// On Windows the `MINA_*` environment variables provide development overrides:
+/// On Windows the `TEAL_*` environment variables provide development overrides:
 ///
-/// - `MINA_ACRYLIC` — `1`/`true`/`yes`/`on` enables the backdrop.
-/// - `MINA_BACKGROUND_OPACITY` — tint/clear opacity in `0.0..=1.0`.
-/// - `MINA_ACRYLIC_TINT` — optional `RRGGBB` tint override.
-/// - `MINA_ACRYLIC_KEEP_UNFOCUSED` — keep the blur while unfocused.
+/// - `TEAL_ACRYLIC` — `1`/`true`/`yes`/`on` enables the backdrop.
+/// - `TEAL_BACKGROUND_OPACITY` — tint/clear opacity in `0.0..=1.0`.
+/// - `TEAL_ACRYLIC_TINT` — optional `RRGGBB` tint override.
+/// - `TEAL_ACRYLIC_KEEP_UNFOCUSED` — keep the blur while unfocused.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropOptions {
     /// Whether the platform backdrop should be attempted.
@@ -202,7 +202,7 @@ impl BackdropOptions {
     /// Build backdrop options from the loaded configuration.
     ///
     /// The environment variables listed on the type override the file values,
-    /// so existing `MINA_ACRYLIC=1` invocations keep working.
+    /// so existing `TEAL_ACRYLIC=1` invocations keep working.
     pub fn from_config(config: &Config) -> Self {
         let mut options = Self::for_config(config);
         options.apply_env_overrides();

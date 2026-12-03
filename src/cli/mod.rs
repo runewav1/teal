@@ -1,11 +1,11 @@
 //! Command-line interface and helper actions.
 //!
 //! This ports the action dispatch in `src/cli/ghostty.zig` plus the commands
-//! under `src/cli/` that Mina's current configuration and font layers can
+//! under `src/cli/` that Teal's current configuration and font layers can
 //! support. [`args`] ports the argument semantics of `src/cli/args.zig` and the
 //! `+action` detection of `src/cli/action.zig`.
 //!
-//! Every action is invoked as `mina +<action>`. `--version` always maps to
+//! Every action is invoked as `teal +<action>`. `--version` always maps to
 //! [`Action::Version`] and `--help`/`-h` fall back to [`Action::Help`] unless a
 //! `+action` is present.
 //!
@@ -16,7 +16,7 @@
 //! - There is no pager or terminal UI. Output is always the plain listing that
 //!   upstream emits when stdout is not a TTY.
 //! - `-e` is parsed and retained by [`args`], but the GUI host cannot spawn an
-//!   initial command yet. Launching `mina -e cmd` opens the terminal and warns
+//!   initial command yet. Launching `teal -e cmd` opens the terminal and warns
 //!   that the command was ignored; see [`args::Parsed::command`].
 //! - Upstream actions that depend on app IPC, SSH integration, crash reporting,
 //!   or renderer diagnostics are stubs that print `not implemented` and exit

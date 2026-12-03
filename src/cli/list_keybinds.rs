@@ -24,7 +24,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("mina: +list-keybinds: unexpected argument `{arg}`");
+            eprintln!("teal: +list-keybinds: unexpected argument `{arg}`");
             return Ok(1);
         };
 
@@ -32,7 +32,7 @@ pub fn run(argv: &[String]) -> Result<u8> {
             "default" => match args::bool_value(value) {
                 Some(value) => default = value,
                 None => {
-                    eprintln!("mina: +list-keybinds: invalid value for --default");
+                    eprintln!("teal: +list-keybinds: invalid value for --default");
                     return Ok(1);
                 }
             },
@@ -40,12 +40,12 @@ pub fn run(argv: &[String]) -> Result<u8> {
             // `--plain` selects the output mode we always use.
             "docs" | "plain" => {
                 if args::bool_value(value).is_none() {
-                    eprintln!("mina: +list-keybinds: invalid value for --{name}");
+                    eprintln!("teal: +list-keybinds: invalid value for --{name}");
                     return Ok(1);
                 }
             }
             _ => {
-                eprintln!("mina: +list-keybinds: unknown option `--{name}`");
+                eprintln!("teal: +list-keybinds: unknown option `--{name}`");
                 return Ok(1);
             }
         }
