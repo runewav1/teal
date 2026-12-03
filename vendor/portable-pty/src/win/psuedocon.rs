@@ -10,11 +10,12 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{mem, ptr};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, S_OK};
 use windows_sys::Win32::System::Console::COORD;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -48,7 +49,11 @@ impl ConPtyFuncs {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        let mut flags = LOAD_LIBRARY_SEARCH_SYSTEM32;
+        if path.is_absolute() {
+            flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+        }
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), flags) };
         if module.is_null() {
             return None;
         }
@@ -81,45 +86,26 @@ impl ConPtyFuncs {
     }
 }
 
-/// Opt-in sideloading of a `conpty.dll` / `OpenConsole.exe` host (the
-/// Windows Terminal approach), which forwards DCS/APC/unknown sequences the
-/// inbox conhost filters out. Set before the first PTY is spawned; the host
-/// is pinned at first use.
-static SIDELOAD_OPENCONSOLE: AtomicBool = AtomicBool::new(false);
+static OPENCONSOLE_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
-/// Enable (or disable) preferring a sideloaded conpty.dll host.
-pub fn set_sideload_openconsole(enabled: bool) {
-    SIDELOAD_OPENCONSOLE.store(enabled, Ordering::SeqCst);
+/// Prefer a bundled ConPTY DLL and OpenConsole host in an absolute directory.
+/// Call before spawning the first PTY; the backend is pinned at first use.
+pub fn set_openconsole_directory(directory: PathBuf) {
+    if directory.is_absolute() {
+        let _ = OPENCONSOLE_DIRECTORY.set(directory);
+    }
 }
 
 fn load_conpty() -> ConPtyFuncs {
-    // If the kernel doesn't export these functions then their system is
-    // too old and we cannot run.
-    let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
-        "this system does not support conpty.  Windows 10 October 2018 or newer is required",
-    );
-
-    // Sideloading is opt-in: only when enabled do we prefer a conpty.dll
-    // (which hosts its own OpenConsole.exe) deployed alongside the app.
-    if !SIDELOAD_OPENCONSOLE.load(Ordering::SeqCst) {
-        return kernel;
-    }
-
-    // Look next to the executable first (works regardless of CWD), then CWD.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    if let Some(dir) = OPENCONSOLE_DIRECTORY.get()
+        && dir.join("OpenConsole.exe").is_file()
+        && let Some(sideloaded) = ConPtyFuncs::open(&dir.join("conpty.dll"))
     {
-        candidates.push(dir.join("conpty.dll"));
+        return sideloaded;
     }
-    candidates.push(PathBuf::from("conpty.dll"));
-
-    for candidate in candidates {
-        if let Some(sideloaded) = ConPtyFuncs::open(&candidate) {
-            return sideloaded;
-        }
-    }
-    kernel
+    ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
+        "this system does not support conpty.  Windows 10 October 2018 or newer is required",
+    )
 }
 
 static CONPTY: OnceLock<ConPtyFuncs> = OnceLock::new();

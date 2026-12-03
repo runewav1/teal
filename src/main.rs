@@ -55,19 +55,32 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Prefer a sideloaded Windows Terminal `conpty.dll` + `OpenConsole.exe` when
-/// `TEAL_CONPTY=openconsole`. The host forwards DCS/APC sequences that the
-/// inbox conhost drops, which Kitty graphics and Sixel need. Without the
-/// variable, or when the DLL is missing, the inbox ConPTY is used.
+/// Use the packaged OpenConsole host by default. Development builds can
+/// opt into a pair next to the executable with `TEAL_CONPTY=openconsole`.
 #[cfg(windows)]
 fn configure_conpty() {
-    let sideload = std::env::var("TEAL_CONPTY").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "openconsole" | "sideload"
-        )
-    });
-    portable_pty::win::set_sideload_openconsole(sideload);
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let packaged = exe.with_file_name("teal-conpty");
+    let mode = std::env::var("TEAL_CONPTY").unwrap_or_else(|_| "auto".into());
+    let directory = match mode.trim().to_ascii_lowercase().as_str() {
+        "auto" => packaged,
+        "openconsole" | "sideload"
+            if packaged.join("conpty.dll").is_file()
+                && packaged.join("OpenConsole.exe").is_file() =>
+        {
+            packaged
+        }
+        "openconsole" | "sideload" => {
+            let Some(parent) = exe.parent() else {
+                return;
+            };
+            parent.to_owned()
+        }
+        _ => return,
+    };
+    portable_pty::win::set_openconsole_directory(directory);
 }
 
 #[cfg(windows)]

@@ -14,7 +14,7 @@ pub mod conpty;
 mod procthreadattr;
 mod psuedocon;
 
-pub use psuedocon::set_sideload_openconsole;
+pub use psuedocon::set_openconsole_directory;
 
 use filedescriptor::OwnedHandle;
 

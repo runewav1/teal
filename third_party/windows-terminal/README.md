@@ -51,8 +51,11 @@ Then run Teal with:
 $env:TEAL_CONPTY = 'openconsole'
 ```
 
-Without `TEAL_CONPTY`, or when `conpty.dll` is missing next to `teal.exe`,
-Teal uses the inbox ConPTY. The choice is fixed when the first PTY starts.
+Installed Teal automatically uses the bundled pair in `teal-conpty\` next to
+`teal.exe`. A manually fetched pair next to `teal.exe` still requires
+`TEAL_CONPTY=openconsole`. Set `TEAL_CONPTY=inbox` to override either layout.
+If the pair is incomplete or its DLL cannot be loaded, Teal uses the inbox
+ConPTY. The choice is fixed when the first PTY starts.
 
 ## Update
 
@@ -68,13 +71,9 @@ package downloads successfully. Review the diff, refresh `LICENSE` and
 `NOTICE.md` from the matching Windows Terminal source when they change, then
 re-run the Windows smoke and performance checks.
 
-## Pipeline
+## Packaging
 
-```powershell
-cargo build --release
-pwsh scripts/fetch-conpty.ps1 -Profile release
-```
-
-For a packaged layout, point `-Destination` at the directory that will hold
-`teal.exe`. A pinned fetch is deterministic and fails if the package hash does
-not match.
+Use [`scripts/build-windows-installer.ps1`](../../scripts/build-windows-installer.ps1)
+to stage the pinned package for Windows Setup and Scoop. See the
+[Windows packaging guide](../../installer/windows/BUILDING.md) for commands
+and install modes. Ordinary Cargo builds do not download or install ConPTY.

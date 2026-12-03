@@ -18,6 +18,10 @@ Commit `fd5085b`: Modernization pass replaces the legacy Windows dependency stac
   API calls (`SZ`/`EXPAND_SZ`/`MULTI_SZ` semantics preserved)
 - all `winapi` types replaced with `windows-sys` equivalents
 
+Teal passes an absolute directory for the optional OpenConsole host.
+ConPTY loads the pair only from that directory and falls back to kernel32
+if it cannot load it. The working directory is no longer searched.
+
 Commit `ced5596`: Documentation-only wording/formatting fix in this file.
 
 Commit `a3d401b`: Fixes an inverted success check in `TerminateProcess`.

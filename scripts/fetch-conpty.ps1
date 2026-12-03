@@ -79,38 +79,46 @@ $null = New-Item -ItemType Directory -Force $cache
 $nupkg = Join-Path $cache "$packagePath.$targetVersion.nupkg"
 if (!(Test-Path $nupkg)) {
     $url = "$flat/$targetVersion/$packagePath.$targetVersion.nupkg"
-    Invoke-WebRequest -Uri $url -OutFile $nupkg -UseBasicParsing
+    $download = Join-Path $cache "$([guid]::NewGuid()).download"
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $download -UseBasicParsing
+        try {
+            [IO.File]::Move($download, $nupkg)
+        } catch [IO.IOException] {
+            # Another build may have published the same cached package.
+            if (!(Test-Path -LiteralPath $nupkg -PathType Leaf)) { throw }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Force }
+    }
 }
 
 $actual = (Get-FileHash $nupkg -Algorithm SHA256).Hash.ToUpperInvariant()
 if (!$Update) {
     $expected = (Get-Content $hashFile -Raw).Trim().ToUpperInvariant()
     if ($actual -ne $expected) {
-        Remove-Item $nupkg -Force
-        throw "SHA256 mismatch for $packageId $targetVersion`nexpected $expected`nactual   $actual"
+        throw "SHA256 mismatch for $packageId $targetVersion`nexpected $expected`nactual   $actual`nRemove '$nupkg' to retry the download."
     }
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$extract = Join-Path $cache "extract-$Architecture"
-if (Test-Path $extract) {
-    Remove-Item $extract -Recurse -Force
-}
-[IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $extract)
-
-$dll = Join-Path $extract "runtimes/win-$Architecture/native/conpty.dll"
-$hostExe = Join-Path $extract "build/native/runtimes/$Architecture/OpenConsole.exe"
-if (!(Test-Path $dll) -or !(Test-Path $hostExe)) {
-    throw "Package $targetVersion does not contain $Architecture binaries"
-}
-
 $dest = if ($Destination) { $Destination } else { Join-Path $repo "target/$Profile" }
 if (![IO.Path]::IsPathRooted($dest)) {
     $dest = Join-Path $repo $dest
 }
-$null = New-Item -ItemType Directory -Force $dest
-Copy-Item $dll (Join-Path $dest 'conpty.dll') -Force
-Copy-Item $hostExe (Join-Path $dest 'OpenConsole.exe') -Force
+$archive = [IO.Compression.ZipFile]::OpenRead($nupkg)
+try {
+    $dll = $archive.GetEntry("runtimes/win-$Architecture/native/conpty.dll")
+    $hostExe = $archive.GetEntry("build/native/runtimes/$Architecture/OpenConsole.exe")
+    if (!$dll -or !$hostExe) {
+        throw "Package $targetVersion does not contain $Architecture binaries"
+    }
+    $null = New-Item -ItemType Directory -Force $dest
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($dll, (Join-Path $dest 'conpty.dll'), $true)
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($hostExe, (Join-Path $dest 'OpenConsole.exe'), $true)
+} finally {
+    $archive.Dispose()
+}
 
 # Keep attribution with any directory that redistributes the binaries.
 $noticeDir = Join-Path $dest 'third_party/windows-terminal'
