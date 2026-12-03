@@ -10,7 +10,10 @@ use std::io::Write;
 
 fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
-    attach_parent_console();
+    {
+        attach_parent_console();
+        configure_conpty();
+    }
 
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -50,6 +53,21 @@ fn main() -> anyhow::Result<()> {
         Some(command) => mina::app::run_with_config_command(config, Some(command)),
         None => mina::app::run_with_config(config),
     }
+}
+
+/// Prefer a sideloaded Windows Terminal `conpty.dll` + `OpenConsole.exe` when
+/// `MINA_CONPTY=openconsole`. The host forwards DCS/APC sequences that the
+/// inbox conhost drops, which Kitty graphics and Sixel need. Without the
+/// variable, or when the DLL is missing, the inbox ConPTY is used.
+#[cfg(windows)]
+fn configure_conpty() {
+    let sideload = std::env::var("MINA_CONPTY").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "openconsole" | "sideload"
+        )
+    });
+    portable_pty::win::set_sideload_openconsole(sideload);
 }
 
 #[cfg(windows)]
