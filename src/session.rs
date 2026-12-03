@@ -727,6 +727,9 @@ impl Session {
         termio.apply_config(config);
         let terminal = termio.terminal_mut();
         terminal.colors = terminal_colors(config);
+        // Existing ANSI-colored cells still reference palette indices. Refresh
+        // the render snapshot's palette even when none of those rows changed.
+        terminal.flags.dirty.palette = true;
         terminal.set_default_cursor_style(cursor_style(config.cursor.style));
         terminal.set_default_cursor_blink(cursor_blink(config));
         terminal.set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
