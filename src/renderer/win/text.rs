@@ -2133,6 +2133,9 @@ fn push_cell_glyphs(
     fg: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
+    if cell.raw.codepoint() == crate::terminal::kitty::graphics_unicode::PLACEHOLDER {
+        return;
+    }
     let bold = cell.style.bold();
 
     // Fast path: one codepoint and no combining marks. The generic path below
@@ -2851,7 +2854,7 @@ fn create_instance_buffer(
     ))
 }
 
-fn create_upload_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resource> {
+pub(super) fn create_upload_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -2885,7 +2888,7 @@ fn create_upload_buffer(device: &ID3D12Device, size: u64) -> Result<ID3D12Resour
             &mut resource,
         )
     }
-    .context("failed to create an atlas upload buffer")?;
+    .context("failed to create an upload buffer")?;
     resource.context("upload buffer creation returned no resource")
 }
 

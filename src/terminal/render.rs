@@ -38,7 +38,7 @@
 //! - The [`RenderState`] retains memory between updates, exactly like
 //!   upstream. Drop (or call [`RenderState::deinit`]) to release it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::color;
 use super::cursor;
@@ -455,6 +455,14 @@ pub struct ImagePlacement {
     pub source_y: u32,
     pub source_width: u32,
     pub source_height: u32,
+}
+
+/// Decoded pixels of an image generation referenced by the render snapshot.
+pub struct ImagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub format: super::kitty::graphics_command::Format,
+    pub data: Vec<u8>,
 }
 
 /// Iterates over the image placements found by the last update.
@@ -1052,6 +1060,12 @@ impl RenderState {
         self.kitty.placements_generation
     }
 
+    /// Decoded pixels from the same snapshot as the placements. The keys are
+    /// the globally unique image generations carried by `ImagePlacement`.
+    pub fn image_pixels(&self) -> &HashMap<u64, ImagePixels> {
+        &self.kitty.pixels
+    }
+
     /// Update highlights from flattened highlights.
     ///
     /// This does not clear previous highlights; callers must clear them first
@@ -1423,6 +1437,7 @@ struct Kitty {
     placed: Vec<ImagePlacement>,
     placed_prev: Vec<ImagePlacement>,
     placements_generation: u64,
+    pixels: HashMap<u64, ImagePixels>,
 }
 
 impl Kitty {
@@ -1432,6 +1447,7 @@ impl Kitty {
         self.placed.clear();
         self.placed_prev.clear();
         self.placements_generation = 0;
+        self.pixels.clear();
         self.stale = false;
     }
 
@@ -1542,7 +1558,36 @@ fn update_slow(state: &mut RenderState, t: &mut Terminal, roots_stale: bool) {
 
     if runs_changed || !placed_eql(&state.kitty.placed, &state.kitty.placed_prev) {
         state.kitty.placements_generation = state.kitty.placements_generation.wrapping_add(1);
+        capture_image_pixels(state, &t.screens.active().kitty_images);
     }
+}
+
+fn capture_image_pixels(state: &mut RenderState, storage: &ImageStorage) {
+    let mut pixels = std::mem::take(&mut state.kitty.pixels);
+    let mut visible = HashSet::new();
+    for placement in state.image_placement_iterator() {
+        let generation = placement.image_generation;
+        if !visible.insert(generation) || pixels.contains_key(&generation) {
+            continue;
+        }
+        let Some(image) = storage.image_by_id(placement.image_id) else {
+            continue;
+        };
+        let data = image.render_data();
+        if let Some(bytes) = data.bytes() {
+            pixels.insert(
+                generation,
+                ImagePixels {
+                    width: image.width,
+                    height: image.height,
+                    format: image.format,
+                    data: bytes.to_vec(),
+                },
+            );
+        }
+    }
+    pixels.retain(|generation, _| visible.contains(generation));
+    state.kitty.pixels = pixels;
 }
 
 /// True if two placement lists are identical in order and content.
@@ -4520,6 +4565,73 @@ mod tests {
         print(&mut t, "world");
         state.update(&mut t);
         assert_eq!(0, state.image_placements_generation());
+    }
+
+    #[test]
+    fn image_snapshot_tracks_pending_pixels_replacement_and_eviction() {
+        let mut t = terminal(10, 5);
+        t.width_px = 100;
+        t.height_px = 50;
+        let s = t.screens.active_mut();
+        let pending = s
+            .kitty_images
+            .add_pending_image(
+                &mut s.pages,
+                Image {
+                    id: 1,
+                    width: 1,
+                    height: 1,
+                    format: Format::Rgb,
+                    data: Data::Pending(3),
+                    ..Image::default()
+                },
+            )
+            .unwrap();
+        fixed_placement(&mut t, 1, 0, 0, 1, 1);
+        fixed_placement(&mut t, 2, 1, 0, 1, 1);
+
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        assert!(state.image_pixels().is_empty());
+
+        pending
+            .complete(&mut t.screens.active_mut().kitty_images, vec![255, 0, 0])
+            .unwrap();
+        state.update(&mut t);
+        let generation = state
+            .image_placement_iterator()
+            .next()
+            .unwrap()
+            .image_generation;
+        assert_eq!(2, placement_count(&state));
+        assert_eq!(1, state.image_pixels().len());
+        assert_eq!(
+            [255, 0, 0],
+            state.image_pixels()[&generation].data.as_slice()
+        );
+
+        fixed_image(&mut t, 1);
+        fixed_placement(&mut t, 1, 0, 0, 1, 1);
+        assert_eq!(
+            [255, 0, 0],
+            state.image_pixels()[&generation].data.as_slice()
+        );
+        state.update(&mut t);
+        let replacement = state
+            .image_placement_iterator()
+            .next()
+            .unwrap()
+            .image_generation;
+        assert!(!state.image_pixels().contains_key(&generation));
+        assert_eq!(
+            [0, 0, 0],
+            state.image_pixels()[&replacement].data.as_slice()
+        );
+
+        let s = t.screens.active_mut();
+        s.kitty_images.set_limit(&mut s.pages, 0);
+        state.update(&mut t);
+        assert!(state.image_pixels().is_empty());
     }
 
     #[test]

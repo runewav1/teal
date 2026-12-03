@@ -2,6 +2,7 @@
 
 mod acrylic;
 mod composite;
+mod image;
 mod shell;
 mod text;
 mod trail;
@@ -52,10 +53,11 @@ use crate::renderer::{
     BackdropBlur, BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
     ShellItem, SurfaceRect, TabBarFrame,
 };
-use crate::terminal::render::RenderState;
+use crate::terminal::render::{ImageLayer, RenderState};
 
 use self::acrylic::Backdrop;
 use self::composite::{CompositeEffect, Compositor};
+use self::image::{FrameImages, ImageDraws, ImagePipeline};
 use self::shell::{Pipeline, ShellPipeline};
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
@@ -125,6 +127,7 @@ struct FrameResources {
     fence: u64,
     /// Upload buffers referenced by that submission.
     uploads: Vec<ID3D12Resource>,
+    images: FrameImages,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +162,7 @@ pub struct Renderer {
     fence_value: u64,
     fence_event: HANDLE,
     text: TextPipeline,
+    images: ImagePipeline,
     glyph_cache: GlyphCache,
     cursor_trail: CursorTrail,
     trail_view: Option<TrailView>,
@@ -299,6 +303,7 @@ impl Renderer {
                 base,
                 fence: 0,
                 uploads: Vec::new(),
+                images: FrameImages::default(),
             });
         }
         let command_list = frames[0].list.clone();
@@ -353,6 +358,7 @@ impl Renderer {
             fence_value: 0,
             fence_event,
             text,
+            images: ImagePipeline::default(),
             glyph_cache,
             cursor_trail,
             trail_view: None,
@@ -835,7 +841,22 @@ impl Renderer {
                 .context("failed to reset the command list")?;
         }
 
-        let recorded = self.record(index, state_before, state, opacity, trail_quad.as_ref());
+        let image_draws = ImageDraws::new(
+            state,
+            self.surface_rect(),
+            self.text.scissor(),
+            origin,
+            1.0,
+            [cell_width as f32, cell_height as f32],
+        );
+        let recorded = self.record(
+            index,
+            state_before,
+            state,
+            opacity,
+            trail_quad.as_ref(),
+            &image_draws,
+        );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
         self.frames[index].uploads = recorded?;
@@ -971,6 +992,7 @@ impl Renderer {
                 .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
         }
         self.text.atlas_uploads_submitted();
+        self.images.submitted(&self.frames[index].images);
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
         let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
         // Even if Present or DirectComposition fails, the command list was
@@ -992,7 +1014,15 @@ impl Renderer {
         state: &RenderState,
         opacity: f32,
         trail_quad: Option<&TrailQuad>,
+        image_draws: &ImageDraws,
     ) -> Result<Vec<ID3D12Resource>> {
+        let frame_images = &mut self.frames[index].images;
+        self.images.prepare(
+            &self.device,
+            &self.command_list,
+            frame_images,
+            std::iter::once(state),
+        )?;
         let atlas_keepalive = self
             .text
             .upload_atlases(&self.command_list, &self.glyph_cache)?;
@@ -1031,9 +1061,17 @@ impl Renderer {
             self.command_list.ClearRenderTargetView(rtv, &clear, None);
         }
 
-        // Kitty's order: the trail goes over cell backgrounds and under glyphs
+        let draw_images = |layer| {
+            self.images.draw(
+                &self.command_list,
+                &self.frames[index].images,
+                image_draws,
+                layer,
+            );
+        };
+        draw_images(ImageLayer::BelowBackground);
+        // The trail goes over cell backgrounds and under glyphs
         // and the live cursor (its shader masks the cursor rectangle).
-        let atlas_keepalive = atlas_keepalive;
         if self.text.pane_draw_count() > 0 {
             let draw = self.text.pane_draw(0).clone();
             let cell_opacity = self.cell_background_opacity(opacity);
@@ -1049,12 +1087,14 @@ impl Renderer {
                 ),
             )?;
         }
+        draw_images(ImageLayer::BelowText);
         self.text.draw_background(&self.command_list);
         if let Some(quad) = trail_quad {
             self.trail
                 .draw(&self.command_list, quad, Some(self.text.scissor()))?;
         }
         self.text.draw_foreground(&self.command_list);
+        draw_images(ImageLayer::AboveText);
 
         self.transition(
             &self.back_buffers[index],
@@ -1169,6 +1209,16 @@ impl Renderer {
         self.text.prepare_cell_backgrounds()?;
         self.render_stats.bg_ns += bg_start.elapsed().as_nanos() as u64;
 
+        let frame_images = &mut self.frames[index].images;
+        self.images.prepare(
+            &self.device,
+            &self.command_list,
+            frame_images,
+            panes
+                .iter()
+                .filter(|pane| !pane.rect.intersection(surface).is_empty())
+                .map(|pane| pane.state),
+        )?;
         let atlas_keepalive = self
             .text
             .upload_atlases(&self.command_list, &self.glyph_cache)?;
@@ -1198,6 +1248,7 @@ impl Renderer {
         self.trail_view = trail_view;
         let draw_start = Instant::now();
         let back_buffer = &self.back_buffers[index];
+        let frame_images = &self.frames[index].images;
         enum Draw {
             Pane(usize),
             HoppingTrail,
@@ -1349,6 +1400,19 @@ impl Renderer {
                 None
             };
 
+            let image_draws = ImageDraws::new(
+                pane.state,
+                surface,
+                self.text.scissor(),
+                origin,
+                placement.scale,
+                draw.cell_size,
+            );
+            let draw_images = |layer| {
+                self.images
+                    .draw(&self.command_list, frame_images, &image_draws, layer);
+            };
+            draw_images(ImageLayer::BelowBackground);
             let cell_opacity = self.cell_background_opacity(pane_opacity);
             self.text.draw_cell_backgrounds(
                 &self.command_list,
@@ -1361,6 +1425,7 @@ impl Renderer {
                     self.text.scissor(),
                 ),
             )?;
+            draw_images(ImageLayer::BelowText);
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
             if let Some(quad) = focused_trail.as_ref() {
@@ -1371,6 +1436,7 @@ impl Renderer {
             }
             self.text
                 .draw_foreground_range(&self.command_list, &draw.batch_range);
+            draw_images(ImageLayer::AboveText);
             let dim = self
                 .config
                 .splits
@@ -1568,6 +1634,7 @@ impl Renderer {
         self.wait_fence(self.fence_value)?;
         for frame in &mut self.frames {
             frame.uploads.clear();
+            frame.images.release_resources();
         }
         self.text.clear_retired();
         Ok(())
@@ -1579,6 +1646,7 @@ impl Renderer {
         let fence = self.frames[index].fence;
         self.wait_fence(fence)?;
         self.frames[index].uploads.clear();
+        self.frames[index].images.release_resources();
         Ok(())
     }
 

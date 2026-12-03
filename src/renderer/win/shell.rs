@@ -50,6 +50,7 @@ pub(super) enum Shader {
     Panel,
     Composite,
     Blur,
+    Image,
 }
 
 impl Shader {
@@ -193,7 +194,7 @@ pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<P
 
     let mut blend = D3D12_BLEND_DESC::default();
     blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: matches!(shader, Shader::Panel).into(),
+        BlendEnable: matches!(shader, Shader::Panel | Shader::Image).into(),
         LogicOpEnable: false.into(),
         SrcBlend: D3D12_BLEND_ONE,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
@@ -258,7 +259,7 @@ pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<P
     };
     let mut desc = desc;
     let pipeline_state = unsafe { device.CreateGraphicsPipelineState(&desc) }
-        .context("failed to create the shell pipeline state");
+        .context("failed to create the quad pipeline state");
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
 
     Ok(Pipeline {
@@ -273,15 +274,22 @@ fn compile_pixel_shader(shader: Shader) -> Result<Vec<u8>> {
         Shader::Composite => include_str!("shaders/composite_ps.hlsl"),
         Shader::Panel => include_str!("shaders/shell_ps.hlsl"),
         Shader::Blur => include_str!("shaders/backdrop_blur_ps.hlsl"),
+        Shader::Image => {
+            return compile_shader(include_str!("shaders/image_ps.hlsl"), s!("ps_5_1"));
+        }
     };
     compile_shader(&format!("{MASK}\n{shader}"), s!("ps_5_1"))
 }
 
 fn create_root_signature(device: &ID3D12Device, shader: Shader) -> Result<ID3D12RootSignature> {
-    let composite = !matches!(shader, Shader::Panel);
+    let textured = !matches!(shader, Shader::Panel);
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: if matches!(shader, Shader::Blur) { 1 } else { 3 },
+        NumDescriptors: if matches!(shader, Shader::Composite) {
+            3
+        } else {
+            1
+        },
         ..Default::default()
     };
     let sampler = D3D12_STATIC_SAMPLER_DESC {
@@ -320,14 +328,10 @@ fn create_root_signature(device: &ID3D12Device, shader: Shader) -> Result<ID3D12
         },
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: if composite { 2 } else { 1 },
+        NumParameters: if textured { 2 } else { 1 },
         pParameters: parameters.as_ptr(),
-        NumStaticSamplers: u32::from(composite),
-        pStaticSamplers: if composite {
-            &sampler
-        } else {
-            std::ptr::null()
-        },
+        NumStaticSamplers: u32::from(textured),
+        pStaticSamplers: if textured { &sampler } else { std::ptr::null() },
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
 
@@ -369,6 +373,32 @@ mod tests {
         compile_pixel_shader(Shader::Panel).expect("shell pixel shader");
         compile_pixel_shader(Shader::Composite).expect("compositor pixel shader");
         compile_pixel_shader(Shader::Blur).expect("backdrop blur pixel shader");
+        compile_pixel_shader(Shader::Image).expect("Kitty image pixel shader");
+    }
+
+    #[test]
+    fn image_shaders_link_into_a_dx12_pipeline() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+        };
+
+        // WARP checks the pipeline even without a physical GPU. Hosts without
+        // a DX12 runtime can still run the independent shader compilation test.
+        let Ok(factory) =
+            (unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) })
+        else {
+            return;
+        };
+        let Ok(adapter) = (unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }) else {
+            return;
+        };
+        let mut device = None;
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_ok() {
+            create_pipeline(&device.expect("WARP device"), Shader::Image)
+                .expect("Kitty image pipeline");
+        }
     }
 
     #[test]

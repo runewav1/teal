@@ -334,6 +334,7 @@ struct App {
     layout: Option<ContentLayout>,
     layout_motion: Option<LayoutMotion>,
     motion_frame_at: Option<Instant>,
+    image_frame_at: Option<Instant>,
     motion_interval: Duration,
     presented_motion: Option<ContentLayout>,
     font_motion: Option<FontMotion>,
@@ -458,6 +459,7 @@ impl App {
             layout: None,
             layout_motion: None,
             motion_frame_at: None,
+            image_frame_at: None,
             motion_interval: Duration::from_millis(16),
             presented_motion: None,
             font_motion: None,
@@ -2043,16 +2045,16 @@ impl ApplicationHandler<SessionEvent> for App {
             self.apply_scroll(steps, route);
         }
 
-        // Merge the backend's cursor trail deadline with workspace transitions.
+        // Merge cursor, workspace, and terminal image animation deadlines.
         let animation = self
             .renderer
             .as_ref()
             .and_then(Renderer::next_frame_deadline);
         let now = Instant::now();
-        let animation = match (animation, self.motion_frame_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let animation = [animation, self.motion_frame_at, self.image_frame_at]
+            .into_iter()
+            .flatten()
+            .min();
         // PTY floods mark content_redraw and wait for the next refresh slot
         // instead of stacking one RedrawRequested per Wakeup.
         let content = self.content_redraw.then(|| {
@@ -2510,6 +2512,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
                 .min();
 
+                self.image_frame_at = None;
                 let (Some(renderer), Some(workspace)) =
                     (self.renderer.as_mut(), self.workspace.as_mut())
                 else {
@@ -2531,7 +2534,11 @@ impl ApplicationHandler<SessionEvent> for App {
                         && pane.rect.height != 0
                         && let Some(session) = workspace.session_mut(pane.id)
                     {
-                        session.capture_output();
+                        session.capture_output(capture_start);
+                        if let Some(at) = session.image_frame_deadline() {
+                            self.image_frame_at =
+                                Some(self.image_frame_at.map_or(at, |other| at.min(other)));
+                        }
                     }
                 }
                 renderer.record_snapshot(capture_start.elapsed());

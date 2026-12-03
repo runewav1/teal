@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use winit::event_loop::EventLoopProxy;
@@ -81,6 +81,7 @@ pub struct Session {
     viewport_scrolled: bool,
     /// When the child process was spawned.
     spawned_at: Instant,
+    image_frame_at: Option<Instant>,
     /// Effect events collected from the handler by the host drain.
     events: Vec<HostEvent>,
     /// The host has observed output that has not reached a snapshot yet.
@@ -318,6 +319,7 @@ impl Session {
             viewport_generation: 0,
             viewport_scrolled: false,
             spawned_at: Instant::now(),
+            image_frame_at: None,
             events: Vec::new(),
             snapshot_pending: false,
             render_held: false,
@@ -368,16 +370,21 @@ impl Session {
         self.with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?))
     }
 
-    /// Capture accumulated PTY output for a frame. Clean panes do not need
-    /// the terminal lock, and held panes keep their previous snapshot.
-    pub(crate) fn capture_output(&mut self) {
-        if !self.snapshot_pending {
+    /// Capture accumulated PTY output and advance due image animations for
+    /// a frame. Held panes keep their previous snapshot.
+    pub(crate) fn capture_output(&mut self, now: Instant) {
+        if !self.snapshot_pending && self.image_frame_at.is_none_or(|at| now < at) {
             return;
         }
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         // A new hold may have arrived since the host drained the effects.
         if termio.terminal().modes.get(Mode::SynchronizedOutput) {
+            self.render_held = true;
+            return;
+        }
+        let image_changed = self.tick_image_animation(&mut termio, now);
+        if !self.snapshot_pending && !image_changed {
             return;
         }
         self.begin_render_update(&mut termio);
@@ -388,8 +395,26 @@ impl Session {
 
     /// Refresh the render state while the caller already holds the lock.
     fn update_render_state_locked(&mut self, termio: &mut Termio) {
+        if !termio.terminal().modes.get(Mode::SynchronizedOutput) {
+            self.tick_image_animation(termio, Instant::now());
+        }
         self.begin_render_update(termio);
         self.render_state.end_update();
+    }
+
+    fn tick_image_animation(&mut self, termio: &mut Termio, now: Instant) -> bool {
+        // The core animation clock uses elapsed whole milliseconds.
+        let elapsed = now.saturating_duration_since(self.spawned_at);
+        let storage = &mut termio.terminal_mut().screens.active_mut().kitty_images;
+        let generation = storage.generation;
+        self.image_frame_at = storage
+            .animation_tick(elapsed.as_millis() as u64)
+            .map(|delay| now + Duration::from_millis(delay));
+        generation != storage.generation
+    }
+
+    pub(crate) fn image_frame_deadline(&self) -> Option<Instant> {
+        self.image_frame_at.filter(|_| !self.render_held)
     }
 
     fn begin_render_update(&mut self, termio: &mut Termio) {
@@ -432,7 +457,7 @@ impl Session {
     /// Take parsed output and IO-thread events and refresh the render state.
     pub fn drain(&mut self) -> bool {
         let (changed, _) = self.drain_events(false);
-        self.capture_output();
+        self.capture_output(Instant::now());
         changed
     }
 
