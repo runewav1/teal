@@ -66,6 +66,7 @@ pub mod path;
 pub mod platform;
 pub mod quick_terminal;
 pub mod terminal;
+pub mod ui;
 pub mod value;
 pub(crate) mod watch;
 pub mod window;
@@ -337,6 +338,8 @@ pub struct Config {
     pub colors: Colors,
     /// Font options.
     pub font: FontConfig,
+    /// Application shell typography, independent of the terminal grid.
+    pub ui: ui::UiConfig,
     /// Window options.
     pub window: WindowConfig,
     /// Cursor options.
@@ -405,6 +408,7 @@ impl Default for Config {
             theme: None,
             colors: Colors::default(),
             font: FontConfig::default(),
+            ui: ui::UiConfig::default(),
             window: WindowConfig::default(),
             cursor: CursorConfig::default(),
             mouse: MouseConfig::default(),
@@ -991,6 +995,22 @@ impl Config {
                 self.font.size = or_default(value, FontConfig::default().size, value::parse_f32)?;
             }
             "font-ligatures" => self.font.ligatures = bool_value(value, false)?,
+            "ui:font-family" => {
+                self.ui.font_family = optional_string(value)?.filter(|family| family != "system");
+            }
+            "ui:font-size" => {
+                self.ui.font_size = match value {
+                    Some("system" | "") => None,
+                    Some(value) => {
+                        let size = value::parse_f32(value)?;
+                        if !(1.0..=256.0).contains(&size) {
+                            return Err(ValueError::InvalidValue.into());
+                        }
+                        Some(size)
+                    }
+                    None => return Err(ValueError::ValueRequired.into()),
+                };
+            }
             "font-feature" => self.font.feature.parse(value)?,
             "font-variation" => {
                 if value == Some("") {

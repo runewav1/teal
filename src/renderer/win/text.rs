@@ -697,21 +697,20 @@ impl TextPipeline {
     pub(super) fn append_shell_text(
         &mut self,
         cache: &mut GlyphCache,
+        stack: &mut crate::font::FontStack,
         label: &ShellText<'_>,
-        dpi: f32,
-    ) -> Result<Range<usize>> {
+    ) -> Range<usize> {
         let start = self.batches.len();
         if label.text.is_empty()
             || label.color[3] == 0
             || !label.anchor.iter().all(|coordinate| coordinate.is_finite())
         {
-            return Ok(start..start);
+            return start..start;
         }
-        cache.select_size(crate::renderer::raster_font_px(label.size, dpi))?;
-        let runs = cache.shape_style(label.text, label.bold);
+        let runs = stack.shape_ui(label.text, label.bold);
         let advance: f32 = runs
             .iter()
-            .flat_map(|run| &run.glyphs)
+            .flat_map(|(run, _)| &run.glyphs)
             .map(|glyph| glyph.x_advance)
             .sum();
         let [x, baseline] = label.anchor;
@@ -721,9 +720,8 @@ impl TextPipeline {
             TextAlign::Right => advance,
         };
         position_glyph_runs(
-            cache,
-            &runs,
-            label.bold,
+            |face, id| cache.ui_glyph(stack, face, id, label.bold),
+            runs.iter().map(|(run, _)| run),
             [x, baseline],
             None,
             label.color,
@@ -751,7 +749,7 @@ impl TextPipeline {
             },
         );
         collect_atlas_damage(&mut self.pending_uploads, cache);
-        Ok(start..self.batches.len())
+        start..self.batches.len()
     }
 
     pub(super) fn pane_draw(&self, index: usize) -> &PaneDraw {
@@ -2164,9 +2162,8 @@ fn push_cell_glyphs(
 
     let runs = cell_shaped_runs(cache, cell);
     position_glyph_runs(
-        cache,
+        |face, id| cache.glyph(face, id, bold),
         &runs,
-        bold,
         [cell_origin_x, baseline],
         None,
         fg,
@@ -2209,9 +2206,8 @@ fn position_cell_run(
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
     position_glyph_runs(
-        cache,
+        |face, id| cache.glyph(face, id, bold),
         runs,
-        bold,
         anchor,
         Some(cell_width),
         color,
@@ -2219,10 +2215,9 @@ fn position_cell_run(
     );
 }
 
-fn position_glyph_runs(
-    cache: &mut GlyphCache,
-    runs: &[ShapedRun],
-    bold: bool,
+fn position_glyph_runs<'a>(
+    mut glyph_region: impl FnMut(crate::font::FaceId, u16) -> Option<crate::font::AtlasRegion>,
+    runs: impl IntoIterator<Item = &'a ShapedRun>,
     anchor: [f32; 2],
     grid_width: Option<f32>,
     color: [u8; 4],
@@ -2238,7 +2233,7 @@ fn position_glyph_runs(
                 cluster = Some(glyph.cluster);
                 pen_x = anchor[0] + glyph.cluster as f32 * cell_width;
             }
-            if let Some(region) = cache.glyph(run.face, glyph.glyph_id, bold) {
+            if let Some(region) = glyph_region(run.face, glyph.glyph_id) {
                 push(
                     BatchKind::Atlas {
                         kind: region.kind,

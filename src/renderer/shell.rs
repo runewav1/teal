@@ -9,6 +9,160 @@
 
 use super::effects::RoundedMask;
 use super::{BackdropBlur, SurfaceRect};
+use std::ops::Range;
+
+/// A UTF-8 insertion point. At a bidi boundary the same offset can have
+/// two visual positions; `trailing` chooses the preceding grapheme's edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextCaret {
+    pub byte: usize,
+    pub trailing: bool,
+}
+
+/// Surface-pixel measurements for one shaped line, relative to its left edge.
+#[derive(Debug, Clone)]
+pub struct ShellLineLayout {
+    pub advance: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    graphemes: Vec<(Range<usize>, [f32; 2])>,
+}
+
+impl ShellLineLayout {
+    #[cfg(any(windows, test))]
+    pub(crate) fn new(stack: &mut crate::font::FontStack, text: &str, bold: bool) -> Self {
+        use std::collections::BTreeMap;
+
+        let metrics = crate::font::FaceMetrics::from_face(stack.primary_face(), stack.size_px())
+            .expect("loaded font has metrics");
+        let graphemes = crate::font::grapheme_ranges(text);
+        let mut layout = Self {
+            advance: 0.0,
+            ascent: metrics.ascent as f32,
+            descent: -metrics.descent as f32,
+            graphemes: Vec::with_capacity(graphemes.len()),
+        };
+        for (run, rtl) in stack.shape_ui(text, bold) {
+            let mut clusters = BTreeMap::new();
+            for glyph in run.glyphs {
+                let start = layout.advance;
+                layout.advance += glyph.x_advance;
+                clusters
+                    .entry(glyph.cluster as usize)
+                    .and_modify(|edges: &mut [f32; 2]| edges[1] = layout.advance)
+                    .or_insert([start, layout.advance]);
+            }
+            let mut clusters = clusters.into_iter().peekable();
+            while let Some((start, mut edges)) = clusters.next() {
+                let end = clusters
+                    .peek()
+                    .map_or(run.byte_range.end, |&(next, _)| next);
+                let first = graphemes.partition_point(|range| range.start < start);
+                let last = graphemes.partition_point(|range| range.start < end);
+                if rtl {
+                    edges.swap(0, 1);
+                }
+                // A ligature may cover multiple editable graphemes. Subdivide
+                // its advance so those insertion points remain reachable.
+                let count = (last - first) as f32;
+                for (index, range) in graphemes[first..last].iter().enumerate() {
+                    let x = |offset| edges[0] + (edges[1] - edges[0]) * offset / count;
+                    layout
+                        .graphemes
+                        .push((range.clone(), [x(index as f32), x(index as f32 + 1.0)]));
+                }
+            }
+        }
+        layout
+    }
+
+    /// Position a caret at the edge of its adjacent grapheme.
+    pub fn caret_x(&self, caret: TextCaret) -> Option<f32> {
+        let leading = || {
+            self.graphemes
+                .iter()
+                .find(|(range, _)| range.start == caret.byte)
+                .map(|(_, x)| x[0])
+        };
+        let trailing = || {
+            self.graphemes
+                .iter()
+                .find(|(range, _)| range.end == caret.byte)
+                .map(|(_, x)| x[1])
+        };
+        if self.graphemes.is_empty() && caret.byte == 0 {
+            return Some(0.0);
+        }
+        if caret.trailing {
+            trailing().or_else(leading)
+        } else {
+            leading().or_else(trailing)
+        }
+    }
+
+    /// Find the nearest insertion point at `x`, measured from the line origin.
+    pub fn hit_test(&self, x: f32) -> TextCaret {
+        self.carets()
+            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
+            .map_or(TextCaret::default(), |(caret, _)| caret)
+    }
+
+    pub(crate) fn step_caret(&self, caret: TextCaret, right: bool) -> TextCaret {
+        let Some(x) = self.caret_x(caret) else {
+            return caret;
+        };
+        self.carets()
+            .filter(|&(_, edge)| if right { edge > x } else { edge < x })
+            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
+            .map_or(caret, |(next, _)| next)
+    }
+
+    fn carets(&self) -> impl Iterator<Item = (TextCaret, f32)> + '_ {
+        self.graphemes.iter().flat_map(|(range, edge)| {
+            [
+                (
+                    TextCaret {
+                        byte: range.start,
+                        trailing: false,
+                    },
+                    edge[0],
+                ),
+                (
+                    TextCaret {
+                        byte: range.end,
+                        trailing: true,
+                    },
+                    edge[1],
+                ),
+            ]
+        })
+    }
+
+    /// Visual spans occupied by a logical selection, relative to the line origin.
+    pub fn selection_spans(&self, selection: Range<usize>) -> Vec<Range<f32>> {
+        if selection.is_empty() {
+            return Vec::new();
+        }
+        let mut spans: Vec<_> = self
+            .graphemes
+            .iter()
+            .filter(|(range, _)| range.start < selection.end && range.end > selection.start)
+            .map(|(_, [a, b])| a.min(*b)..a.max(*b))
+            .collect();
+        spans.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let mut merged: Vec<Range<f32>> = Vec::new();
+        for span in spans {
+            if let Some(last) = merged.last_mut()
+                && span.start <= last.end
+            {
+                last.end = last.end.max(span.end);
+            } else {
+                merged.push(span);
+            }
+        }
+        merged
+    }
+}
 
 /// Stacking band for a shell panel.
 ///
@@ -150,12 +304,12 @@ pub enum TextAlign {
 pub struct ShellText<'a> {
     /// Equal z-indices retain submission order.
     pub z_index: u64,
-    /// Text to shape, using the renderer's configured font and fallback.
+    /// Text to shape, using the shell font and fallback.
     pub text: &'a str,
     /// Horizontal anchor and baseline, in surface pixels.
     pub anchor: [f32; 2],
-    /// Font size in logical pixels; the backend applies the window DPI.
-    pub size: f32,
+    /// Font size in logical pixels, or `None` for the configured UI size.
+    pub size: Option<f32>,
     /// Straight RGBA, including label opacity.
     pub color: [u8; 4],
     /// Optional axis-aligned clip in surface pixels.
@@ -179,12 +333,19 @@ impl<'a> ShellText<'a> {
             z_index: layer.z_index(),
             text,
             anchor,
-            size,
+            size: Some(size),
             color,
             clip: None,
             align: TextAlign::Left,
             bold: false,
         }
+    }
+
+    /// Create a label at the configured UI size.
+    pub const fn ui(layer: ShellLayer, text: &'a str, anchor: [f32; 2], color: [u8; 4]) -> Self {
+        let mut label = Self::new(layer, text, anchor, 0.0, color);
+        label.size = None;
+        label
     }
 }
 
@@ -280,6 +441,34 @@ pub fn island_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_layout_resolves_grapheme_and_bidi_carets() {
+        let Ok(mut stack) = crate::font::FontStack::load(None, 16.0) else {
+            return;
+        };
+        let text = "a\u{301} אב";
+        let layout = ShellLineLayout::new(&mut stack, text, false);
+        let boundary = "a\u{301} ".len();
+        let trailing = TextCaret {
+            byte: boundary,
+            trailing: true,
+        };
+        let leading = TextCaret {
+            byte: boundary,
+            trailing: false,
+        };
+        assert!(layout.caret_x(leading).unwrap() > layout.caret_x(trailing).unwrap());
+        assert_eq!(
+            layout.caret_x(TextCaret {
+                byte: 1,
+                trailing: false
+            }),
+            None
+        );
+        assert_eq!(layout.selection_spans(boundary..text.len()).len(), 1);
+        assert_eq!(layout.hit_test(0.0).byte, 0);
+    }
 
     #[test]
     fn premultiplies_alpha() {

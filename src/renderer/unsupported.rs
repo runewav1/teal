@@ -10,7 +10,7 @@ use winit::window::Window;
 
 use crate::renderer::{
     BackdropOptions, CursorTrailOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
-    SurfaceRect, TabBarFrame,
+    ShellLineLayout, ShellText, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::RenderState;
 
@@ -64,6 +64,10 @@ impl Renderer {
 
     pub fn apply_config(&mut self, _config: RendererConfig) -> Result<()> {
         Ok(())
+    }
+
+    pub fn layout_shell_text(&mut self, _label: &ShellText<'_>) -> Result<ShellLineLayout> {
+        bail!("teal: no renderer backend for this platform yet")
     }
 
     pub(crate) fn set_scale_factor(&mut self, _scale: f32) -> Result<bool> {

@@ -215,6 +215,26 @@ fn write_all(config: &Config) -> String {
     writeln!(out, "palette-generate = {}", config.palette_generate).ok();
     writeln!(out, "palette-harmonious = {}", config.palette_harmonious).ok();
 
+    writeln!(
+        out,
+        "ui:font-family = {}",
+        config
+            .ui
+            .font_family
+            .as_deref()
+            .map_or_else(|| "system".into(), quote)
+    )
+    .ok();
+    writeln!(
+        out,
+        "ui:font-size = {}",
+        config
+            .ui
+            .font_size
+            .map_or_else(|| "system".into(), |size| size.to_string())
+    )
+    .ok();
+
     // ---- Font -------------------------------------------------------------
     for family in &config.font.family.0 {
         writeln!(out, "font-family = {}", quote(family)).ok();

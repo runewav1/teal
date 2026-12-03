@@ -26,4 +26,5 @@ pub mod mouse;
 pub mod mouse_encode;
 pub mod paste;
 pub mod scroll;
+pub mod shell_text;
 pub mod winit_bridge;

@@ -31,8 +31,8 @@ pub use effects::BackdropBlur;
 pub mod shell;
 
 pub use shell::{
-    IslandLayout, ShellFrame, ShellItem, ShellLayer, ShellPanel, ShellText, TextAlign,
-    island_layout,
+    IslandLayout, ShellFrame, ShellItem, ShellLayer, ShellLineLayout, ShellPanel, ShellText,
+    TextAlign, TextCaret, island_layout,
 };
 
 /// A pixel rectangle in the render surface.
@@ -640,6 +640,8 @@ pub struct RendererConfig {
     pub font_ligatures: bool,
     /// OpenType feature overrides for terminal text.
     pub font_features: Vec<String>,
+    /// Native shell typography and user overrides.
+    pub ui: crate::config::ui::UiConfig,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
     /// Distribution of leftover pixels around the grid.
@@ -666,6 +668,7 @@ impl Default for RendererConfig {
             font_hinting: true,
             font_ligatures: false,
             font_features: Vec::new(),
+            ui: Default::default(),
             padding: Insets {
                 top: 8,
                 right: 8,
@@ -694,6 +697,7 @@ impl RendererConfig {
             font_hinting: config.font.freetype_load_flags.hinting,
             font_ligatures: config.font.ligatures,
             font_features: config.font.feature.0.clone(),
+            ui: config.ui.clone(),
             padding: Insets {
                 top: config.window.padding_y.top_left,
                 right: config.window.padding_x.bottom_right,

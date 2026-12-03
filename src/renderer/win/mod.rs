@@ -51,14 +51,14 @@ use crate::renderer::cursor_trail::{
 use crate::renderer::effects::RoundedMask;
 use crate::renderer::{
     BackdropBlur, BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
-    ShellItem, SurfaceRect, TabBarFrame,
+    ShellItem, ShellLineLayout, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::{ImageLayer, RenderState};
 
 use self::acrylic::Backdrop;
 use self::composite::{CompositeEffect, Compositor};
 use self::image::{FrameImages, ImageDraws, ImagePipeline};
-use self::shell::{Pipeline, ShellPipeline};
+use self::shell::{Pipeline, ShellFont, ShellPipeline};
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
@@ -164,6 +164,7 @@ pub struct Renderer {
     text: TextPipeline,
     images: ImagePipeline,
     glyph_cache: GlyphCache,
+    shell_font: Option<ShellFont>,
     /// Grid metrics for the configured font, independent of whichever pane
     /// font size was last selected in the shared shaping cache.
     default_cell: (u32, u32),
@@ -365,6 +366,7 @@ impl Renderer {
             text,
             images: ImagePipeline::default(),
             glyph_cache,
+            shell_font: None,
             default_cell,
             cursor_trail,
             trail_view: None,
@@ -560,6 +562,8 @@ impl Renderer {
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
         let font_px = super::raster_font_px(config.font_size, self.scale_factor);
         let family_changed = config.font_family != self.config.font_family;
+        let ui_family_changed =
+            self.shell_font.is_some() && config.ui.font_family != self.config.ui.font_family;
         let size_changed =
             (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
                 > f32::EPSILON;
@@ -571,10 +575,18 @@ impl Renderer {
             let metrics = self.glyph_cache.metrics();
             self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
             self.text.invalidate_atlas_geometry();
-        } else if config.font_hinting != self.config.font_hinting {
+        } else if config.font_hinting != self.config.font_hinting || ui_family_changed {
             self.wait_for_all_frames()?;
-            self.glyph_cache.set_hinting(config.font_hinting);
+            if config.font_hinting != self.config.font_hinting {
+                self.glyph_cache.set_hinting(config.font_hinting);
+            }
+            if ui_family_changed {
+                self.glyph_cache.clear_glyphs();
+            }
             self.text.invalidate_atlas_geometry();
+        }
+        if ui_family_changed {
+            self.shell_font = None;
         }
         self.glyph_cache
             .set_terminal_shaping(config.font_ligatures, &config.font_features);
@@ -586,6 +598,20 @@ impl Renderer {
         // replaces the atlas, so no cached geometry survives.
         self.text.invalidate_geometry();
         Ok(())
+    }
+
+    /// Measure a single line with the same font, size and DPI as a shell label.
+    pub fn layout_shell_text(
+        &mut self,
+        label: &crate::renderer::ShellText<'_>,
+    ) -> Result<ShellLineLayout> {
+        let stack = ShellFont::select(
+            &mut self.shell_font,
+            &self.config.ui,
+            self.scale_factor,
+            label.size,
+        )?;
+        Ok(ShellLineLayout::new(stack, label.text, label.bold))
     }
 
     /// Fit existing panes with the font metrics and padding at the new DPI.
@@ -1205,8 +1231,15 @@ impl Renderer {
                         .intersection(surface)
                         .is_empty() =>
                 {
-                    self.text
-                        .append_shell_text(&mut self.glyph_cache, label, self.scale_factor)
+                    let stack = ShellFont::select(
+                        &mut self.shell_font,
+                        &self.config.ui,
+                        self.scale_factor,
+                        label.size,
+                    )?;
+                    Ok(self
+                        .text
+                        .append_shell_text(&mut self.glyph_cache, stack, label))
                 }
                 _ => Ok(0..0),
             })

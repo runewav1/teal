@@ -52,6 +52,46 @@ pub(super) fn shape_text(
     bold: bool,
     features: &[Feature],
 ) -> Vec<ShapedRun> {
+    shape_direction(stack, text, bold, features, Direction::LeftToRight)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn shape_ui(stack: &mut FontStack, text: &str, bold: bool) -> Vec<(ShapedRun, bool)> {
+    let bidi = unicode_bidi::BidiInfo::new(text, None);
+    let mut result = Vec::new();
+    for paragraph in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        for range in runs.into_iter().filter(|range| !range.is_empty()) {
+            let rtl = levels[range.start].is_rtl();
+            let direction = if rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
+            };
+            let mut shaped = shape_direction(stack, &text[range.clone()], bold, &[], direction);
+            if rtl {
+                shaped.reverse();
+            }
+            for run in &mut shaped {
+                run.byte_range.start += range.start;
+                run.byte_range.end += range.start;
+                for glyph in &mut run.glyphs {
+                    glyph.cluster += range.start as u32;
+                }
+            }
+            result.extend(shaped.into_iter().map(|run| (run, rtl)));
+        }
+    }
+    result
+}
+
+fn shape_direction(
+    stack: &mut FontStack,
+    text: &str,
+    bold: bool,
+    features: &[Feature],
+    direction: Direction,
+) -> Vec<ShapedRun> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -71,7 +111,7 @@ pub(super) fn shape_text(
 
     let mut result = Vec::with_capacity(runs.len());
     for (face, start, end) in runs {
-        if let Some(run) = shape_run(stack, face, &text[start..end], start, features) {
+        if let Some(run) = shape_run(stack, face, &text[start..end], start, features, direction) {
             result.push(run);
         }
     }
@@ -84,15 +124,14 @@ fn shape_run(
     run: &str,
     byte_offset: usize,
     features: &[Feature],
+    direction: Direction,
 ) -> Option<ShapedRun> {
     let face = stack.face(face_id);
     let rb_face = RustybuzzFace::from_slice(&face.data, face.index)?;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(run);
-    buffer.set_direction(Direction::LeftToRight);
-    // Preserve terminal cell order, but let HarfBuzz select the script's
-    // substitution and mark-positioning tables.
+    buffer.set_direction(direction);
     buffer.guess_segment_properties();
 
     let glyph_buffer = rustybuzz::shape(&rb_face, features, buffer);
@@ -180,7 +219,7 @@ fn shaped_run(
     }
 }
 
-fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn grapheme_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut state = BreakState::default();
     let mut start = 0;

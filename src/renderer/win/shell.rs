@@ -35,11 +35,83 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+use windows::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
 use windows::core::s;
 
 use super::text::{blob_message, compile_shader};
+use crate::config::ui::UiConfig;
+use crate::font::FontStack;
 use crate::renderer::shell::ShellPanel;
 use crate::renderer::{SurfaceRect, effects::RoundedMask};
+
+pub(super) struct ShellFont {
+    stack: FontStack,
+    system_size: f32,
+}
+
+impl ShellFont {
+    pub(super) fn select<'a>(
+        font: &'a mut Option<Self>,
+        config: &UiConfig,
+        dpi: f32,
+        size: Option<f32>,
+    ) -> Result<&'a mut FontStack> {
+        let font = match font {
+            Some(font) => font,
+            slot => {
+                let (system_family, system_size) = system_ui_font();
+                let size = size.or(config.font_size).unwrap_or(system_size);
+                let stack = FontStack::load_ui(
+                    config.font_family.as_deref(),
+                    &system_family,
+                    crate::renderer::raster_font_px(size, dpi),
+                )?;
+                slot.insert(Self { stack, system_size })
+            }
+        };
+        let size = size.or(config.font_size).unwrap_or(font.system_size);
+        font.stack
+            .set_size(crate::renderer::raster_font_px(size, dpi))?;
+        Ok(&mut font.stack)
+    }
+}
+
+fn system_ui_font() -> (String, f32) {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    // Request the message font at 96 DPI, in the same units as ui:font-size.
+    if unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            metrics.cbSize,
+            Some(std::ptr::from_mut(&mut metrics).cast()),
+            0,
+            96,
+        )
+    }
+    .is_ok()
+    {
+        let font = metrics.lfMessageFont;
+        let name = String::from_utf16_lossy(
+            font.lfFaceName
+                .split(|&ch| ch == 0)
+                .next()
+                .unwrap_or_default(),
+        );
+        if !name.is_empty() {
+            let size = if font.lfHeight == 0 {
+                12.0
+            } else {
+                font.lfHeight.unsigned_abs() as f32
+            };
+            return (name, size);
+        }
+    }
+    ("Segoe UI".into(), 12.0)
+}
 
 /// Root-constant count; see `shell_vs.hlsl`.
 pub(super) const CONSTANT_COUNT: u32 = 20;
@@ -365,6 +437,22 @@ mod tests {
     use super::*;
     use crate::renderer::SurfaceRect;
     use crate::renderer::shell::ShellLayer;
+
+    #[test]
+    fn shell_font_uses_the_native_size_and_scales_overrides() {
+        let mut font = None;
+        let mut config = UiConfig::default();
+        let (_, system_size) = system_ui_font();
+        let stack = ShellFont::select(&mut font, &config, 1.0, None).unwrap();
+        assert_eq!(
+            stack.size_px(),
+            crate::renderer::raster_font_px(system_size, 1.0)
+        );
+
+        config.font_size = Some(16.0);
+        let stack = ShellFont::select(&mut font, &config, 1.5, None).unwrap();
+        assert_eq!(stack.size_px(), 24.0);
+    }
 
     #[test]
     fn shaders_compile() {
