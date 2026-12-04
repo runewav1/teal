@@ -1,18 +1,21 @@
+use std::sync::Arc;
+
 use anyhow::Result;
+use std::time::Instant;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Theme, Window};
+use winit::window::{CursorIcon, Window};
 
 use crate::input::clipboard;
 use crate::input::shell_text::TextInput;
 use crate::renderer::{
-    Renderer, ShellFrame, ShellItem, ShellLayer, ShellLineLayout, ShellPanel, ShellText,
-    SurfaceRect, TextAlign, island_layout,
+    Renderer, ShellFrame, ShellItem, ShellLayer, ShellLineLayout, ShellText, SurfaceRect,
 };
 
+use super::shell::{IslandHost, ShellColors};
+
 const QUIT: &str = "Quit";
-const SEARCH: &str = "Search commands";
 const LAYER: ShellLayer = ShellLayer::Island;
 
 #[derive(Default)]
@@ -27,7 +30,7 @@ struct Presented {
     island: SurfaceRect,
     search: SurfaceRect,
     quit_row: Option<SurfaceRect>,
-    line: ShellLineLayout,
+    line: Arc<ShellLineLayout>,
     text_x: f32,
 }
 
@@ -177,64 +180,52 @@ impl Palette {
         &mut self,
         renderer: &mut Renderer,
         window: &Window,
-        size: PhysicalSize<u32>,
+        now: Instant,
+        (host, colors): (&IslandHost, ShellColors),
         draw: impl FnOnce(&mut Renderer, ShellFrame<'_>) -> Result<()>,
     ) -> Result<()> {
         let scale = window.scale_factor() as f32;
         let px = |value: f32| (value * scale).round().max(1.0) as u32;
         let view = self.input.view();
         let matches = query_matches(&view.text);
-        let light = window.theme() == Some(Theme::Light);
-        let (surface, ink, muted, highlight, accent) = if light {
-            (
-                [246, 249, 248],
-                [26, 37, 36],
-                [74, 91, 89],
-                [191, 221, 216],
-                [13, 107, 96],
-            )
-        } else {
-            (
-                [23, 30, 31],
-                [233, 241, 239],
-                [166, 188, 185],
-                [47, 72, 69],
-                [126, 222, 203],
-            )
-        };
+        let ink = colors.text;
+        let muted = colors.muted;
+        let highlight = colors.selected;
         let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 255];
         let label = |text, anchor, color| ShellText::ui(LAYER, text, anchor, rgba(color));
         let line = renderer.layout_shell_text(&label(&view.text, [0.0; 2], ink))?;
         let line_height = (line.ascent + line.descent).ceil() as u32;
-        let field_height = line_height + px(22.0);
-        let row_height = line_height + px(14.0);
-        let inset = px(8.0);
-        let layout = island_layout(
-            SurfaceRect {
-                width: size.width,
-                height: size.height,
-                ..SurfaceRect::default()
-            },
-            px(480.0),
-            field_height + row_height + inset * 2,
-            inset,
-            px(12.0) as f32,
-        );
-        let island = layout.rect;
+        let field_height = line_height + px(20.0) + px(1.0);
+        let row_height = (line_height + px(12.0)).max(px(30.0));
+        let gutter = px(5.0);
+        let size = window.inner_size();
+        let viewport = SurfaceRect {
+            width: size.width,
+            height: size.height,
+            ..SurfaceRect::default()
+        };
+        let Some(frame) = host.frame(
+            viewport,
+            px(560.0),
+            field_height + row_height + gutter * 2,
+            scale,
+            now,
+        ) else {
+            return draw(renderer, ShellFrame::EMPTY);
+        };
+        let island = frame.rect();
         let search = SurfaceRect {
-            x: island.x + inset,
-            y: island.y,
-            width: island.width.saturating_sub(inset * 2),
             height: field_height,
+            ..island
         }
         .intersection(island);
         let result = SurfaceRect {
-            y: island.y + field_height + inset,
+            y: island.y + field_height + gutter,
             height: row_height,
             ..search
         }
         .intersection(island);
-        let pad = px(10.0);
+        let pad = px(12.0);
         let clip = SurfaceRect {
             x: search.x + pad,
             width: search.width.saturating_sub(2 * pad),
@@ -249,12 +240,28 @@ impl Palette {
             self.scroll_x = self.scroll_x.clamp((x - width).max(0.0), x.max(0.0));
         }
         let text_x = clip.x as f32 - self.scroll_x;
-        let mut items = vec![ShellItem::Panel(
-            ShellPanel::solid(LAYER, island, 0.0, surface, 0.91)
-                .with_radii(layout.radii)
-                .with_backdrop_blur(px(18.0) as f32)
-                .with_border(muted, 0.25, px(1.0) as f32),
-        )];
+        let divider = SurfaceRect {
+            y: search.y + search.height.saturating_sub(px(1.0)),
+            height: px(1.0),
+            ..search
+        };
+        let mut items = vec![
+            ShellItem::Panel(
+                frame
+                    .material(colors.panel, 0.91, viewport)
+                    .with_backdrop_blur(px(18.0) as f32),
+            ),
+            ShellItem::Panel(frame.material(
+                colors.input,
+                0.90,
+                SurfaceRect {
+                    y: search.y,
+                    height: search.height,
+                    ..viewport
+                },
+            )),
+            ShellItem::Panel(frame.material(colors.divider, 0.75, divider)),
+        ];
         let mut mark = |start: f32, end: f32, y: f32, height: u32, color| {
             let left = (text_x + start)
                 .round()
@@ -268,9 +275,11 @@ impl Palette {
                 width: right - left,
                 height,
             };
-            items.push(ShellItem::Panel(
-                ShellPanel::solid(LAYER, rect, 0.0, color, 1.0).with_clip(clip),
-            ));
+            items.push(ShellItem::Panel(frame.material(
+                color,
+                1.0,
+                rect.intersection(clip),
+            )));
         };
         for span in line.selection_spans(view.selection) {
             mark(
@@ -288,7 +297,7 @@ impl Palette {
                     span.end,
                     baseline + line.descent - 1.0,
                     px(1.0),
-                    accent,
+                    ink,
                 );
             }
         }
@@ -298,26 +307,17 @@ impl Palette {
                 x + px(1.0) as f32,
                 baseline - line.ascent,
                 line_height,
-                accent,
+                ink,
             );
         }
-        let empty = view.text.is_empty();
-        let mut query = label(
-            if empty { SEARCH } else { &view.text },
-            [text_x + if empty { px(5.0) as f32 } else { 0.0 }, baseline],
-            if empty { muted } else { ink },
-        );
-        query.clip = Some(clip);
-        items.push(ShellItem::Text(query));
+        if !view.text.is_empty() {
+            let mut query = label(&view.text, [text_x, baseline], ink);
+            query.clip = Some(clip.intersection(frame.visible));
+            items.push(ShellItem::Text(query));
+        }
         if !result.is_empty() {
             if matches {
-                items.push(ShellItem::Panel(ShellPanel::solid(
-                    LAYER,
-                    result,
-                    px(6.0) as f32,
-                    highlight,
-                    1.0,
-                )));
+                items.push(ShellItem::Panel(frame.material(highlight, 1.0, result)));
             }
             let baseline = result.y as f32 + (row_height - line_height) as f32 * 0.5 + line.ascent;
             let mut row = label(
@@ -329,22 +329,14 @@ impl Palette {
                 [(result.x + pad) as f32, baseline],
                 if matches { ink } else { muted },
             );
-            row.bold = matches;
-            row.clip = Some(result);
+            let visible_row = result.intersection(frame.visible);
+            row.clip = Some(visible_row);
             items.push(ShellItem::Text(row));
-            if matches && result.width >= px(160.0).max(8 * line_height) {
-                let mut enter = label(
-                    "Enter",
-                    [(result.x + result.width - pad) as f32, baseline],
-                    muted,
-                );
-                enter.clip = Some(result);
-                enter.align = TextAlign::Right;
-                items.push(ShellItem::Text(enter));
-            }
         }
         draw(renderer, ShellFrame::new(&items))?;
-        if let Some(x) = caret {
+        if host.active()
+            && let Some(x) = caret
+        {
             window.set_ime_cursor_area(
                 PhysicalPosition::new(
                     (text_x + x).clamp(clip.x as f32, (clip.x + clip.width) as f32),
@@ -354,9 +346,9 @@ impl Palette {
             );
         }
         self.presented = Some(Presented {
-            island,
-            search,
-            quit_row: matches.then_some(result),
+            island: frame.visible,
+            search: search.intersection(frame.visible),
+            quit_row: matches.then(|| result.intersection(frame.visible)),
             line,
             text_x,
         });

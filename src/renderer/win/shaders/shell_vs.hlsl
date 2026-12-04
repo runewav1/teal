@@ -8,6 +8,12 @@ cbuffer Panel : register(b0)
     float4 rect;          // x, y, width, height
     float4 radii;         // top-left, top-right, bottom-right, bottom-left
     float2 positionScale; // pixels -> clip space
+#ifdef ISLAND_MASK
+    float2 padding;
+    float4 materialA;
+    float4 materialB;
+    float2 shoulders;
+#endif
     float borderWidth;
     float padding0;
     float4 fill;          // premultiplied
@@ -29,9 +35,12 @@ PSInput main(uint vertexId : SV_VertexID)
     float2 corner = float2(cornerX, cornerY);
 
     PSInput output;
-    float2 pixel = rect.xy + corner * rect.zw;
-    output.position = float4(pixel * positionScale + float2(-1.0, 1.0), 0.0, 1.0);
     output.local = corner * rect.zw;
+#ifdef ISLAND_MASK
+    output.local.x += shoulders.x * (2.0 * corner.x - 1.0);
+#endif
+    float2 pixel = rect.xy + output.local;
+    output.position = float4(pixel * positionScale + float2(-1.0, 1.0), 0.0, 1.0);
     output.size = rect.zw;
     return output;
 }

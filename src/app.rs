@@ -6,6 +6,7 @@
 //! event and is drained on the event-loop thread.
 
 mod palette;
+mod shell;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -38,7 +39,7 @@ use crate::terminal::point::Coordinate;
 use crate::terminal::screen_set::Key as ScreenKey;
 use crate::terminal::selection_gesture::{AutoscrollTick, Geometry, Timestamp};
 use crate::workspace::layout::{Divider, FloatDrag};
-use crate::workspace::motion::{FontMotion, LayoutMotion};
+use crate::workspace::motion::{ClosedPane, FontMotion, LayoutMotion, PaneExit, PaneVisual};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, Workspace};
 
 const INITIAL_WIDTH: f64 = 960.0;
@@ -339,6 +340,7 @@ struct App {
     image_frame_at: Option<Instant>,
     motion_interval: Duration,
     presented_motion: Option<ContentLayout>,
+    pane_exits: Vec<PaneExit>,
     font_motion: Option<FontMotion>,
     pending_font_zoom: Option<action::FontZoom>,
     wheel_zoom_remainder: f64,
@@ -379,6 +381,7 @@ struct App {
     /// IME enablement and preedit state.
     ime: ime::State,
     palette: Option<palette::Palette>,
+    island: shell::IslandHost,
     /// Consumed presses, with a flag for one-shot clipboard shortcuts.
     consumed_keys: HashMap<PhysicalKey, bool>,
     key_bytes: Vec<u8>,
@@ -465,6 +468,7 @@ impl App {
             image_frame_at: None,
             motion_interval: Duration::from_millis(16),
             presented_motion: None,
+            pane_exits: Vec::new(),
             font_motion: None,
             pending_font_zoom: None,
             wheel_zoom_remainder: 0.0,
@@ -494,6 +498,7 @@ impl App {
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
             palette: None,
+            island: shell::IslandHost::default(),
             consumed_keys: HashMap::new(),
             key_bytes: Vec::new(),
             key_debug,
@@ -996,16 +1001,20 @@ impl App {
         else {
             return;
         };
-        let icon = self.palette.as_ref().map_or_else(
-            || {
-                cursor::cursor_icon(
-                    workspace
-                        .focused()
-                        .with_terminal(|terminal| terminal.mouse_shape),
-                )
-            },
-            |palette| palette.cursor(self.mouse_position),
-        );
+        let icon = self
+            .palette
+            .as_ref()
+            .filter(|_| self.island.active())
+            .map_or_else(
+                || {
+                    cursor::cursor_icon(
+                        workspace
+                            .focused()
+                            .with_terminal(|terminal| terminal.mouse_shape),
+                    )
+                },
+                |palette| palette.cursor(self.mouse_position),
+            );
         if icon == self.cursor_icon {
             return;
         }
@@ -1253,10 +1262,15 @@ impl App {
         let Some(window) = self.window.as_ref().cloned() else {
             return;
         };
-        if self.palette.take().is_some() {
+        let now = Instant::now();
+        let animated = !crate::renderer::os_reduced_motion();
+        let palette = self.palette.get_or_insert_with(palette::Palette::default);
+        let showing = !self.island.active();
+        self.island.show(showing, now, animated);
+        if !showing {
+            palette.blur();
             window.set_ime_cursor_area(PhysicalPosition::new(0, 0), PhysicalSize::new(0, 0));
         } else {
-            self.palette = Some(palette::Palette::default());
             self.reset_selection_gesture(self.selection_pane);
             self.window_resize = None;
             self.hover_resize = false;
@@ -1267,6 +1281,9 @@ impl App {
         }
         self.last_mouse_cell = None;
         self.sync_cursor();
+        if animated {
+            self.schedule_motion(now);
+        }
         window.request_redraw();
     }
 
@@ -1334,6 +1351,10 @@ impl App {
         let layout_changed;
         let split_origins;
         let zoomed;
+        let closed_panes;
+        let animate_closing = actions.contains(&Action::CloseSurface)
+            && !workspace::motion::swap_duration(&self.config.window).is_zero()
+            && !crate::renderer::os_reduced_motion();
         let mut toggle_palette = false;
         {
             let mut context = action::Context {
@@ -1348,6 +1369,8 @@ impl App {
                 reload_requested: false,
                 layout_changed: false,
                 split_origins: Vec::new(),
+                animate_closing,
+                closed_panes: Vec::new(),
                 zoomed: self.pending_font_zoom,
             };
 
@@ -1385,9 +1408,10 @@ impl App {
             layout_changed = context.layout_changed;
             split_origins = context.split_origins;
             zoomed = context.zoomed;
+            closed_panes = context.closed_panes;
         }
         if layout_changed {
-            self.start_layout_motion(tab_before, &split_origins);
+            self.start_layout_motion(tab_before, &split_origins, closed_panes);
         }
         if let Some(zoom) = zoomed.filter(|zoom| Some(*zoom) != self.pending_font_zoom) {
             self.start_font_motion(zoom);
@@ -1449,6 +1473,7 @@ impl App {
         self.pane_drag = None;
         self.layout_motion = None;
         self.presented_motion = None;
+        self.pane_exits.clear();
         self.motion_frame_at = None;
         self.finish_font_motion();
     }
@@ -1465,14 +1490,39 @@ impl App {
         &mut self,
         tab_before: Option<TabId>,
         splits: &[workspace::motion::SplitOrigin],
+        closed: Vec<ClosedPane>,
     ) {
         let now = Instant::now();
         self.finish_font_motion();
-        let previous = self
-            .presented_motion
-            .take()
-            .or_else(|| self.layout_motion.as_ref().map(|motion| motion.sample(now)))
-            .or_else(|| self.layout.clone());
+        let previous = if let Some(motion) = &self.layout_motion {
+            if let Some(mut presented) = self.presented_motion.take() {
+                motion.sample_bounds(now, &mut presented);
+                Some(presented)
+            } else {
+                Some(motion.sample(now))
+            }
+        } else {
+            self.layout.clone()
+        };
+        let old_layout = self
+            .layout_motion
+            .as_ref()
+            .map(|motion| &motion.backing)
+            .or(self.layout.as_ref())
+            .cloned();
+        let visuals: Vec<_> = self
+            .layout_motion
+            .as_ref()
+            .into_iter()
+            .flat_map(|motion| {
+                motion
+                    .target
+                    .panes
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, pane)| (pane.id, motion.visual(i, now)))
+            })
+            .collect();
         self.update_layout();
         self.scroller.cancel();
         self.last_mouse_cell = None;
@@ -1482,17 +1532,44 @@ impl App {
             && self.pane_drag.is_none()
             && !crate::renderer::os_reduced_motion()
         {
+            let duration = workspace::motion::swap_duration(&self.config.window);
+            for pane in closed {
+                let bounds =
+                    |layout: &ContentLayout| layout.panes.iter().find(|p| p.id == pane.id).copied();
+                if let (Some(layout), Some(from)) = (
+                    old_layout.as_ref().and_then(bounds),
+                    previous.as_ref().and_then(bounds),
+                ) {
+                    let visual = visuals
+                        .iter()
+                        .find(|(id, _)| *id == pane.id)
+                        .map_or_else(|| PaneVisual::settled(from.floating), |(_, visual)| *visual);
+                    if let Some(exit) =
+                        PaneExit::new(pane, layout, from.rect, visual, now, duration)
+                    {
+                        self.pane_exits.push(exit);
+                    }
+                }
+            }
             self.layout_motion = previous.zip(self.layout.clone()).and_then(|(from, to)| {
-                let duration = workspace::motion::swap_duration(&self.config.window);
-                LayoutMotion::new(from, to, now, duration, splits)
+                LayoutMotion::retarget(
+                    from,
+                    to,
+                    now,
+                    duration,
+                    splits,
+                    &visuals,
+                    old_layout.as_ref()?,
+                )
             });
         } else {
             self.layout_motion = None;
+            self.pane_exits.clear();
         }
-        if self.layout_motion.is_none() {
+        if self.layout_motion.is_none() && self.pane_exits.is_empty() {
             self.apply_layout();
         } else {
-            self.schedule_pane_motion(now);
+            self.schedule_motion(now);
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -1537,7 +1614,7 @@ impl App {
             None
         };
         if self.font_motion.is_some() {
-            self.schedule_pane_motion(now);
+            self.schedule_motion(now);
         } else {
             self.finish_font_motion();
         }
@@ -1556,7 +1633,7 @@ impl App {
         }
     }
 
-    fn schedule_pane_motion(&mut self, now: Instant) {
+    fn schedule_motion(&mut self, now: Instant) {
         self.motion_interval = self
             .window
             .as_ref()
@@ -1638,6 +1715,8 @@ impl App {
                 reload_requested: false,
                 layout_changed: false,
                 split_origins: Vec::new(),
+                animate_closing: false,
+                closed_panes: Vec::new(),
                 zoomed: self.pending_font_zoom,
             };
             context.adjust_font_size(delta);
@@ -1921,19 +2000,36 @@ impl App {
             return;
         }
 
+        let animate = !workspace::motion::swap_duration(&self.config.window).is_zero()
+            && !crate::renderer::os_reduced_motion();
         let mut closed = false;
+        let mut snapshots = Vec::new();
         for id in exited {
+            let snapshot = if animate {
+                workspace
+                    .session_mut(id)
+                    .map(|session| ClosedPane::take(id, session))
+            } else {
+                None
+            };
             match workspace.close_pane_id(id) {
                 CloseResult::Empty => {
                     event_loop.exit();
                     return;
                 }
-                CloseResult::Closed => closed = true,
-                CloseResult::Unchanged => {}
+                CloseResult::Closed => {
+                    closed = true;
+                    snapshots.extend(snapshot);
+                }
+                CloseResult::Unchanged => {
+                    if let Some((snapshot, session)) = snapshot.zip(workspace.session_mut(id)) {
+                        *session.render_state_mut() = snapshot.state;
+                    }
+                }
             }
         }
         if closed {
-            self.start_layout_motion(tab_before, &[]);
+            self.start_layout_motion(tab_before, &[], snapshots);
             self.pane_focus_changed(Some(focused_before));
         }
     }
@@ -2170,7 +2266,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if self.modifiers != ModifiersState::CONTROL {
                     self.wheel_zoom_remainder = 0.0;
                 }
-                if self.palette.is_none() {
+                if !self.island.active() {
                     self.update_resize_cursor(self.mouse_position);
                 }
             }
@@ -2251,7 +2347,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
-                if let Some(palette) = &mut self.palette {
+                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
                     if moved
                         && palette.pointer_move(position)
                         && let Some(window) = &self.window
@@ -2291,7 +2387,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
-                if let Some(palette) = &mut self.palette {
+                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
                     if state == ElementState::Released && self.pressed_buttons.contains(&button) {
                         // Balance a terminal press that preceded the palette.
                         self.pressed_buttons.retain(|&pressed| pressed != button);
@@ -2383,7 +2479,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                if self.palette.is_some() {
+                if self.island.active() {
                     return;
                 }
                 if self.handle_wheel_zoom(event_loop, delta, phase) {
@@ -2453,7 +2549,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     mods,
                     self.ime.composing(),
                 );
-                if let Some(palette) = &mut self.palette {
+                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
                     if event.state == ElementState::Pressed {
                         // Only repeat keys whose press was also owned by the palette.
                         if event.repeat && !self.consumed_keys.contains_key(&physical) {
@@ -2552,7 +2648,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Ime(event) => {
-                if let Some(palette) = &mut self.palette {
+                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
                     palette.ime(&event);
                     self.request_content_redraw();
                     return;
@@ -2606,18 +2702,36 @@ impl ApplicationHandler<SessionEvent> for App {
                     }
                 };
                 let surface_resize = renderer.resize(size.width, size.height);
+                let previous_content = self.layout.as_ref().map(|layout| layout.content);
                 self.update_layout_for_size(size);
                 let now = Instant::now();
+                let pane_motion = self.pane_motion_active() || !self.pane_exits.is_empty();
+                let shell_motion = self.island.next_frame(now, self.motion_interval).is_some();
                 let reduced_motion =
-                    self.pane_motion_active() && crate::renderer::os_reduced_motion();
+                    (pane_motion || shell_motion) && crate::renderer::os_reduced_motion();
                 if dpi_changed
-                    || self.layout_motion.as_ref().is_some_and(|motion| {
-                        motion.timeline.finished(now)
-                            || self.layout.as_ref() != Some(&motion.target)
-                            || reduced_motion
-                    })
+                    || (pane_motion && reduced_motion)
+                    || previous_content != self.layout.as_ref().map(|layout| layout.content)
+                    || self
+                        .layout_motion
+                        .as_ref()
+                        .is_some_and(|motion| self.layout.as_ref() != Some(&motion.target))
                 {
                     self.finish_layout_motion();
+                } else if self
+                    .layout_motion
+                    .as_ref()
+                    .is_some_and(|motion| motion.timeline.finished(now))
+                {
+                    self.layout_motion = None;
+                    self.presented_motion = None;
+                }
+                self.pane_exits.retain(|exit| !exit.timeline.finished(now));
+                if reduced_motion {
+                    self.island.finish_motion();
+                }
+                if self.island.finished_exit(now) {
+                    self.palette = None;
                 }
                 if self.font_motion.as_ref().is_some_and(|motion| {
                     motion.timeline.finished(now)
@@ -2641,7 +2755,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 ]
                 .into_iter()
                 .flatten()
+                .chain(self.pane_exits.iter().map(|exit| &exit.timeline))
                 .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
+                .chain(self.island.next_frame(now, self.motion_interval))
                 .min();
 
                 self.image_frame_at = None;
@@ -2650,18 +2766,23 @@ impl ApplicationHandler<SessionEvent> for App {
                 else {
                     return;
                 };
-                let Some(layout) = self.presented_motion.as_ref().or(self.layout.as_ref()) else {
+                let Some(target_layout) = self.layout.as_ref() else {
                     return;
                 };
-                // Fit the exact bounds being drawn, even when an action only
-                // changed layout or this pane wasn't visible on the last frame.
-                action::fit_workspace_layout(workspace, renderer, layout);
+                let layout = self.presented_motion.as_ref().unwrap_or(target_layout);
+                let backing = self
+                    .layout_motion
+                    .as_ref()
+                    .map_or(target_layout, |motion| &motion.backing);
+                // Clip existing grids during motion and reflow once at rest.
+                // New panes start with their final grid behind the reveal.
+                action::fit_workspace_layout(workspace, renderer, backing);
                 if let Err(err) = surface_resize {
                     eprintln!("teal: resize failed: {err:#}");
                     return;
                 }
                 let capture_start = Instant::now();
-                for pane in &layout.panes {
+                for pane in &target_layout.panes {
                     if pane.rect.width != 0
                         && pane.rect.height != 0
                         && let Some(session) = workspace.session_mut(pane.id)
@@ -2675,8 +2796,8 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 renderer.record_snapshot(capture_start.elapsed());
                 let focused_id = workspace.focused_id();
-                let mut panes = Vec::with_capacity(layout.panes.len());
-                for (index, pane) in layout.panes.iter().enumerate() {
+                let mut panes = Vec::with_capacity(layout.panes.len() + self.pane_exits.len());
+                for (index, (pane, target)) in layout.panes.iter().zip(&backing.panes).enumerate() {
                     if pane.rect.width == 0 || pane.rect.height == 0 {
                         continue;
                     }
@@ -2688,16 +2809,28 @@ impl ApplicationHandler<SessionEvent> for App {
                         .as_ref()
                         .filter(|motion| motion.pane == pane.id)
                         .map(|motion| motion.sample(now));
+                    let motion = self.layout_motion.as_ref();
+                    let visual = motion.map_or_else(
+                        || PaneVisual::settled(pane.floating),
+                        |motion| motion.visual(index, now),
+                    );
                     panes.push(PaneFrame {
                         id: pane.id.get(),
                         viewport_generation: session.viewport_generation(),
                         state: session.render_state(),
                         generation: session.render_generation(),
                         rect: surface_rect(pane.rect),
+                        layout_size: [target.rect.width, target.rect.height],
                         // Layout already orders tiled, tab-local and follow panes
                         // exactly as their hit tests see them.
-                        z_index: index as u64,
+                        z_index: (index
+                            + if motion.is_some_and(|motion| motion.raised(index)) {
+                                layout.panes.len()
+                            } else {
+                                0
+                            }) as u64,
                         floating: pane.floating,
+                        float_mix: visual.float_mix,
                         floating_opacity: self
                             .config
                             .background
@@ -2705,10 +2838,37 @@ impl ApplicationHandler<SessionEvent> for App {
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         moving: self.layout_motion.is_some(),
+                        opacity: visual.opacity,
                         font_size: session.font_size_override(),
                         font_scale: zoom.as_ref().map_or(1.0, |sample| sample.scale),
                         font_origin: zoom.map(|sample| sample.origin),
                         focused: self.focused && pane.id == focused_id,
+                    });
+                }
+                for (index, exit) in self.pane_exits.iter().enumerate() {
+                    let (rect, opacity) = exit.sample(now);
+                    panes.push(PaneFrame {
+                        id: exit.pane.id.get(),
+                        viewport_generation: 0,
+                        state: &exit.pane.state,
+                        generation: exit.pane.generation,
+                        rect: surface_rect(rect),
+                        layout_size: [exit.layout.rect.width, exit.layout.rect.height],
+                        z_index: (2 * layout.panes.len() + index) as u64,
+                        floating: exit.layout.floating,
+                        float_mix: exit.float_mix,
+                        floating_opacity: self
+                            .config
+                            .background
+                            .floating_pane_opacity
+                            .map(|a| a as f32),
+                        backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
+                        moving: true,
+                        opacity,
+                        font_size: exit.pane.font_size,
+                        font_scale: 1.0,
+                        font_origin: None,
+                        focused: false,
                     });
                 }
                 let bg = self.config.colors.background;
@@ -2718,7 +2878,13 @@ impl ApplicationHandler<SessionEvent> for App {
                 };
                 let result =
                     if let (Some(palette), Some(window)) = (&mut self.palette, &self.window) {
-                        palette.draw(renderer, window, size, draw)
+                        palette.draw(
+                            renderer,
+                            window,
+                            now,
+                            (&self.island, (&self.config.colors).into()),
+                            draw,
+                        )
                     } else {
                         draw(renderer, ShellFrame::EMPTY)
                     };

@@ -66,7 +66,10 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn layout_shell_text(&mut self, _label: &ShellText<'_>) -> Result<ShellLineLayout> {
+    pub fn layout_shell_text(
+        &mut self,
+        _label: &ShellText<'_>,
+    ) -> Result<std::sync::Arc<ShellLineLayout>> {
         bail!("teal: no renderer backend for this platform yet")
     }
 

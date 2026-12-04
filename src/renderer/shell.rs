@@ -193,6 +193,9 @@ pub struct ShellPanel {
     pub backdrop_blur: BackdropBlur,
     /// Pixel rectangle.
     pub rect: SurfaceRect,
+    /// Fractional presentation offset in physical pixels.
+    offset: [f32; 2],
+    shoulders: [f32; 2],
     /// Optional axis-aligned clip in surface pixels.
     pub clip: Option<SurfaceRect>,
     /// Per-corner radius in pixels: top-left, top-right, bottom-right,
@@ -221,6 +224,8 @@ impl ShellPanel {
             z_index: layer.z_index(),
             backdrop_blur: BackdropBlur::default(),
             rect,
+            offset: [0.0; 2],
+            shoulders: [0.0; 2],
             clip: None,
             radii: [radius; 4],
             fill: premultiply(rgb, alpha),
@@ -256,6 +261,30 @@ impl ShellPanel {
         self
     }
 
+    /// Apply a presentation transform without changing the panel's layout.
+    pub(crate) fn with_presentation(mut self, effect: super::animation::Presentation) -> Self {
+        let [dx, dy] = effect.translation;
+        self.offset[0] += dx;
+        self.offset[1] += dy;
+        self.clip = self.clip.map(|rect| rect.translated(effect.translation));
+        let opacity = effect.opacity.clamp(0.0, 1.0);
+        if opacity < 1.0 {
+            let fade = |value| (f32::from(value) * opacity).round() as u8;
+            self.fill = self.fill.map(fade);
+            self.border = self.border.map(fade);
+            self.backdrop_blur = BackdropBlur::with_strength(
+                self.backdrop_blur.radius(),
+                opacity * self.backdrop_blur.strength(),
+            );
+        }
+        self
+    }
+
+    pub(crate) const fn with_shoulders(mut self, radius: f32, center_y: f32) -> Self {
+        self.shoulders = [radius, center_y];
+        self
+    }
+
     /// Replace the per-corner radii.
     #[must_use]
     pub const fn with_radii(mut self, radii: [f32; 4]) -> Self {
@@ -281,6 +310,8 @@ impl ShellPanel {
     pub const fn mask(&self) -> RoundedMask {
         RoundedMask {
             rect: self.rect,
+            offset: self.offset,
+            shoulders: self.shoulders,
             radii: self.radii,
             clip: self.clip,
         }

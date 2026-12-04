@@ -140,6 +140,7 @@ pub(super) struct CompositeEffect {
     pub blur: BackdropBlur,
     /// `Some` composites the isolated foreground, optionally with a premultiplied dim color.
     pub layer_dim: Option<[f32; 4]>,
+    pub layer_opacity: f32,
 }
 
 impl Compositor {
@@ -204,9 +205,13 @@ impl Compositor {
         create_pipeline(device, Shader::Blur)
     }
 
+    pub(super) fn create_layer_pipeline(device: &ID3D12Device) -> Result<Pipeline> {
+        create_pipeline(device, Shader::Layer)
+    }
+
     pub(super) fn supports_blur(&self, scale: Option<u32>) -> bool {
         match (scale, &self.blur) {
-            (None, None) => true,
+            (None, _) => true,
             (Some(scale), Some(blur)) => {
                 let needed = scaled(self.surface, scale);
                 needed.width <= blur.surface.width && needed.height <= blur.surface.height
@@ -304,9 +309,51 @@ impl Compositor {
             .blur
             .enabled()
             .then(|| BlurPasses::new(visible, self.surface, effect.blur.radius()));
-        let copy = blur
-            .as_ref()
-            .map_or(visible, |passes| passes.copy_region(self.surface));
+        if let Some(passes) = &blur {
+            self.copy_backdrop(list, target, passes.copy_region(self.surface));
+        }
+        let mut values = mask_constants(
+            effect.mask,
+            [2.0 / self.viewport.Width, -2.0 / self.viewport.Height],
+        );
+        if let Some(passes) = blur {
+            let scratch = self.blur.as_ref().expect("blur was prepared");
+            self.filter_backdrop(
+                list,
+                scratch,
+                blur_pipeline.expect("blur pipeline was prepared"),
+                &passes,
+            );
+            values[10] = effect.blur.strength();
+            values[11] = 1.0 / passes.scale as f32;
+            values[14] = passes.bounds.width as f32 - 0.5;
+            values[15] = passes.bounds.height as f32 - 0.5;
+        }
+        if let Some(dim) = effect.layer_dim {
+            values[12] = 1.0;
+            values[13] = effect.layer_opacity;
+            values[16..20].copy_from_slice(&dim);
+        }
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&target_view), false, None);
+            list.SetGraphicsRootSignature(&pipeline.root_signature);
+            list.SetPipelineState(&pipeline.pipeline_state);
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootDescriptorTable(1, self.view(0));
+            list.SetGraphicsRoot32BitConstants(0, CONSTANT_COUNT, values.as_ptr().cast(), 0);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[self.viewport]);
+            list.RSSetScissorRects(&[scissor(visible)]);
+            list.DrawInstanced(6, 1, 0, 0);
+        }
+    }
+
+    fn copy_backdrop(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        copy: SurfaceRect,
+    ) {
         let region = D3D12_BOX {
             left: copy.x,
             top: copy.y,
@@ -347,40 +394,6 @@ impl Compositor {
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
-
-        let mut values = mask_constants(
-            effect.mask,
-            [2.0 / self.viewport.Width, -2.0 / self.viewport.Height],
-        );
-        if let Some(passes) = blur {
-            let scratch = self.blur.as_ref().expect("blur was prepared");
-            self.filter_backdrop(
-                list,
-                scratch,
-                blur_pipeline.expect("blur pipeline was prepared"),
-                &passes,
-            );
-            values[10] = effect.blur.strength();
-            values[11] = 1.0 / passes.scale as f32;
-            values[14] = passes.bounds.width as f32 - 0.5;
-            values[15] = passes.bounds.height as f32 - 0.5;
-        }
-        if let Some(dim) = effect.layer_dim {
-            values[12] = 1.0;
-            values[16..20].copy_from_slice(&dim);
-        }
-        unsafe {
-            list.OMSetRenderTargets(1, Some(&target_view), false, None);
-            list.SetGraphicsRootSignature(&pipeline.root_signature);
-            list.SetPipelineState(&pipeline.pipeline_state);
-            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            list.SetGraphicsRootDescriptorTable(1, self.view(0));
-            list.SetGraphicsRoot32BitConstants(0, CONSTANT_COUNT, values.as_ptr().cast(), 0);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list.RSSetViewports(&[self.viewport]);
-            list.RSSetScissorRects(&[scissor(visible)]);
-            list.DrawInstanced(6, 1, 0, 0);
-        }
     }
 
     fn filter_backdrop(

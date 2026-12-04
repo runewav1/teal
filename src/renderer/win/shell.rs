@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::RECT;
@@ -42,12 +43,20 @@ use windows::core::s;
 use super::text::{blob_message, compile_shader};
 use crate::config::ui::UiConfig;
 use crate::font::FontStack;
-use crate::renderer::shell::ShellPanel;
+use crate::renderer::shell::{ShellLineLayout, ShellPanel, ShellText};
 use crate::renderer::{SurfaceRect, effects::RoundedMask};
 
 pub(super) struct ShellFont {
-    stack: FontStack,
+    pub(super) stack: FontStack,
     system_size: f32,
+    layout: Option<MeasuredLine>,
+}
+
+struct MeasuredLine {
+    text: Box<str>,
+    size_px: f32,
+    bold: bool,
+    layout: Arc<ShellLineLayout>,
 }
 
 impl ShellFont {
@@ -56,7 +65,7 @@ impl ShellFont {
         config: &UiConfig,
         dpi: f32,
         size: Option<f32>,
-    ) -> Result<&'a mut FontStack> {
+    ) -> Result<&'a mut Self> {
         let font = match font {
             Some(font) => font,
             slot => {
@@ -67,13 +76,40 @@ impl ShellFont {
                     &system_family,
                     crate::renderer::raster_font_px(size, dpi),
                 )?;
-                slot.insert(Self { stack, system_size })
+                slot.insert(Self {
+                    stack,
+                    system_size,
+                    layout: None,
+                })
             }
         };
         let size = size.or(config.font_size).unwrap_or(font.system_size);
         font.stack
             .set_size(crate::renderer::raster_font_px(size, dpi))?;
-        Ok(&mut font.stack)
+        Ok(font)
+    }
+
+    pub(super) fn measure(&mut self, label: &ShellText<'_>) -> Arc<ShellLineLayout> {
+        let size_px = self.stack.size_px();
+        if let Some(line) = &self.layout
+            && line.size_px == size_px
+            && line.bold == label.bold
+            && *line.text == *label.text
+        {
+            return Arc::clone(&line.layout);
+        }
+        let layout = Arc::new(ShellLineLayout::new(
+            &mut self.stack,
+            label.text,
+            label.bold,
+        ));
+        self.layout = Some(MeasuredLine {
+            text: label.text.into(),
+            size_px,
+            bold: label.bold,
+            layout: Arc::clone(&layout),
+        });
+        layout
     }
 }
 
@@ -114,13 +150,15 @@ fn system_ui_font() -> (String, f32) {
 }
 
 /// Root-constant count; see `shell_vs.hlsl`.
-pub(super) const CONSTANT_COUNT: u32 = 20;
+pub(super) const CONSTANT_COUNT: u32 = 24;
+pub(super) const IMAGE_CONSTANT_COUNT: u32 = 20;
 pub(super) const FILTER_CONSTANT_COUNT: u32 = 36;
 
 #[derive(Clone, Copy)]
 pub(super) enum Shader {
     Panel,
     Composite,
+    Layer,
     Blur,
     Image,
 }
@@ -129,6 +167,7 @@ impl Shader {
     const fn constant_count(self) -> u32 {
         match self {
             Self::Blur => FILTER_CONSTANT_COUNT,
+            Self::Image => IMAGE_CONSTANT_COUNT,
             _ => CONSTANT_COUNT,
         }
     }
@@ -241,13 +280,14 @@ pub(super) fn mask_constants(
     let rect = mask.rect;
     let mut values = [0.0; CONSTANT_COUNT as usize];
     values[..4].copy_from_slice(&[
-        rect.x as f32,
-        rect.y as f32,
+        rect.x as f32 + mask.offset[0],
+        rect.y as f32 + mask.offset[1],
         rect.width as f32,
         rect.height as f32,
     ]);
     values[4..8].copy_from_slice(&mask.radii.map(|radius| radius.max(0.0)));
     values[8..10].copy_from_slice(&position_scale);
+    values[20..22].copy_from_slice(&mask.shoulders);
     values
 }
 
@@ -260,13 +300,18 @@ fn constants(panel: &ShellPanel, position_scale: [f32; 2]) -> [f32; CONSTANT_COU
 }
 
 pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<Pipeline> {
-    let vertex_shader = compile_shader(include_str!("shaders/shell_vs.hlsl"), s!("vs_5_1"))?;
+    let source = include_str!("shaders/shell_vs.hlsl");
+    let vertex_shader = if matches!(shader, Shader::Panel | Shader::Composite | Shader::Layer) {
+        compile_shader(&format!("#define ISLAND_MASK\n{source}"), s!("vs_5_1"))?
+    } else {
+        compile_shader(source, s!("vs_5_1"))?
+    };
     let pixel_shader = compile_pixel_shader(shader)?;
     let root_signature = create_root_signature(device, shader)?;
 
     let mut blend = D3D12_BLEND_DESC::default();
     blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: matches!(shader, Shader::Panel | Shader::Image).into(),
+        BlendEnable: matches!(shader, Shader::Panel | Shader::Image | Shader::Layer).into(),
         LogicOpEnable: false.into(),
         SrcBlend: D3D12_BLEND_ONE,
         DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
@@ -343,7 +388,7 @@ pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<P
 fn compile_pixel_shader(shader: Shader) -> Result<Vec<u8>> {
     const MASK: &str = include_str!("shaders/rounded_mask.hlsl");
     let shader = match shader {
-        Shader::Composite => include_str!("shaders/composite_ps.hlsl"),
+        Shader::Composite | Shader::Layer => include_str!("shaders/composite_ps.hlsl"),
         Shader::Panel => include_str!("shaders/shell_ps.hlsl"),
         Shader::Blur => include_str!("shaders/backdrop_blur_ps.hlsl"),
         Shader::Image => {
@@ -357,7 +402,7 @@ fn create_root_signature(device: &ID3D12Device, shader: Shader) -> Result<ID3D12
     let textured = !matches!(shader, Shader::Panel);
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: if matches!(shader, Shader::Composite) {
+        NumDescriptors: if matches!(shader, Shader::Composite | Shader::Layer) {
             3
         } else {
             1
@@ -445,13 +490,13 @@ mod tests {
         let (_, system_size) = system_ui_font();
         let stack = ShellFont::select(&mut font, &config, 1.0, None).unwrap();
         assert_eq!(
-            stack.size_px(),
+            stack.stack.size_px(),
             crate::renderer::raster_font_px(system_size, 1.0)
         );
 
         config.font_size = Some(16.0);
         let stack = ShellFont::select(&mut font, &config, 1.5, None).unwrap();
-        assert_eq!(stack.size_px(), 24.0);
+        assert_eq!(stack.stack.size_px(), 24.0);
     }
 
     #[test]
@@ -468,6 +513,7 @@ mod tests {
     fn image_shaders_link_into_a_dx12_pipeline() {
         if let Some(device) = super::super::warp_device() {
             create_pipeline(&device, Shader::Image).expect("Kitty image pipeline");
+            create_pipeline(&device, Shader::Layer).expect("premultiplied layer pipeline");
         }
     }
 

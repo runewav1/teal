@@ -8,9 +8,10 @@ cbuffer Composite : register(b0)
     float strength;
     float inverseBlurScale;
     float hasLayer;
-    float padding;
+    float opacity;
     float2 blurLastCenter;
     float4 layerDim;
+    float2 shoulders;
 };
 
 Texture2D<float4> below : register(t0);
@@ -21,7 +22,17 @@ SamplerState linearClamp : register(s0);
 float4 main(PSInput input) : SV_Target
 {
     int2 pixel = int2(input.position.xy);
-    float coverage = saturate(0.5 - rounded_mask_distance(input, radii));
+    float coverage = saturate(0.5 - shell_mask_distance(input, radii, shoulders));
+    float4 content = 0.0;
+    if (hasLayer > 0.0)
+    {
+        content = layer.Load(int3(pixel, 0));
+        content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
+        content *= opacity;
+        // The layer-only pipeline uses fixed-function premultiplied blending.
+        if (strength == 0.0)
+            return content * coverage;
+    }
     float4 original = 0.0;
     if (coverage < 1.0 || strength < 1.0)
         original = below.Load(int3(pixel, 0));
@@ -33,11 +44,6 @@ float4 main(PSInput input) : SV_Target
         float2 center = clamp(input.position.xy * inverseBlurScale, 0.5, blurLastCenter);
         background = lerp(original, filtered.SampleLevel(linearClamp, center / float2(width, height), 0), strength);
     }
-    if (hasLayer > 0.0)
-    {
-        float4 content = layer.Load(int3(pixel, 0));
-        content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
-        background = content + background * (1.0 - content.a);
-    }
+    background = content + background * (1.0 - content.a);
     return lerp(original, background, coverage);
 }

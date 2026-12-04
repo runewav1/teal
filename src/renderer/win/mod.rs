@@ -50,8 +50,8 @@ use crate::renderer::cursor_trail::{
 };
 use crate::renderer::effects::RoundedMask;
 use crate::renderer::{
-    BackdropBlur, BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame,
-    ShellItem, ShellLineLayout, SurfaceRect, TabBarFrame,
+    BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame, ShellItem,
+    ShellLineLayout, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::{ImageLayer, RenderState};
 
@@ -176,6 +176,7 @@ pub struct Renderer {
     shell: ShellPipeline,
     compositor: Option<Compositor>,
     composite_pipeline: Option<Pipeline>,
+    layer_pipeline: Option<Pipeline>,
     blur_pipeline: Option<Pipeline>,
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
@@ -375,6 +376,7 @@ impl Renderer {
             shell,
             compositor: None,
             composite_pipeline: None,
+            layer_pipeline: None,
             blur_pipeline: None,
             built_generation: None,
             render_debug: std::env::var_os("TEAL_RENDER_DEBUG").is_some(),
@@ -604,14 +606,14 @@ impl Renderer {
     pub fn layout_shell_text(
         &mut self,
         label: &crate::renderer::ShellText<'_>,
-    ) -> Result<ShellLineLayout> {
-        let stack = ShellFont::select(
+    ) -> Result<std::sync::Arc<ShellLineLayout>> {
+        let font = ShellFont::select(
             &mut self.shell_font,
             &self.config.ui,
             self.scale_factor,
             label.size,
         )?;
-        Ok(ShellLineLayout::new(stack, label.text, label.bold))
+        Ok(font.measure(label))
     }
 
     /// Fit existing panes with the font metrics and padding at the new DPI.
@@ -929,13 +931,15 @@ impl Renderer {
             self.wait_for_all_frames()?;
         }
         let surface = self.surface_rect();
-        let needs_isolation = panes
-            .iter()
-            .any(|pane| pane.is_composited(opacity) && !pane.rect.intersection(surface).is_empty());
+        let needs_isolation = panes.iter().any(|pane| {
+            pane.opacity > 0.0
+                && pane.is_composited(opacity)
+                && !pane.rect.intersection(surface).is_empty()
+        });
         let blur_scale = panes
             .iter()
             .filter_map(|pane| {
-                let blur = BackdropBlur::new(pane.backdrop_blur);
+                let blur = pane.blur(opacity);
                 (pane.is_composited(opacity)
                     && blur.enabled()
                     && !pane.rect.intersection(surface).is_empty())
@@ -994,14 +998,13 @@ impl Renderer {
 
     fn prepare_compositor(&mut self, needs_isolation: bool, blur_scale: Option<u32>) -> Result<()> {
         if !needs_isolation && blur_scale.is_none() {
-            if self.compositor.is_some() {
-                self.wait_for_all_frames()?;
-                self.compositor = None;
-            }
             return Ok(());
         }
-        if self.composite_pipeline.is_none() {
+        if blur_scale.is_some() && self.composite_pipeline.is_none() {
             self.composite_pipeline = Some(Compositor::create_pipeline(&self.device)?);
+        }
+        if needs_isolation && self.layer_pipeline.is_none() {
+            self.layer_pipeline = Some(Compositor::create_layer_pipeline(&self.device)?);
         }
         if blur_scale.is_some() && self.blur_pipeline.is_none() {
             self.blur_pipeline = Some(Compositor::create_blur_pipeline(&self.device)?);
@@ -1009,7 +1012,7 @@ impl Renderer {
         if let Some(compositor) = &self.compositor
             && compositor.supports_blur(blur_scale)
         {
-            if compositor.has_isolated_layer() != needs_isolation {
+            if needs_isolation && !compositor.has_isolated_layer() {
                 // Do not rewrite t1 while submitted frames can still read it.
                 self.wait_for_all_frames()?;
                 self.compositor
@@ -1231,7 +1234,7 @@ impl Renderer {
                         .intersection(surface)
                         .is_empty() =>
                 {
-                    let stack = ShellFont::select(
+                    let font = ShellFont::select(
                         &mut self.shell_font,
                         &self.config.ui,
                         self.scale_factor,
@@ -1239,7 +1242,7 @@ impl Renderer {
                     )?;
                     Ok(self
                         .text
-                        .append_shell_text(&mut self.glyph_cache, stack, label))
+                        .append_shell_text(&mut self.glyph_cache, &mut font.stack, label))
                 }
                 _ => Ok(0..0),
             })
@@ -1354,6 +1357,7 @@ impl Renderer {
                                         mask: panel.mask(),
                                         blur: panel.backdrop_blur,
                                         layer_dim: None,
+                                        layer_opacity: 1.0,
                                     },
                                 );
                             }
@@ -1371,7 +1375,8 @@ impl Renderer {
                 }
             };
             let pane = &panes[index];
-            if pane.rect.width == 0
+            if pane.opacity <= 0.0
+                || pane.rect.width == 0
                 || pane.rect.height == 0
                 || pane.rect.x >= self.width
                 || pane.rect.y >= self.height
@@ -1398,7 +1403,14 @@ impl Renderer {
             let draw = self.text.pane_draw(index).clone();
             let cell = (draw.cell_size[0] as u32, draw.cell_size[1] as u32);
             let placement = self
-                .grid_fit(pane.rect, cell)
+                .grid_fit(
+                    SurfaceRect {
+                        width: pane.layout_size[0],
+                        height: pane.layout_size[1],
+                        ..pane.rect
+                    },
+                    cell,
+                )
                 .place((draw.bg_cols, draw.bg_rows), pane.font_scale);
             let mut clip = placement.clip;
             let origin = if let Some([x, y]) = pane.font_origin {
@@ -1418,7 +1430,7 @@ impl Renderer {
             } else {
                 [clip.x as f32, clip.y as f32]
             };
-            self.text.set_scissor(clip);
+            self.text.set_scissor(clip.intersection(pane.rect));
             self.text.set_draw_transform(origin, placement.scale);
             let focused_trail = if pane.focused
                 && !pane.moving
@@ -1498,18 +1510,23 @@ impl Renderer {
                 let dim = dim.map_or([0.0; 4], |[r, g, b, alpha]| {
                     premultiplied([r, g, b], f32::from(alpha) / 255.0)
                 });
+                let blur = pane.blur(opacity);
+                let pipeline = if blur.enabled() {
+                    &self.composite_pipeline
+                } else {
+                    &self.layer_pipeline
+                };
                 compositor.draw(
-                    self.composite_pipeline
-                        .as_ref()
-                        .expect("compositor pipeline exists"),
+                    pipeline.as_ref().expect("pane compositor pipeline exists"),
                     self.blur_pipeline.as_ref(),
                     &self.command_list,
                     back_buffer,
                     rtv,
                     CompositeEffect {
                         mask: RoundedMask::rectangle(pane.rect),
-                        blur: BackdropBlur::new(pane.backdrop_blur),
+                        blur,
                         layer_dim: Some(dim),
+                        layer_opacity: pane.opacity,
                     },
                 );
             } else if let Some(color) = dim {

@@ -2,10 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ContentLayout, PaneId, RectPx};
+use super::{ContentLayout, PaneId, PaneRect, RectPx};
 use crate::config::window::{MAX_PANE_MOTION_MS, PaneAnimationSpeed, WindowConfig};
 use crate::datastruct::split_tree::Direction;
-use crate::renderer::animation::{Timeline, Tween};
+use crate::renderer::animation::{Easing, Timeline, Tween, scale_edges};
+use crate::session::Session;
+use crate::terminal::render::RenderState;
 
 pub fn swap_duration(config: &WindowConfig) -> Duration {
     motion_duration(
@@ -101,7 +103,9 @@ impl FontMotion {
 
 pub struct LayoutMotion {
     pub(crate) target: ContentLayout,
-    bounds: Vec<Tween<4>>,
+    pub(crate) backing: ContentLayout,
+    bounds: Vec<Tween<6>>,
+    raised: Vec<bool>,
     pub(crate) timeline: Timeline,
 }
 
@@ -111,7 +115,23 @@ pub(crate) struct SplitOrigin {
     pub(crate) direction: Direction,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PaneVisual {
+    pub opacity: f32,
+    pub float_mix: f32,
+}
+
+impl PaneVisual {
+    pub(crate) fn settled(floating: bool) -> Self {
+        Self {
+            opacity: 1.0,
+            float_mix: f32::from(u8::from(floating)),
+        }
+    }
+}
+
 impl LayoutMotion {
+    #[cfg(test)]
     pub(crate) fn new(
         start: ContentLayout,
         target: ContentLayout,
@@ -119,7 +139,20 @@ impl LayoutMotion {
         duration: Duration,
         splits: &[SplitOrigin],
     ) -> Option<Self> {
-        let timeline = Timeline::new(now, duration)?;
+        let backing = start.clone();
+        Self::retarget(start, target, now, duration, splits, &[], &backing)
+    }
+
+    pub(crate) fn retarget(
+        start: ContentLayout,
+        target: ContentLayout,
+        now: Instant,
+        duration: Duration,
+        splits: &[SplitOrigin],
+        visuals: &[(PaneId, PaneVisual)],
+        previous_backing: &ContentLayout,
+    ) -> Option<Self> {
+        let timeline = Timeline::with_easing(now, duration, Easing::OutQuart)?;
         if start.content != target.content || start.tab_bar != target.tab_bar {
             return None;
         }
@@ -139,20 +172,53 @@ impl LayoutMotion {
             }
         }
         let mut bounds = Vec::with_capacity(target.panes.len());
+        let mut raised = Vec::with_capacity(target.panes.len());
+        let mut backing = target.clone();
         let mut changed = false;
         // Pair endpoints once; each frame can walk the tracks in draw order.
-        for to in &target.panes {
-            let from = start
-                .panes
-                .iter()
-                .find(|from| from.id == to.id && from.floating == to.floating)
-                .unwrap_or(to);
-            changed |= from.rect != to.rect;
-            bounds.push(Tween::new(rect_edges(from.rect), rect_edges(to.rect)));
+        for (to, backing) in target.panes.iter().zip(&mut backing.panes) {
+            if let Some(previous) = previous_backing.panes.iter().find(|pane| pane.id == to.id) {
+                backing.rect.width = previous.rect.width;
+                backing.rect.height = previous.rect.height;
+            }
+            let to_edges = rect_edges(to.rect);
+            let from = start.panes.iter().find(|from| from.id == to.id);
+            raised.push(from.is_some_and(|from| from.floating && !to.floating));
+            let (from_edges, from_visual) = if let Some(from) = from {
+                let visual = visuals
+                    .iter()
+                    .find(|(id, _)| *id == to.id)
+                    .map_or_else(|| PaneVisual::settled(from.floating), |(_, visual)| *visual);
+                (rect_edges(from.rect), visual)
+            } else {
+                (
+                    scale_edges(to_edges, 0.95),
+                    PaneVisual {
+                        opacity: 0.0,
+                        ..PaneVisual::settled(to.floating)
+                    },
+                )
+            };
+            let track = |[x, y, right, bottom]: [f64; 4], visual: PaneVisual| {
+                [
+                    x,
+                    y,
+                    right,
+                    bottom,
+                    f64::from(visual.opacity),
+                    f64::from(visual.float_mix),
+                ]
+            };
+            let from = track(from_edges, from_visual);
+            let to = track(to_edges, PaneVisual::settled(to.floating));
+            changed |= from != to;
+            bounds.push(Tween::new(from, to));
         }
         changed.then_some(Self {
             target,
+            backing,
             bounds,
+            raised,
             timeline,
         })
     }
@@ -167,8 +233,78 @@ impl LayoutMotion {
     pub(crate) fn sample_bounds(&self, now: Instant, layout: &mut ContentLayout) {
         let progress = self.timeline.progress(now);
         for (pane, bounds) in layout.panes.iter_mut().zip(&self.bounds) {
-            pane.rect = rect_from_edges(bounds.sample(progress));
+            let [x, y, right, bottom, ..] = bounds.sample(progress);
+            pane.rect = rect_from_edges([x, y, right, bottom]);
         }
+    }
+
+    pub(crate) fn visual(&self, index: usize, now: Instant) -> PaneVisual {
+        let [.., opacity, float_mix] = self.bounds[index].sample(self.timeline.progress(now));
+        PaneVisual {
+            opacity: opacity as f32,
+            float_mix: float_mix as f32,
+        }
+    }
+
+    pub(crate) fn raised(&self, index: usize) -> bool {
+        self.raised[index]
+    }
+}
+
+/// The last render state of a pane whose session was closed.
+pub(crate) struct ClosedPane {
+    pub id: PaneId,
+    pub state: RenderState,
+    pub generation: u64,
+    pub font_size: Option<f32>,
+}
+
+impl ClosedPane {
+    pub(crate) fn take(id: PaneId, session: &mut Session) -> Self {
+        Self {
+            id,
+            state: std::mem::take(session.render_state_mut()),
+            generation: session.render_generation(),
+            font_size: session.font_size_override(),
+        }
+    }
+}
+
+pub(crate) struct PaneExit {
+    pub pane: ClosedPane,
+    pub layout: PaneRect,
+    bounds: Tween<4>,
+    opacity: Tween<1>,
+    pub float_mix: f32,
+    pub timeline: Timeline,
+}
+
+impl PaneExit {
+    pub(crate) fn new(
+        pane: ClosedPane,
+        layout: PaneRect,
+        from: RectPx,
+        visual: PaneVisual,
+        now: Instant,
+        duration: Duration,
+    ) -> Option<Self> {
+        let from = rect_edges(from);
+        Some(Self {
+            pane,
+            layout,
+            bounds: Tween::new(from, scale_edges(from, 0.95)),
+            opacity: Tween::new([f64::from(visual.opacity)], [0.0]),
+            float_mix: visual.float_mix,
+            timeline: Timeline::with_easing(now, duration.mul_f32(0.8), Easing::InOut)?,
+        })
+    }
+
+    pub(crate) fn sample(&self, now: Instant) -> (RectPx, f32) {
+        let progress = self.timeline.progress(now);
+        (
+            rect_from_edges(self.bounds.sample(progress)),
+            self.opacity.sample(progress)[0] as f32,
+        )
     }
 }
 
@@ -211,6 +347,49 @@ fn rect_from_edges(edges: [f64; 4]) -> RectPx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docking_preserves_the_current_geometry_and_blends_the_float_material() {
+        let now = Instant::now();
+        let duration = Duration::from_millis(180);
+        let content = RectPx {
+            width: 900,
+            height: 600,
+            ..RectPx::default()
+        };
+        let float = PaneRect {
+            id: PaneId(1),
+            rect: RectPx {
+                x: 80,
+                y: 60,
+                width: 400,
+                height: 300,
+            },
+            z: 1,
+            floating: true,
+        };
+        let start = ContentLayout {
+            content,
+            panes: vec![float],
+            tab_bar: None,
+            dividers: Vec::new(),
+        };
+        let mut target = start.clone();
+        target.panes[0] = PaneRect {
+            rect: content,
+            floating: false,
+            z: 0,
+            ..float
+        };
+        let motion = LayoutMotion::new(start, target, now, duration, &[]).unwrap();
+        assert_eq!(motion.sample(now).panes[0].rect, float.rect);
+        assert_eq!(motion.backing.panes[0].rect.width, float.rect.width);
+        assert!(motion.raised(0));
+        assert_eq!(motion.visual(0, now).float_mix, 1.0);
+        let mix = motion.visual(0, now + duration / 2).float_mix;
+        assert!(mix > 0.0 && mix < 1.0);
+        assert_eq!(motion.visual(0, now + duration).float_mix, 0.0);
+    }
 
     #[test]
     fn speed_presets_scale_durations_and_respect_overrides() {
@@ -418,6 +597,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(open.sample(now).panes[0].rect, content);
+            assert_eq!(open.backing.panes[0].rect.width, source.rect.width);
+            assert_eq!(open.backing.panes[0].rect.height, source.rect.height);
+            assert_eq!(open.backing.panes[1].rect, new_rect);
             assert_eq!(
                 open.sample(now).panes[1].rect,
                 collapsed_edge(content, direction)

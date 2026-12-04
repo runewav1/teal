@@ -7,6 +7,10 @@ use super::SurfaceRect;
 pub struct RoundedMask {
     /// Shape bounds in physical pixels.
     pub rect: SurfaceRect,
+    /// Fractional translation in physical pixels.
+    pub offset: [f32; 2],
+    /// Radius and local Y of the circle centers for top-edge shoulders.
+    pub shoulders: [f32; 2],
     /// Top-left, top-right, bottom-right, and bottom-left corner radii.
     pub radii: [f32; 4],
     /// Optional axis-aligned clip, independent of the shape bounds.
@@ -18,6 +22,8 @@ impl RoundedMask {
     pub const fn rectangle(rect: SurfaceRect) -> Self {
         Self {
             rect,
+            offset: [0.0; 2],
+            shoulders: [0.0; 2],
             radii: [0.0; 4],
             clip: None,
         }
@@ -25,7 +31,16 @@ impl RoundedMask {
 
     /// The pixel region that could be drawn, before testing the rounded corners.
     pub fn visible_in(self, surface: SurfaceRect) -> SurfaceRect {
-        self.rect
+        let mut bounds = self.rect.translated(self.offset);
+        let [radius, _] = self.shoulders;
+        if !bounds.is_empty() && radius > 0.0 {
+            let x = self.rect.x as f32 + self.offset[0];
+            let left = (x - radius).floor() as u32;
+            let right = (x + self.rect.width as f32 + radius).ceil() as u32;
+            bounds.x = left;
+            bounds.width = right.saturating_sub(left);
+        }
+        bounds
             .intersection(self.clip.unwrap_or(surface))
             .intersection(surface)
     }
@@ -99,6 +114,8 @@ mod tests {
             height,
         };
         let mask = RoundedMask {
+            offset: [0.0; 2],
+            shoulders: [0.0; 2],
             rect: rect(10, 20, 60, 50),
             radii: [8.0; 4],
             clip: Some(rect(25, 10, 40, 30)),

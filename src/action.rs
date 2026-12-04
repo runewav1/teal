@@ -115,6 +115,8 @@ pub struct Context<'a> {
     /// The host presents a tiled layout transition and fits its PTYs.
     pub(crate) layout_changed: bool,
     pub(crate) split_origins: Vec<crate::workspace::motion::SplitOrigin>,
+    pub(crate) animate_closing: bool,
+    pub(crate) closed_panes: Vec<crate::workspace::motion::ClosedPane>,
     /// Focused font zoom: pane id, old and new physical cell heights.
     pub(crate) zoomed: Option<FontZoom>,
 }
@@ -404,19 +406,18 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::ToggleFloat => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.toggle_float();
-                }
-                self.request_redraw();
+                self.layout_changed |= self
+                    .workspace
+                    .as_deref_mut()
+                    .is_some_and(Workspace::toggle_float);
             }
             Action::NewFloatingPane => {
                 let Some(session) = self.spawn_session_for(InheritKind::Split) else {
                     return;
                 };
                 if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.new_floating_pane(session);
+                    self.layout_changed |= workspace.new_floating_pane(session).is_some();
                 }
-                self.request_redraw();
             }
             Action::ToggleFloatFollow => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -486,17 +487,25 @@ impl Context<'_> {
     }
 
     fn close_surface(&mut self) {
-        let result = self
-            .workspace
-            .as_deref_mut()
-            .map(Workspace::close_surface)
-            .unwrap_or(CloseResult::Unchanged);
+        let Some(workspace) = self.workspace.as_deref_mut() else {
+            return;
+        };
+        let id = workspace.focused_id();
+        let snapshot = self
+            .animate_closing
+            .then(|| crate::workspace::motion::ClosedPane::take(id, workspace.focused_mut()));
+        let result = workspace.close_surface();
         match result {
             CloseResult::Empty => self.event_loop.exit(),
             CloseResult::Closed => {
                 self.layout_changed = true;
+                self.closed_panes.extend(snapshot);
             }
-            CloseResult::Unchanged => {}
+            CloseResult::Unchanged => {
+                if let Some(snapshot) = snapshot {
+                    *workspace.focused_mut().render_state_mut() = snapshot.state;
+                }
+            }
         }
     }
 
@@ -863,7 +872,7 @@ pub(crate) fn commit_font_zoom(
     Ok(())
 }
 
-/// Fit terminal grids to the pane bounds being presented this frame.
+/// Fit terminal grids to the backing layout, independently of animated clips.
 pub(crate) fn fit_workspace_layout(
     workspace: &mut Workspace,
     renderer: &Renderer,

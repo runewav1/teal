@@ -81,9 +81,24 @@ impl TextInput {
         if self.ime.composing() || event.state == ElementState::Released {
             return true;
         }
+        self.edit_key(
+            event.logical_key.as_ref(),
+            event.text.as_deref(),
+            modifiers,
+            layout,
+        )
+    }
+
+    fn edit_key(
+        &mut self,
+        key: Key<&str>,
+        text: Option<&str>,
+        modifiers: ModifiersState,
+        layout: &ShellLineLayout,
+    ) -> bool {
         let extend = modifiers.shift_key();
         let control = modifiers.control_key() || modifiers.super_key();
-        match event.logical_key.as_ref() {
+        match key {
             Key::Named(NamedKey::ArrowLeft) => self.move_horizontal(layout, false, extend),
             Key::Named(NamedKey::ArrowRight) => self.move_horizontal(layout, true, extend),
             Key::Named(NamedKey::Home) => self.set_caret(layout.hit_test(0.0), extend),
@@ -99,9 +114,12 @@ impl TextInput {
                     trailing: true,
                 };
             }
+            Key::Named(NamedKey::Space) if !control || modifiers.alt_key() => {
+                self.insert(text.unwrap_or(" "));
+            }
             // Some platforms report AltGr as Ctrl+Alt; keep its committed text.
             Key::Character(_) if !control || modifiers.alt_key() => {
-                if let Some(text) = &event.text {
+                if let Some(text) = text {
                     self.insert(text);
                 }
             }
@@ -244,6 +262,34 @@ fn single_line(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_space_inserts_with_or_without_platform_text() {
+        let Ok(mut font) = crate::font::FontStack::load(None, 16.0) else {
+            return;
+        };
+        let line = ShellLineLayout::new(&mut font, "", false);
+        let mut input = TextInput::default();
+        input.edit_key(
+            Key::Named(NamedKey::Space),
+            Some(" "),
+            ModifiersState::empty(),
+            &line,
+        );
+        input.edit_key(
+            Key::Named(NamedKey::Space),
+            None,
+            ModifiersState::SHIFT,
+            &line,
+        );
+        assert!(!input.edit_key(
+            Key::Named(NamedKey::Space),
+            None,
+            ModifiersState::CONTROL,
+            &line
+        ));
+        assert_eq!(input.text(), "  ");
+    }
 
     #[test]
     fn deletion_keeps_combining_characters_and_emoji_together() {

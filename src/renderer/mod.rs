@@ -54,6 +54,31 @@ impl SurfaceRect {
         self.width == 0 || self.height == 0
     }
 
+    /// Pixel coverage of a translated rectangle, rounded outward for scissors.
+    pub(crate) fn translated(self, [dx, dy]: [f32; 2]) -> Self {
+        if dx == 0.0 && dy == 0.0 {
+            return self;
+        }
+        let left = (f64::from(self.x) + f64::from(dx)).floor() as u32;
+        let top = (f64::from(self.y) + f64::from(dy)).floor() as u32;
+        let right = (f64::from(self.x) + f64::from(self.width) + f64::from(dx)).ceil() as u32;
+        let bottom = (f64::from(self.y) + f64::from(self.height) + f64::from(dy)).ceil() as u32;
+        Self {
+            x: left,
+            y: top,
+            width: if self.width == 0 {
+                0
+            } else {
+                right.saturating_sub(left)
+            },
+            height: if self.height == 0 {
+                0
+            } else {
+                bottom.saturating_sub(top)
+            },
+        }
+    }
+
     /// Intersect two rectangles without overflowing their edges.
     pub fn intersection(self, other: Self) -> Self {
         let x = self.x.max(other.x);
@@ -91,16 +116,22 @@ pub struct PaneFrame<'a> {
     pub generation: u64,
     /// Destination rectangle in surface pixels.
     pub rect: SurfaceRect,
+    /// Size used to fit the backing grid, independent of the animated clip.
+    pub layout_size: [u32; 2],
     /// Back-to-front order, shared with shell panels. Equal values keep submission order.
     pub z_index: u64,
     /// Whether the pane overlays other terminal content.
     pub floating: bool,
+    /// Interpolation between tiled and floating materials.
+    pub float_mix: f32,
     /// Background alpha for a floating pane. Unset uses window background alpha.
     pub floating_opacity: Option<f32>,
     /// Blur radius for the layers underneath this floating pane, in physical pixels.
     pub backdrop_blur: f32,
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
+    /// Opacity of the complete pane during presentation, independent of its material.
+    pub opacity: f32,
     /// Optional pane-specific font size in points.
     pub font_size: Option<f32>,
     /// Visual scale around the pane's grid origin, used during font zoom.
@@ -114,20 +145,29 @@ pub struct PaneFrame<'a> {
 impl PaneFrame<'_> {
     /// Effective background opacity, including a floating pane's override.
     pub fn background_opacity(&self, window_opacity: f32) -> f32 {
-        if self.floating {
-            self.floating_opacity
-                .filter(|alpha| alpha.is_finite())
-                .map_or(window_opacity, |alpha| alpha.clamp(0.0, 1.0))
-        } else {
-            window_opacity
-        }
+        let floating = self
+            .floating_opacity
+            .filter(|alpha| alpha.is_finite())
+            .map_or(window_opacity, |alpha| alpha.clamp(0.0, 1.0));
+        window_opacity * (1.0 - self.float_mix) + floating * self.float_mix
     }
 
     /// Whether the floating pane needs to composite against lower layers.
     pub fn is_composited(&self, window_opacity: f32) -> bool {
-        self.floating
-            && self.background_opacity(window_opacity) < 1.0
-            && (self.floating_opacity.is_some() || BackdropBlur::new(self.backdrop_blur).enabled())
+        self.opacity < 1.0
+            || (self.float_mix > 0.0
+                && self.background_opacity(window_opacity) < 1.0
+                && (self.floating_opacity.is_some()
+                    || BackdropBlur::new(self.backdrop_blur).enabled()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn blur(&self, window_opacity: f32) -> BackdropBlur {
+        if self.float_mix > 0.0 && self.background_opacity(window_opacity) < 1.0 {
+            BackdropBlur::with_strength(self.backdrop_blur, self.opacity * self.float_mix)
+        } else {
+            BackdropBlur::default()
+        }
     }
 }
 
