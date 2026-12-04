@@ -79,6 +79,29 @@ impl FloatingState {
         }
     }
 
+    /// Use the first vacant position in a cascade starting at the center.
+    fn cascade<'a>(visible: impl Iterator<Item = &'a Self> + Clone) -> Self {
+        const STEP: f32 = 0.04;
+        let center = Self::centered();
+        // Continue toward the upper left when the lower right fills up.
+        (0..=6)
+            .chain((-6..0).rev())
+            .map(|index| {
+                let offset = index as f32 * STEP;
+                Self {
+                    x: center.x + offset,
+                    y: center.y + offset,
+                    ..center
+                }
+            })
+            .find(|slot| {
+                !visible.clone().any(|pane| {
+                    (pane.x - slot.x).abs() < STEP / 2.0 && (pane.y - slot.y).abs() < STEP / 2.0
+                })
+            })
+            .unwrap_or(center)
+    }
+
     /// Convert to a pixel rectangle inside `content`.
     #[must_use]
     pub fn to_rect(self, content: RectPx) -> RectPx {
@@ -296,7 +319,7 @@ impl Workspace {
         let at = tab.tree.locate(&anchor)?;
         let insert = SplitTree::new(new_id);
         tab.tree = tab.tree.split(at, Direction::Right, 0.5, &insert);
-        let mut state = FloatingState::centered();
+        let mut state = FloatingState::cascade(tab.floating.values().chain(self.follow.values()));
         state.z = z;
         tab.floating.insert(new_id, state);
         tab.focused = new_id;
@@ -360,7 +383,7 @@ impl Workspace {
             Some(tab) => tab,
             None => return false,
         };
-        let mut state = FloatingState::centered();
+        let mut state = FloatingState::cascade(tab.floating.values().chain(self.follow.values()));
         state.z = z;
         tab.floating.insert(id, state);
         tab.focused = id;
@@ -1233,6 +1256,29 @@ mod tests {
         assert!(
             (actual - expected).abs() < 1e-5,
             "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn floating_cascade_uses_the_first_vacant_position() {
+        let center = FloatingState::centered();
+        let moved = floating(0.02, 0.8, 0.48, 0.2);
+        assert_eq!(FloatingState::cascade([&moved].into_iter()), center);
+
+        let second = FloatingState::cascade([&center, &moved].into_iter());
+        assert_close(second.x, 0.30);
+        assert_close(second.y, 0.30);
+
+        let third = FloatingState::cascade([&center, &moved, &second].into_iter());
+        assert_close(third.x, 0.34);
+        assert_close(third.y, 0.34);
+        assert_eq!(
+            FloatingState::cascade([&center, &third].into_iter()),
+            second
+        );
+        assert_eq!(
+            FloatingState::cascade([&second, &third].into_iter()),
+            center
         );
     }
 

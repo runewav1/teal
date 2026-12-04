@@ -104,53 +104,100 @@ mod windows;
 #[cfg(windows)]
 pub use crate::windows::*;
 
-use thiserror::Error;
-#[derive(Error, Debug)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("failed to create a pipe")]
-    Pipe(#[source] std::io::Error),
-    #[error("failed to create a socketpair")]
-    Socketpair(#[source] std::io::Error),
-    #[error("failed to create a socket")]
-    Socket(#[source] std::io::Error),
-    #[error("failed to bind a socket")]
-    Bind(#[source] std::io::Error),
-    #[error("failed to fetch socket name")]
-    Getsockname(#[source] std::io::Error),
-    #[error("failed to set socket to listen mode")]
-    Listen(#[source] std::io::Error),
-    #[error("failed to connect socket")]
-    Connect(#[source] std::io::Error),
-    #[error("failed to accept socket")]
-    Accept(#[source] std::io::Error),
-    #[error("fcntl read failed")]
-    Fcntl(#[source] std::io::Error),
-    #[error("failed to set cloexec")]
-    Cloexec(#[source] std::io::Error),
-    #[error("failed to change non-blocking mode")]
-    FionBio(#[source] std::io::Error),
-    #[error("poll failed")]
-    Poll(#[source] std::io::Error),
-    #[error("dup of fd {fd} failed")]
-    Dup { fd: i64, source: std::io::Error },
-    #[error("dup of fd {src_fd} to fd {dest_fd} failed")]
+    Pipe(std::io::Error),
+    Socketpair(std::io::Error),
+    Socket(std::io::Error),
+    Bind(std::io::Error),
+    Getsockname(std::io::Error),
+    Listen(std::io::Error),
+    Connect(std::io::Error),
+    Accept(std::io::Error),
+    Fcntl(std::io::Error),
+    Cloexec(std::io::Error),
+    FionBio(std::io::Error),
+    Poll(std::io::Error),
+    Dup {
+        fd: i64,
+        source: std::io::Error,
+    },
     Dup2 {
         src_fd: i64,
         dest_fd: i64,
         source: std::io::Error,
     },
-    #[error("Illegal fd value {0}")]
     IllegalFdValue(i64),
-    #[error("fd value {0} too large to use with select(2)")]
     FdValueOutsideFdSetSize(i64),
-    #[error("Only socket descriptors can change their non-blocking mode on Windows")]
     OnlySocketsNonBlocking,
-    #[error("SetStdHandle failed")]
-    SetStdHandle(#[source] std::io::Error),
+    SetStdHandle(std::io::Error),
+    Io(std::io::Error),
+}
 
-    #[error("IoError")]
-    Io(#[from] std::io::Error),
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Pipe(_) => "failed to create a pipe",
+            Self::Socketpair(_) => "failed to create a socketpair",
+            Self::Socket(_) => "failed to create a socket",
+            Self::Bind(_) => "failed to bind a socket",
+            Self::Getsockname(_) => "failed to fetch socket name",
+            Self::Listen(_) => "failed to set socket to listen mode",
+            Self::Connect(_) => "failed to connect socket",
+            Self::Accept(_) => "failed to accept socket",
+            Self::Fcntl(_) => "fcntl read failed",
+            Self::Cloexec(_) => "failed to set cloexec",
+            Self::FionBio(_) => "failed to change non-blocking mode",
+            Self::Poll(_) => "poll failed",
+            Self::Dup { fd, .. } => return write!(f, "dup of fd {fd} failed"),
+            Self::Dup2 {
+                src_fd, dest_fd, ..
+            } => return write!(f, "dup of fd {src_fd} to fd {dest_fd} failed"),
+            Self::IllegalFdValue(fd) => return write!(f, "Illegal fd value {fd}"),
+            Self::FdValueOutsideFdSetSize(fd) => {
+                return write!(f, "fd value {fd} too large to use with select(2)");
+            }
+            Self::OnlySocketsNonBlocking => {
+                "Only socket descriptors can change their non-blocking mode on Windows"
+            }
+            Self::SetStdHandle(_) => "SetStdHandle failed",
+            Self::Io(_) => "IoError",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pipe(source)
+            | Self::Socketpair(source)
+            | Self::Socket(source)
+            | Self::Bind(source)
+            | Self::Getsockname(source)
+            | Self::Listen(source)
+            | Self::Connect(source)
+            | Self::Accept(source)
+            | Self::Fcntl(source)
+            | Self::Cloexec(source)
+            | Self::FionBio(source)
+            | Self::Poll(source)
+            | Self::Dup { source, .. }
+            | Self::Dup2 { source, .. }
+            | Self::SetStdHandle(source)
+            | Self::Io(source) => Some(source),
+            Self::IllegalFdValue(_)
+            | Self::FdValueOutsideFdSetSize(_)
+            | Self::OnlySocketsNonBlocking => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(source)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
