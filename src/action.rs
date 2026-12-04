@@ -563,19 +563,7 @@ impl Context<'_> {
 
     /// Spawn a session sized like the focused pane, optionally inheriting cwd.
     fn spawn_session_for(&self, kind: InheritKind) -> Option<Session> {
-        let (cols, rows, cell_width, cell_height) =
-            match (self.workspace.as_ref(), self.renderer.as_ref()) {
-                (Some(workspace), Some(renderer)) => {
-                    let (cols, rows) = workspace.focused().grid_size();
-                    let (cell_width, cell_height) = renderer.cell_size();
-                    (cols.max(1), rows.max(1), cell_width, cell_height)
-                }
-                (_, Some(renderer)) => {
-                    let (cell_width, cell_height) = renderer.cell_size();
-                    (80, 24, cell_width, cell_height)
-                }
-                _ => return None,
-            };
+        let (cols, rows, cell_width, cell_height) = self.spawn_grid()?;
         let cwd = self.inherited_cwd(kind);
         match Session::spawn_with_config_cwd(
             cols,
@@ -592,6 +580,15 @@ impl Context<'_> {
                 None
             }
         }
+    }
+
+    fn spawn_grid(&self) -> Option<(u16, u16, u32, u32)> {
+        let (cell_width, cell_height) = self.renderer.as_ref()?.cell_size();
+        let (cols, rows) = self
+            .workspace
+            .as_ref()
+            .map_or((80, 24), |workspace| workspace.focused().grid_size());
+        Some((cols.max(1), rows.max(1), cell_width, cell_height))
     }
 
     /// Focused pane cwd when the matching inherit flag is on and the path
@@ -731,12 +728,20 @@ impl Context<'_> {
         self.request_redraw();
     }
 
-    fn open_config(&self) {
+    fn open_config(&mut self) {
         let Some(path) = crate::config::file::default_path() else {
             eprintln!("teal: cannot locate the configuration file");
             return;
         };
         eprintln!("teal: opening configuration {}", path.display());
+
+        #[cfg(windows)]
+        if self.config.app.editor.is_some() {
+            match self.open_config_in_pane(&path) {
+                Ok(()) => return,
+                Err(err) => eprintln!("teal: could not open the configured editor: {err:#}"),
+            }
+        }
 
         let result = if cfg!(windows) {
             Command::new("cmd")
@@ -753,6 +758,52 @@ impl Context<'_> {
         if let Err(err) = result {
             eprintln!("teal: failed to open the configuration: {err}");
         }
+    }
+
+    #[cfg(windows)]
+    fn open_config_in_pane(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let editor = self
+            .config
+            .app
+            .editor
+            .as_deref()
+            .context("no editor configured")?;
+        let grid = self.spawn_grid().context("no terminal renderer")?;
+        let workspace = self
+            .workspace
+            .as_deref_mut()
+            .context("no workspace for the editor")?;
+        let path = std::path::absolute(path)?;
+        let search_path = self
+            .config
+            .app
+            .env
+            .entries
+            .iter()
+            .rev()
+            .find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("PATH")
+                    .then(|| value.as_str().into())
+            })
+            .or_else(|| std::env::var_os("PATH"));
+        let builder = crate::editor::command(editor, &path, search_path.as_deref())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let session = Session::spawn_editor(
+            grid,
+            self.proxy.clone(),
+            self.config,
+            builder,
+            path.parent(),
+        )?;
+        workspace
+            .new_floating_pane(session)
+            .context("could not create an editor pane")?;
+        self.layout_changed = true;
+        Ok(())
     }
 
     fn write_input(&mut self, bytes: &[u8]) {

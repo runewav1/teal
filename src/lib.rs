@@ -8,6 +8,9 @@ pub mod app;
 pub mod cli;
 pub mod config;
 pub mod datastruct;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod editor;
 pub mod effects;
 pub mod font;
 pub mod input;

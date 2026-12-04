@@ -1996,7 +1996,11 @@ impl App {
 
         let pane_count = workspace.sessions_mut().count();
         if pane_count == 1 && exited.len() == 1 {
-            self.handle_child_exit(event_loop);
+            if workspace.focused().close_on_exit() {
+                event_loop.exit();
+            } else {
+                self.handle_child_exit(event_loop);
+            }
             return;
         }
 

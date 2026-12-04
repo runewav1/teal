@@ -12,6 +12,15 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         attach_parent_console();
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == teal::editor::BATCH_SWITCH)
+        {
+            let code = teal::editor::run_batch(args)?;
+            flush();
+            std::process::exit(code);
+        }
         configure_conpty();
     }
 

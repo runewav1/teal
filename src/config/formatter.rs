@@ -944,6 +944,11 @@ fn write_all(config: &Config) -> String {
     } else {
         writeln!(out, "initial-command =").ok();
     }
+    if let Some(editor) = &config.app.editor {
+        writeln!(out, "editor = {editor}").ok();
+    } else {
+        writeln!(out, "editor =").ok();
+    }
     for (key, value) in config.app.env.iter() {
         writeln!(out, "env = {key}={value}").ok();
     }

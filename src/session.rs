@@ -91,6 +91,7 @@ pub struct Session {
     /// Latest selection auto-scroll tick from the IO thread, if unread.
     selection_scroll_tick: Option<bool>,
     selection_gesture: SelectionGesture,
+    close_on_exit: bool,
 }
 
 impl Session {
@@ -209,6 +210,29 @@ impl Session {
         )
     }
 
+    #[cfg(windows)]
+    pub(crate) fn spawn_editor(
+        grid: (u16, u16, u32, u32),
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        builder: CommandBuilder,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        let (cols, rows, cell_width, cell_height) = grid;
+        let mut session = Self::spawn_inner(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            terminal_options(config),
+            configure_command(builder, config, cwd),
+            Some(config),
+        )?;
+        session.close_on_exit = true;
+        Ok(session)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner(
         cols: u16,
@@ -325,12 +349,17 @@ impl Session {
             render_held: false,
             selection_scroll_tick: None,
             selection_gesture: SelectionGesture::init(),
+            close_on_exit: false,
         })
     }
 
     /// When the child process was started.
     pub const fn spawned_at(&self) -> Instant {
         self.spawned_at
+    }
+
+    pub(crate) const fn close_on_exit(&self) -> bool {
+        self.close_on_exit
     }
 
     /// Take the effect events (bell, title, resize requests) produced by the
@@ -1083,7 +1112,7 @@ fn launch_command(
     cli: Option<&[String]>,
     cwd_override: Option<&Path>,
 ) -> CommandBuilder {
-    let mut builder = match cli {
+    let builder = match cli {
         Some([program, args @ ..]) => {
             let mut builder = CommandBuilder::new(program);
             builder.args(args);
@@ -1100,6 +1129,14 @@ fn launch_command(
         },
     };
 
+    configure_command(builder, config, cwd_override)
+}
+
+fn configure_command(
+    mut builder: CommandBuilder,
+    config: &Config,
+    cwd_override: Option<&Path>,
+) -> CommandBuilder {
     if let Some(dir) = cwd_override {
         builder.cwd(dir);
     } else if let Some(dir) = working_directory(config.app.working_directory.as_ref()) {
@@ -1159,7 +1196,7 @@ fn shell_argv(line: &str) -> Vec<String> {
 /// quotes group, `\"` is a literal quote, and backslashes are literal
 /// otherwise.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn split_command_line(line: &str) -> Vec<String> {
+pub(crate) fn split_command_line(line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_arg = false;

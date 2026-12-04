@@ -360,6 +360,8 @@ pub struct AppConfig {
     pub command: Option<Command>,
     /// `initial-command`.
     pub initial_command: Option<Command>,
+    /// Preferred editor command line for files opened by Teal.
+    pub editor: Option<String>,
     /// `env`.
     pub env: RepeatableStringMap,
     /// `notify-on-command-finish`.
@@ -411,6 +413,7 @@ impl Default for AppConfig {
             working_directory: None,
             command: None,
             initial_command: None,
+            editor: None,
             env: RepeatableStringMap::default(),
             notify_on_command_finish: NotifyOnCommandFinish::Never,
             notify_on_command_finish_action: NotifyOnCommandFinishAction::default(),
@@ -447,6 +450,22 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_command_round_trips_and_can_be_cleared() {
+        let mut config = crate::config::Config::default();
+        let editor = r#""C:\Program Files\Editor\editor.exe" --wait"#;
+        config.load_str(&format!("editor = {editor}\n"), None);
+        assert!(config.diagnostics().is_empty());
+        assert_eq!(config.app.editor.as_deref(), Some(editor));
+
+        let formatted = crate::config::formatter::format(&config);
+        let mut copy = crate::config::Config::default();
+        copy.load_str(&formatted, None);
+        assert_eq!(copy.app.editor.as_deref(), Some(editor));
+        copy.load_str("editor =\n", None);
+        assert_eq!(copy.app.editor, None);
+    }
 
     // Mirrors `Config.WorkingDirectory` "parseCLI".
     #[test]

@@ -1585,6 +1585,7 @@ impl Config {
             "working-directory" => self.app.working_directory = optional_working_directory(value)?,
             "command" => self.app.command = optional_command(value)?,
             "initial-command" => self.app.initial_command = optional_command(value)?,
+            "editor" => self.app.editor = optional_string(value)?,
             "env" => self.app.env.parse(value::required(value)?)?,
             "notify-on-command-finish" => {
                 self.app.notify_on_command_finish = or_default(
