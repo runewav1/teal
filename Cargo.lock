@@ -366,7 +366,7 @@ name = "filedescriptor"
 version = "0.8.3"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1199,7 +1199,7 @@ dependencies = [
  "log",
  "nix",
  "shell-words",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
