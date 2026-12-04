@@ -64,15 +64,16 @@ pub struct FloatingState {
 }
 
 impl FloatingState {
-    /// Default cascaded float covering about half the content area.
+    /// Center a new float covering about half the content area.
     #[must_use]
-    pub fn cascade(index: usize) -> Self {
-        let step = 0.04 * index as f32;
+    pub fn centered() -> Self {
+        let size = 0.48;
+        let inset = (1.0 - size) / 2.0;
         Self {
-            x: (0.04 + step).min(0.4),
-            y: (0.04 + step).min(0.4),
-            width: 0.48,
-            height: 0.48,
+            x: inset,
+            y: inset,
+            width: size,
+            height: size,
             z: 0,
             follow: false,
         }
@@ -291,12 +292,11 @@ impl Workspace {
         let anchor = self.tiled_insert_anchor()?;
         let new_id = self.alloc_pane(session);
         let z = self.alloc_z();
-        let follow_len = self.follow.len();
         let tab = self.tabs.get_mut(self.active_tab)?;
         let at = tab.tree.locate(&anchor)?;
         let insert = SplitTree::new(new_id);
         tab.tree = tab.tree.split(at, Direction::Right, 0.5, &insert);
-        let mut state = FloatingState::cascade(tab.floating.len() + follow_len);
+        let mut state = FloatingState::centered();
         state.z = z;
         tab.floating.insert(new_id, state);
         tab.focused = new_id;
@@ -360,7 +360,7 @@ impl Workspace {
             Some(tab) => tab,
             None => return false,
         };
-        let mut state = FloatingState::cascade(tab.floating.len());
+        let mut state = FloatingState::centered();
         state.z = z;
         tab.floating.insert(id, state);
         tab.focused = id;
