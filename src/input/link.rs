@@ -12,9 +12,36 @@ use crate::terminal::{
     screen::{Screen, SelectLine, SelectionString},
 };
 
+mod path;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Url(String),
+    Path(String),
+}
+
+impl Target {
+    pub fn uri(uri: String) -> Self {
+        if uri
+            .get(..5)
+            .is_some_and(|part| part.eq_ignore_ascii_case("file:"))
+        {
+            Self::Path(uri)
+        } else {
+            Self::Url(uri)
+        }
+    }
+
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Url(text) | Self::Path(text) => text,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Link {
-    pub url: String,
+    pub target: Target,
     pub cells: CellSet,
 }
 
@@ -42,19 +69,38 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
         sel: line,
         trim: false,
     });
-    let range = url_ranges(&line.string).find(|range| {
+    let under_pointer = |range: &Range<usize>| {
         range
             .clone()
             .any(|offset| line.map.get(offset) == Some(pin))
+    };
+    let mut gap_start = 0;
+    let mut found = None;
+    for url in url_ranges(&line.string) {
+        if under_pointer(&url) {
+            found = Some((url, true));
+            break;
+        }
+        if let Some(range) = path_in_gap(&line.string, gap_start..url.start, &under_pointer) {
+            found = Some((range, false));
+            break;
+        }
+        gap_start = url.end;
+    }
+    let (range, is_uri) = found.or_else(|| {
+        path_in_gap(&line.string, gap_start..line.string.len(), &under_pointer)
+            .map(|range| (range, false))
     })?;
     let text = &line.string[range.clone()];
-    let url = if text
+    let target = if !is_uri {
+        Target::Path(text.to_owned())
+    } else if text
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case("www."))
     {
-        format!("https://{text}")
+        Target::Url(format!("https://{text}"))
     } else {
-        text.to_owned()
+        Target::uri(text.to_owned())
     };
     let mut cells = CellSet::new();
     let mut previous = None;
@@ -87,7 +133,17 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
             });
         }
     }
-    Some(Link { url, cells })
+    Some(Link { target, cells })
+}
+
+fn path_in_gap(
+    line: &str,
+    gap: Range<usize>,
+    under_pointer: impl Fn(&Range<usize>) -> bool,
+) -> Option<Range<usize>> {
+    path::ranges(&line[gap.clone()])
+        .map(|range| gap.start + range.start..gap.start + range.end)
+        .find(under_pointer)
 }
 
 const PREFIXES: &[&str] = &[
@@ -420,7 +476,7 @@ mod tests {
         }
         let screen = terminal.screens.active_mut();
         let link = detect(screen, Coordinate { x: 5, y: 1 }).unwrap();
-        assert_eq!(link.url, "https://e.test/界");
+        assert_eq!(link.target, Target::Url("https://e.test/界".into()));
         assert!(link.cells.contains(&Coordinate { x: 1, y: 0 }));
         assert!(link.cells.contains(&Coordinate { x: 4, y: 1 }));
         assert!(link.cells.contains(&Coordinate { x: 5, y: 1 }));
@@ -446,6 +502,34 @@ mod tests {
             "custom://test",
         ] {
             assert!(!can_open(url), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn detected_paths_and_urls_stay_separate_across_soft_wraps() {
+        let mut terminal = Terminal::init(Options {
+            cols: 22,
+            rows: 5,
+            ..Options::default()
+        })
+        .unwrap();
+        let paths = r"C:\src\dir\main.rs:7:3 https://example.org/a file:///home/me/test.rs";
+        for ch in paths.chars() {
+            terminal.print(ch as u32).unwrap();
+        }
+        let screen = terminal.screens.active_mut();
+        for (offset, expected) in [
+            (4, Target::Path(r"C:\src\dir\main.rs:7:3".into())),
+            (32, Target::Url("https://example.org/a".into())),
+            (58, Target::Path("file:///home/me/test.rs".into())),
+        ] {
+            let point = Coordinate {
+                x: (offset % 22) as u16,
+                y: (offset / 22) as u32,
+            };
+            let link = detect(screen, point).unwrap();
+            assert_eq!(link.target, expected);
+            assert!(link.cells.contains(&point));
         }
     }
 }

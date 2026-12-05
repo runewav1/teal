@@ -367,7 +367,7 @@ pub struct Config {
     pub palette_generate: bool,
     /// `palette-harmonious`.
     pub palette_harmonious: bool,
-    /// `link-url`.
+    /// `link-url`: detect URLs and paths in terminal text.
     pub link_url: bool,
     /// `link-osc8`.
     pub link_osc8: bool,

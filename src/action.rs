@@ -109,7 +109,7 @@ pub struct Context<'a> {
     pub reported_unsupported: &'a mut HashSet<&'static str>,
 
     /// The link target under the pointer, resolved for this key event.
-    pub(crate) link_url: Option<&'a str>,
+    pub(crate) link_text: Option<&'a str>,
 
     /// Set when the action requested a clipboard paste.
     pub pasted: bool,
@@ -143,7 +143,7 @@ impl Context<'_> {
                 .as_ref()
                 .is_some_and(|workspace| workspace.focused().has_selection()),
             Action::CopyTitleToClipboard => self.workspace.is_some(),
-            Action::CopyUrlToClipboard => self.link_url.is_some(),
+            Action::CopyUrlToClipboard => self.link_text.is_some(),
             Action::PasteFromClipboard | Action::PasteFromSelection | Action::PasteImagePath => {
                 self.workspace.is_some()
             }
@@ -269,8 +269,8 @@ impl Context<'_> {
 
             Action::CopyToClipboard(_mode) => self.copy_selection(),
             Action::CopyUrlToClipboard => {
-                if let Some(url) = self.link_url {
-                    write_clipboard(url);
+                if let Some(text) = self.link_text {
+                    write_clipboard(text);
                 }
             }
             Action::CopyTitleToClipboard => self.copy_title(),

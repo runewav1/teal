@@ -405,7 +405,10 @@ impl Session {
         }
         let screen = terminal.screens.active_mut();
         if osc8 && let Some((url, cells)) = self.render_state.osc8_link(&mut screen.pages, point) {
-            return (!url.chars().any(char::is_control)).then_some(Link { url, cells });
+            return (!url.chars().any(char::is_control)).then(|| Link {
+                target: link::Target::uri(url),
+                cells,
+            });
         }
         if detected {
             return link::detect(screen, point);

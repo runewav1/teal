@@ -328,7 +328,7 @@ struct LinkHover {
     pane: PaneId,
     point: Coordinate,
     generation: u64,
-    hit: bool,
+    openable: bool,
 }
 
 struct LinkPress {
@@ -1012,7 +1012,7 @@ impl App {
         else {
             return;
         };
-        let icon = if self.link_hover.as_ref().is_some_and(|hover| hover.hit) {
+        let icon = if self.link_hover.as_ref().is_some_and(|hover| hover.openable) {
             CursorIcon::Pointer
         } else {
             cursor::cursor_icon(
@@ -1190,14 +1190,12 @@ impl App {
         let Some(old) = self.link_hover.take() else {
             return false;
         };
-        if let Some(session) = self
+        let cleared = self
             .workspace
             .as_mut()
             .and_then(|w| w.session_mut(old.pane))
-        {
-            session.set_link_highlight(Default::default());
-        }
-        old.hit
+            .is_some_and(|session| session.set_link_highlight(Default::default()));
+        cleared || old.openable
     }
 
     fn refresh_link_hover(&mut self) -> bool {
@@ -1219,14 +1217,16 @@ impl App {
             })
         {
             let link = session.link_at(point, self.config.link_osc8, self.config.link_url);
-            let hit = link.is_some();
+            let openable = link
+                .as_ref()
+                .is_some_and(|link| matches!(link.target, crate::input::link::Target::Url(_)));
             changed |=
                 session.set_link_highlight(link.map_or_else(Default::default, |link| link.cells));
             self.link_hover = Some(LinkHover {
                 pane,
                 point,
                 generation: session.render_generation(),
-                hit,
+                openable,
             });
         }
         if changed {
@@ -1241,13 +1241,15 @@ impl App {
                 let Some((pane, point)) = self.link_gesture_pointer() else {
                     return false;
                 };
-                let Some(link) = self.link_at(pane, point) else {
+                let Some(crate::input::link::Target::Url(url)) =
+                    self.link_at(pane, point).map(|link| link.target)
+                else {
                     return false;
                 };
                 self.link_press = Some(LinkPress {
                     pane,
                     point,
-                    url: link.url,
+                    url,
                     canceled: false,
                 });
                 true
@@ -1260,7 +1262,9 @@ impl App {
                     && self.link_gesture_pointer() == Some((press.pane, press.point))
                     && self
                         .link_at(press.pane, press.point)
-                        .is_some_and(|link| link.url == press.url)
+                        .is_some_and(|link| {
+                            matches!(link.target, crate::input::link::Target::Url(url) if url == press.url)
+                        })
                     && let Err(err) = crate::input::link::open(&press.url)
                 {
                     eprintln!("teal: could not open the link: {err}");
@@ -1449,11 +1453,11 @@ impl App {
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
-        let link_url = actions
+        let link_text = actions
             .contains(&Action::CopyUrlToClipboard)
             .then(|| {
                 let (pane, point) = self.link_pointer()?;
-                Some(self.link_at(pane, point)?.url)
+                Some(self.link_at(pane, point)?.target.into_text())
             })
             .flatten();
         {
@@ -1465,7 +1469,7 @@ impl App {
                 proxy: &self.proxy,
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
-                link_url: link_url.as_deref(),
+                link_text: link_text.as_deref(),
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,
@@ -1801,7 +1805,7 @@ impl App {
                 proxy: &self.proxy,
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
-                link_url: None,
+                link_text: None,
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,

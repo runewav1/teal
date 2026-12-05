@@ -117,8 +117,8 @@ fn build_defaults() -> Vec<Command> {
 
     command!(
         Action::CopyUrlToClipboard,
-        "Copy URL to Clipboard",
-        "Copy the URL under the cursor to the clipboard."
+        "Copy Link Target to Clipboard",
+        "Copy the URL or path under the pointer to the clipboard."
     );
 
     command!(
