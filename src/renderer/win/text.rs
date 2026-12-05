@@ -942,10 +942,8 @@ impl TextPipeline {
                     }
                 }
 
-                // A block glyph is part of the same picture as the cell
-                // background behind it. Give both the same surface opacity so
-                // half-block art does not split into opaque and translucent
-                // halves. Normal text glyphs stay opaque.
+                // Block elements used as fills share their cell background's
+                // opacity so half-block art blends as one layer.
                 let block_opacity = if selected || inverse || cursor_block {
                     1.0
                 } else if explicit_bg.is_some() {
@@ -1004,7 +1002,12 @@ impl TextPipeline {
                         |[left, top, right, bottom], coverage| {
                             let position = [cell_origin_x + left as f32, row_top + top as f32];
                             let size = [(right - left) as f32, (bottom - top) as f32];
-                            if coverage == 255 && alpha == 255 && block_alpha < 255 {
+                            // Box-drawing strokes are foreground, just like text.
+                            if codepoint >= 0x2580
+                                && coverage == 255
+                                && alpha == 255
+                                && block_alpha < 255
+                            {
                                 // Premultiply so the background pipeline can
                                 // replace the cell fill at the surface opacity.
                                 let color = [
@@ -2582,6 +2585,62 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
     )
     .unwrap();
     assert_eq!(geometry.bg_cells[9], [0; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn box_drawing_stays_opaque_and_joins_over_translucent_cells() {
+    use crate::font::FontStack;
+    use crate::terminal::{
+        sgr::Attribute,
+        terminal::{Options, Terminal},
+    };
+
+    let mut terminal = Terminal::init(Options {
+        cols: 4,
+        rows: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    terminal
+        .set_attribute(Attribute::DirectColorFg(RGB::new(51, 177, 255)))
+        .unwrap();
+    terminal
+        .set_attribute(Attribute::DirectColorBg(RGB::new(24, 24, 24)))
+        .unwrap();
+    terminal.print('┃' as u32).unwrap();
+    terminal.set_cursor_pos(2, 1);
+    terminal.print('╹' as u32).unwrap();
+    terminal.print('▀' as u32).unwrap();
+
+    let mut state = RenderState::new();
+    state.update(&mut terminal);
+    let mut cache = GlyphCache::new(FontStack::load(None, 12.0).unwrap());
+    let (geometry, _) = TextPipeline::build_pane_geometry(
+        &mut cache,
+        &state,
+        &ColorConfig::default(),
+        false,
+        &mut Vec::new(),
+        0.4,
+        true,
+    )
+    .unwrap();
+
+    let (_, stem_kind, stem) = geometry.rows[0].items[0];
+    let [(_, cap_kind, cap), (_, fill_kind, fill)] = geometry.rows[1].items[..] else {
+        panic!("expected a half-line and a block fill");
+    };
+    assert_eq!(stem_kind, BatchKind::Solid);
+    assert_eq!(cap_kind, BatchKind::Solid);
+    assert_eq!(stem.color, [51, 177, 255, 255]);
+    assert_eq!(cap.color, stem.color);
+    assert_eq!(cap.position[0], stem.position[0]);
+    assert_eq!(cap.size[0], stem.size[0]);
+    assert_eq!(cap.position[1], stem.position[1] + stem.size[1]);
+    assert!(cap.size[1] < stem.size[1]);
+    assert_eq!(fill_kind, BatchKind::OpaqueSolid);
+    assert_eq!(fill.color, [20, 70, 102, 102]);
 }
 
 #[cfg(test)]

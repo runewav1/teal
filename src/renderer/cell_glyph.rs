@@ -98,6 +98,10 @@ const fn box_arms(codepoint: u32) -> Option<(u8, u32)> {
         0x252C | 0x2533 => (LEFT | RIGHT | DOWN, 0x2533),
         0x2534 | 0x253B => (LEFT | RIGHT | UP, 0x253B),
         0x253C | 0x254B => (LEFT | RIGHT | UP | DOWN, 0x254B),
+        0x2574 | 0x2578 => (LEFT, 0x2578),
+        0x2575 | 0x2579 => (UP, 0x2579),
+        0x2576 | 0x257A => (RIGHT, 0x257A),
+        0x2577 | 0x257B => (DOWN, 0x257B),
         _ => return None,
     };
     Some((arms, if codepoint == heavy { 2 } else { 1 }))
