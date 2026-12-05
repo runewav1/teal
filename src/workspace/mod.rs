@@ -281,29 +281,65 @@ impl Workspace {
     /// Returns `None` when focus is on a float (Partty refuses to split floats)
     /// or the focused leaf cannot be found.
     pub fn new_split(&mut self, direction: SplitDirection, session: Session) -> Option<PaneId> {
-        self.insert_split(direction, session)
-            .map(|split| split.pane)
+        let direction = split_direction(direction, self.focused_slot_aspect());
+        self.insert_split_at(
+            self.active_tab,
+            self.focused,
+            direction,
+            Box::new(session),
+            true,
+        )
+        .ok()
+        .map(|split| split.pane)
     }
 
-    pub(crate) fn insert_split(
-        &mut self,
+    /// Resolve `Auto` and preview the new pane's grid before spawning its PTY.
+    pub(crate) fn preview_split(
+        &self,
         direction: SplitDirection,
-        session: Session,
-    ) -> Option<motion::SplitOrigin> {
+        content: RectPx,
+    ) -> Option<(Direction, RectPx)> {
         if self.is_floating(self.focused) {
             return None;
         }
-        let source = self.focused;
+        let tab = self.tabs.get(self.active_tab)?;
+        let at = tab.tree.locate(&self.focused)?;
         let dir = split_direction(direction, self.focused_slot_aspect());
-        let at = self.tabs.get(self.active_tab)?.tree.locate(&source)?;
-        let new_id = self.alloc_pane(session);
-        let tab = &mut self.tabs[self.active_tab];
+        let new_id = PaneId(self.next_pane_id);
+        let tree = tab.tree.split(at, dir, 0.5, &SplitTree::new(new_id));
+        let tiled = prune_floating(&tree, &self.floating_ids_for_tab(tab));
+        let handle = tiled.locate(&new_id)?;
+        Some((dir, content.slot(tiled.spatial().slots[handle.idx()])))
+    }
+
+    pub(crate) fn insert_split_at(
+        &mut self,
+        index: usize,
+        source: PaneId,
+        dir: Direction,
+        session: Box<Session>,
+        activate: bool,
+    ) -> Result<motion::SplitOrigin, Box<Session>> {
+        if self.is_floating(source) {
+            return Err(session);
+        }
+        let Some(at) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.tree.locate(&source))
+        else {
+            return Err(session);
+        };
+        let new_id = self.alloc_pane(*session);
+        let tab = &mut self.tabs[index];
         // `split` clears zoom.
         let insert = SplitTree::new(new_id);
         tab.tree = tab.tree.split(at, dir, 0.5, &insert);
-        tab.focused = new_id;
-        self.focused = new_id;
-        Some(motion::SplitOrigin {
+        if activate {
+            tab.focused = new_id;
+            self.focused = new_id;
+        }
+        Ok(motion::SplitOrigin {
             pane: new_id,
             source,
             direction: dir,
@@ -576,6 +612,20 @@ impl Workspace {
 
     /// Open a new tab containing `session`.
     pub fn new_tab(&mut self, session: Session, after_current: bool) -> PaneId {
+        let insert_at = if after_current {
+            self.active_tab + 1
+        } else {
+            self.tabs.len()
+        };
+        self.new_tab_at(session, insert_at, true)
+    }
+
+    pub(crate) fn new_tab_at(
+        &mut self,
+        session: Session,
+        insert_at: usize,
+        activate: bool,
+    ) -> PaneId {
         let new_id = self.alloc_pane(session);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
@@ -586,14 +636,14 @@ impl Workspace {
             floating: HashMap::new(),
             focused: new_id,
         };
-        let insert_at = if after_current {
-            self.active_tab + 1
-        } else {
-            self.tabs.len()
-        };
         self.tabs.insert(insert_at, tab);
-        self.set_active_tab(insert_at);
-        self.focused = new_id;
+        if insert_at <= self.active_tab {
+            self.active_tab += 1;
+        }
+        if activate {
+            self.set_active_tab(insert_at);
+            self.focused = new_id;
+        }
         new_id
     }
 

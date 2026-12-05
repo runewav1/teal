@@ -21,6 +21,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Window};
 
+use crate::app::pane_spawn::{Launch, Placement};
 use crate::config::Config;
 use crate::config::terminal::CopyOnSelect;
 use crate::config::window::WindowNewTabPosition;
@@ -117,7 +118,7 @@ pub struct Context<'a> {
     pub(crate) reload_requested: bool,
     /// The host presents a tiled layout transition and fits its PTYs.
     pub(crate) layout_changed: bool,
-    pub(crate) split_origins: Vec<crate::workspace::motion::SplitOrigin>,
+    pub(crate) pane_launch: Option<Launch>,
     pub(crate) animate_closing: bool,
     pub(crate) closed_panes: Vec<crate::workspace::motion::ClosedPane>,
     /// Focused font zoom: pane id, old and new physical cell heights.
@@ -369,22 +370,14 @@ impl Context<'_> {
             Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
             Action::NewSplit(direction) => {
-                if std::env::var_os("TEAL_KEY_DEBUG").is_some() {
-                    eprintln!(
-                        "teal: new_split {direction:?} workspace={}",
-                        self.workspace.is_some()
+                if let Some((placement, bounds)) = self.workspace.as_ref().and_then(|workspace| {
+                    workspace.preview_split(*direction, self.content_bounds()?)
+                }) {
+                    self.pane_launch = self.prepare_launch(
+                        Placement::Split(placement),
+                        bounds,
+                        InheritKind::Split,
                     );
-                }
-                let Some(session) = self.spawn_session_for(InheritKind::Split) else {
-                    return;
-                };
-                if let Some(split) = self
-                    .workspace
-                    .as_deref_mut()
-                    .and_then(|workspace| workspace.insert_split(*direction, session))
-                {
-                    self.split_origins.push(split);
-                    self.layout_changed = true;
                 }
             }
             Action::GotoSplit(direction) => {
@@ -455,15 +448,15 @@ impl Context<'_> {
             }
 
             Action::NewTab => {
-                let Some(session) = self.spawn_session_for(InheritKind::Tab) else {
-                    return;
-                };
-                let after_current =
-                    self.config.window.new_tab_position == WindowNewTabPosition::Current;
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    let _ = workspace.new_tab(session, after_current);
+                if let Some(bounds) = self.content_bounds() {
+                    let after_current =
+                        self.config.window.new_tab_position == WindowNewTabPosition::Current;
+                    self.pane_launch = self.prepare_launch(
+                        Placement::Tab { after_current },
+                        bounds,
+                        InheritKind::Tab,
+                    );
                 }
-                self.request_redraw();
             }
             Action::PreviousTab
             | Action::NextTab
@@ -592,7 +585,9 @@ impl Context<'_> {
     /// Spawn a session sized like the focused pane, optionally inheriting cwd.
     fn spawn_session_for(&self, kind: InheritKind) -> Option<Session> {
         let (cols, rows, cell_width, cell_height) = self.spawn_grid()?;
-        let cwd = self.inherited_cwd(kind);
+        let cwd = self
+            .inherited_cwd(kind)
+            .filter(|cwd| pwd::is_spawnable_cwd(cwd));
         match Session::spawn_with_config_cwd(
             cols,
             rows,
@@ -610,6 +605,36 @@ impl Context<'_> {
         }
     }
 
+    fn content_bounds(&self) -> Option<RectPx> {
+        let size = self.window?.inner_size();
+        Some(RectPx {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        })
+    }
+
+    fn prepare_launch(
+        &self,
+        placement: Placement,
+        bounds: RectPx,
+        inherit: InheritKind,
+    ) -> Option<Launch> {
+        let workspace = self.workspace.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let (width, height) = renderer.cell_size();
+        let (cols, rows) = renderer.grid_size(bounds.width, bounds.height);
+        Some(Launch {
+            tab: workspace.tabs()[workspace.active_tab_index()].id,
+            source: workspace.focused_id(),
+            placement,
+            grid: (cols, rows, width, height),
+            cwd: self.inherited_cwd(inherit),
+            config: self.config.clone(),
+        })
+    }
+
     fn spawn_grid(&self) -> Option<(u16, u16, u32, u32)> {
         let (cell_width, cell_height) = self.renderer.as_ref()?.cell_size();
         let (cols, rows) = self
@@ -619,8 +644,8 @@ impl Context<'_> {
         Some((cols.max(1), rows.max(1), cell_width, cell_height))
     }
 
-    /// Focused pane cwd when the matching inherit flag is on and the path
-    /// exists as a directory; otherwise `None` (fall back to config).
+    /// Focused pane cwd when the matching inherit flag is on. The launcher
+    /// checks that it exists before passing it to the child.
     fn inherited_cwd(&self, kind: InheritKind) -> Option<PathBuf> {
         let inherit = match kind {
             InheritKind::Split => self.config.window.split_inherit_working_directory,
@@ -630,8 +655,7 @@ impl Context<'_> {
         if !inherit {
             return None;
         }
-        let cwd = self.workspace.as_ref()?.focused().cwd()?;
-        pwd::is_spawnable_cwd(&cwd).then_some(cwd)
+        self.workspace.as_ref()?.focused().cwd()
     }
 
     /// Scroll a fraction of one page (positive values scroll toward newer

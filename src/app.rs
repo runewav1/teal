@@ -37,6 +37,8 @@ use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{ClosedPane, FontMotion, LayoutMotion, PaneExit, PaneVisual};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, Workspace};
 
+pub(crate) mod pane_spawn;
+
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
 
@@ -339,6 +341,8 @@ struct LinkPress {
 }
 
 struct App {
+    pane_spawner: pane_spawn::PaneSpawner,
+    config_generation: u64,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     workspace: Option<Workspace>,
@@ -468,6 +472,8 @@ impl App {
         let config_reload_at = (config_watch.is_some() && config.sources_changed())
             .then(|| Instant::now() + CONFIG_SAVE_QUIET);
         Self {
+            pane_spawner: pane_spawn::PaneSpawner::default(),
+            config_generation: 0,
             window: None,
             renderer: None,
             workspace: None,
@@ -549,6 +555,7 @@ impl App {
         }
         self.clear_link_hover();
         self.config = next;
+        self.config_generation = self.config_generation.wrapping_add(1);
         if let Some(workspace) = &mut self.workspace {
             for (_, session) in workspace.sessions_mut() {
                 session.apply_config(&self.config);
@@ -1441,15 +1448,37 @@ impl App {
 
         let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
         let interrupt_copy = interrupt && actions.iter().any(is_copy);
+        let Some(pasted) =
+            self.execute_actions(event_loop, actions, flags.performable, interrupt_copy)
+        else {
+            return false;
+        };
+        // Holding a copy shortcut must not turn it into an interrupt after
+        // selection-clear-on-copy removes the selection.
+        if pasted || (interrupt_copy && flags.consumed) {
+            self.consumed_keys.insert(physical_key, true);
+        }
+        flags.consumed
+    }
+
+    fn execute_actions(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        actions: &[Action],
+        performable: bool,
+        interrupt_copy: bool,
+    ) -> Option<bool> {
+        let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
         self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
         let reload_requested;
         let tab_before = self.active_tab_id();
         let layout_changed;
-        let split_origins;
         let zoomed;
         let closed_panes;
+        let mut pending = None;
+        let config_generation = self.config_generation;
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
@@ -1473,31 +1502,28 @@ impl App {
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,
-                split_origins: Vec::new(),
+                pane_launch: None,
                 animate_closing,
                 closed_panes: Vec::new(),
                 zoomed: self.pending_font_zoom,
             };
 
             // `performable` bindings fall through when their action cannot run.
-            if flags.performable
+            if performable
                 && !actions.iter().all(|action| {
                     (interrupt_copy && is_copy(action)) || context.performable(action)
                 })
             {
-                return false;
+                return None;
             }
             // Resolve Ctrl+C copy from a single selection read. The parser
             // can replace the active screen between a check and a later copy.
             let selected = if interrupt_copy {
-                let Some(text) = context.selected_text() else {
-                    return false;
-                };
-                Some(text)
+                Some(context.selected_text()?)
             } else {
                 None
             };
-            for action in actions {
+            for (index, action) in actions.iter().enumerate() {
                 if let Some(text) = &selected
                     && is_copy(action)
                 {
@@ -1505,16 +1531,19 @@ impl App {
                 } else {
                     context.execute(action);
                 }
+                if let Some(launch) = context.pane_launch.take() {
+                    pending = Some((launch, &actions[index + 1..]));
+                    break;
+                }
             }
             pasted = context.pasted;
             reload_requested = context.reload_requested;
             layout_changed = context.layout_changed;
-            split_origins = context.split_origins;
             zoomed = context.zoomed;
             closed_panes = context.closed_panes;
         }
         if layout_changed {
-            self.start_layout_motion(tab_before, &split_origins, closed_panes);
+            self.start_layout_motion(tab_before, &[], closed_panes);
         }
         if let Some(zoom) = zoomed.filter(|zoom| Some(*zoom) != self.pending_font_zoom) {
             self.start_font_motion(zoom);
@@ -1523,13 +1552,107 @@ impl App {
         if reload_requested {
             self.reload_config();
         }
-        // Holding a copy shortcut must not turn it into an interrupt after
-        // selection-clear-on-copy removes the selection.
-        if pasted || (interrupt_copy && flags.consumed) {
-            self.consumed_keys.insert(physical_key, true);
+        if let Some((launch, remaining)) = pending
+            && let Err(err) =
+                self.pane_spawner
+                    .launch(&self.proxy, launch, config_generation, remaining.to_vec())
+        {
+            eprintln!("teal: failed to queue pane: {err:#}");
+            if !remaining.is_empty() {
+                return Some(
+                    pasted
+                        | self
+                            .execute_actions(event_loop, remaining, false, false)
+                            .unwrap_or(false),
+                );
+            }
         }
+        Some(pasted)
+    }
 
-        flags.consumed
+    fn finish_pane_launch(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(completion) = self.pane_spawner.take_completion() else {
+            return;
+        };
+        let tab_before = self.active_tab_id();
+        let target = self.workspace.as_ref().and_then(|workspace| {
+            let index = workspace
+                .tabs()
+                .iter()
+                .position(|tab| tab.id == completion.tab)?;
+            let focus =
+                tab_before == Some(completion.tab) && workspace.focused_id() == completion.source;
+            Some((index, focus, workspace.focused_id()))
+        });
+        let mut session = match completion.session {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("teal: failed to spawn pane: {err:#}");
+                if !self.awaiting_close
+                    && target.is_some_and(|(_, focus, _)| focus)
+                    && !completion.remaining.is_empty()
+                {
+                    self.execute_actions(event_loop, &completion.remaining, false, false);
+                }
+                return;
+            }
+        };
+        let Some((index, focus, focused_before)) = target.filter(|_| !self.awaiting_close) else {
+            self.pane_spawner.discard(session);
+            return;
+        };
+        let visible = match completion.placement {
+            pane_spawn::Placement::Tab { .. } => focus,
+            pane_spawn::Placement::Split(_) => tab_before == Some(completion.tab),
+        };
+        if visible {
+            self.finish_pane_drag();
+        }
+        // A reload could have updated the existing sessions during the launch.
+        if completion.config_generation != self.config_generation {
+            session.apply_config(&self.config);
+        }
+        // The close event can arrive before the session has a workspace entry.
+        let already_exited = session.try_wait().ok().flatten().is_some();
+        let workspace = self.workspace.as_mut().expect("launch target workspace");
+        let (new_pane, split) = match completion.placement {
+            pane_spawn::Placement::Tab { after_current } => {
+                let insert_at = if after_current {
+                    index + 1
+                } else {
+                    workspace.tab_count()
+                };
+                (workspace.new_tab_at(*session, insert_at, focus), None)
+            }
+            pane_spawn::Placement::Split(direction) => {
+                match workspace.insert_split_at(index, completion.source, direction, session, focus)
+                {
+                    Ok(split) => (split.pane, Some(split)),
+                    Err(session) => {
+                        self.pane_spawner.discard(session);
+                        return;
+                    }
+                }
+            }
+        };
+        if visible {
+            self.start_layout_motion(tab_before, split.as_slice(), Vec::new());
+        }
+        self.pane_focus_changed(Some(focused_before));
+        // A child can produce output before it has a workspace entry.
+        self.drain_session_wakeups();
+        if focus
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.focused_id() == new_pane)
+            && !completion.remaining.is_empty()
+        {
+            self.execute_actions(event_loop, &completion.remaining, false, false);
+        }
+        if already_exited {
+            self.handle_exited_panes(event_loop);
+        }
     }
 
     /// Recompute and store the pane layout for the current window size.
@@ -1809,7 +1932,7 @@ impl App {
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,
-                split_origins: Vec::new(),
+                pane_launch: None,
                 animate_closing: false,
                 closed_panes: Vec::new(),
                 zoomed: self.pending_font_zoom,
@@ -2341,6 +2464,7 @@ impl ApplicationHandler<SessionEvent> for App {
             SessionEvent::Wakeup => {
                 self.drain_session_wakeups();
             }
+            SessionEvent::Spawned => self.finish_pane_launch(event_loop),
             SessionEvent::Closed => {
                 // Output can still be queued behind the EOF.
                 self.drain_session_wakeups();

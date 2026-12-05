@@ -47,6 +47,8 @@ pub enum SessionEvent {
     ConfigChanged,
     /// Parsed output or a timer event is ready to be observed.
     Wakeup,
+    /// The pane launcher has delivered a completed session.
+    Spawned,
     /// The PTY reader reached EOF.
     Closed,
     /// The PTY reader failed.
