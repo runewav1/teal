@@ -613,19 +613,17 @@ pub trait Handler {
     }
 
     fn csi_dispatch(&mut self, csi: &parser::CSI) {
-        for action in csi_actions(csi) {
-            self.vt(action);
-        }
+        dispatch_csi(self, csi);
     }
 
     fn esc_dispatch(&mut self, esc: &parser::ESC) {
-        for action in esc_actions(esc) {
+        if let Some(action) = esc_action(esc) {
             self.vt(action);
         }
     }
 
     fn osc_dispatch(&mut self, cmd: &osc::Command) {
-        for action in osc_actions(cmd) {
+        if let Some(action) = osc_action(cmd) {
             self.vt(action);
         }
     }
@@ -1397,100 +1395,80 @@ const fn kitty_flags(bits: u16) -> Option<kitty::key::Flags> {
     })
 }
 
-fn osc_actions(cmd: &osc::Command) -> Vec<Action> {
-    let mut actions: Vec<Action> = Vec::new();
-    match cmd {
-        osc::Command::SemanticPrompt(sp) => actions.push(Action::SemanticPrompt(sp.clone())),
+fn osc_action(cmd: &osc::Command) -> Option<Action> {
+    Some(match cmd {
+        osc::Command::SemanticPrompt(sp) => Action::SemanticPrompt(sp.clone()),
         osc::Command::ChangeWindowTitle { title } => {
             if std::str::from_utf8(title).is_err() {
-                return actions;
+                return None;
             }
-            actions.push(Action::WindowTitle(WindowTitle {
+            Action::WindowTitle(WindowTitle {
                 title: title.clone(),
-            }));
+            })
         }
-        osc::Command::ChangeWindowIcon { .. } => {}
         osc::Command::ClipboardContents {
             kind,
             data,
             terminator,
-        } => {
-            actions.push(Action::ClipboardContents(ClipboardContents {
-                kind: *kind,
-                data: data.clone(),
-                terminator: *terminator,
-            }));
-        }
-        osc::Command::ReportPwd { value } => {
-            actions.push(Action::ReportPwd(ReportPwd { url: value.clone() }));
-        }
+        } => Action::ClipboardContents(ClipboardContents {
+            kind: *kind,
+            data: data.clone(),
+            terminator: *terminator,
+        }),
+        osc::Command::ReportPwd { value } => Action::ReportPwd(ReportPwd { url: value.clone() }),
         osc::Command::MouseShape { value } => {
             if value.is_empty() {
-                actions.push(Action::MouseShapeReset);
-                return actions;
-            }
-            let Ok(value) = std::str::from_utf8(value) else {
-                return actions;
-            };
-            if let Some(shape) = mouse::Shape::from_string(value) {
-                actions.push(Action::MouseShape(shape));
+                Action::MouseShapeReset
+            } else {
+                Action::MouseShape(mouse::Shape::from_string(std::str::from_utf8(value).ok()?)?)
             }
         }
         osc::Command::ColorOperation {
             op,
             requests,
             terminator,
-        } => {
-            actions.push(Action::ColorOperation(ColorOperation {
-                op: *op,
-                requests: requests.clone(),
-                terminator: *terminator,
-            }));
-        }
-        osc::Command::KittyColorProtocol(v) => actions.push(Action::KittyColorReport(v.clone())),
-        osc::Command::KittyTextSizing(v) => actions.push(Action::KittyTextSizing(v.clone())),
+        } => Action::ColorOperation(ColorOperation {
+            op: *op,
+            requests: requests.clone(),
+            terminator: *terminator,
+        }),
+        osc::Command::KittyColorProtocol(v) => Action::KittyColorReport(v.clone()),
+        osc::Command::KittyTextSizing(v) => Action::KittyTextSizing(v.clone()),
         osc::Command::ShowDesktopNotification { title, body } => {
-            actions.push(Action::ShowDesktopNotification(ShowDesktopNotification {
+            Action::ShowDesktopNotification(ShowDesktopNotification {
                 title: title.clone(),
                 body: body.clone(),
-            }));
+            })
         }
-        osc::Command::HyperlinkStart { id, uri } => {
-            actions.push(Action::StartHyperlink(StartHyperlink {
-                uri: uri.clone(),
-                id: id.clone(),
-            }));
-        }
-        osc::Command::HyperlinkEnd => actions.push(Action::EndHyperlink),
-        osc::Command::ConemuProgressReport(v) => actions.push(Action::ProgressReport(*v)),
-        osc::Command::KittyClipboardProtocol(v) => actions.push(Action::KittyClipboard(v.clone())),
-        osc::Command::KittyDndProtocol(v) => actions.push(Action::KittyDnd(v.clone())),
-        osc::Command::ProgramStatus(v) => actions.push(Action::ProgramStatus(v.clone())),
-        osc::Command::Unknown(v) => actions.push(Action::OscUnknown(v.clone())),
-        _ => {}
-    }
-
-    actions
+        osc::Command::HyperlinkStart { id, uri } => Action::StartHyperlink(StartHyperlink {
+            uri: uri.clone(),
+            id: id.clone(),
+        }),
+        osc::Command::HyperlinkEnd => Action::EndHyperlink,
+        osc::Command::ConemuProgressReport(v) => Action::ProgressReport(*v),
+        osc::Command::KittyClipboardProtocol(v) => Action::KittyClipboard(v.clone()),
+        osc::Command::KittyDndProtocol(v) => Action::KittyDnd(v.clone()),
+        osc::Command::ProgramStatus(v) => Action::ProgramStatus(v.clone()),
+        osc::Command::Unknown(v) => Action::OscUnknown(v.clone()),
+        _ => return None,
+    })
 }
-fn configure_charset_actions(
-    actions: &mut Vec<Action>,
-    intermediates: &[u8],
-    set: charsets::Charset,
-) {
+
+const fn configure_charset_action(intermediates: &[u8], set: charsets::Charset) -> Option<Action> {
     let slot = match intermediates {
         [b'('] => charsets::Slots::G0,
         [b')'] => charsets::Slots::G1,
         [b'*'] => charsets::Slots::G2,
         [b'+'] => charsets::Slots::G3,
-        _ => return,
+        _ => return None,
     };
-    actions.push(Action::ConfigureCharset(ConfigureCharset {
+    Some(Action::ConfigureCharset(ConfigureCharset {
         slot,
         charset: set,
-    }));
+    }))
 }
-fn csi_actions(input: &parser::CSI) -> Vec<Action> {
-    let mut actions: Vec<Action> = Vec::new();
+
+fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: &parser::CSI) {
     let params = &input.params;
     let inter = &input.intermediates;
     let one = |default: u16| -> Option<u16> {
@@ -1506,51 +1484,51 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorUp(CursorMovement { value }));
+                handler.vt(Action::CursorUp(CursorMovement { value }));
             }
         }
         b'B' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorDown(CursorMovement { value }));
+                handler.vt(Action::CursorDown(CursorMovement { value }));
             }
         }
         b'C' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorRight(CursorMovement { value }));
+                handler.vt(Action::CursorRight(CursorMovement { value }));
             }
         }
         b'D' | b'j' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorLeft(CursorMovement { value }));
+                handler.vt(Action::CursorLeft(CursorMovement { value }));
             }
         }
         b'E' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorDown(CursorMovement { value }));
-                actions.push(Action::CarriageReturn);
+                handler.vt(Action::CursorDown(CursorMovement { value }));
+                handler.vt(Action::CarriageReturn);
             }
         }
         b'F' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorUp(CursorMovement { value }));
-                actions.push(Action::CarriageReturn);
+                handler.vt(Action::CursorUp(CursorMovement { value }));
+                handler.vt(Action::CarriageReturn);
             }
         }
         b'G' | b'`' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorCol(CursorMovement { value }));
+                handler.vt(Action::CursorCol(CursorMovement { value }));
             }
         }
         b'H' | b'f' => {
@@ -1568,7 +1546,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     _ => None,
                 };
                 if let Some(pos) = pos {
-                    actions.push(Action::CursorPos(pos));
+                    handler.vt(Action::CursorPos(pos));
                 }
             }
         }
@@ -1576,7 +1554,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::HorizontalTab(value));
+                handler.vt(Action::HorizontalTab(value));
             }
         }
         b'J' => {
@@ -1586,7 +1564,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(protected) = protected else {
-                return actions;
+                return;
             };
             let mode = match params.len() {
                 0 => Some(csi::EraseDisplay::Below),
@@ -1594,19 +1572,17 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(mode) = mode else {
-                return actions;
+                return;
             };
             match mode {
-                csi::EraseDisplay::Below => actions.push(Action::EraseDisplayBelow(protected)),
-                csi::EraseDisplay::Above => actions.push(Action::EraseDisplayAbove(protected)),
-                csi::EraseDisplay::Complete => {
-                    actions.push(Action::EraseDisplayComplete(protected))
-                }
+                csi::EraseDisplay::Below => handler.vt(Action::EraseDisplayBelow(protected)),
+                csi::EraseDisplay::Above => handler.vt(Action::EraseDisplayAbove(protected)),
+                csi::EraseDisplay::Complete => handler.vt(Action::EraseDisplayComplete(protected)),
                 csi::EraseDisplay::Scrollback => {
-                    actions.push(Action::EraseDisplayScrollback(protected))
+                    handler.vt(Action::EraseDisplayScrollback(protected))
                 }
                 csi::EraseDisplay::ScrollComplete => {
-                    actions.push(Action::EraseDisplayScrollComplete(protected))
+                    handler.vt(Action::EraseDisplayScrollComplete(protected))
                 }
             }
         }
@@ -1617,7 +1593,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(protected) = protected else {
-                return actions;
+                return;
             };
             let mode = match params.len() {
                 0 => Some(csi::EraseLine::Right),
@@ -1630,14 +1606,14 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(mode) = mode else {
-                return actions;
+                return;
             };
             match mode {
-                csi::EraseLine::Right => actions.push(Action::EraseLineRight(protected)),
-                csi::EraseLine::Left => actions.push(Action::EraseLineLeft(protected)),
-                csi::EraseLine::Complete => actions.push(Action::EraseLineComplete(protected)),
+                csi::EraseLine::Right => handler.vt(Action::EraseLineRight(protected)),
+                csi::EraseLine::Left => handler.vt(Action::EraseLineLeft(protected)),
+                csi::EraseLine::Complete => handler.vt(Action::EraseLineComplete(protected)),
                 csi::EraseLine::RightUnlessPendingWrap => {
-                    actions.push(Action::EraseLineRightUnlessPendingWrap(protected))
+                    handler.vt(Action::EraseLineRightUnlessPendingWrap(protected))
                 }
                 csi::EraseLine::Other => {}
             }
@@ -1646,80 +1622,80 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::InsertLines(usize::from(value)));
+                handler.vt(Action::InsertLines(usize::from(value)));
             }
         }
         b'M' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::DeleteLines(usize::from(value)));
+                handler.vt(Action::DeleteLines(usize::from(value)));
             }
         }
         b'P' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::DeleteChars(usize::from(value)));
+                handler.vt(Action::DeleteChars(usize::from(value)));
             }
         }
         b'S' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::ScrollUp(usize::from(value)));
+                handler.vt(Action::ScrollUp(usize::from(value)));
             }
         }
         b'T' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::ScrollDown(usize::from(value)));
+                handler.vt(Action::ScrollDown(usize::from(value)));
             }
         }
         b'W' => {
             if inter.is_empty() {
                 if params.is_empty() || (params.len() == 1 && params[0] == 0) {
-                    actions.push(Action::TabSet);
-                    return actions;
+                    handler.vt(Action::TabSet);
+                    return;
                 }
                 if params.len() == 1 {
                     match params[0] {
-                        2 => actions.push(Action::TabClearCurrent),
-                        5 => actions.push(Action::TabClearAll),
+                        2 => handler.vt(Action::TabClearCurrent),
+                        5 => handler.vt(Action::TabClearAll),
                         _ => {}
                     }
                 }
             } else if inter.len() == 1 && inter[0] == b'?' && params.len() == 1 && params[0] == 5 {
-                actions.push(Action::TabReset);
+                handler.vt(Action::TabReset);
             }
         }
         b'X' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::EraseChars(usize::from(value)));
+                handler.vt(Action::EraseChars(usize::from(value)));
             }
         }
         b'Z' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::HorizontalTabBack(value));
+                handler.vt(Action::HorizontalTabBack(value));
             }
         }
         b'a' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorColRelative(CursorMovement { value }));
+                handler.vt(Action::CursorColRelative(CursorMovement { value }));
             }
         }
         b'b' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::PrintRepeat(usize::from(value)));
+                handler.vt(Action::PrintRepeat(usize::from(value)));
             }
         }
         b'c' => {
@@ -1730,21 +1706,21 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             if let Some(req) = req {
-                actions.push(Action::DeviceAttributes(req));
+                handler.vt(Action::DeviceAttributes(req));
             }
         }
         b'd' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorRow(CursorMovement { value }));
+                handler.vt(Action::CursorRow(CursorMovement { value }));
             }
         }
         b'e' => {
             if inter.is_empty()
                 && let Some(value) = one(1)
             {
-                actions.push(Action::CursorRowRelative(CursorMovement { value }));
+                handler.vt(Action::CursorRowRelative(CursorMovement { value }));
             }
         }
         b'g' => {
@@ -1755,8 +1731,8 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     _ => None,
                 };
                 match mode {
-                    Some(csi::TabClear::Current) => actions.push(Action::TabClearCurrent),
-                    Some(csi::TabClear::All) => actions.push(Action::TabClearAll),
+                    Some(csi::TabClear::Current) => handler.vt(Action::TabClearCurrent),
+                    Some(csi::TabClear::All) => handler.vt(Action::TabClearAll),
                     Some(csi::TabClear::Other) | None => {}
                 }
             }
@@ -1768,11 +1744,11 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(ansi_mode) = ansi_mode else {
-                return actions;
+                return;
             };
             for &mode_int in params {
                 if let Some(mode) = modes::mode_from_int(mode_int, ansi_mode) {
-                    actions.push(Action::SetMode(mode));
+                    handler.vt(Action::SetMode(mode));
                 }
             }
         }
@@ -1783,25 +1759,25 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(ansi_mode) = ansi_mode else {
-                return actions;
+                return;
             };
             for &mode_int in params {
                 if let Some(mode) = modes::mode_from_int(mode_int, ansi_mode) {
-                    actions.push(Action::ResetMode(mode));
+                    handler.vt(Action::ResetMode(mode));
                 }
             }
         }
         b'm' => match inter.len() {
             0 => {
-                actions.push(Action::SetAttributes(SetAttributes {
+                handler.vt(Action::SetAttributes(SetAttributes {
                     params: params.clone(),
                     params_sep: input.params_sep,
                 }));
             }
             1 if inter[0] == b'>' => {
                 if params.is_empty() {
-                    actions.push(Action::ModifyKeyFormat(ansi::ModifyKeyFormat::Legacy));
-                    return actions;
+                    handler.vt(Action::ModifyKeyFormat(ansi::ModifyKeyFormat::Legacy));
+                    return;
                 }
 
                 let mut format = match params[0] {
@@ -1812,11 +1788,11 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     _ => None,
                 };
                 let Some(mut format_value) = format.take() else {
-                    return actions;
+                    return;
                 };
 
                 if params.len() > 2 {
-                    return actions;
+                    return;
                 }
 
                 if params.len() == 2 {
@@ -1834,25 +1810,25 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     }
                 }
 
-                actions.push(Action::ModifyKeyFormat(format_value));
+                handler.vt(Action::ModifyKeyFormat(format_value));
             }
             _ => {}
         },
         b'n' => {
             if inter.is_empty() || (inter.len() == 1 && inter[0] == b'?') {
                 if params.len() != 1 {
-                    return actions;
+                    return;
                 }
                 let question = !inter.is_empty();
                 let Some(req) = device_status::req_from_int(params[0], question) else {
-                    return actions;
+                    return;
                 };
-                actions.push(Action::DeviceStatus(req));
-                return actions;
+                handler.vt(Action::DeviceStatus(req));
+                return;
             }
 
             if inter.len() == 1 && inter[0] == b'>' {
-                actions.push(Action::ModifyKeyFormat(
+                handler.vt(Action::ModifyKeyFormat(
                     ansi::ModifyKeyFormat::OtherKeysNumericExcept,
                 ));
             }
@@ -1861,9 +1837,9 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
             // DECSTR
             if inter.len() == 1 && inter[0] == b'!' {
                 if params.is_empty() {
-                    actions.push(Action::SoftReset);
+                    handler.vt(Action::SoftReset);
                 }
-                return actions;
+                return;
             }
 
             let ansi_mode = match inter.len() {
@@ -1872,16 +1848,16 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             let Some(ansi_mode) = ansi_mode else {
-                return actions;
+                return;
             };
             if params.len() != 1 {
-                return actions;
+                return;
             }
             let mode_raw = params[0];
             if let Some(mode) = modes::mode_from_int(mode_raw, ansi_mode) {
-                actions.push(Action::RequestMode(mode));
+                handler.vt(Action::RequestMode(mode));
             } else {
-                actions.push(Action::RequestModeUnknown(RawMode {
+                handler.vt(Action::RequestModeUnknown(RawMode {
                     mode: mode_raw,
                     ansi: ansi_mode,
                 }));
@@ -1889,7 +1865,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
         }
         b'q' => {
             if inter.len() != 1 {
-                return actions;
+                return;
             }
             match inter[0] {
                 // DECSCUSR
@@ -1909,7 +1885,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                         _ => None,
                     };
                     if let Some(style) = style {
-                        actions.push(Action::CursorStyle(style));
+                        handler.vt(Action::CursorStyle(style));
                     }
                 }
                 // DECSCA
@@ -1924,29 +1900,29 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                         _ => None,
                     };
                     match mode {
-                        Some(ansi::ProtectedMode::Off) => actions.push(Action::ProtectedModeOff),
-                        Some(ansi::ProtectedMode::Iso) => actions.push(Action::ProtectedModeIso),
-                        Some(ansi::ProtectedMode::Dec) => actions.push(Action::ProtectedModeDec),
+                        Some(ansi::ProtectedMode::Off) => handler.vt(Action::ProtectedModeOff),
+                        Some(ansi::ProtectedMode::Iso) => handler.vt(Action::ProtectedModeIso),
+                        Some(ansi::ProtectedMode::Dec) => handler.vt(Action::ProtectedModeDec),
                         None => {}
                     }
                 }
                 // XTVERSION
-                b'>' => actions.push(Action::Xtversion),
+                b'>' => handler.vt(Action::Xtversion),
                 _ => {}
             }
         }
         b'r' => {
             if inter.is_empty() {
                 match params.len() {
-                    0 => actions.push(Action::TopAndBottomMargin(Margin {
+                    0 => handler.vt(Action::TopAndBottomMargin(Margin {
                         top_left: 0,
                         bottom_right: 0,
                     })),
-                    1 => actions.push(Action::TopAndBottomMargin(Margin {
+                    1 => handler.vt(Action::TopAndBottomMargin(Margin {
                         top_left: params[0],
                         bottom_right: 0,
                     })),
-                    2 => actions.push(Action::TopAndBottomMargin(Margin {
+                    2 => handler.vt(Action::TopAndBottomMargin(Margin {
                         top_left: params[0],
                         bottom_right: params[1],
                     })),
@@ -1955,7 +1931,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
             } else if inter.len() == 1 && inter[0] == b'?' {
                 for &mode_int in params {
                     if let Some(mode) = modes::mode_from_int(mode_int, false) {
-                        actions.push(Action::RestoreMode(mode));
+                        handler.vt(Action::RestoreMode(mode));
                     }
                 }
             }
@@ -1963,12 +1939,12 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
         b's' => {
             if inter.is_empty() {
                 match params.len() {
-                    0 => actions.push(Action::LeftAndRightMarginAmbiguous),
-                    1 => actions.push(Action::LeftAndRightMargin(Margin {
+                    0 => handler.vt(Action::LeftAndRightMarginAmbiguous),
+                    1 => handler.vt(Action::LeftAndRightMargin(Margin {
                         top_left: params[0],
                         bottom_right: 0,
                     })),
-                    2 => actions.push(Action::LeftAndRightMargin(Margin {
+                    2 => handler.vt(Action::LeftAndRightMargin(Margin {
                         top_left: params[0],
                         bottom_right: params[1],
                     })),
@@ -1979,7 +1955,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     b'?' => {
                         for &mode_int in params {
                             if let Some(mode) = modes::mode_from_int(mode_int, false) {
-                                actions.push(Action::SaveMode(mode));
+                                handler.vt(Action::SaveMode(mode));
                             }
                         }
                     }
@@ -1995,7 +1971,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                             _ => None,
                         };
                         if let Some(capture) = capture {
-                            actions.push(Action::MouseShiftCapture(capture));
+                            handler.vt(Action::MouseShiftCapture(capture));
                         }
                     }
                     _ => {}
@@ -2004,34 +1980,34 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
         }
         b't' => {
             if !inter.is_empty() {
-                return actions;
+                return;
             }
             if params.is_empty() {
-                return actions;
+                return;
             }
             match params[0] {
                 8 => {
                     if params.len() <= 3 {
-                        actions.push(Action::ResizeWindow(ResizeWindow {
+                        handler.vt(Action::ResizeWindow(ResizeWindow {
                             rows: if params.len() > 1 { params[1] } else { 0 },
                             columns: if params.len() > 2 { params[2] } else { 0 },
                         }));
                     }
                 }
                 14 if params.len() == 1 => {
-                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi14T))
+                    handler.vt(Action::SizeReport(csi::SizeReportStyle::Csi14T))
                 }
                 16 if params.len() == 1 => {
-                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi16T))
+                    handler.vt(Action::SizeReport(csi::SizeReportStyle::Csi16T))
                 }
                 18 if params.len() == 1 => {
-                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi18T))
+                    handler.vt(Action::SizeReport(csi::SizeReportStyle::Csi18T))
                 }
                 19 if params.len() == 1 => {
-                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi19T))
+                    handler.vt(Action::SizeReport(csi::SizeReportStyle::Csi19T))
                 }
                 21 if params.len() == 1 => {
-                    actions.push(Action::SizeReport(csi::SizeReportStyle::Csi21T))
+                    handler.vt(Action::SizeReport(csi::SizeReportStyle::Csi21T))
                 }
                 22 | 23
                     if params.len() == 1
@@ -2040,10 +2016,10 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     let selector = if params.len() >= 2 { params[1] } else { 0 };
                     let index = if params.len() == 3 { params[2] } else { 0 };
                     match (params[0], selector) {
-                        (22, 1) => actions.push(Action::TitlePushIcon(index)),
-                        (22, _) => actions.push(Action::TitlePush(index)),
-                        (23, 1) => actions.push(Action::TitlePopIcon(index)),
-                        (23, _) => actions.push(Action::TitlePop(index)),
+                        (22, 1) => handler.vt(Action::TitlePushIcon(index)),
+                        (22, _) => handler.vt(Action::TitlePush(index)),
+                        (23, 1) => handler.vt(Action::TitlePopIcon(index)),
+                        (23, _) => handler.vt(Action::TitlePop(index)),
                         _ => {}
                     }
                 }
@@ -2052,30 +2028,30 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
         }
         b'u' => {
             if inter.is_empty() {
-                actions.push(Action::RestoreCursor);
+                handler.vt(Action::RestoreCursor);
             } else if inter.len() == 1 {
                 match inter[0] {
-                    b'?' => actions.push(Action::KittyKeyboardQuery),
+                    b'?' => handler.vt(Action::KittyKeyboardQuery),
                     b'>' => {
                         let flags = if params.len() == 1 {
                             match kitty_flags(params[0]) {
                                 Some(flags) => flags,
-                                None => return actions,
+                                None => return,
                             }
                         } else {
                             kitty::key::Flags::DISABLED
                         };
-                        actions.push(Action::KittyKeyboardPush(KittyKeyboardFlags { flags }));
+                        handler.vt(Action::KittyKeyboardPush(KittyKeyboardFlags { flags }));
                     }
                     b'<' => {
                         let number = if params.len() == 1 { params[0] } else { 1 };
-                        actions.push(Action::KittyKeyboardPop(number));
+                        handler.vt(Action::KittyKeyboardPop(number));
                     }
                     b'=' => {
                         let flags = if !params.is_empty() {
                             match kitty_flags(params[0]) {
                                 Some(flags) => flags,
-                                None => return actions,
+                                None => return,
                             }
                         } else {
                             kitty::key::Flags::DISABLED
@@ -2085,9 +2061,9 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                             1 => Action::KittyKeyboardSet(KittyKeyboardFlags { flags }),
                             2 => Action::KittyKeyboardSetOr(KittyKeyboardFlags { flags }),
                             3 => Action::KittyKeyboardSetNot(KittyKeyboardFlags { flags }),
-                            _ => return actions,
+                            _ => return,
                         };
-                        actions.push(action);
+                        handler.vt(action);
                     }
                     _ => {}
                 }
@@ -2101,7 +2077,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     _ => None,
                 };
                 if let Some(value) = value {
-                    actions.push(Action::InsertBlanks(usize::from(value)));
+                    handler.vt(Action::InsertBlanks(usize::from(value)));
                 }
             }
         }
@@ -2111,11 +2087,11 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     // DECRQCRA
                     b'*' => {
                         if params.len() > 6 {
-                            return actions;
+                            return;
                         }
                         let mut p = [0u16; 6];
                         p[..params.len()].copy_from_slice(params);
-                        actions.push(Action::RequestXtChecksum(xt_checksum::Request {
+                        handler.vt(Action::RequestXtChecksum(xt_checksum::Request {
                             id: p[0],
                             top: p[2],
                             left: p[3],
@@ -2126,10 +2102,10 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     // XTCHECKSUM
                     b'#' => {
                         if params.len() > 1 {
-                            return actions;
+                            return;
                         }
                         let bits = if params.len() == 1 { params[0] } else { 0 };
-                        actions.push(Action::XtChecksumExtension(XtChecksumExtension {
+                        handler.vt(Action::XtChecksumExtension(XtChecksumExtension {
                             flags: xt_checksum::Flags::from_bits(bits),
                         }));
                     }
@@ -2139,13 +2115,13 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
         }
         b'}' => {
             if inter.len() != 1 {
-                return actions;
+                return;
             }
             match inter[0] {
                 // DECSASD
                 b'$' => {
                     if params.len() != 1 {
-                        return actions;
+                        return;
                     }
                     let display = match params[0] {
                         0 => Some(ansi::StatusDisplay::Main),
@@ -2153,7 +2129,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                         _ => None,
                     };
                     if let Some(display) = display {
-                        actions.push(Action::ActiveStatusDisplay(display));
+                        handler.vt(Action::ActiveStatusDisplay(display));
                     }
                 }
                 // DECIC
@@ -2164,7 +2140,7 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                         _ => None,
                     };
                     if let Some(value) = value {
-                        actions.push(Action::InsertColumns(usize::from(value)));
+                        handler.vt(Action::InsertColumns(usize::from(value)));
                     }
                 }
                 _ => {}
@@ -2177,160 +2153,71 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                 _ => None,
             };
             if let Some(value) = value {
-                actions.push(Action::DeleteColumns(usize::from(value)));
+                handler.vt(Action::DeleteColumns(usize::from(value)));
             }
         }
         _ => {}
     }
-    actions
 }
-fn esc_actions(action: &parser::ESC) -> Vec<Action> {
-    let mut actions: Vec<Action> = Vec::new();
-    let inter = &action.intermediates;
-    match action.final_ {
-        b'B' => configure_charset_actions(&mut actions, inter, charsets::Charset::Ascii),
-        b'A' => configure_charset_actions(&mut actions, inter, charsets::Charset::British),
-        b'0' => configure_charset_actions(&mut actions, inter, charsets::Charset::DecSpecial),
-        b'7' => {
-            if inter.is_empty() {
-                actions.push(Action::SaveCursor);
-            }
-        }
-        b'8' => {
-            if inter.is_empty() {
-                actions.push(Action::RestoreCursor);
-            } else if inter.len() == 1 && inter[0] == b'#' {
-                actions.push(Action::Decaln);
-            }
-        }
-        b'6' => {
-            if inter.is_empty() {
-                actions.push(Action::BackIndex);
-            }
-        }
-        b'9' => {
-            if inter.is_empty() {
-                actions.push(Action::ForwardIndex);
-            }
-        }
-        b'D' => {
-            if inter.is_empty() {
-                actions.push(Action::Index);
-            }
-        }
-        b'E' => {
-            if inter.is_empty() {
-                actions.push(Action::NextLine);
-            }
-        }
-        b'H' => {
-            if inter.is_empty() {
-                actions.push(Action::TabSet);
-            }
-        }
-        b'M' => {
-            if inter.is_empty() {
-                actions.push(Action::ReverseIndex);
-            }
-        }
-        b'N' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GL,
-                    charset: charsets::Slots::G2,
-                    locking: true,
-                }));
-            }
-        }
-        b'O' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GL,
-                    charset: charsets::Slots::G3,
-                    locking: true,
-                }));
-            }
-        }
-        b'V' => {
-            if inter.is_empty() {
-                actions.push(Action::ProtectedModeIso);
-            }
-        }
-        b'W' => {
-            if inter.is_empty() {
-                actions.push(Action::ProtectedModeOff);
-            }
-        }
-        b'Z' => {
-            if inter.is_empty() {
-                actions.push(Action::DeviceAttributes(device_attributes::Req::Primary));
-            }
-        }
-        b'c' => {
-            if inter.is_empty() {
-                actions.push(Action::FullReset);
-            }
-        }
-        b'n' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GL,
-                    charset: charsets::Slots::G2,
-                    locking: false,
-                }));
-            }
-        }
-        b'o' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GL,
-                    charset: charsets::Slots::G3,
-                    locking: false,
-                }));
-            }
-        }
-        b'~' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GR,
-                    charset: charsets::Slots::G1,
-                    locking: false,
-                }));
-            }
-        }
-        b'}' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GR,
-                    charset: charsets::Slots::G2,
-                    locking: false,
-                }));
-            }
-        }
-        b'|' => {
-            if inter.is_empty() {
-                actions.push(Action::InvokeCharset(InvokeCharset {
-                    bank: charsets::ActiveSlot::GR,
-                    charset: charsets::Slots::G3,
-                    locking: false,
-                }));
-            }
-        }
-        b'=' => {
-            if inter.is_empty() {
-                actions.push(Action::SetMode(modes::Mode::KeypadKeys));
-            }
-        }
-        b'>' => {
-            if inter.is_empty() {
-                actions.push(Action::ResetMode(modes::Mode::KeypadKeys));
-            }
-        }
-        // ST: the parser always accepts it, so there is nothing to do.
-        b'\\' => {}
-        _ => {}
-    }
-    actions
+
+fn esc_action(esc: &parser::ESC) -> Option<Action> {
+    let inter = esc.intermediates.as_slice();
+    Some(match (inter, esc.final_) {
+        (_, b'B') => return configure_charset_action(inter, charsets::Charset::Ascii),
+        (_, b'A') => return configure_charset_action(inter, charsets::Charset::British),
+        (_, b'0') => return configure_charset_action(inter, charsets::Charset::DecSpecial),
+        ([], b'7') => Action::SaveCursor,
+        ([], b'8') => Action::RestoreCursor,
+        ([b'#'], b'8') => Action::Decaln,
+        ([], b'6') => Action::BackIndex,
+        ([], b'9') => Action::ForwardIndex,
+        ([], b'D') => Action::Index,
+        ([], b'E') => Action::NextLine,
+        ([], b'H') => Action::TabSet,
+        ([], b'M') => Action::ReverseIndex,
+        ([], b'N') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GL,
+            charset: charsets::Slots::G2,
+            locking: true,
+        }),
+        ([], b'O') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GL,
+            charset: charsets::Slots::G3,
+            locking: true,
+        }),
+        ([], b'V') => Action::ProtectedModeIso,
+        ([], b'W') => Action::ProtectedModeOff,
+        ([], b'Z') => Action::DeviceAttributes(device_attributes::Req::Primary),
+        ([], b'c') => Action::FullReset,
+        ([], b'n') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GL,
+            charset: charsets::Slots::G2,
+            locking: false,
+        }),
+        ([], b'o') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GL,
+            charset: charsets::Slots::G3,
+            locking: false,
+        }),
+        ([], b'~') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GR,
+            charset: charsets::Slots::G1,
+            locking: false,
+        }),
+        ([], b'}') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GR,
+            charset: charsets::Slots::G2,
+            locking: false,
+        }),
+        ([], b'|') => Action::InvokeCharset(InvokeCharset {
+            bank: charsets::ActiveSlot::GR,
+            charset: charsets::Slots::G3,
+            locking: false,
+        }),
+        ([], b'=') => Action::SetMode(modes::Mode::KeypadKeys),
+        ([], b'>') => Action::ResetMode(modes::Mode::KeypadKeys),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -2562,6 +2449,22 @@ mod tests {
         assert_eq!(before, s.handler.count(ActionKey::CursorRight));
         s.next_slice(b"\x1b[?3C");
         assert_eq!(before, s.handler.count(ActionKey::CursorRight));
+    }
+
+    #[test]
+    fn csi_dispatch_preserves_action_order() {
+        let mut s = stream();
+        s.next_slice(b"\x1b[2E\x1b[?7;2027;6h");
+        assert_eq!(
+            s.handler.actions,
+            [
+                Action::CursorDown(CursorMovement { value: 2 }),
+                Action::CarriageReturn,
+                Action::SetMode(modes::Mode::Wraparound),
+                Action::SetMode(modes::Mode::GraphemeCluster),
+                Action::SetMode(modes::Mode::Origin),
+            ]
+        );
     }
 
     #[test]
