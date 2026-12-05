@@ -19,7 +19,7 @@ pub fn extended_rows(mode: PaddingColor, state: &RenderState) -> Option<[bool; 2
     let extends = |index: usize| {
         state.row_data.get(index).is_some_and(|row| {
             row.raw.semantic_prompt() == SemanticPrompt::None
-                && row.cells.iter().all(|cell| {
+                && row.cells().all(|cell| {
                     !matches!(
                         cell.raw.codepoint(),
                         0xE0B0..=0xE0C8 | 0xE0CA | 0xE0CC..=0xE0D2 | 0xE0D4

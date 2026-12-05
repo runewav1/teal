@@ -6662,9 +6662,9 @@ mod tests_text_sizing {
         let mut state = RenderState::empty();
         state.update(&mut t);
         let row = &state.row_data[0];
-        assert_eq!(Wide::Wide, row.cells[0].raw.wide());
-        assert_eq!(Wide::SpacerTail, row.cells[1].raw.wide());
-        assert_eq!(u32::from('A'), row.cells[0].raw.codepoint());
+        assert_eq!(Wide::Wide, row.cell(0).unwrap().raw.wide());
+        assert_eq!(Wide::SpacerTail, row.cell(1).unwrap().raw.wide());
+        assert_eq!(u32::from('A'), row.cell(0).unwrap().raw.codepoint());
     }
 
     #[test]

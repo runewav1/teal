@@ -849,7 +849,7 @@ impl TextPipeline {
             let plain_row = row.selection.is_none() && !cursor_block_row;
             let plain_fg = rgba(state.colors.foreground, 255);
 
-            for (x, cell) in row.cells.iter().enumerate().take(cols) {
+            for (x, cell) in row.cells().enumerate().take(cols) {
                 let x_u = x as u32;
                 let wide = cell.raw.wide();
                 // Only a tail shares the wide base's fill. A head occupies
@@ -876,7 +876,7 @@ impl TextPipeline {
                     push_terminal_glyphs(
                         cache,
                         ligature_run.as_mut(),
-                        cell,
+                        &cell,
                         x,
                         [cell_width, baseline],
                         CellGlyphPaint {
@@ -1042,7 +1042,7 @@ impl TextPipeline {
                     push_terminal_glyphs(
                         cache,
                         ligature_run.as_mut(),
-                        cell,
+                        &cell,
                         x,
                         [cell_width, baseline],
                         CellGlyphPaint {
@@ -2036,7 +2036,7 @@ impl CellGlyphRun {
 fn push_terminal_glyphs(
     cache: &mut GlyphCache,
     run: Option<&mut CellGlyphRun>,
-    cell: &RenderCell,
+    cell: &RenderCell<'_>,
     x: usize,
     [cell_width, baseline]: [f32; 2],
     paint: CellGlyphPaint,
@@ -2079,7 +2079,7 @@ fn push_terminal_glyphs(
 
 fn push_cell_glyphs(
     cache: &mut GlyphCache,
-    cell: &RenderCell,
+    cell: &RenderCell<'_>,
     [cell_origin_x, baseline]: [f32; 2],
     cell_width: f32,
     fg: [u8; 4],
@@ -2100,7 +2100,7 @@ fn push_cell_glyphs(
         } else {
             let mut cps = Vec::with_capacity(1 + cell.grapheme.len());
             cps.push(cp);
-            cps.extend_from_slice(&cell.grapheme);
+            cps.extend_from_slice(cell.grapheme);
             unicode::grapheme_width(&cps).width > 1
         }
     };
@@ -2232,7 +2232,7 @@ fn position_glyph_runs<'a>(
     }
 }
 
-fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun> {
+fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) -> Vec<ShapedRun> {
     let bold = cell.style.bold();
     let codepoint = cell.raw.codepoint();
     if cell.grapheme.is_empty() {
@@ -2267,7 +2267,7 @@ fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell) -> Vec<ShapedRun>
     cache.shape_terminal(&text, bold)
 }
 
-fn cell_text(cell: &RenderCell) -> String {
+fn cell_text(cell: &RenderCell<'_>) -> String {
     let mut text = String::new();
     let codepoint = cell.raw.codepoint();
     if codepoint != 0
@@ -2275,7 +2275,7 @@ fn cell_text(cell: &RenderCell) -> String {
     {
         text.push(ch);
     }
-    for codepoint in &cell.grapheme {
+    for codepoint in cell.grapheme {
         if let Some(ch) = char::from_u32(*codepoint) {
             text.push(ch);
         }
@@ -2577,7 +2577,7 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
     terminal.print('界' as u32).unwrap();
     state.update(&mut terminal);
     let row = &state.row_data[state.row_data_range().start];
-    assert_eq!(row.cells[9].raw.wide(), Wide::SpacerHead);
+    assert_eq!(row.cell(9).unwrap().raw.wide(), Wide::SpacerHead);
     TextPipeline::patch_pane_geometry(
         &mut cache,
         &state,

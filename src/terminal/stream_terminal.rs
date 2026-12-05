@@ -2753,7 +2753,8 @@ mod tests {
 
         s.next_slice(b"AB\x1b[?2026h\x1b[HXY");
         assert_eq!(1, cap(|c| c.renders.len()));
-        let snap = |x: usize| RENDER.with(|r| r.borrow().row_data[0].cells[x].raw.codepoint());
+        let snap =
+            |x: usize| RENDER.with(|r| r.borrow().row_data[0].cell(x).unwrap().raw.codepoint());
         assert_eq!(u32::from(b'A'), snap(0));
         assert_eq!(u32::from(b'B'), snap(1));
 

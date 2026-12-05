@@ -21,11 +21,8 @@
 //! - [`RenderState::update_highlights_flattened`] takes no allocator, and
 //!   [`RenderState::link_cells`] takes `&mut PageList` because hyperlink data
 //!   lives in page memory that may need to be restored.
-//! - Per-row arenas are replaced by per-cell grapheme [`Vec`]s that retain
-//!   their capacities across row rebuilds. This keeps the same allocation
-//!   behavior (rows reuse storage) without an arena type.
-//! - The upstream `Cell.grapheme` is an arena-backed `[]const u21`; here it is
-//!   an owned `Vec<u32>`. It is empty for non-grapheme cells.
+//! - Raw cells, resolved style runs, and grapheme tails are stored separately.
+//!   The per-row grapheme arena retains its capacity across rebuilds.
 //! - Public types that Ghostty nests under `RenderState` are top-level here
 //!   (for example [`RenderRow`] and [`RenderCell`]) because Rust has no
 //!   associated structs. Field and method names are otherwise kept in
@@ -177,21 +174,27 @@ pub struct CursorViewport {
     pub wide_tail: bool,
 }
 
-/// One captured cell.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RenderCell {
+/// A view of one captured cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderCell<'a> {
     /// Raw copied cell data. Managed memory (hyperlinks, graphemes, and so
     /// on) is not safe to access through this value.
     pub raw: PageCell,
 
     /// The extra codepoints of a grapheme cluster. Empty unless the raw cell's
     /// content tag is [`page::ContentTag::CodepointGrapheme`].
-    pub grapheme: Vec<u32>,
+    pub grapheme: &'a [u32],
 
     /// The resolved style for the cell. [`Style::DEFAULT`] when the cell has
     /// no style. For background-color cells the color is stored in `raw`;
     /// use [`Style::bg`] to resolve it.
     pub style: Style,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GraphemeEntry {
+    column: CellCountInt,
+    start: u32,
 }
 
 /// One captured row.
@@ -207,8 +210,11 @@ pub struct RenderRow {
     /// The raw page row.
     pub raw: page::Row,
 
-    /// The captured cells. Guaranteed to have `cols` entries.
-    pub cells: Vec<RenderCell>,
+    /// The captured raw cells. Guaranteed to have `cols` entries.
+    cells: Vec<PageCell>,
+    /// Grapheme entries in column order, pointing into this row's arena.
+    graphemes: Vec<GraphemeEntry>,
+    codepoints: Vec<u32>,
 
     /// A dirty flag for the renderer. `begin_update` marks this true whenever
     /// the row changed.
@@ -223,8 +229,8 @@ pub struct RenderRow {
     /// Kitty graphics placeholder runs in this row, left to right.
     pub placeholders: Vec<RenderPlaceholder>,
 
-    /// The style runs applied to this row by the last `end_update`.
-    pub applied_styles: Vec<StyleRun>,
+    /// The resolved non-default styles, ordered by column.
+    applied_styles: Vec<StyleRun>,
 }
 
 impl Default for RenderRow {
@@ -236,6 +242,8 @@ impl Default for RenderRow {
             serial: 0,
             raw: page::Row::default(),
             cells: Vec::new(),
+            graphemes: Vec::new(),
+            codepoints: Vec::new(),
             dirty: true,
             selection: None,
             highlights: Vec::new(),
@@ -246,6 +254,83 @@ impl Default for RenderRow {
 }
 
 impl RenderRow {
+    /// Walk the row without searching its style runs or graphemes per cell.
+    #[inline]
+    pub fn cells(&self) -> impl Iterator<Item = RenderCell<'_>> {
+        let mut cells = self.cells.iter().copied().enumerate();
+        let mut styles = self.applied_styles.iter();
+        let mut style_run = styles.next();
+        let mut graphemes = self.graphemes.as_slice();
+        std::iter::from_fn(move || {
+            let (x, raw) = cells.next()?;
+            let style = if raw.style_id() == style::DEFAULT_ID {
+                Style::DEFAULT
+            } else {
+                while style_run.is_some_and(|run| usize::from(run.end) <= x) {
+                    style_run = styles.next();
+                }
+                style_run
+                    .filter(|run| usize::from(run.start) <= x)
+                    .map_or(Style::DEFAULT, |run| run.style)
+            };
+            let grapheme = if raw.has_grapheme()
+                && graphemes
+                    .first()
+                    .is_some_and(|entry| usize::from(entry.column) == x)
+            {
+                let result = self.grapheme_at_entry(graphemes);
+                graphemes = &graphemes[1..];
+                result
+            } else {
+                &[]
+            };
+            Some(RenderCell {
+                raw,
+                grapheme,
+                style,
+            })
+        })
+    }
+
+    /// Read a single captured cell by column.
+    pub fn cell(&self, x: usize) -> Option<RenderCell<'_>> {
+        let raw = *self.cells.get(x)?;
+        let style = if raw.style_id() == style::DEFAULT_ID {
+            Style::DEFAULT
+        } else {
+            let index = self
+                .applied_styles
+                .partition_point(|run| usize::from(run.end) <= x);
+            self.applied_styles
+                .get(index)
+                .filter(|run| usize::from(run.start) <= x)
+                .map_or(Style::DEFAULT, |run| run.style)
+        };
+        let grapheme = if raw.has_grapheme() {
+            self.graphemes
+                .binary_search_by_key(&(x as CellCountInt), |entry| entry.column)
+                .ok()
+                .map_or(&[][..], |index| {
+                    self.grapheme_at_entry(&self.graphemes[index..])
+                })
+        } else {
+            &[]
+        };
+        Some(RenderCell {
+            raw,
+            grapheme,
+            style,
+        })
+    }
+
+    #[inline]
+    fn grapheme_at_entry(&self, entries: &[GraphemeEntry]) -> &[u32] {
+        let end = entries
+            .get(1)
+            .map_or(self.codepoints.len(), |entry| entry.start as usize);
+        &self.codepoints[entries[0].start as usize..end]
+    }
+
     /// The identity of this row, stable across updates while it remains the
     /// same terminal row.
     pub const fn id(&self) -> RowId {
@@ -969,8 +1054,7 @@ impl RenderState {
         any_dirty
     }
 
-    /// Complete a prior [`Self::begin_update`] by applying pending style runs
-    /// to the per-cell style data.
+    /// Complete a prior [`Self::begin_update`] by installing pending style runs.
     ///
     /// This only touches render-state memory, so it can run after the terminal
     /// lock is released.
@@ -993,24 +1077,11 @@ impl RenderState {
             if index >= self.row_data.len() {
                 continue;
             }
-            if self.row_data[index].applied_styles == segment {
-                continue;
+            let styles = &mut self.row_data[index].applied_styles;
+            if styles != segment {
+                styles.clear();
+                styles.extend_from_slice(segment);
             }
-
-            let row = &mut self.row_data[index];
-            // Cells outside the new runs must not keep a previous style.
-            for cell in &mut row.cells {
-                cell.style = Style::DEFAULT;
-            }
-            for run in segment {
-                let end = usize::from(run.end).min(row.cells.len());
-                let start = usize::from(run.start).min(end);
-                for cell in &mut row.cells[start..end] {
-                    cell.style = run.style;
-                }
-            }
-            row.applied_styles.clear();
-            row.applied_styles.extend_from_slice(segment);
         }
         self.pending_styles.clear();
     }
@@ -1135,12 +1206,12 @@ impl RenderState {
         let end = (vp_start + rows).min(self.row_data.len());
 
         for (y, row) in self.row_data.iter().enumerate().take(end).skip(start) {
-            for (x, cell) in row.cells.iter().enumerate() {
+            for (x, cell) in row.cells().enumerate() {
                 let cp = cell.raw.codepoint();
                 let ch = char::from_u32(cp).ok_or(std::fmt::Error)?;
                 writer.write_char(ch)?;
                 let mut len = ch.len_utf8();
-                for &extra in &cell.grapheme {
+                for &extra in cell.grapheme {
                     let ch = char::from_u32(extra).ok_or(std::fmt::Error)?;
                     writer.write_char(ch)?;
                     len += ch.len_utf8();
@@ -1190,10 +1261,10 @@ impl RenderState {
         let index = vp_start + y;
         let row = self.row_data.get(index)?;
         let mut x = usize::from(viewport_point.x);
-        if row.cells.get(x)?.raw.wide() == page::Wide::SpacerTail {
+        if row.cells.get(x)?.wide() == page::Wide::SpacerTail {
             x = x.checked_sub(1)?;
         }
-        if !row.cells.get(x)?.raw.is_hyperlink() {
+        if !row.cells.get(x)?.is_hyperlink() {
             return None;
         }
 
@@ -1218,7 +1289,7 @@ impl RenderState {
             .enumerate()
         {
             for (x, cell) in row.cells.iter().enumerate() {
-                if !cell.raw.is_hyperlink() {
+                if !cell.is_hyperlink() {
                     continue;
                 }
                 let page = pages.page(row.pin.node);
@@ -1235,7 +1306,7 @@ impl RenderState {
                         x: x as CellCountInt,
                         y: row_index as u32,
                     });
-                    if cell.raw.wide() == page::Wide::Wide && x + 1 < usize::from(self.cols) {
+                    if cell.wide() == page::Wide::Wide && x + 1 < usize::from(self.cols) {
                         result.insert(Coordinate {
                             x: (x + 1) as CellCountInt,
                             y: row_index as u32,
@@ -1303,23 +1374,22 @@ fn build_row(
     row.raw.set_dirty(false);
 
     if row.cells.len() != cols {
-        // The cell storage (including style data) is being resized, so the
-        // applied style cache no longer describes it.
+        // Existing style runs describe the row at its previous width.
         row.applied_styles.clear();
-        row.cells.resize_with(cols, RenderCell::default);
+        row.cells.resize(cols, PageCell::default());
     }
+    row.graphemes.clear();
+    row.codepoints.clear();
 
     {
         let page_cells = page.get_cells_at(py);
         let page_cells = &page_cells[..page_cells.len().min(cols)];
         let n = page_cells.len();
-        for (cell, raw) in row.cells.iter_mut().zip(page_cells.iter()) {
-            cell.raw = *raw;
-            cell.grapheme.clear();
-        }
+        row.cells[..n].copy_from_slice(page_cells);
+        row.cells[n..].fill(PageCell::default());
 
         if !page_row.managed_memory() && !placeholder_row {
-            reset_row_styles(row);
+            row.applied_styles.clear();
             return;
         }
 
@@ -1357,18 +1427,25 @@ fn build_row(
                 Style::DEFAULT
             };
             if (grapheme_row && raw.has_grapheme()) || placeholder_row {
-                for cx in start..x {
-                    process_cell(
-                        page,
-                        page_cells,
-                        cx,
-                        style_val,
-                        grapheme_row,
-                        placeholder_row,
-                        &mut row.cells[cx],
-                        &mut row.placeholders,
-                        &mut decoder,
-                    );
+                for (cx, cell) in page_cells.iter().enumerate().take(x).skip(start) {
+                    let cps = if grapheme_row && cell.has_grapheme() {
+                        // SAFETY: this cell was borrowed from the owning page.
+                        unsafe { page.lookup_grapheme(cell) }.unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    if !cps.is_empty() {
+                        row.graphemes.push(GraphemeEntry {
+                            column: cx as CellCountInt,
+                            // One row can only contain graphemes from its one
+                            // page, whose total size in bytes fits in a u32.
+                            start: row.codepoints.len() as u32,
+                        });
+                        row.codepoints.extend_from_slice(cps);
+                    }
+                    if placeholder_row && cell.codepoint() == graphics_unicode::PLACEHOLDER {
+                        decoder.feed(cx, style_val, cps, &mut row.placeholders);
+                    }
                 }
             }
         }
@@ -1381,46 +1458,8 @@ fn build_row(
         // `end_update` only visits rows with style runs, so a row that no
         // longer has any must drop its previously applied styles here.
         if state.pending_styles.len() == runs_before {
-            reset_row_styles(row);
+            row.applied_styles.clear();
         }
-    }
-}
-
-/// Reset every captured cell style in a row to the default style.
-fn reset_row_styles(row: &mut RenderRow) {
-    for cell in &mut row.cells {
-        cell.style = Style::DEFAULT;
-    }
-    row.applied_styles.clear();
-}
-
-/// Copy grapheme data and feed placeholder cells for one cell.
-#[allow(clippy::too_many_arguments)]
-fn process_cell(
-    page: &page::Page,
-    page_cells: &[PageCell],
-    x: usize,
-    style: Style,
-    grapheme_row: bool,
-    placeholder_row: bool,
-    cell: &mut RenderCell,
-    placeholders: &mut Vec<RenderPlaceholder>,
-    decoder: &mut PlaceholderDecoder,
-) {
-    let raw = page_cells[x];
-    let cps: &[u32] = if grapheme_row && raw.has_grapheme() {
-        // SAFETY: the cell pointer belongs to this page.
-        unsafe { page.lookup_grapheme(page_cells.as_ptr().add(x)) }.unwrap_or(&[])
-    } else {
-        &[]
-    };
-
-    if grapheme_row && raw.has_grapheme() {
-        cell.grapheme.extend_from_slice(cps);
-    }
-
-    if placeholder_row && raw.codepoint() == graphics_unicode::PLACEHOLDER {
-        decoder.feed(x, style, cps, placeholders);
     }
 }
 
@@ -2031,11 +2070,11 @@ mod tests {
         for row in &state.row_data {
             assert_eq!(10, row.cells.len());
         }
-        assert_eq!('A' as u32, state.row_data[0].cells[0].raw.codepoint());
-        assert_eq!('B' as u32, state.row_data[0].cells[1].raw.codepoint());
-        assert_eq!('C' as u32, state.row_data[0].cells[2].raw.codepoint());
-        assert_eq!('D' as u32, state.row_data[0].cells[3].raw.codepoint());
-        assert_eq!(0, state.row_data[0].cells[4].raw.codepoint());
+        assert_eq!('A' as u32, state.row_data[0].cells[0].codepoint());
+        assert_eq!('B' as u32, state.row_data[0].cells[1].codepoint());
+        assert_eq!('C' as u32, state.row_data[0].cells[2].codepoint());
+        assert_eq!('D' as u32, state.row_data[0].cells[3].codepoint());
+        assert_eq!(0, state.row_data[0].cells[4].codepoint());
     }
 
     #[test]
@@ -2057,15 +2096,15 @@ mod tests {
         for row in &state.row_data {
             assert_eq!(10, row.cells.len());
         }
-        let cell = &state.row_data[0].cells[0];
+        let cell = state.row_data[0].cell(0).unwrap();
         assert_eq!('A' as u32, cell.raw.codepoint());
         assert!(cell.style.bold());
-        let cell = &state.row_data[0].cells[1];
+        let cell = state.row_data[0].cell(1).unwrap();
         assert_eq!('B' as u32, cell.raw.codepoint());
         assert!(!cell.style.bold());
         assert!(cell.style.italic());
-        assert_eq!('C' as u32, state.row_data[0].cells[2].raw.codepoint());
-        assert_eq!(0, state.row_data[0].cells[3].raw.codepoint());
+        assert_eq!('C' as u32, state.row_data[0].cells[2].codepoint());
+        assert_eq!(0, state.row_data[0].cells[3].codepoint());
     }
 
     /// Verifies that an incrementally updated render state has the same
@@ -2095,23 +2134,9 @@ mod tests {
                 "mismatch on row y={y}"
             );
             assert_eq!(new.cells.len(), inc.cells.len());
-            for x in 0..new.cells.len() {
-                let new_cell = &new.cells[x];
-                let inc_cell = &inc.cells[x];
-                assert_eq!(
-                    new_cell.raw.bits(),
-                    inc_cell.raw.bits(),
-                    "mismatch on cell x={x}"
-                );
-                if new_cell.raw.style_id() != style::DEFAULT_ID {
-                    assert_eq!(new_cell.style, inc_cell.style, "mismatch on cell x={x}");
-                }
-                if new_cell.raw.has_grapheme() {
-                    assert_eq!(
-                        new_cell.grapheme, inc_cell.grapheme,
-                        "mismatch on grapheme x={x}"
-                    );
-                }
+            for (x, (new_cell, inc_cell)) in new.cells().zip(inc.cells()).enumerate() {
+                assert_eq!(new_cell, inc_cell, "mismatch on cell x={x}");
+                assert_eq!(Some(inc_cell), inc.cell(x), "indexed cell x={x}");
             }
         }
     }
@@ -2255,9 +2280,9 @@ mod tests {
 
         state.end_update();
         assert!(state.pending_styles.is_empty());
-        assert!(state.row_data[0].cells[0].style.bold());
-        assert!(state.row_data[0].cells[1].style.bold());
-        assert!(state.row_data[0].cells[2].style.italic());
+        assert!(state.row_data[0].cell(0).unwrap().style.bold());
+        assert!(state.row_data[0].cell(1).unwrap().style.bold());
+        assert!(state.row_data[0].cell(2).unwrap().style.italic());
     }
 
     #[test]
@@ -2273,7 +2298,7 @@ mod tests {
             let applied = &state.row_data[0].applied_styles;
             assert_eq!(1, applied.len());
             assert!(applied[0].style.bold());
-            assert!(state.row_data[0].cells[0].style.bold());
+            assert!(state.row_data[0].cell(0).unwrap().style.bold());
         }
 
         t.set_cursor_pos(1, 1);
@@ -2281,10 +2306,10 @@ mod tests {
         print(&mut t, "XY");
         state.update(&mut t);
         {
-            let cells = &state.row_data[0].cells;
-            assert_eq!('X' as u32, cells[0].raw.codepoint());
-            assert!(cells[0].style.bold());
-            assert!(cells[1].style.bold());
+            let row = &state.row_data[0];
+            assert_eq!('X' as u32, row.cells[0].codepoint());
+            assert!(row.cell(0).unwrap().style.bold());
+            assert!(row.cell(1).unwrap().style.bold());
         }
 
         t.set_cursor_pos(1, 1);
@@ -2293,10 +2318,10 @@ mod tests {
         print(&mut t, "ZW");
         state.update(&mut t);
         {
-            let cells = &state.row_data[0].cells;
-            assert_eq!('Z' as u32, cells[0].raw.codepoint());
-            assert!(!cells[0].style.bold());
-            assert!(cells[0].style.italic());
+            let cell = state.row_data[0].cell(0).unwrap();
+            assert_eq!('Z' as u32, cell.raw.codepoint());
+            assert!(!cell.style.bold());
+            assert!(cell.style.italic());
             let applied = &state.row_data[0].applied_styles;
             assert_eq!(1, applied.len());
             assert!(applied[0].style.italic());
@@ -2316,17 +2341,15 @@ mod tests {
         state.update(&mut t);
 
         {
-            let cell = &state.row_data[0].cells[0];
+            let cell = state.row_data[0].cell(0).unwrap();
             assert_eq!('A' as u32, cell.raw.codepoint());
             assert!(cell.style.bold());
         }
         for cell in &state.row_data[0].cells[1..10] {
-            assert_eq!(ContentTag::BgColorPalette, cell.raw.content_tag());
+            assert_eq!(ContentTag::BgColorPalette, cell.content_tag());
             assert_eq!(
                 t.colors.palette.current[1],
-                Style::DEFAULT
-                    .bg(&cell.raw, &t.colors.palette.current)
-                    .unwrap()
+                Style::DEFAULT.bg(cell, &t.colors.palette.current).unwrap()
             );
         }
 
@@ -2350,15 +2373,15 @@ mod tests {
         for row in &state.row_data {
             assert_eq!(10, row.cells.len());
         }
-        assert_eq!('A' as u32, state.row_data[0].cells[0].raw.codepoint());
+        assert_eq!('A' as u32, state.row_data[0].cells[0].codepoint());
         {
-            let cell = &state.row_data[0].cells[1];
+            let cell = state.row_data[0].cell(1).unwrap();
             assert_eq!(0x1F468, cell.raw.codepoint());
             assert_eq!(Wide::Wide, cell.raw.wide());
-            assert_eq!(&[0x200D], cell.grapheme.as_slice());
+            assert_eq!(&[0x200D], cell.grapheme);
         }
         {
-            let cell = &state.row_data[0].cells[2];
+            let cell = state.row_data[0].cell(2).unwrap();
             assert_eq!(0, cell.raw.codepoint());
             assert_eq!(Wide::SpacerTail, cell.raw.wide());
         }
@@ -2379,7 +2402,7 @@ mod tests {
         let mut state = RenderState::empty();
         state.update(&mut t);
 
-        let cells = &state.row_data[0].cells;
+        let row = &state.row_data[0];
         struct Expect {
             cp: u32,
             grapheme: Option<u32>,
@@ -2418,18 +2441,19 @@ mod tests {
             },
         ];
         for (x, e) in expected.iter().enumerate() {
-            let cell = &cells[x];
+            let cell = row.cell(x).unwrap();
             assert_eq!(e.cp, cell.raw.codepoint(), "mismatch on cell x={x}");
             assert_eq!(e.grapheme.is_some(), cell.raw.has_grapheme());
             if let Some(g) = e.grapheme {
-                assert_eq!(&[g], cell.grapheme.as_slice());
+                assert_eq!(&[g], cell.grapheme);
             }
             assert_eq!(e.bold, cell.raw.style_id() != style::DEFAULT_ID);
             if e.bold {
                 assert!(cell.style.bold());
             }
         }
-        for cell in cells.iter().skip(expected.len()).take(10 - expected.len()) {
+        assert_eq!(row.cell(4), row.cells().nth(4));
+        for cell in row.cells().skip(expected.len()) {
             assert_eq!(ContentTag::BgColorPalette, cell.raw.content_tag());
             assert_eq!(1, cell.raw.content_palette());
         }
@@ -2892,7 +2916,7 @@ mod tests {
     fn row_number(state: &RenderState, index: usize) -> Option<usize> {
         let mut result = None;
         for cell in &state.row_data[index].cells {
-            let cp = cell.raw.codepoint();
+            let cp = cell.codepoint();
             if !(u32::from(b'0')..=u32::from(b'9')).contains(&cp) {
                 break;
             }
@@ -2961,7 +2985,7 @@ mod tests {
                 assert_eq!(b.pin.y, a.pin.y);
                 assert_eq!(b.raw.bits(), a.raw.bits());
                 for (bc, ac) in b.cells.iter().zip(a.cells.iter()) {
-                    assert_eq!(bc.raw.bits(), ac.raw.bits());
+                    assert_eq!(bc.bits(), ac.bits());
                 }
             }
             assert_eq!(41, row_number(&state, vp).unwrap());
