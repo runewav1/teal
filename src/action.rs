@@ -314,10 +314,11 @@ impl Context<'_> {
                 self.request_redraw();
             }
             Action::ScrollToBottom => {
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    workspace.focused_mut().scroll_to_bottom();
+                if let Some(workspace) = self.workspace.as_deref_mut()
+                    && workspace.focused_mut().scroll_to_bottom()
+                {
+                    self.request_redraw();
                 }
-                self.request_redraw();
             }
             Action::ScrollToRow(row) => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
@@ -879,8 +880,8 @@ impl Context<'_> {
         write_clipboard(text);
         if self.config.terminal.selection_clear_on_copy
             && let Some(workspace) = self.workspace.as_deref_mut()
+            && workspace.focused_mut().clear_selection_if_present()
         {
-            workspace.focused_mut().clear_selection();
             self.request_redraw();
         }
     }
