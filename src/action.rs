@@ -140,7 +140,9 @@ impl Context<'_> {
                 .as_ref()
                 .is_some_and(|workspace| workspace.focused().has_selection()),
             Action::CopyTitleToClipboard => self.workspace.is_some(),
-            Action::PasteFromClipboard | Action::PasteFromSelection => self.workspace.is_some(),
+            Action::PasteFromClipboard | Action::PasteFromSelection | Action::PasteImagePath => {
+                self.workspace.is_some()
+            }
 
             Action::IncreaseFontSize(_)
             | Action::DecreaseFontSize(_)
@@ -265,9 +267,27 @@ impl Context<'_> {
 
             Action::CopyToClipboard(_mode) => self.copy_selection(),
             Action::CopyTitleToClipboard => self.copy_title(),
-            Action::PasteFromClipboard | Action::PasteFromSelection => {
+            Action::PasteFromClipboard => {
                 if self.paste_clipboard() {
                     self.pasted = true;
+                }
+            }
+            Action::PasteFromSelection | Action::PasteImagePath => {
+                if let Some(workspace) = self.workspace.as_deref_mut() {
+                    let session = workspace.focused_mut();
+                    let text = if matches!(action, Action::PasteFromSelection) {
+                        clipboard::paste_selection().map_err(Into::into)
+                    } else {
+                        session.clipboard_image_path()
+                    };
+                    self.pasted = match text {
+                        Ok(Some(text)) => paste_text(session, &self.config.terminal, text),
+                        Ok(None) => false,
+                        Err(error) => {
+                            eprintln!("teal: clipboard paste failed: {error}");
+                            false
+                        }
+                    };
                 }
             }
 
@@ -971,14 +991,22 @@ pub(crate) fn paste_from_clipboard(
     session: &mut Session,
     config: &crate::config::terminal::TerminalConfig,
 ) -> bool {
-    let text = match clipboard::read_text() {
-        Ok(text) => text,
+    let text = match session.clipboard_paste() {
+        Ok(Some(text)) => text,
+        Ok(None) => return true,
         Err(err) => {
             eprintln!("teal: clipboard read failed: {err}");
             return false;
         }
     };
+    paste_text(session, config, text)
+}
 
+pub(crate) fn paste_text(
+    session: &mut Session,
+    config: &crate::config::terminal::TerminalConfig,
+    text: String,
+) -> bool {
     let opts = session.with_terminal(paste::Options::from_terminal);
     let mut data = text.into_bytes();
     let safe = if config.clipboard_paste_bracketed_safe {

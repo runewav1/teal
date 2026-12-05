@@ -18,14 +18,26 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::config::Config;
 use crate::effects::{self, HostEvent};
+use crate::input::clipboard::{self, PasteOffer};
 use crate::io_thread::IoWriter;
 use crate::terminal::mem::{self, DecommitMode};
+use crate::terminal::modes::Mode;
 use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
+use crate::terminal::paste;
 use crate::terminal::screen_set::Key;
 use crate::terminal::size_report;
 use crate::terminal::stream;
 use crate::terminal::stream_terminal;
+use crate::terminal::sys::{RandomIo, RandomSecureError};
 use crate::terminal::terminal::{Resize, ResizeError, Terminal};
+
+struct ClipboardEntropy;
+
+impl RandomIo for ClipboardEntropy {
+    fn random_secure(&self, bytes: &mut [u8]) -> Result<(), RandomSecureError> {
+        getrandom::fill(bytes).map_err(|_| RandomSecureError::EntropyUnavailable)
+    }
+}
 
 /// The VT parser and terminal state shared by the reader, IO and application threads.
 pub(crate) struct Termio {
@@ -61,6 +73,7 @@ impl Termio {
         config: Option<&Config>,
     ) -> Self {
         let mut handler = terminal.vt_handler();
+        handler.random_io = Some(&ClipboardEntropy);
         let reply_writer = writer.clone();
         handler.set_write_pty_hook(move |data| {
             // Effect replies (DSR, DA, clipboard) are never linefeed
@@ -140,6 +153,38 @@ impl Termio {
     /// Mutate the terminal state.
     pub(crate) const fn terminal_mut(&mut self) -> &mut Terminal {
         &mut self.terminal
+    }
+
+    /// Offer MIME types to a program that negotiated paste events.
+    pub(crate) fn offer_clipboard_paste(&mut self, offer: PasteOffer) -> bool {
+        let handler = &mut self.stream.handler;
+        if !handler.terminal().modes.get(Mode::KittyPasteEvents)
+            || handler.effects.clipboard_read.is_none()
+        {
+            return false;
+        }
+        let contents: Vec<_> = clipboard::mimes(offer.formats)
+            .map(|mime| crate::terminal::clipboard::Content { mime, data: &[] })
+            .collect();
+        if contents.is_empty() {
+            return false;
+        }
+        let request = paste::Request {
+            source: paste::Source::default(),
+            contents: paste::Contents::Memory(&contents),
+            allow_unsafe: false,
+        };
+        match handler.paste_with_token(request) {
+            Ok((_, Some(token))) => {
+                effects::remember_paste(handler, token, offer);
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                eprintln!("teal: clipboard paste event failed: {error:?}");
+                false
+            }
+        }
     }
 
     /// Move handler effects into the host queue.

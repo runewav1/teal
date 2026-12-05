@@ -118,7 +118,9 @@ pub enum Action {
     ProtectedModeDec,
     SizeReport(csi::SizeReportStyle),
     TitlePush(u16),
+    TitlePushIcon(u16),
     TitlePop(u16),
+    TitlePopIcon(u16),
     Xtversion,
     DeviceAttributes(device_attributes::Req),
     DeviceStatus(device_status::Request),
@@ -150,6 +152,7 @@ pub enum Action {
     KittyColorReport(kitty::color::OSC),
     ColorOperation(ColorOperation),
     SemanticPrompt(SemanticPrompt),
+    KittyTextSizing(KittyTextSizing),
     KittyClipboard(KittyClipboard),
     KittyDnd(KittyDnd),
     ResizeWindow(ResizeWindow),
@@ -232,7 +235,9 @@ impl Action {
             Self::ProtectedModeDec => ActionKey::ProtectedModeDec,
             Self::SizeReport(_) => ActionKey::SizeReport,
             Self::TitlePush(_) => ActionKey::TitlePush,
+            Self::TitlePushIcon(_) => ActionKey::TitlePushIcon,
             Self::TitlePop(_) => ActionKey::TitlePop,
+            Self::TitlePopIcon(_) => ActionKey::TitlePopIcon,
             Self::Xtversion => ActionKey::Xtversion,
             Self::DeviceAttributes(_) => ActionKey::DeviceAttributes,
             Self::DeviceStatus(_) => ActionKey::DeviceStatus,
@@ -264,6 +269,7 @@ impl Action {
             Self::KittyColorReport(_) => ActionKey::KittyColorReport,
             Self::ColorOperation(_) => ActionKey::ColorOperation,
             Self::SemanticPrompt(_) => ActionKey::SemanticPrompt,
+            Self::KittyTextSizing(_) => ActionKey::KittyTextSizing,
             Self::KittyClipboard(_) => ActionKey::KittyClipboard,
             Self::KittyDnd(_) => ActionKey::KittyDnd,
             Self::ResizeWindow(_) => ActionKey::ResizeWindow,
@@ -347,7 +353,9 @@ pub enum ActionKey {
     ProtectedModeDec,
     SizeReport,
     TitlePush,
+    TitlePushIcon,
     TitlePop,
+    TitlePopIcon,
     Xtversion,
     DeviceAttributes,
     DeviceStatus,
@@ -379,6 +387,7 @@ pub enum ActionKey {
     KittyColorReport,
     ColorOperation,
     SemanticPrompt,
+    KittyTextSizing,
     KittyClipboard,
     KittyDnd,
     ResizeWindow,
@@ -537,6 +546,7 @@ pub struct ColorOperation {
 }
 
 pub type SemanticPrompt = osc::semantic_prompt::Command;
+pub type KittyTextSizing = osc::parsers::kitty_text_sizing::OSC;
 pub type KittyClipboard = osc::parsers::kitty_clipboard_protocol::OSC;
 pub type KittyDnd = osc::parsers::kitty_dnd_protocol::OSC;
 pub type ProgramStatus = osc::program_status::Command;
@@ -1438,6 +1448,7 @@ fn osc_actions(cmd: &osc::Command) -> Vec<Action> {
             }));
         }
         osc::Command::KittyColorProtocol(v) => actions.push(Action::KittyColorReport(v.clone())),
+        osc::Command::KittyTextSizing(v) => actions.push(Action::KittyTextSizing(v.clone())),
         osc::Command::ShowDesktopNotification { title, body } => {
             actions.push(Action::ShowDesktopNotification(ShowDesktopNotification {
                 title: title.clone(),
@@ -2023,14 +2034,17 @@ fn csi_actions(input: &parser::CSI) -> Vec<Action> {
                     actions.push(Action::SizeReport(csi::SizeReportStyle::Csi21T))
                 }
                 22 | 23
-                    if (params.len() == 2 || params.len() == 3)
-                        && (params[1] == 0 || params[1] == 2) =>
+                    if params.len() == 1
+                        || ((params.len() == 2 || params.len() == 3) && params[1] <= 2) =>
                 {
+                    let selector = if params.len() >= 2 { params[1] } else { 0 };
                     let index = if params.len() == 3 { params[2] } else { 0 };
-                    if params[0] == 22 {
-                        actions.push(Action::TitlePush(index));
-                    } else {
-                        actions.push(Action::TitlePop(index));
+                    match (params[0], selector) {
+                        (22, 1) => actions.push(Action::TitlePushIcon(index)),
+                        (22, _) => actions.push(Action::TitlePush(index)),
+                        (23, 1) => actions.push(Action::TitlePopIcon(index)),
+                        (23, _) => actions.push(Action::TitlePop(index)),
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -3186,21 +3200,51 @@ mod tests {
         title_cases(
             ActionKey::TitlePush,
             &[
+                (b"\x1b[22t", Some(0)),
                 (b"\x1b[22;0t", Some(0)),
                 (b"\x1b[22;2t", Some(0)),
                 (b"\x1b[22;1t", None),
                 (b"\x1b[22;0;5t", Some(5)),
+                (b"\x1b[22;2;11t", Some(11)),
             ],
         );
         title_cases(
             ActionKey::TitlePop,
             &[
+                (b"\x1b[23t", Some(0)),
                 (b"\x1b[23;0t", Some(0)),
                 (b"\x1b[23;2t", Some(0)),
                 (b"\x1b[23;1t", None),
                 (b"\x1b[23;0;5t", Some(5)),
+                (b"\x1b[23;2;11t", Some(11)),
             ],
         );
+    }
+
+    #[test]
+    fn csi_t_push_and_pop_icon_title() {
+        for (input, index) in [
+            (b"\x1b[22;1t".as_slice(), 0u16),
+            (b"\x1b[22;1;5t".as_slice(), 5u16),
+        ] {
+            let s = run(input);
+            assert!(matches!(
+                s.handler.last_of(ActionKey::TitlePushIcon),
+                Some(Action::TitlePushIcon(got)) if *got == index
+            ));
+            assert!(!s.handler.has(ActionKey::TitlePush));
+        }
+        for (input, index) in [
+            (b"\x1b[23;1t".as_slice(), 0u16),
+            (b"\x1b[23;1;5t".as_slice(), 5u16),
+        ] {
+            let s = run(input);
+            assert!(matches!(
+                s.handler.last_of(ActionKey::TitlePopIcon),
+                Some(Action::TitlePopIcon(got)) if *got == index
+            ));
+            assert!(!s.handler.has(ActionKey::TitlePop));
+        }
     }
 
     #[test]

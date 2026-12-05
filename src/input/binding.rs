@@ -562,6 +562,9 @@ pub enum Action {
     /// Paste from the default clipboard.
     PasteFromClipboard,
 
+    /// Save a clipboard image and paste its local path.
+    PasteImagePath,
+
     /// Paste from the selection clipboard.
     PasteFromSelection,
 
@@ -888,6 +891,10 @@ impl Action {
             "paste_from_clipboard" => {
                 no_param(param)?;
                 Ok(Self::PasteFromClipboard)
+            }
+            "paste_image_path" => {
+                no_param(param)?;
+                Ok(Self::PasteImagePath)
             }
             "paste_from_selection" => {
                 no_param(param)?;
@@ -1243,6 +1250,7 @@ impl Action {
             | Self::CopyUrlToClipboard
             | Self::CopyTitleToClipboard
             | Self::PasteFromClipboard
+            | Self::PasteImagePath
             | Self::PasteFromSelection
             | Self::IncreaseFontSize(_)
             | Self::DecreaseFontSize(_)
@@ -1332,6 +1340,7 @@ impl Action {
             Self::Reset => "reset",
             Self::CopyToClipboard(_) => "copy_to_clipboard",
             Self::PasteFromClipboard => "paste_from_clipboard",
+            Self::PasteImagePath => "paste_image_path",
             Self::PasteFromSelection => "paste_from_selection",
             Self::CopyUrlToClipboard => "copy_url_to_clipboard",
             Self::CopyTitleToClipboard => "copy_title_to_clipboard",
@@ -1433,6 +1442,7 @@ impl fmt::Display for Action {
             | Self::Unbind
             | Self::Reset
             | Self::PasteFromClipboard
+            | Self::PasteImagePath
             | Self::PasteFromSelection
             | Self::CopyUrlToClipboard
             | Self::CopyTitleToClipboard

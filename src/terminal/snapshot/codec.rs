@@ -1648,6 +1648,45 @@ mod tests {
     }
 
     #[test]
+    fn text_sizing_width_survives_snapshot_roundtrip() {
+        let mut terminal = test_terminal(10, 3);
+        {
+            let mut stream = stream_terminal::Stream::new(stream::Options {
+                handler: stream_terminal::Handler::new(&mut terminal),
+                allocator: true,
+                continuation_max_bytes: None,
+                osc_unknown_max_bytes: 0,
+            });
+            stream.next_slice("\x1b]66;w=3;ab\x07\x1b]66;w=1;👻\x07".as_bytes());
+        }
+        assert_eq!(4, terminal.screens.active().cursor.x);
+
+        let encoded = encode_terminal(&mut terminal, test_encode_options());
+        let mut decoded = decode_bytes(&encoded, test_decode_options());
+        let restored = decoded.terminal.as_mut().unwrap();
+        assert_eq!(4, restored.screens.active().cursor.x);
+        for (x, expected) in [
+            (0, u32::from('a')),
+            (1, u32::from('b')),
+            (2, 0),
+            (3, u32::from('👻')),
+        ] {
+            let cell = restored
+                .screens
+                .active_mut()
+                .pages
+                .get_cell(Point::Active(Coordinate { x, y: 0 }))
+                .unwrap();
+            // SAFETY: the cell belongs to the restored active page.
+            assert_eq!(expected, unsafe { (*cell.cell).codepoint() });
+        }
+
+        let mut restored = decoded.to_owned();
+        let reencoded = encode_terminal(&mut restored, test_encode_options());
+        assert_eq!(encoded, reencoded);
+    }
+
+    #[test]
     fn incremental_next_reports_invalid_decoder_states() {
         let mut decoder = Decoder::init(b"");
         let mut terminal = test_terminal(1, 1);

@@ -141,6 +141,12 @@ fn build_defaults() -> Vec<Command> {
     );
 
     command!(
+        Action::PasteImagePath,
+        "Paste Clipboard Image as Path",
+        "Save the clipboard image as a temporary PNG and paste its local path."
+    );
+
+    command!(
         Action::StartSearch,
         "Start Search",
         "Start a search if one isn't already active."

@@ -464,6 +464,13 @@ impl Handler {
 
     /// Paste into the terminal, chunked through the pty writer.
     pub fn paste(&mut self, req: paste_pkg::Request<'_>) -> Result<bool, PasteError> {
+        Ok(self.paste_with_token(req)?.0)
+    }
+
+    pub(crate) fn paste_with_token(
+        &mut self,
+        req: paste_pkg::Request<'_>,
+    ) -> Result<(bool, Option<[u8; kitty::clipboard_grants::OTP_LEN]>), PasteError> {
         if self.effects.write_pty.is_none() {
             return Err(PasteError::NoWritePty);
         }
@@ -485,7 +492,7 @@ impl Handler {
             } else {
                 None
             };
-            paste_pkg::paste(
+            paste_pkg::paste_with_token(
                 paste_pkg::Context {
                     terminal,
                     writer: &mut buf,
@@ -495,7 +502,7 @@ impl Handler {
             )
         };
 
-        let wrote = match result {
+        let (wrote, token) = match result {
             Ok(wrote) => wrote,
             Err(paste_pkg::Error::UnsafePaste) => return Err(PasteError::UnsafePaste),
             Err(paste_pkg::Error::Read(_)) => return Err(PasteError::ReadFailed),
@@ -504,13 +511,13 @@ impl Handler {
             }
         };
         if !wrote {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         for chunk in buf.chunks(PASTE_CHUNK_SIZE) {
             self.write_pty(chunk);
         }
-        Ok(true)
+        Ok((true, token))
     }
 
     // -----------------------------------------------------------------
@@ -775,6 +782,11 @@ impl Handler {
                 self.color_operation(&value.requests, value.terminator);
             }
             Action::KittyColorReport(value) => self.kitty_color_operation(value),
+            Action::KittyTextSizing(value) => {
+                if self.terminal_mut().print_text_sizing(&value).is_err() {
+                    self.fail();
+                }
+            }
             Action::KittyClipboard(value) => self.kitty_clipboard(value),
             Action::KittyDnd(value) => self.kitty_dnd(value),
 
@@ -817,7 +829,18 @@ impl Handler {
             Action::DcsPut(byte) => self.dcs_put(byte),
             Action::DcsUnhook => self.dcs_unhook(),
 
-            Action::TitlePush(_) | Action::TitlePop(_) => {}
+            Action::TitlePush(index) => self.terminal_mut().push_title(index, true),
+            Action::TitlePushIcon(index) => self.terminal_mut().push_title(index, false),
+            Action::TitlePop(index) => {
+                if self.terminal_mut().pop_title(index, true)
+                    && let Some(func) = self.effects.title_changed
+                {
+                    func(self);
+                }
+            }
+            Action::TitlePopIcon(index) => {
+                self.terminal_mut().pop_title(index, false);
+            }
         }
     }
 
@@ -1598,6 +1621,7 @@ impl Handler {
                     list: false,
                     name: "",
                     granted: false,
+                    grant_password: None,
                     can_remember: false,
                     reply_fn: &mut reply,
                 },
@@ -1781,6 +1805,7 @@ impl Handler {
                     list,
                     name: &meta.name,
                     granted,
+                    grant_password: granted.then_some(pw),
                     can_remember: !pw.is_empty(),
                     reply_fn: &mut reply,
                 },
@@ -4881,6 +4906,113 @@ mod tests {
         s.next_slice(b"\x1b]2;after\x1b\\");
         assert_eq!(Some(b"after".as_slice()), t.get_title());
         assert_eq!(2, cap(|c| c.title));
+    }
+
+    #[test]
+    fn title_push_pop_nested_titles() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+
+        s.next_slice(b"\x1b]2;outer\x07\x1b[22;0t\x1b]2;middle\x07\x1b[22t\x1b]2;inner\x07");
+        s.next_slice(b"\x1b[23;0t");
+        assert_eq!(Some(b"middle".as_slice()), t.get_title());
+        s.next_slice(b"\x1b[23t");
+        assert_eq!(Some(b"outer".as_slice()), t.get_title());
+        assert_eq!(5, cap(|c| c.title));
+
+        s.next_slice(b"\x1b[23t");
+        assert_eq!(Some(b"outer".as_slice()), t.get_title());
+        assert_eq!(5, cap(|c| c.title));
+    }
+
+    #[test]
+    fn title_stack_tracks_icon_only_positions() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+
+        s.next_slice(b"\x1b]2;outer\x07\x1b[22;2t\x1b]2;live\x07\x1b[22;1t");
+
+        // An icon-only pop consumes its ring position without changing the
+        // window title, so the next window pop reaches the saved title.
+        s.next_slice(b"\x1b[23;1t");
+        assert_eq!(Some(b"live".as_slice()), t.get_title());
+        assert_eq!(2, cap(|c| c.title));
+        s.next_slice(b"\x1b[23t");
+        assert_eq!(Some(b"outer".as_slice()), t.get_title());
+        assert_eq!(3, cap(|c| c.title));
+
+        // A window pop of an icon-only entry borrows the nearest older window
+        // title, matching xterm's TryHigher fallback.
+        s.next_slice(b"\x1b]2;outer-again\x07\x1b[22;2t\x1b]2;live-again\x07\x1b[22;1t\x1b[23t");
+        assert_eq!(Some(b"outer-again".as_slice()), t.get_title());
+        assert_eq!(6, cap(|c| c.title));
+    }
+
+    #[test]
+    fn title_direct_write_is_visible_to_normal_pop() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+
+        // xterm's indexed form writes the same ring slot an ordinary pop reads.
+        s.next_slice(b"\x1b]2;first\x07\x1b[22;2t\x1b]2;second\x07\x1b[22;2;1t\x1b]2;live\x07");
+        s.next_slice(b"\x1b[23;2;1t");
+        assert_eq!(Some(b"second".as_slice()), t.get_title());
+        s.next_slice(b"\x1b[23;2t");
+        assert_eq!(Some(b"second".as_slice()), t.get_title());
+        // Both forms are no-ops once the slot has been consumed.
+        s.next_slice(b"\x1b[23;2;1t\x1b[23t");
+        assert_eq!(5, cap(|c| c.title));
+    }
+
+    #[test]
+    fn title_stack_reset_scope() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| {
+            h.effects.title_changed = Some(title_changed);
+            h.effects.reset = Some(reset_effect);
+        });
+
+        s.next_slice(b"\x1b]2;saved\x1b\\");
+        s.next_slice(b"\x1b[22t");
+        s.next_slice(b"\x1b]2;live\x1b\\");
+
+        // DECSTR does not touch the title or its saved stack.
+        s.next_slice(b"\x1b[!p");
+        assert_eq!(Some(b"live".as_slice()), t.get_title());
+        s.next_slice(b"\x1b[23t");
+        assert_eq!(Some(b"saved".as_slice()), t.get_title());
+
+        s.next_slice(b"\x1b]2;live-again\x1b\\");
+        s.next_slice(b"\x1b[22t");
+        s.next_slice(b"\x1bc");
+        assert_eq!(None, t.get_title());
+        s.next_slice(b"\x1b[23t");
+        assert_eq!(None, t.get_title());
+        assert_eq!(1, cap(|c| c.resets));
+    }
+
+    #[test]
+    fn title_stack_preserves_osc_title_limit() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+
+        let mut oversized = Vec::from(b"\x1b]2;".as_slice());
+        oversized.extend_from_slice(&[b'x'; 1500]);
+        oversized.extend_from_slice(b"\x1b\\");
+        s.next_slice(&oversized);
+        assert_eq!(1024, t.get_title().unwrap().len());
+
+        s.next_slice(b"\x1b[22t");
+        s.next_slice(b"\x1b]2;tiny\x1b\\");
+        s.next_slice(b"\x1b[23t");
+        let restored = t.get_title().unwrap();
+        assert_eq!(1024, restored.len());
+        assert!(restored.iter().all(|byte| *byte == b'x'));
     }
 
     #[test]

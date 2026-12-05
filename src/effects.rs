@@ -22,10 +22,14 @@
 use crate::config::Config;
 use crate::config::terminal::ClipboardAccess;
 use crate::input::clipboard as system_clipboard;
-use crate::terminal::clipboard::{
-    self, Content, ReadResult, ReadSuccess, WriteResult, WriteSuccess,
-};
+use crate::terminal::clipboard::{self, ReadResult, ReadSuccess, WriteResult, WriteSuccess};
+use crate::terminal::kitty::clipboard_grants::OTP_LEN;
 use crate::terminal::stream_terminal::{Handler, ResizeWindow};
+
+struct PasteOffer {
+    token: [u8; OTP_LEN],
+    clipboard: system_clipboard::PasteOffer,
+}
 
 /// Something the host must act on after a drain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +47,11 @@ pub enum HostEvent {
 }
 
 /// Per-session state reachable from the effect callbacks.
-#[derive(Debug)]
 struct SessionHost {
     enquiry: Vec<u8>,
     clipboard_read: ClipboardAccess,
     clipboard_write: ClipboardAccess,
+    paste_offer: Option<PasteOffer>,
     events: Vec<HostEvent>,
 }
 
@@ -57,6 +61,7 @@ pub fn install(handler: &mut Handler, config: &Config) {
         enquiry: Vec::new(),
         clipboard_read: ClipboardAccess::Deny,
         clipboard_write: ClipboardAccess::Deny,
+        paste_offer: None,
         events: Vec::new(),
     }));
     handler.effects.bell = Some(on_bell);
@@ -98,6 +103,16 @@ fn host_mut(handler: &mut Handler) -> Option<&mut SessionHost> {
     handler.host.as_mut()?.downcast_mut::<SessionHost>()
 }
 
+pub(crate) fn remember_paste(
+    handler: &mut Handler,
+    token: [u8; OTP_LEN],
+    clipboard: system_clipboard::PasteOffer,
+) {
+    if let Some(host) = host_mut(handler) {
+        host.paste_offer = Some(PasteOffer { token, clipboard });
+    }
+}
+
 fn push(handler: &mut Handler, event: HostEvent) {
     if let Some(host) = host_mut(handler) {
         host.events.push(event);
@@ -122,6 +137,7 @@ pub fn install_render_hold(handler: &mut Handler) {
             enquiry: Vec::new(),
             clipboard_read: ClipboardAccess::Deny,
             clipboard_write: ClipboardAccess::Deny,
+            paste_offer: None,
             events: Vec::new(),
         }));
     }
@@ -210,35 +226,74 @@ fn on_clipboard_read(handler: &mut Handler, request: clipboard::Read<'_>) {
         request.reply(ReadResult::Unsupported);
         return;
     }
-    // Kitty exempts listing available types from read permission.
-    let listing_only = request.mimes.is_empty();
-    if !listing_only && !permitted(handler, |host| host.clipboard_read, request.granted) {
+    let wanted = [
+        request
+            .mimes
+            .iter()
+            .any(|mime| clipboard::is_text_mime(mime)),
+        request.mimes.contains(&system_clipboard::URI_LIST),
+        request.mimes.contains(&system_clipboard::PNG),
+    ];
+    // A stale paste token never authorizes a read from a new clipboard.
+    if let Some(password) = request.grant_password
+        && let Some(host) = host_mut(handler)
+        && host
+            .paste_offer
+            .as_ref()
+            .is_some_and(|offer| offer.token == password.as_bytes())
+        && let Some(offer) = host.paste_offer.take()
+    {
+        let formats = offer.clipboard.formats;
+        match offer.clipboard.read(wanted) {
+            Ok(Some(data)) => reply_clipboard(request, &data, formats),
+            Ok(None) => request.reply(ReadResult::Denied),
+            Err(err) => clipboard_error(request, &err),
+        }
+        return;
+    }
+
+    let allowed = permitted(handler, |host| host.clipboard_read, false);
+    if !request.mimes.is_empty() && !allowed {
         request.reply(ReadResult::Denied);
         return;
     }
 
-    let text = match system_clipboard::read_text() {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("teal: clipboard read failed: {err}");
-            request.reply(ReadResult::IoError);
-            return;
+    let formats = if request.list {
+        match system_clipboard::inventory(allowed) {
+            Ok(formats) => formats,
+            Err(err) => return clipboard_error(request, &err),
         }
+    } else {
+        [false; 3]
     };
-    let available: &[&str] = if request.list { &["text/plain"] } else { &[] };
-    let mime = request
+    match system_clipboard::PasteData::read(wanted) {
+        Ok(data) => reply_clipboard(request, &data, formats),
+        Err(err) => clipboard_error(request, &err),
+    }
+}
+
+fn clipboard_error(request: clipboard::Read<'_>, error: &anyhow::Error) {
+    eprintln!("teal: clipboard read failed: {error}");
+    request.reply(ReadResult::IoError);
+}
+
+fn reply_clipboard(
+    request: clipboard::Read<'_>,
+    data: &system_clipboard::PasteData,
+    formats: system_clipboard::Formats,
+) {
+    let available: Vec<_> = system_clipboard::mimes(formats)
+        .filter(|_| request.list)
+        .collect();
+    let contents: Vec<_> = request
         .mimes
         .iter()
         .copied()
-        .find(|mime| clipboard::is_text_mime(mime));
-    let content = mime.map(|mime| Content {
-        mime,
-        data: text.as_bytes(),
-    });
-    let contents = content.as_slice();
+        .filter_map(|mime| data.representation(mime))
+        .collect();
     request.reply(ReadResult::Success(ReadSuccess {
-        contents,
-        available,
+        contents: &contents,
+        available: &available,
         remember: false,
     }));
 }
@@ -262,5 +317,36 @@ mod tests {
         apply_config(&mut handler, &config);
         assert!(permitted(&handler, |host| host.clipboard_read, false));
         assert!(!permitted(&handler, |host| host.clipboard_write, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_paste_offer_denies_the_read_even_when_clipboard_reads_are_allowed() {
+        let mut terminal = Terminal::init(Options::default()).unwrap();
+        let mut handler = terminal.vt_handler();
+        let mut config = Config::default();
+        config.terminal.clipboard_read = ClipboardAccess::Allow;
+        install(&mut handler, &config);
+        let token = [b'a'; OTP_LEN];
+        remember_paste(
+            &mut handler,
+            token,
+            system_clipboard::PasteOffer::stale_for_test(),
+        );
+        let mut denied = false;
+        on_clipboard_read(
+            &mut handler,
+            clipboard::Read {
+                location: clipboard::Location::Standard,
+                mimes: &[system_clipboard::PNG],
+                list: false,
+                name: "test",
+                granted: true,
+                grant_password: Some(std::str::from_utf8(&token).unwrap()),
+                can_remember: false,
+                reply_fn: &mut |result| denied = matches!(result, ReadResult::Denied),
+            },
+        );
+        assert!(denied);
     }
 }

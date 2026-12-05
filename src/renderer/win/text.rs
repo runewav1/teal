@@ -2126,8 +2126,8 @@ fn push_terminal_glyphs(
     push_cell_glyphs(
         cache,
         cell,
-        x as f32 * cell_width,
-        baseline,
+        [x as f32 * cell_width, baseline],
+        cell_width,
         paint.fg,
         items,
     );
@@ -2136,8 +2136,8 @@ fn push_terminal_glyphs(
 fn push_cell_glyphs(
     cache: &mut GlyphCache,
     cell: &RenderCell,
-    cell_origin_x: f32,
-    baseline: f32,
+    [cell_origin_x, baseline]: [f32; 2],
+    cell_width: f32,
     fg: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
@@ -2145,11 +2145,27 @@ fn push_cell_glyphs(
         return;
     }
     let bold = cell.style.bold();
+    // OSC 66 can store a naturally wide grapheme in one grid cell. Infer
+    // that width override from the stored shape, including after reflow or
+    // snapshot restore. Keep the entire glyph inside its assigned cell.
+    let fit = cell.raw.wide() == Wide::Narrow && {
+        use crate::terminal::unicode;
+        let cp = cell.raw.codepoint();
+        if cell.grapheme.is_empty() {
+            cp > 0xff && unicode::width_standalone(cp) > 1
+        } else {
+            let mut cps = Vec::with_capacity(1 + cell.grapheme.len());
+            cps.push(cp);
+            cps.extend_from_slice(&cell.grapheme);
+            unicode::grapheme_width(&cps).width > 1
+        }
+    };
 
     // Fast path: one codepoint and no combining marks. The generic path below
     // builds a `Vec<ShapedRun>` and a `Vec<ShapedGlyph>` per cell; at 60 rows
     // by 200 columns that dominates a full repaint.
-    if !cache.has_terminal_features()
+    if !fit
+        && !cache.has_terminal_features()
         && cell.grapheme.is_empty()
         && let Some(ch) = char::from_u32(cell.raw.codepoint())
         && ch != '\0'
@@ -2161,6 +2177,7 @@ fn push_cell_glyphs(
     }
 
     let runs = cell_shaped_runs(cache, cell);
+    let first_instance = items.len();
     position_glyph_runs(
         |face, id| cache.glyph(face, id, bold),
         &runs,
@@ -2171,6 +2188,22 @@ fn push_cell_glyphs(
             items.push((Layer::Text, kind, instance));
         },
     );
+    if fit {
+        let cells = &mut items[first_instance..];
+        let left = cells.iter().fold(cell_origin_x, |left, (_, _, instance)| {
+            left.min(instance.position[0])
+        });
+        let right = cells
+            .iter()
+            .fold(cell_origin_x + cell_width, |right, (_, _, instance)| {
+                right.max(instance.position[0] + instance.size[0])
+            });
+        let scale = cell_width / (right - left);
+        for (_, _, instance) in cells {
+            instance.position[0] = cell_origin_x + (instance.position[0] - left) * scale;
+            instance.size[0] *= scale;
+        }
+    }
 }
 
 fn push_simple_glyph(

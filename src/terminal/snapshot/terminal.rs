@@ -1184,6 +1184,34 @@ mod tests {
     }
 
     #[test]
+    fn terminal_record_does_not_encode_title_stack() {
+        let mut terminal = Terminal::init(TerminalOptions {
+            cols: 10,
+            rows: 3,
+            ..TerminalOptions::default()
+        })
+        .unwrap();
+        terminal.set_title(b"outer");
+        terminal.push_title(0, true);
+        terminal.set_title(b"inner");
+
+        let mut destination = Vec::new();
+        let mut stream = record::Writer::new(&mut destination);
+        encode(&terminal, &mut stream).unwrap();
+        drop(stream);
+
+        let mut reader = record::Reader::new(&destination);
+        let header = reader.next_header().unwrap();
+        let mut restored = decode(header, reader.payload()).unwrap();
+
+        // The TERMINAL payload is unchanged, so the in-memory stack is not
+        // restored. The current title still round-trips.
+        assert_eq!(Some(&b"inner"[..]), restored.get_title());
+        assert!(!restored.pop_title(0, true));
+        assert_eq!(Some(&b"inner"[..]), restored.get_title());
+    }
+
+    #[test]
     fn terminal_record_declares_an_initialized_alternate_screen() {
         let mut terminal = Terminal::init(TerminalOptions {
             cols: 10,

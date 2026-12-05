@@ -44,7 +44,7 @@
 
 use super::clipboard::{self, Content, Location, MimeReader, MimeReaderError};
 use super::kitty::clipboard::{MAX_LISTING_MIMES, PasteEvent, Terminator};
-use super::kitty::clipboard_grants::{Direction, Grants, generate_otp};
+use super::kitty::clipboard_grants::{Direction, Grants, OTP_LEN, generate_otp};
 use super::modes::Mode;
 use super::sys::{RandomIo, RandomSecureError};
 use super::terminal::Terminal;
@@ -222,21 +222,27 @@ impl From<MimeReaderError> for Error {
 /// the read completed and the text passed the rule: every error writes
 /// nothing, and a failed event records no grant.
 pub fn paste(ctx: Context<'_>, req: Request<'_>) -> Result<bool, Error> {
+    Ok(paste_with_token(ctx, req)?.0)
+}
+
+pub(crate) fn paste_with_token(
+    ctx: Context<'_>,
+    req: Request<'_>,
+) -> Result<(bool, Option<[u8; OTP_LEN]>), Error> {
     // If the source is a clipboard and mode 5522 is enabled and the caller can
     // handle kitty events, then do a kitty event.
     if matches!(req.source, Source::Clipboard(_))
         && ctx.terminal.modes.get(Mode::KittyPasteEvents)
         && let Some(kitty) = ctx.kitty_clipboard
     {
-        paste_kitty_event(ctx.writer, kitty, &req)?;
-        return Ok(true);
+        return Ok((true, Some(paste_kitty_event(ctx.writer, kitty, &req)?)));
     }
 
     // For non-Kitty paste events we can only accept text content.
     let Some(index) =
         (0..req.contents.len()).find(|&i| clipboard::is_text_mime(req.contents.mime(i)))
     else {
-        return Ok(false);
+        return Ok((false, None));
     };
 
     let bracketed = ctx.terminal.modes.get(Mode::BracketedPaste);
@@ -253,7 +259,7 @@ pub fn paste(ctx: Context<'_>, req: Request<'_>) -> Result<bool, Error> {
     };
 
     if text.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     if !req.allow_unsafe && !is_safe_with(text, bracketed) {
@@ -261,14 +267,14 @@ pub fn paste(ctx: Context<'_>, req: Request<'_>) -> Result<bool, Error> {
     }
 
     encode_writer(ctx.writer, text, bracketed);
-    Ok(true)
+    Ok((true, None))
 }
 
 fn paste_kitty_event(
     writer: &mut Vec<u8>,
     kitty: KittyClipboard<'_>,
     req: &Request<'_>,
-) -> Result<(), Error> {
+) -> Result<[u8; OTP_LEN], Error> {
     // The adapter lets the ported `generate_otp`, which takes `&impl
     // RandomIo`, use the context's `dyn RandomIo`.
     struct IoRef<'a>(&'a dyn RandomIo);
@@ -309,7 +315,7 @@ fn paste_kitty_event(
     }
     .encode(writer);
 
-    Ok(())
+    Ok(otp)
 }
 
 /// Returns true if the data is safe for an unbracketed paste.

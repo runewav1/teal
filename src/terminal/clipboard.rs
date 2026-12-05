@@ -194,6 +194,10 @@ pub struct Read<'a> {
     /// follow-up data read.
     pub granted: bool,
 
+    /// Password of an authorized read, if present. Hosts may bind the
+    /// authorization to the data offered by the corresponding paste event.
+    pub grant_password: Option<&'a str>,
+
     /// True if the program supplied a session password, so the embedder may
     /// offer to remember the user's decision via
     /// [`ReadSuccess::remember`]. When false, remember is ignored.

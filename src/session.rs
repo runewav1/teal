@@ -92,6 +92,8 @@ pub struct Session {
     selection_scroll_tick: Option<bool>,
     selection_gesture: SelectionGesture,
     close_on_exit: bool,
+    paste_path_syntax: crate::input::clipboard::PathSyntax,
+    image_pastes: crate::input::clipboard::ImagePastes,
 }
 
 impl Session {
@@ -250,6 +252,8 @@ impl Session {
         let cell_height = cell_height.max(1);
         let pixel_width = u32::from(cols).saturating_mul(cell_width);
         let pixel_height = u32::from(rows).saturating_mul(cell_height);
+        let paste_path_syntax =
+            crate::input::clipboard::PathSyntax::for_command(builder.get_argv());
 
         options.cols = cols;
         options.rows = rows;
@@ -350,6 +354,8 @@ impl Session {
             selection_scroll_tick: None,
             selection_gesture: SelectionGesture::init(),
             close_on_exit: false,
+            paste_path_syntax,
+            image_pastes: crate::input::clipboard::ImagePastes::default(),
         })
     }
 
@@ -939,6 +945,36 @@ impl Session {
         let linefeed = data.contains(&b'\r')
             && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
         self.io.write(data, linefeed)
+    }
+
+    /// Return text for ordinary paste, or `None` if a Kitty paste event was sent.
+    pub(crate) fn clipboard_paste(&mut self) -> Result<Option<String>> {
+        use crate::input::clipboard::{self, PasteOffer};
+
+        if self.with_terminal(|terminal| terminal.modes.get(Mode::KittyPasteEvents))
+            && let Some(offer) = PasteOffer::capture()?
+            && termio::lock(&self.termio).offer_clipboard_paste(offer)
+        {
+            return Ok(None);
+        }
+        if let Some(text) = clipboard::paste_text()? {
+            return Ok(Some(text));
+        }
+        // An empty string still reaches the bracketed encoder. Applications
+        // may use its empty frame as a signal to read the native clipboard.
+        self.quote_paste_paths(&clipboard::read_files()?).map(Some)
+    }
+
+    pub(crate) fn clipboard_image_path(&mut self) -> Result<Option<String>> {
+        let Some(png) = crate::input::clipboard::read_png()? else {
+            return Ok(None);
+        };
+        let path = self.image_pastes.save(&png)?;
+        self.paste_path_syntax.quote_paths(&[path]).map(Some)
+    }
+
+    pub(crate) fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
+        self.paste_path_syntax.quote_paths(paths)
     }
 
     /// Encode and queue a key using one snapshot of the terminal's input

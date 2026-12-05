@@ -2284,6 +2284,18 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::DroppedFile(path) if !self.island.active() => {
+                if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) {
+                    match session.quote_paste_paths(&[path]) {
+                        Ok(mut text) => {
+                            // winit can deliver one event per file in a drop.
+                            text.push(' ');
+                            action::paste_text(session, &self.config.terminal, text);
+                        }
+                        Err(error) => eprintln!("teal: could not paste dropped path: {error}"),
+                    }
+                }
+            }
             WindowEvent::Focused(focused) => {
                 if self.key_debug {
                     eprintln!("teal: focus={focused}");

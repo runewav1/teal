@@ -58,10 +58,17 @@ use super::screen_set::{Key, ScreenSet};
 use super::size::CellCountInt;
 use super::style;
 use super::tabstops::Tabstops;
+use super::unicode;
 use super::xt_checksum;
 
 /// Default tabstop interval.
 const TABSTOP_INTERVAL: usize = 8;
+
+/// Number of slots in xterm's saved-title ring.
+///
+/// xterm's `MAX_SAVED_TITLES` is ten, and its optional third CSI parameter
+/// addresses those same ten slots directly.
+const TITLE_STACK_MAX_DEPTH: usize = 10;
 
 /// The set of screens behind this terminal (primary and alternate).
 pub struct Terminal {
@@ -91,6 +98,9 @@ pub struct Terminal {
 
     /// The title set by escape sequences (OSC 0/2).
     pub title: Vec<u8>,
+
+    /// Titles saved by xterm's `CSI 22/23 t`.
+    title_stack: TitleStack,
 
     /// The color state for this terminal.
     pub colors: Colors,
@@ -127,6 +137,83 @@ pub struct Terminal {
     /// Not part of upstream Ghostty. Renderers debounce the cursor trail on
     /// changes to this, mirroring Kitty's `position_changed_by_client_at`.
     pub cursor_positioned_by_client: u64,
+}
+
+/// xterm's ten-slot saved-title ring for `CSI 22/23 t` (XTWINOPS titles).
+///
+/// Pushes with no third parameter advance `used` and write the next ring slot.
+/// A third parameter addresses a slot directly without changing `used`; that
+/// write is visible to a later ordinary pop, matching xterm's shared ring.
+#[derive(Default)]
+struct TitleStack {
+    // Icon-only saves take up a position without saving a window title.
+    slots: [Option<Vec<u8>>; TITLE_STACK_MAX_DEPTH],
+    used: usize,
+}
+
+impl TitleStack {
+    fn slot(index: u16) -> usize {
+        // xterm indices are one-based; indices above ten wrap through the ring.
+        (usize::from(index) - 1) % TITLE_STACK_MAX_DEPTH
+    }
+
+    /// Save the current window title, or an icon-only position when `window`
+    /// is false. `index` zero advances the ring; a nonzero index writes that
+    /// slot without changing the ring cursor.
+    fn push(&mut self, title: &[u8], index: u16, window: bool) {
+        let slot = if index == 0 {
+            let slot = self.used % TITLE_STACK_MAX_DEPTH;
+            self.used = self.used.wrapping_add(1);
+            slot
+        } else {
+            Self::slot(index)
+        };
+        self.slots[slot] = window.then(|| title.to_vec());
+    }
+
+    /// Pop or read a saved entry and return the window title it restores.
+    ///
+    /// `window` is the CSI selector: when false, the entry's icon title is
+    /// restored instead, so the window title does not change. xterm's
+    /// `TryHigher` fallback is reproduced: an entry without a window title
+    /// borrows the nearest one from an older ring slot.
+    fn pop(&mut self, index: u16, window: bool) -> Option<Vec<u8>> {
+        let (slot, popped) = if index == 0 {
+            if self.used == 0 {
+                return None;
+            }
+            self.used -= 1;
+            (self.used % TITLE_STACK_MAX_DEPTH, true)
+        } else {
+            (Self::slot(index), false)
+        };
+
+        let saved = if popped {
+            self.slots[slot].take()
+        } else {
+            None
+        };
+        if window {
+            saved.or_else(|| self.window_title(slot).map(<[u8]>::to_vec))
+        } else {
+            None
+        }
+    }
+
+    fn window_title(&self, slot: usize) -> Option<&[u8]> {
+        for offset in 0..TITLE_STACK_MAX_DEPTH {
+            let candidate = (slot + TITLE_STACK_MAX_DEPTH - offset) % TITLE_STACK_MAX_DEPTH;
+            if let Some(title) = self.slots[candidate].as_deref() {
+                return Some(title);
+            }
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill_with(|| None);
+        self.used = 0;
+    }
 }
 
 /// The terminal color state, usually seeded from configuration.
@@ -480,6 +567,7 @@ impl Terminal {
             scrolling_region: ScrollingRegion::full(opts.cols, opts.rows),
             pwd: Vec::new(),
             title: Vec::new(),
+            title_stack: TitleStack::default(),
             colors: opts.colors,
             previous_char: None,
             modes: ModeState {
@@ -754,6 +842,129 @@ impl Terminal {
                 self.print(u32::from(bytes[i]))?;
                 i += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// OSC 66 width overrides. Longer blocks use ordinary non-atomic cells;
+    /// scale and alignment are not implemented.
+    pub(crate) fn print_text_sizing(
+        &mut self,
+        value: &osc::parsers::kitty_text_sizing::OSC,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        if self.status_display != ansi::StatusDisplay::Main || value.text.is_empty() {
+            return Ok(());
+        }
+        let text = std::str::from_utf8(&value.text).expect("OSC 66 parser validates UTF-8");
+
+        // Width zero is the natural-width form. Scale is ignored either way.
+        let width = usize::from(value.width);
+        if width == 0 {
+            for ch in text.chars() {
+                self.print(ch as u32)?;
+            }
+            return Ok(());
+        }
+
+        let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
+        let cursor = &self.screens.active().cursor;
+        let (x, pending) = (cursor.x, cursor.pending_wrap);
+        let (left, right) = (self.scrolling_region.left, self.scrolling_region.right + 1);
+        let limit = if x >= right { self.cols } else { right };
+        let overflow = usize::from(x) + width > usize::from(limit);
+        let wrap = self.modes.get(Mode::Wraparound) && (overflow || pending);
+        // Reject a block that cannot fit without moving the cursor.
+        let available = if wrap || (left..right).contains(&x) {
+            right - left
+        } else if x < left {
+            limit
+        } else {
+            limit - left
+        };
+        if width > usize::from(available) {
+            return Ok(());
+        }
+        let right_limit = if wrap {
+            self.print_wrap()?;
+            right
+        } else {
+            self.screens.active_mut().cursor.pending_wrap = false;
+            if overflow {
+                let target = limit - width as CellCountInt;
+                self.screens.active_mut().cursor_horizontal_absolute(target);
+            }
+            limit
+        };
+        if self.modes.get(Mode::Insert) {
+            self.insert_blanks(width);
+        }
+
+        let first = unicode::grapheme_width(&cps);
+        if width <= 2 && first.len == cps.len() && first.width > 0 {
+            return self.print_text_sizing_cluster(&cps, width, right_limit);
+        }
+
+        let mut used = 0usize;
+        let mut remaining = cps.as_slice();
+        while !remaining.is_empty() {
+            let grapheme = unicode::grapheme_width(remaining);
+            let cluster_width = usize::from(grapheme.width);
+            if used + cluster_width > width {
+                break;
+            }
+
+            if cluster_width > 0 {
+                self.print_text_sizing_cluster(
+                    &remaining[..grapheme.len],
+                    cluster_width,
+                    right_limit,
+                )?;
+                used += cluster_width;
+            }
+            remaining = &remaining[grapheme.len..];
+        }
+
+        while used < width {
+            self.print_text_sizing_cluster(&[0], 1, right_limit)?;
+            used += 1;
+        }
+
+        Ok(())
+    }
+
+    /// Write already-segmented UTF-8 text using the width chosen by OSC 66.
+    fn print_text_sizing_cluster(
+        &mut self,
+        cps: &[u32],
+        width: usize,
+        right_limit: CellCountInt,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        let wide = if width == 2 { Wide::Wide } else { Wide::Narrow };
+        self.print_cell_wide(cps[0], wide);
+        if cps[0] == kitty::graphics::PLACEHOLDER {
+            self.mark_cursor_kitty_placeholder();
+        }
+        let screen = self.screens.active_mut();
+        if width == 2 {
+            screen.cursor_right(1);
+            screen.print_cell(0, Wide::SpacerTail, charsets::Charset::Utf8);
+        }
+
+        if cps.len() > 1 {
+            // Writing the pair first leaves a valid wide pair if the
+            // grapheme allocation fails. Resolve the base after those writes
+            // since writing a hyperlink can grow and replace the page.
+            let base = screen.cursor_cell_left((width - 1) as CellCountInt);
+            // SAFETY: `base` is the cursor cell or its left neighbor.
+            unsafe { screen.set_graphemes(base, &cps[1..])? };
+        }
+        if cps[0] != 0 {
+            self.previous_char = Some(cps[0]);
+        }
+        if screen.cursor.x + 1 < right_limit {
+            screen.cursor_right(1);
+        } else {
+            screen.cursor.pending_wrap = true;
         }
         Ok(())
     }
@@ -2730,6 +2941,29 @@ impl Terminal {
         }
     }
 
+    /// Save the current title for xterm's `CSI 22 t`.
+    ///
+    /// A zero `index` advances the ring; a nonzero index writes that slot
+    /// directly without changing the ring cursor. `window` is false for an
+    /// icon-only save, which still occupies a ring slot.
+    pub fn push_title(&mut self, index: u16, window: bool) {
+        self.title_stack.push(&self.title, index, window);
+    }
+
+    /// Restore a title saved by xterm's `CSI 22/23 t`.
+    ///
+    /// A zero `index` pops the ring; a nonzero index reads that slot without
+    /// consuming it. `window` is false for an icon-only restore, which consumes
+    /// the slot but leaves the window title alone. Returns true when a window
+    /// title was restored.
+    pub fn pop_title(&mut self, index: u16, window: bool) -> bool {
+        let Some(title) = self.title_stack.pop(index, window) else {
+            return false;
+        };
+        self.title = title;
+        true
+    }
+
     // -----------------------------------------------------------------
     // Screen switching
     // -----------------------------------------------------------------
@@ -2876,6 +3110,7 @@ impl Terminal {
         self.previous_char = None;
         self.pwd.clear();
         self.title.clear();
+        self.title_stack.clear();
         self.glyph_glossary.clear_and_free();
         if let Some(dnd) = self.kitty_dnd.as_mut() {
             dnd.chunking = kitty::dnd::Chunking::default();
@@ -6295,5 +6530,246 @@ mod tests_prompt_erase {
             t.screens.active().pages.viewport(),
             pagelist::Viewport::Pin
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests_text_sizing {
+    use super::*;
+    use crate::terminal::page::{Cell, Row};
+    use crate::terminal::render::RenderState;
+
+    fn term(cols: CellCountInt, rows: CellCountInt) -> Terminal {
+        Terminal::init(Options {
+            cols,
+            rows,
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    fn feed(t: &mut Terminal, bytes: &[u8]) {
+        t.vt_stream().next_slice(bytes);
+    }
+
+    fn cell(t: &mut Terminal, x: CellCountInt, y: CellCountInt) -> Cell {
+        let pin = t
+            .screens
+            .active()
+            .pages
+            .pin(Point::Active(Coordinate { x, y: u32::from(y) }))
+            .unwrap();
+        let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
+        // SAFETY: the pin was resolved from the active page.
+        unsafe { *rac.cell }
+    }
+
+    fn row(t: &mut Terminal, y: CellCountInt) -> Row {
+        let pin = t
+            .screens
+            .active()
+            .pages
+            .pin(Point::Active(Coordinate {
+                x: 0,
+                y: u32::from(y),
+            }))
+            .unwrap();
+        let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
+        // SAFETY: the pin was resolved from the active page.
+        unsafe { *rac.row }
+    }
+
+    #[test]
+    fn width_advances_and_pads_with_blank_cells() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=3;ab\x07");
+
+        assert_eq!(3, t.screens.active().cursor.x);
+        assert!(!t.screens.active().cursor.pending_wrap);
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+        assert!(cell(&mut t, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn width_truncates_text_that_does_not_fit() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=2;abcd\x07");
+
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+        assert!(cell(&mut t, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn width_one_keeps_a_wide_cluster_in_one_cell() {
+        let mut t = term(10, 3);
+        feed(&mut t, "\x1b]66;w=1;👻\x07".as_bytes());
+
+        assert_eq!(1, t.screens.active().cursor.x);
+        assert!(!t.screens.active().cursor.pending_wrap);
+        assert_eq!(u32::from('👻'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(Wide::Narrow, cell(&mut t, 0, 0).wide());
+        assert!(cell(&mut t, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn width_two_forced_pair_wraps_as_a_block() {
+        let mut t = term(3, 2);
+        t.set_cursor_pos(1, 3);
+        feed(&mut t, b"\x1b]66;w=2;A\x07");
+
+        assert_eq!(1, t.screens.active().cursor.y);
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert_eq!(u32::from('A'), cell(&mut t, 0, 1).codepoint());
+        assert_eq!(Wide::Wide, cell(&mut t, 0, 1).wide());
+        assert_eq!(Wide::SpacerTail, cell(&mut t, 1, 1).wide());
+    }
+
+    #[test]
+    fn width_two_forced_pair_has_atomic_wide_overwrite_behavior() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=2;A\x07");
+        feed(&mut t, b"\x1b[HB");
+
+        assert_eq!(u32::from('B'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(Wide::Narrow, cell(&mut t, 0, 0).wide());
+        assert_eq!(Wide::Narrow, cell(&mut t, 1, 0).wide());
+        assert!(cell(&mut t, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn width_two_forced_pair_reaches_the_renderer_as_a_wide_pair() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=2;A\x07");
+
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        let row = &state.row_data[0];
+        assert_eq!(Wide::Wide, row.cells[0].raw.wide());
+        assert_eq!(Wide::SpacerTail, row.cells[1].raw.wide());
+        assert_eq!(u32::from('A'), row.cells[0].raw.codepoint());
+    }
+
+    #[test]
+    fn width_keeps_a_joined_emoji_cluster_in_one_cell_pair() {
+        let mut t = term(10, 3);
+        feed(&mut t, "\x1b]66;w=2;👩\u{200d}👩\x07".as_bytes());
+
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert_eq!(Wide::Wide, cell(&mut t, 0, 0).wide());
+        assert_eq!(Wide::SpacerTail, cell(&mut t, 1, 0).wide());
+        assert!(cell(&mut t, 0, 0).has_grapheme());
+        assert!(cell(&mut t, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn width_wraps_as_a_block_at_the_right_edge() {
+        let mut t = term(5, 3);
+        feed(&mut t, b"\x1b[1;5H\x1b]66;w=2;ab\x07");
+
+        assert!(row(&mut t, 0).wrap());
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert_eq!(1, t.screens.active().cursor.y);
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 1).codepoint());
+        assert_eq!(u32::from('b'), cell(&mut t, 1, 1).codepoint());
+    }
+
+    #[test]
+    fn width_respects_horizontal_margins() {
+        for (wrap, start, width, x, y, first, pending) in [
+            (true, 5, 2, 3, 1, Some(1), false),
+            (false, 5, 2, 4, 0, Some(3), true),
+            (true, 3, 5, 2, 0, None, false),
+            (true, 9, 5, 8, 0, None, false),
+        ] {
+            let mut t = term(10, 3);
+            t.modes.set(Mode::EnableLeftAndRightMargin, true);
+            t.set_left_and_right_margin(2, 5);
+            t.modes.set(Mode::Wraparound, wrap);
+            t.set_cursor_pos(1, start);
+            feed(&mut t, format!("\x1b]66;w={width};ab\x07").as_bytes());
+            let cursor = &t.screens.active().cursor;
+            assert_eq!((x, y, pending), (cursor.x, cursor.y, cursor.pending_wrap));
+            if let Some(first) = first {
+                assert_eq!(u32::from('a'), cell(&mut t, first, y).codepoint());
+                assert_eq!(u32::from('b'), cell(&mut t, first + 1, y).codepoint());
+            } else {
+                assert!(cell(&mut t, x, y).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_width_does_not_consume_a_pending_wrap() {
+        let mut t = term(3, 2);
+        feed(&mut t, b"abc");
+        assert!(t.screens.active().cursor.pending_wrap);
+
+        feed(&mut t, b"\x1b]66;w=4;a\x07");
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert!(t.screens.active().cursor.pending_wrap);
+        assert_eq!(u32::from('c'), cell(&mut t, 2, 0).codepoint());
+    }
+
+    #[test]
+    fn width_block_is_overwritten_and_erased_cell_by_cell() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=3;abc\x07");
+        feed(&mut t, b"\x1b[1;2HX");
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('X'), cell(&mut t, 1, 0).codepoint());
+        assert_eq!(u32::from('c'), cell(&mut t, 2, 0).codepoint());
+
+        feed(&mut t, b"\x1b[1;3H\x1b[K");
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('X'), cell(&mut t, 1, 0).codepoint());
+        assert!(cell(&mut t, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn scale_parameters_are_ignored_so_width_only_is_not_advertised() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;s=2; \x07");
+        // The scale probe moves by the space's natural width, not s.
+        assert_eq!(1, t.screens.active().cursor.x);
+
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;s=2:w=2;ab\x07");
+        // Width still works when a client also sends scale keys.
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+    }
+
+    #[test]
+    fn width_uses_pending_wrap_at_the_last_column() {
+        let mut t = term(3, 2);
+        feed(&mut t, b"\x1b]66;w=3;abc\x07");
+        assert_eq!(2, t.screens.active().cursor.x);
+        assert!(t.screens.active().cursor.pending_wrap);
+
+        t.print(u32::from('d')).unwrap();
+        assert_eq!(1, t.screens.active().cursor.x);
+        assert_eq!(1, t.screens.active().cursor.y);
+        assert_eq!(u32::from('d'), cell(&mut t, 0, 1).codepoint());
+    }
+
+    #[test]
+    fn width_block_reflows_as_normal_cells() {
+        let mut t = term(6, 3);
+        feed(&mut t, b"\x1b]66;w=3;abc\x07");
+        t.resize(Resize {
+            cols: 2,
+            rows: 4,
+            cell_size_px: None,
+        })
+        .unwrap();
+
+        t.screens.active().assert_integrity();
+        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+        assert_eq!(u32::from('c'), cell(&mut t, 0, 1).codepoint());
     }
 }
