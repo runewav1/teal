@@ -1,9 +1,9 @@
 //! CPU glyph atlases.
 //!
-//! Glyphs are packed into fixed-size pages with a one-pixel border so a
-//! linear texture filter cannot sample neighbouring glyphs. Alpha and color
-//! glyphs use separate pages because the renderer uploads them as different
-//! texture formats.
+//! Glyphs are packed into fixed-size pages using a bottom-left skyline. New
+//! glyphs prefer the newest page, but can fill gaps on older pages. A one-pixel
+//! border prevents linear texture filtering from sampling neighbouring glyphs.
+//! Alpha and color pages use different texture formats.
 
 use std::collections::HashMap;
 
@@ -62,14 +62,15 @@ impl DirtyRegion {
 pub struct AtlasPage {
     kind: AtlasKind,
     pixels: Vec<u8>,
-    shelves: Vec<Shelf>,
+    skyline: Vec<SkylineSpan>,
     dirty: Option<DirtyRegion>,
 }
 
-struct Shelf {
+/// A horizontal interval at one height. Spans cover the page from left to right.
+struct SkylineSpan {
+    x: u32,
+    end_x: u32,
     y: u32,
-    height: u32,
-    next_x: u32,
 }
 
 impl AtlasPage {
@@ -77,7 +78,11 @@ impl AtlasPage {
         Self {
             kind,
             pixels: vec![0; PAGE_SIZE as usize * PAGE_SIZE as usize * kind.bytes_per_pixel()],
-            shelves: Vec::new(),
+            skyline: vec![SkylineSpan {
+                x: 0,
+                end_x: PAGE_SIZE,
+                y: 0,
+            }],
             dirty: None,
         }
     }
@@ -108,31 +113,76 @@ impl AtlasPage {
     }
 
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if width > PAGE_SIZE || height > PAGE_SIZE {
-            return None;
-        }
-        for shelf in &mut self.shelves {
-            if height <= shelf.height && shelf.next_x + width <= PAGE_SIZE {
-                let x = shelf.next_x;
-                shelf.next_x += width;
-                return Some((x, shelf.y));
+        debug_assert!((1..=PAGE_SIZE).contains(&width) && (1..=PAGE_SIZE).contains(&height));
+        let mut best_y = PAGE_SIZE - height + 1;
+        let mut best = None;
+        let mut next = 0;
+        'candidate: while next < self.skyline.len() {
+            let start = next;
+            next += 1;
+            let end_x = self.skyline[start].x + width;
+            if end_x > PAGE_SIZE {
+                break;
+            }
+
+            let mut y = 0;
+            for (offset, span) in self.skyline[start..].iter().enumerate() {
+                let end = start + offset;
+                if span.y >= best_y {
+                    // Every candidate through this span still intersects it,
+                    // so none can beat the existing placement.
+                    next = end + 1;
+                    continue 'candidate;
+                }
+                y = y.max(span.y);
+                if span.end_x >= end_x {
+                    best = Some((start, end));
+                    best_y = y;
+                    break;
+                }
+            }
+            if best_y == 0 {
+                break;
             }
         }
 
-        let y = self
-            .shelves
-            .last()
-            .map(|shelf| shelf.y + shelf.height)
-            .unwrap_or(0);
-        if y + height > PAGE_SIZE {
-            return None;
+        let (start, end) = best?;
+        let x = self.skyline[start].x;
+        let end_x = x + width;
+        let top = best_y + height;
+        let last_end_x = self.skyline[end].end_x;
+        let last_y = self.skyline[end].y;
+        self.skyline[start] = SkylineSpan { x, end_x, y: top };
+        if end_x == last_end_x {
+            self.skyline.drain(start + 1..end + 1);
+        } else {
+            let remainder = SkylineSpan {
+                x: end_x,
+                end_x: last_end_x,
+                y: last_y,
+            };
+            if start == end {
+                self.skyline.insert(start + 1, remainder);
+            } else {
+                self.skyline[end] = remainder;
+                self.skyline.drain(start + 1..end);
+            }
         }
-        self.shelves.push(Shelf {
-            y,
-            height,
-            next_x: width,
-        });
-        Some((0, y))
+
+        // Keep the skyline compact by joining adjacent spans at the same height.
+        if self
+            .skyline
+            .get(start + 1)
+            .is_some_and(|span| span.y == top)
+        {
+            let right = self.skyline.remove(start + 1);
+            self.skyline[start].end_x = right.end_x;
+        }
+        if start > 0 && self.skyline[start - 1].y == top {
+            let placed = self.skyline.remove(start);
+            self.skyline[start - 1].end_x = placed.end_x;
+        }
+        Some((x, best_y))
     }
 
     fn copy_glyph(&mut self, x: u32, y: u32, glyph: &RasterizedGlyph) {
@@ -253,13 +303,17 @@ impl Atlas {
             return Some(*region);
         }
 
-        let width = glyph.width + 2 * PADDING;
-        let height = glyph.height + 2 * PADDING;
+        let width = glyph.width.checked_add(2 * PADDING)?;
+        let height = glyph.height.checked_add(2 * PADDING)?;
+        if width > PAGE_SIZE || height > PAGE_SIZE {
+            return None;
+        }
 
         let (page_index, x, y) = self
             .pages
             .iter_mut()
             .enumerate()
+            .rev()
             .find_map(|(index, page)| page.allocate(width, height).map(|(x, y)| (index, x, y)))
             .or_else(|| {
                 let mut page = AtlasPage::new(self.kind);
@@ -367,5 +421,59 @@ impl AtlasSet {
 impl Default for AtlasSet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::{FaceId, PixelSize};
+
+    #[test]
+    fn skyline_places_glyphs_at_the_lowest_span_and_merges_neighbors() {
+        let mut page = AtlasPage::new(AtlasKind::Alpha);
+        assert_eq!(page.allocate(600, 400), Some((0, 0)));
+        assert_eq!(page.allocate(424, 200), Some((600, 0)));
+        assert_eq!(page.allocate(200, 200), Some((600, 200)));
+        assert_eq!(page.allocate(224, 200), Some((800, 200)));
+        assert_eq!(page.skyline.len(), 1);
+        assert_eq!(page.allocate(PAGE_SIZE, 624), Some((0, 400)));
+        assert_eq!(page.allocate(1, 1), None);
+    }
+
+    #[test]
+    fn atlas_prefers_newest_page_and_backfills_older_pages() {
+        let mut atlas = Atlas::new(AtlasKind::Alpha);
+        let mut insert = |glyph_id, width, height| {
+            atlas
+                .insert(
+                    GlyphKey {
+                        face: FaceId(0),
+                        glyph_id,
+                        size: PixelSize::from_px(16.0),
+                        bold: false,
+                    },
+                    &RasterizedGlyph {
+                        width,
+                        height,
+                        left: 0,
+                        top: 0,
+                        content: GlyphContent::Alpha,
+                        data: vec![255; (width * height) as usize],
+                    },
+                )
+                .unwrap()
+        };
+
+        let first = insert(1, 1022, 600);
+        assert_eq!(first.page, 0);
+        assert_eq!(insert(2, 1022, 500).page, 1);
+        assert_eq!(insert(3, 1022, 100).page, 1);
+        assert_eq!(insert(4, 1022, 398).page, 1);
+        let backfilled = insert(5, 1022, 200);
+        assert_eq!((backfilled.page, backfilled.x, backfilled.y), (0, 1, 603));
+        assert_eq!(atlas.pages().len(), 2);
+        assert_eq!(atlas.pages()[0].pixels()[PAGE_SIZE as usize + 1], 255);
+        assert_eq!(atlas.pages()[0].pixels()[PAGE_SIZE as usize], 0);
     }
 }
