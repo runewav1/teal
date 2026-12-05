@@ -1291,6 +1291,8 @@ enum DestroyMode {
     Reclaim,
     /// Zero the item and keep it for reuse.
     Retain,
+    /// Free the item without restoring compressed backing.
+    Release,
 }
 
 impl PageList {
@@ -1309,6 +1311,7 @@ impl PageList {
         }
 
         let keep_in_pool = node.owned == Owned::Pool
+            && mode != DestroyMode::Release
             && self.pool.pages.len() < PAGE_PREHEAT
             && node.prepare_backing_for_reuse();
         let mut page = node.take_page();
@@ -1337,6 +1340,7 @@ impl PageList {
                             let len = Page::layout(page.capacity).total_size;
                             unsafe { std::ptr::write_bytes(page.memory, 0, len) };
                         }
+                        DestroyMode::Release => unreachable!("released pages are not pooled"),
                     }
                     // The retained item is zeroed (or decommitted) and will
                     // be fully re-laid out by `create_page_ext` before reuse.
@@ -4154,7 +4158,21 @@ impl PageList {
 
     /// Erase all history rows, optionally up to a bottom-left bound.
     pub fn erase_history(&mut self, bl_pt: Option<Point>) {
-        self.erase_rows(Point::History(Coordinate::default()), bl_pt);
+        self.erase_rows(
+            Point::History(Coordinate::default()),
+            bl_pt,
+            DestroyMode::Reclaim,
+        );
+    }
+
+    /// Clear all scrollback and release idle backing left by earlier operations.
+    pub(super) fn clear_history(&mut self) {
+        self.erase_rows(
+            Point::History(Coordinate::default()),
+            None,
+            DestroyMode::Release,
+        );
+        self.pool.reset(ResetMode::FreeAll);
     }
 
     /// Erase active rows from the top through `y` inclusive.
@@ -4166,10 +4184,11 @@ impl PageList {
                 x: 0,
                 y: u32::from(y),
             })),
+            DestroyMode::Reclaim,
         );
     }
 
-    fn erase_rows(&mut self, tl_pt: Point, bl_pt: Option<Point>) {
+    fn erase_rows(&mut self, tl_pt: Point, bl_pt: Option<Point>, mode: DestroyMode) {
         self.page_compression.mark_activity();
         let mut erased = 0usize;
         let discard = tl_pt.tag() == Tag::History;
@@ -4197,7 +4216,7 @@ impl PageList {
                         }
                     }
                 }
-                self.erase_page(chunk.node, DestroyMode::Reclaim);
+                self.erase_page(chunk.node, mode);
                 continue;
             }
 
@@ -13157,6 +13176,25 @@ mod stage8_tests {
         let bytes = unsafe { std::slice::from_raw_parts(page.memory, len) };
         assert!(bytes.iter().all(|b| *b == 0x5A));
         s.deinit();
+    }
+
+    #[test]
+    fn clear_history_releases_compressed_and_idle_backing() {
+        let mut s = init(80, 24);
+        grow_cold_pages(&mut s, PAGE_PREHEAT);
+        s.erase_history(None);
+
+        grow_cold_pages(&mut s, 1);
+        s.compress(CompressionMode::Full);
+        assert!(s.memory_stats().compressed_pages > 0);
+        assert!(s.free_pool_pages() > 0);
+
+        s.clear_history();
+
+        assert_eq!(s.total_rows(), 24);
+        assert_eq!(s.memory_stats().compressed_pages, 0);
+        assert_eq!(s.free_pool_pages(), 0);
+        assert_eq!(s.memory_usage().virtual_bytes, s.page_size());
     }
 
     #[test]

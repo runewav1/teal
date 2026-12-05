@@ -2453,7 +2453,10 @@ impl Screen {
         // their pins still identify those rows.
         self.kitty_images.erase_history(&mut self.pages, bl);
 
-        self.pages.erase_history(bl);
+        match bl {
+            Some(_) => self.pages.erase_history(bl),
+            None => self.pages.clear_history(),
+        }
         self.cursor_reload();
 
         // Erasing rows shifts the placements below them.
