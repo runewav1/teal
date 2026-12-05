@@ -600,15 +600,29 @@ impl Terminal {
     /// Important: this creates a new stream each time with fresh parser
     /// state. Store and reuse the returned stream when escape sequences may
     /// be split across write boundaries.
-    pub fn vt_stream(&mut self) -> super::stream_terminal::Stream {
-        let mut options = super::stream::Options::new(super::stream_terminal::Handler::new(self));
+    ///
+    /// # Safety
+    ///
+    /// The returned stream stores a raw pointer to this terminal. The terminal
+    /// must not be moved or dropped while the stream is alive. `Termio` keeps
+    /// the terminal in a stable allocation for this reason.
+    pub unsafe fn vt_stream(&mut self) -> super::stream_terminal::Stream {
+        // SAFETY: guaranteed by the caller.
+        let mut options =
+            super::stream::Options::new(unsafe { super::stream_terminal::Handler::new(self) });
         options.allocator = true;
         super::stream_terminal::Stream::new(options)
     }
 
     /// Create the handler used by [`Terminal::vt_stream`].
-    pub fn vt_handler(&mut self) -> super::stream_terminal::Handler {
-        super::stream_terminal::Handler::new(self)
+    ///
+    /// # Safety
+    ///
+    /// The terminal must outlive the returned handler. Do not move or drop it
+    /// while the handler is alive.
+    pub unsafe fn vt_handler(&mut self) -> super::stream_terminal::Handler {
+        // SAFETY: guaranteed by the caller.
+        unsafe { super::stream_terminal::Handler::new(self) }
     }
 
     // -----------------------------------------------------------------
@@ -954,9 +968,7 @@ impl Terminal {
             // Writing the pair first leaves a valid wide pair if the
             // grapheme allocation fails. Resolve the base after those writes
             // since writing a hyperlink can grow and replace the page.
-            let base = screen.cursor_cell_left((width - 1) as CellCountInt);
-            // SAFETY: `base` is the cursor cell or its left neighbor.
-            unsafe { screen.set_graphemes(base, &cps[1..])? };
+            screen.set_graphemes_left((width - 1) as CellCountInt, &cps[1..])?;
         }
         if cps[0] != 0 {
             self.previous_char = Some(cps[0]);
@@ -2148,47 +2160,49 @@ impl Terminal {
     }
 
     fn move_row(&mut self, src: Pin, dst: Pin, left: usize, right: usize, left_right: bool) {
+        let src_y = usize::from(src.y);
+        let dst_y = usize::from(dst.y);
         if src.node == dst.node {
             let page = self.screens.active_mut().pages.page(dst.node);
-            let src_row = page.get_row(usize::from(src.y));
-            let dst_row = page.get_row(usize::from(dst.y));
-            if !left_right {
-                // SAFETY: both rows belong to this page.
-                unsafe {
-                    (*src_row).set_wrap(false);
-                    (*src_row).set_wrap_continuation(false);
-                    (*dst_row).set_wrap(false);
-                    (*dst_row).set_wrap_continuation(false);
+            let count = usize::from(page.size.rows);
+            if src_y == dst_y {
+                if !left_right {
+                    let row = &mut page.rows_mut_at(src_y, 1)[0];
+                    row.set_wrap(false);
+                    row.set_wrap_continuation(false);
                 }
+                return;
             }
-            // SAFETY: both rows belong to this page.
-            unsafe {
-                std::ptr::swap(dst_row, src_row);
-                (*dst_row).set_dirty(true);
+            let [src_row, dst_row] = page
+                .rows_mut_at(0, count)
+                .get_disjoint_mut([src_y, dst_y])
+                .expect("source and destination rows are in bounds");
+            if !left_right {
+                src_row.set_wrap(false);
+                src_row.set_wrap_continuation(false);
+                dst_row.set_wrap(false);
+                dst_row.set_wrap_continuation(false);
             }
+            std::mem::swap(dst_row, src_row);
+            dst_row.set_dirty(true);
             return;
         }
 
         // Moving between pages needs a managed clone so style IDs, hyperlinks,
         // and graphemes are re-interned on the destination page.
-        let src_page = self.screens.active_mut().pages.page(src.node) as *const super::page::Page;
-        // SAFETY: `src_page` remains alive for the duration of the clone.
-        let src_row = unsafe { (*src_page).get_row(usize::from(src.y)) };
+        let (src_page, dst_page) = self
+            .screens
+            .active_mut()
+            .pages
+            .pages_mut(src.node, dst.node);
         if !left_right {
-            // SAFETY: the source row belongs to the source page.
-            unsafe {
-                (*src_row).set_wrap(false);
-                (*src_row).set_wrap_continuation(false);
-            }
+            let src_row = &mut src_page.rows_mut_at(src_y, 1)[0];
+            src_row.set_wrap(false);
+            src_row.set_wrap_continuation(false);
         }
-
-        let dst_page = self.screens.active_mut().pages.page(dst.node);
-        let dst_row = dst_page.get_row(usize::from(dst.y));
-        // SAFETY: both rows belong to their respective pages and the source
-        // page is distinct from the destination page.
-        let _ = unsafe { dst_page.clone_partial_row_from(src_page, dst_row, src_row, left, right) };
-        // SAFETY: the destination row belongs to the destination page.
-        unsafe { (*dst_row).set_dirty(true) };
+        let _ = dst_page.clone_partial_row_from(src_page, dst_y, src_y, left, right);
+        let dst_row = &mut dst_page.rows_mut_at(dst_y, 1)[0];
+        dst_row.set_dirty(true);
     }
 
     fn clear_row_at(&mut self, pin: Pin, left: usize, right: usize, reset_meta: bool) {
@@ -6549,7 +6563,8 @@ mod tests_text_sizing {
     }
 
     fn feed(t: &mut Terminal, bytes: &[u8]) {
-        t.vt_stream().next_slice(bytes);
+        // SAFETY: `t` outlives the temporary stream for this call.
+        unsafe { t.vt_stream() }.next_slice(bytes);
     }
 
     fn cell(t: &mut Terminal, x: CellCountInt, y: CellCountInt) -> Cell {

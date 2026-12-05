@@ -907,6 +907,11 @@ impl<H: Handler> Stream<H> {
         self.handler.deinit();
     }
 
+    /// Mutably borrow the handler.
+    pub fn handler_mut(&mut self) -> &mut H {
+        &mut self.handler
+    }
+
     /// True when no continuation suffix is needed to reproduce the stream's
     /// parsing state.
     pub fn ground(&self) -> bool {
@@ -1207,10 +1212,8 @@ impl<H: Handler> Stream<H> {
         let run = &input[..crate::simd::osc_payload_run(input)];
         let text = match std::str::from_utf8(run) {
             Ok(text) => text,
-            Err(error) => {
-                // SAFETY: valid_up_to identifies the validated UTF-8 prefix.
-                unsafe { std::str::from_utf8_unchecked(&run[..error.valid_up_to()]) }
-            }
+            Err(error) => std::str::from_utf8(&run[..error.valid_up_to()])
+                .expect("valid_up_to always ends on a UTF-8 boundary"),
         };
         let mut chars = text.chars();
         loop {

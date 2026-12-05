@@ -568,7 +568,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
     ///
     /// `base` must be the base pointer for the backing allocation and the
     /// returned reference is only valid while the backing memory is valid.
-    pub unsafe fn get<'a>(&self, base: *mut u8, id: Id) -> &'a T
+    pub unsafe fn get<'a>(&'a self, base: *mut u8, id: Id) -> &'a T
     where
         Id: 'a,
         Ref: 'a,
@@ -645,7 +645,7 @@ impl<T, Id: SetInt, Ref: SetInt, C: Context<T> + Copy> RefCountedSet<T, Id, Ref,
     ///
     /// `base` must be the base pointer for the backing allocation and must
     /// remain valid for the iterator's lifetime.
-    pub unsafe fn iterator<'a>(&self, base: *mut u8) -> SetIterator<'a, T, Id, Ref>
+    pub unsafe fn iterator<'a>(&'a self, base: *mut u8) -> SetIterator<'a, T, Id, Ref>
     where
         Id: 'a,
         Ref: 'a,

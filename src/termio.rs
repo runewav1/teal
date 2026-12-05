@@ -72,7 +72,9 @@ impl Termio {
         terminfo_name: Option<Vec<u8>>,
         config: Option<&Config>,
     ) -> Self {
-        let mut handler = terminal.vt_handler();
+        // SAFETY: the terminal is boxed and stays at this address inside
+        // `Termio` for as long as the handler and stream exist.
+        let mut handler = unsafe { terminal.vt_handler() };
         handler.random_io = Some(&ClipboardEntropy);
         // OpenConsole waits for DA1 when returning from VT passthrough.
         handler.primary_device_attributes_report = true;
@@ -116,8 +118,18 @@ impl Termio {
     }
 
     /// Parse bytes read from the PTY.
+    /// Refresh the stream's terminal pointer before handler code runs.
+    ///
+    /// Terminal access through `terminal()` or `terminal_mut()` invalidates
+    /// the pointer stored by the handler, so it is re-derived at each entry.
+    fn rebind_handler(&mut self) {
+        self.stream
+            .handler_mut()
+            .rebind_terminal(&mut self.terminal);
+    }
+
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
-        self.stream.next_slice(bytes);
+        self.stream.next_slice_with(bytes, &mut self.terminal);
         self.dirty = true;
         if self.scrollback_compression && mem::can_reclaim(DecommitMode::Strict) {
             let pages = &mut self
@@ -134,6 +146,7 @@ impl Termio {
     /// Resize through the handler so negotiated size reports and the release
     /// of synchronized output follow the same path as other terminal effects.
     pub(crate) fn resize(&mut self, size: Resize) -> Result<(), ResizeError> {
+        self.rebind_handler();
         self.stream.handler.resize(size)
     }
 
@@ -159,6 +172,7 @@ impl Termio {
 
     /// Offer MIME types to a program that negotiated paste events.
     pub(crate) fn offer_clipboard_paste(&mut self, offer: PasteOffer) -> bool {
+        self.rebind_handler();
         let handler = &mut self.stream.handler;
         if !handler.terminal().modes.get(Mode::KittyPasteEvents)
             || handler.effects.clipboard_read.is_none()
@@ -258,6 +272,7 @@ impl Termio {
     ///
     /// Returns whether the mode was actually set.
     pub(crate) fn reset_synchronized_output(&mut self) -> bool {
+        self.rebind_handler();
         self.stream.handler.reset_synchronized_output()
     }
 }

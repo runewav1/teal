@@ -463,10 +463,22 @@ pub enum CellSubset {
     Right,
 }
 
+/// Number of node slots in one stable arena chunk.
+///
+/// Chunking keeps node addresses stable without one heap allocation per node,
+/// which matters for scrollback with many pages.
+const NODES_PER_CHUNK: usize = 8;
+
 /// An owned memory pool shared by pages, nodes, and pins.
 pub struct MemoryPool {
-    /// Slot arena for nodes.
-    nodes: Vec<Option<Node>>,
+    /// Stable chunked slot arena for nodes.
+    ///
+    /// A node never moves once allocated, so raw page pointers held across page
+    /// allocation remain valid, just as they do with Ghostty's heap-allocated
+    /// intrusive nodes.
+    nodes: Vec<Box<[Option<Node>; NODES_PER_CHUNK]>>,
+    /// The number of node slots ever allocated.
+    next_node: usize,
     /// Free node slots.
     free_nodes: Vec<NodeId>,
     /// Idle standard-size page items.
@@ -494,7 +506,8 @@ impl MemoryPool {
         }
 
         Ok(Self {
-            nodes: Vec::with_capacity(NODE_PREHEAT),
+            nodes: Vec::with_capacity(NODE_PREHEAT.min(NODES_PER_CHUNK)),
+            next_node: 0,
             free_nodes: Vec::new(),
             pages,
             pins: Vec::with_capacity(PIN_PREHEAT),
@@ -506,6 +519,7 @@ impl MemoryPool {
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            next_node: 0,
             free_nodes: Vec::new(),
             pages: Vec::new(),
             pins: Vec::new(),
@@ -515,12 +529,15 @@ impl MemoryPool {
 
     /// Release all page memory.
     pub fn deinit(&mut self) {
-        for node in self.nodes.drain(..).flatten() {
-            let mut node = node;
-            let owned = node.owned;
-            let mut page = node.take_page();
-            free_page_alloc(&mut page, owned);
+        for chunk in self.nodes.drain(..) {
+            for node in chunk.into_iter().flatten() {
+                let mut node = node;
+                let owned = node.owned;
+                let mut page = node.take_page();
+                free_page_alloc(&mut page, owned);
+            }
         }
+        self.next_node = 0;
         self.free_nodes.clear();
         for mut page in self.pages.drain(..) {
             free_page_alloc(&mut page, Owned::Pool);
@@ -557,19 +574,47 @@ impl MemoryPool {
     fn alloc_node(&mut self, data: Data, serial: u64, owned: Owned) -> NodeId {
         let node = Node::new(data, serial, owned);
         if let Some(id) = self.free_nodes.pop() {
-            debug_assert!(self.nodes[id.0].is_none());
-            self.nodes[id.0] = Some(node);
+            debug_assert!(self.nodes[id.0 / NODES_PER_CHUNK][id.0 % NODES_PER_CHUNK].is_none());
+            self.put_node(id, node);
             id
         } else {
-            let id = NodeId(self.nodes.len());
-            self.nodes.push(Some(node));
+            let id = NodeId(self.next_node);
+            if id.0.is_multiple_of(NODES_PER_CHUNK) {
+                self.nodes.push(Box::new(std::array::from_fn(|_| None)));
+            }
+            self.put_node(id, node);
+            self.next_node += 1;
             id
         }
     }
 
     fn free_node(&mut self, id: NodeId) {
-        self.nodes[id.0] = None;
+        self.take_node(id);
         self.free_nodes.push(id);
+    }
+
+    /// Borrow a node slot.
+    fn node(&self, id: NodeId) -> &Node {
+        self.nodes[id.0 / NODES_PER_CHUNK][id.0 % NODES_PER_CHUNK]
+            .as_ref()
+            .expect("invalid node id")
+    }
+
+    /// Mutably borrow a node slot.
+    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.nodes[id.0 / NODES_PER_CHUNK][id.0 % NODES_PER_CHUNK]
+            .as_mut()
+            .expect("invalid node id")
+    }
+
+    /// Remove a node from its slot.
+    fn take_node(&mut self, id: NodeId) -> Option<Node> {
+        self.nodes[id.0 / NODES_PER_CHUNK][id.0 % NODES_PER_CHUNK].take()
+    }
+
+    /// Store a node in its slot.
+    fn put_node(&mut self, id: NodeId, node: Node) {
+        self.nodes[id.0 / NODES_PER_CHUNK][id.0 % NODES_PER_CHUNK] = Some(node);
     }
 
     fn alloc_pin(&mut self, pin: Pin) -> PinId {
@@ -859,12 +904,12 @@ impl PageList {
 
     /// Borrow a node.
     pub fn node(&self, id: NodeId) -> &Node {
-        self.pool.nodes[id.0].as_ref().expect("invalid node id")
+        self.pool.node(id)
     }
 
     /// Mutably borrow a node.
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.pool.nodes[id.0].as_mut().expect("invalid node id")
+        self.pool.node_mut(id)
     }
 
     /// The node following `id`, if any.
@@ -895,6 +940,36 @@ impl PageList {
     /// Borrow a page, restoring it if compressed.
     pub fn page(&mut self, id: NodeId) -> &mut Page {
         self.node_mut(id).page()
+    }
+
+    /// Borrow two distinct pages at once.
+    ///
+    /// This keeps the two borrows disjoint at the pool level instead of
+    /// deriving a pointer from one page and then reborrowing the whole node
+    /// arena for the other.
+    pub fn pages_mut(&mut self, a: NodeId, b: NodeId) -> (&mut Page, &mut Page) {
+        assert_ne!(a, b, "pages_mut requires two distinct nodes");
+        let (chunk_a, slot_a) = (a.0 / NODES_PER_CHUNK, a.0 % NODES_PER_CHUNK);
+        let (chunk_b, slot_b) = (b.0 / NODES_PER_CHUNK, b.0 % NODES_PER_CHUNK);
+        assert!(chunk_a < self.pool.nodes.len() && chunk_b < self.pool.nodes.len());
+        if chunk_a == chunk_b {
+            let [a, b] = self.pool.nodes[chunk_a]
+                .get_disjoint_mut([slot_a, slot_b])
+                .expect("invalid node id");
+            (
+                a.as_mut().expect("invalid node id").page(),
+                b.as_mut().expect("invalid node id").page(),
+            )
+        } else {
+            let [chunk_a, chunk_b] = self
+                .pool
+                .nodes
+                .get_disjoint_mut([chunk_a, chunk_b])
+                .expect("invalid node id");
+            let a = chunk_a[slot_a].as_mut().expect("invalid node id");
+            let b = chunk_b[slot_b].as_mut().expect("invalid node id");
+            (a.page(), b.page())
+        }
     }
 
     /// Borrow a resident page without restoring.
@@ -944,10 +1019,11 @@ impl PageList {
 
         while rem > 0 {
             let (id, item_size) = create_page_ext(pool, cap, false, serial)?;
-            let node = pool.nodes[id.0].as_mut().expect("new node missing");
-            let page = node.page();
-            page.size.rows = rem.min(usize::from(cap.rows)) as CellCountInt;
-            let count = pool.nodes[id.0].as_ref().expect("new node missing").rows();
+            let count = {
+                let page = pool.node_mut(id).page();
+                page.size.rows = rem.min(usize::from(cap.rows)) as CellCountInt;
+                usize::from(page.size.rows)
+            };
 
             link_append(pool, &mut first, &mut last, id);
             *page_size += item_size;
@@ -1122,12 +1198,12 @@ fn link_append(
     id: NodeId,
 ) {
     {
-        let node = pool.nodes[id.0].as_mut().expect("invalid node id");
+        let node = pool.node_mut(id);
         node.prev = *last;
         node.next = None;
     }
     if let Some(prev) = *last {
-        pool.nodes[prev.0].as_mut().expect("invalid node id").next = Some(id);
+        pool.node_mut(prev).next = Some(id);
     } else {
         *first = Some(id);
     }
@@ -1274,12 +1350,7 @@ fn create_page_ext(
     };
 
     let id = pool.alloc_node(Data::Resident(page), *serial, owned);
-    pool.nodes[id.0]
-        .as_mut()
-        .expect("new node")
-        .page()
-        .size
-        .rows = 0;
+    pool.node_mut(id).page().size.rows = 0;
     *serial += 1;
     Ok((id, item_size))
 }
@@ -1301,7 +1372,7 @@ impl PageList {
     }
 
     fn destroy_node_ext(&mut self, id: NodeId, mode: DestroyMode, account: bool) {
-        let mut node = self.pool.nodes[id.0].take().expect("invalid node id");
+        let mut node = self.pool.take_node(id).expect("invalid node id");
 
         if account {
             self.page_size = self.page_size.saturating_sub(match node.owned {
@@ -1928,6 +1999,14 @@ impl PageList {
     pub fn pin_row_and_cell(&mut self, pin: Pin) -> page::RowAndCell {
         self.page(pin.node)
             .get_row_and_cell(usize::from(pin.x), usize::from(pin.y))
+    }
+
+    /// Read the cell at `pin`.
+    pub fn pin_cell(&mut self, pin: Pin) -> PageCell {
+        self.pin_cells(pin, CellSubset::Left)
+            .last()
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The cells of the row containing a pin.
@@ -3322,7 +3401,7 @@ impl PageList {
                     && self.node_mut(first).prepare_backing_for_reuse()
                 {
                     // Reuse the removed item for the new last page.
-                    let mut node = self.pool.nodes[first.0].take().expect("invalid node");
+                    let mut node = self.pool.take_node(first).expect("invalid node");
                     self.page_size = self.page_size.saturating_sub(std_size());
                     let mut page = node.take_page();
                     let len = Page::layout(page.capacity).total_size;
@@ -3338,7 +3417,7 @@ impl PageList {
                     self.page_serial += 1;
                     node.prev = None;
                     node.next = None;
-                    self.pool.nodes[first.0] = Some(node);
+                    self.pool.put_node(first, node);
 
                     let last = self.last.expect("empty page list");
                     self.link_insert_after(last, first);
@@ -3586,17 +3665,13 @@ impl PageList {
         let old_rows = self.node_rows(node);
         let old_cols = self.node_cols(node);
 
-        unsafe {
-            let src = self.page(node) as *const Page;
-            let new_page = self.page(new_node);
-            new_page.size.rows = old_rows as CellCountInt;
-            new_page.size.cols = old_cols as CellCountInt;
-            new_page
-                .clone_from(src, 0, old_rows)
-                .expect("capacity increase clone failed");
-            let dirty = (*src).dirty;
-            new_page.dirty = dirty;
-        }
+        let (src, new_page) = self.pages_mut(node, new_node);
+        new_page.size.rows = old_rows as CellCountInt;
+        new_page.size.cols = old_cols as CellCountInt;
+        new_page
+            .clone_from(src, 0, old_rows)
+            .expect("capacity increase clone failed");
+        new_page.dirty = src.dirty;
 
         for id in self.tracked_pins.clone() {
             let pin = self.pin_mut(id);
@@ -4133,15 +4208,11 @@ impl PageList {
         src_row: usize,
     ) -> NodeId {
         assert!(src_node != node);
-        let src_page = self.page(src_node) as *const Page;
-        let src_row = unsafe { (*src_page).get_row(src_row) };
 
         loop {
             let copy_result = {
-                let page = self.page(node);
-                let dst_row = page.get_row(dst_y);
-                // SAFETY: both pointers belong to their respective pages.
-                unsafe { page.clone_row_from(src_page, dst_row, src_row) }
+                let (src_page, page) = self.pages_mut(src_node, node);
+                page.clone_row_from(src_page, dst_y, src_row)
             };
 
             match copy_result {
@@ -5286,17 +5357,15 @@ impl ReflowCursor {
         assert!(!self.pending_wrap);
 
         let old_node = self.node;
-        let old_page = self.page;
-        let old_row = self.page_row;
+        let old_row = usize::from(self.y);
         let old_x = self.x;
         let old_total = self.total_rows;
 
         self.cursor_new_page(list, cap)?;
 
-        let copy_result = unsafe {
-            let new_page = &mut *self.page;
-            let dst_row = new_page.get_row(0);
-            new_page.clone_row_from(old_page, dst_row, old_row)
+        let copy_result = {
+            let (old_page, new_page) = list.pages_mut(old_node, self.node);
+            new_page.clone_row_from(old_page, 0, old_row)
         };
         if copy_result.is_err() {
             panic!("unexpected copy row failure");
@@ -5312,11 +5381,12 @@ impl ReflowCursor {
             dest.y = self.y;
         }
 
-        unsafe {
-            (*old_page).reset_row(old_row);
-            (*old_page).size.rows -= 1;
+        {
+            let old_page = list.page(old_node);
+            old_page.reset_row_at(old_row);
+            old_page.size.rows -= 1;
         }
-        if unsafe { (*old_page).size.rows } == 0 {
+        if list.node_rows(old_node) == 0 {
             list.unlink(old_node);
             list.destroy_node(old_node);
         }
@@ -5515,18 +5585,14 @@ impl PageList {
                 let prev_start = prev_page_rows;
                 {
                     for i in 0..len {
-                        let src_ptr = self.page(chunk.node) as *const Page;
-                        let src_row = unsafe { (*src_ptr).get_row(i) };
-                        let prev_page = self.page(prev);
-                        prev_page.size.rows += 1;
-                        let dst_row = prev_page.get_row(prev_start + i);
-                        let copy = unsafe { prev_page.clone_row_from(src_ptr, dst_row, src_row) };
+                        let copy = {
+                            let (src_page, prev_page) = self.pages_mut(chunk.node, prev);
+                            prev_page.size.rows += 1;
+                            prev_page.clone_row_from(src_page, prev_start + i, i)
+                        };
                         if copy.is_err() {
                             let prev_page = self.page(prev);
-                            unsafe {
-                                prev_page
-                                    .reset_row(prev_page.get_row(prev_page.size.rows as usize - 1))
-                            };
+                            prev_page.reset_row_at(prev_page.size.rows as usize - 1);
                             prev_page.size.rows -= 1;
                             break;
                         }
@@ -5549,17 +5615,16 @@ impl PageList {
                 create_page_ext(&mut self.pool, cap, false, &mut self.page_serial)?;
             self.page_size += item_size;
             {
-                let src_ptr = self.page(chunk.node) as *const Page;
-                let new_page = self.page(new_node);
                 let y_start = copied;
                 let len = usize::from(cap.rows).min(page_rows - y_start);
                 for i in 0..len {
-                    new_page.size.rows += 1;
-                    let dst_row = new_page.get_row(i);
-                    let src_row = unsafe { (*src_ptr).get_row(y_start + i) };
-                    let copy = unsafe { new_page.clone_row_from(src_ptr, dst_row, src_row) };
+                    let copy = {
+                        let (src_page, new_page) = self.pages_mut(chunk.node, new_node);
+                        new_page.size.rows += 1;
+                        new_page.clone_row_from(src_page, i, y_start + i)
+                    };
                     if copy.is_err() {
-                        new_page.size.rows -= 1;
+                        self.page(new_node).size.rows -= 1;
                         break;
                     }
                     copied += 1;
@@ -5612,13 +5677,13 @@ impl PageList {
             let rows = usize::from(chunk.end - chunk.start);
             let cols = self.node_cols(chunk.node);
             {
-                let dst = pool.nodes[node.0].as_mut().expect("new node").page();
+                let dst = pool.node_mut(node).page();
                 dst.size.rows = rows as CellCountInt;
                 dst.size.cols = cols as CellCountInt;
-                let src = self.page(chunk.node) as *const Page;
-                unsafe { dst.clone_from(src, usize::from(chunk.start), usize::from(chunk.end)) }
+                let src = &*self.page(chunk.node);
+                dst.clone_from(src, usize::from(chunk.start), usize::from(chunk.end))
                     .expect("clone_from failed");
-                dst.dirty = unsafe { (*src).dirty };
+                dst.dirty = src.dirty;
             }
 
             total_rows += rows;
@@ -6121,11 +6186,11 @@ impl PageList {
             return Err(PageError::OutOfMemory);
         };
 
-        // SAFETY: the allocation has exactly `raw_len` writable bytes and is
-        // aligned to `PAGE_SIZE_MIN`. `init_buf` lays out the same capacity as
-        // the compressed page.
+        // SAFETY: the allocation has exactly `raw_len` writable bytes, is
+        // aligned to `PAGE_SIZE_MIN`, and ownership transfers to the page.
+        // `init_buf_owned` lays out the same capacity as the compressed page.
         unsafe {
-            let mut page = Page::init_buf(size::OffsetBuf::init(memory.as_ptr()), layout);
+            let mut page = Page::init_buf_owned(size::OffsetBuf::init(memory.as_ptr()), layout);
             let output = std::slice::from_raw_parts_mut(memory.as_ptr(), raw_len);
             if lz4::decompress(encoded, output).is_err() {
                 page.deinit();
@@ -6292,8 +6357,8 @@ impl Builder {
         let mut current = self.first.take();
         self.last = None;
         while let Some(id) = current {
-            let next = self.pool.nodes[id.0].as_ref().and_then(|node| node.next);
-            let mut node = self.pool.nodes[id.0].take().expect("invalid node");
+            let next = self.pool.node(id).next;
+            let mut node = self.pool.take_node(id).expect("invalid node");
             let owned = node.owned;
             let mut page = node.take_page();
             free_page_alloc(&mut page, owned);
@@ -6314,7 +6379,7 @@ impl Builder {
 
     /// Borrow a page in the builder.
     pub fn page(&mut self, id: NodeId) -> &mut Page {
-        self.pool.nodes[id.0].as_mut().expect("invalid node").page()
+        self.pool.node_mut(id).page()
     }
 
     /// Validate and transfer the pages into a live page list.
@@ -6327,7 +6392,7 @@ impl Builder {
         let mut total_rows = 0usize;
         let mut current = Some(first);
         while let Some(id) = current {
-            let node = self.pool.nodes[id.0].as_ref().expect("invalid node");
+            let node = self.pool.node(id);
             if node.cols() == 0 || node.rows() == 0 {
                 return Err(BuilderError::InvalidPageDimensions);
             }
@@ -6345,12 +6410,12 @@ impl Builder {
                 let Some(id) = current else {
                     return Err(BuilderError::InsufficientRows);
                 };
-                let rows = self.pool.nodes[id.0].as_ref().expect("invalid node").rows();
+                let rows = self.pool.node(id).rows();
                 if rem <= rows {
                     break Pin::at(id, 0, (rows - rem) as CellCountInt);
                 }
                 rem -= rows;
-                current = self.pool.nodes[id.0].as_ref().expect("invalid node").prev;
+                current = self.pool.node(id).prev;
             }
         };
 
@@ -6443,10 +6508,10 @@ impl PageList {
         let y_start = usize::from(pin.y);
         let y_end = page_rows;
         {
-            let src = self.page(original_node) as *const Page;
-            let target_page = self.page(target);
+            let (src, target_page) = self.pages_mut(original_node, target);
             target_page.size.rows = (y_end - y_start) as CellCountInt;
-            unsafe { target_page.clone_from(src, y_start, y_end) }
+            target_page
+                .clone_from(src, y_start, y_end)
                 .map_err(|_| SplitError::OutOfSpace)?;
         }
 
@@ -6499,11 +6564,11 @@ impl PageList {
         self.page_size += new_size;
 
         {
-            let src = self.page(node) as *const Page;
-            let dst = self.page(new_node);
-            dst.size = unsafe { (*src).size };
-            dst.dirty = unsafe { (*src).dirty };
-            unsafe { dst.clone_from(src, 0, page_rows) }.map_err(|_| PageError::OutOfSpace)?;
+            let (src, dst) = self.pages_mut(node, new_node);
+            dst.size = src.size;
+            dst.dirty = src.dirty;
+            dst.clone_from(src, 0, page_rows)
+                .map_err(|_| PageError::OutOfSpace)?;
         }
 
         for id in self.tracked_pins.clone() {

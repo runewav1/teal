@@ -841,7 +841,8 @@ mod tests {
     fn complete_snapshot_restores_a_canonical_stream_continuation() {
         let mut source_terminal = test_terminal(8, 2);
         let mut source_stream = stream_terminal::Stream::new(stream::Options {
-            handler: stream_terminal::Handler::new(&mut source_terminal),
+            // SAFETY: `source_terminal` lives until `source_stream` is dropped.
+            handler: unsafe { stream_terminal::Handler::new(&mut source_terminal) },
             allocator: true,
             continuation_max_bytes: Some(1024),
             osc_unknown_max_bytes: 0,
@@ -867,7 +868,8 @@ mod tests {
         assert_eq!(Continuation::Bytes(exported.clone()), decoded.continuation);
         let mut restored_terminal = decoded.to_owned();
         let mut restored_stream = stream_terminal::Stream::new(stream::Options {
-            handler: stream_terminal::Handler::new(&mut restored_terminal),
+            // SAFETY: `restored_terminal` lives until the stream is dropped.
+            handler: unsafe { stream_terminal::Handler::new(&mut restored_terminal) },
             allocator: true,
             continuation_max_bytes: Some(1024),
             osc_unknown_max_bytes: 0,
@@ -877,7 +879,9 @@ mod tests {
         restored_stream.write_continuation(&mut reexported).unwrap();
         assert_eq!(exported, reexported);
 
-        source_stream.next_slice(b"mB");
+        // `encode_terminal` borrowed the source terminal mutably above, so
+        // rebind before resuming the stream.
+        source_stream.next_slice_with(b"mB", &mut source_terminal);
         restored_stream.next(b'm');
         restored_stream.next(b'B');
         assert_eq!(
@@ -923,7 +927,8 @@ mod tests {
     fn complete_snapshot_waits_for_continuation_tracking_recovery() {
         let mut terminal = test_terminal(2, 1);
         let mut stream = stream_terminal::Stream::new(stream::Options {
-            handler: stream_terminal::Handler::new(&mut terminal),
+            // SAFETY: `terminal` lives until the stream is dropped.
+            handler: unsafe { stream_terminal::Handler::new(&mut terminal) },
             allocator: true,
             continuation_max_bytes: Some(4),
             osc_unknown_max_bytes: 0,
@@ -968,7 +973,8 @@ mod tests {
             for cut in 0..=corpus.len() {
                 let mut source_terminal = test_terminal(20, 4);
                 let mut source_stream = stream_terminal::Stream::new(stream::Options {
-                    handler: stream_terminal::Handler::new(&mut source_terminal),
+                    // SAFETY: `source_terminal` lives until the stream is dropped.
+                    handler: unsafe { stream_terminal::Handler::new(&mut source_terminal) },
                     allocator: true,
                     continuation_max_bytes: Some(4096),
                     osc_unknown_max_bytes: 0,
@@ -997,7 +1003,8 @@ mod tests {
                 );
                 let mut restored_terminal = decoded.to_owned();
                 let mut restored_stream = stream_terminal::Stream::new(stream::Options {
-                    handler: stream_terminal::Handler::new(&mut restored_terminal),
+                    // SAFETY: `restored_terminal` lives until the stream is dropped.
+                    handler: unsafe { stream_terminal::Handler::new(&mut restored_terminal) },
                     allocator: true,
                     continuation_max_bytes: Some(4096),
                     osc_unknown_max_bytes: 0,
@@ -1300,7 +1307,8 @@ mod tests {
         let mut decoded = decoder.ready(test_decode_options()).unwrap();
         let mut restored = decoded.to_owned();
 
-        let mut live = restored.vt_stream();
+        // SAFETY: `restored` lives until the stream is dropped.
+        let mut live = unsafe { restored.vt_stream() };
         live.next_slice(b"1\r\n2\r\n3\r\n4\r\n5\r\n");
         drop(live);
         let primary = restored.screens.get_mut(ScreenKey::Primary).unwrap();
@@ -1652,7 +1660,8 @@ mod tests {
         let mut terminal = test_terminal(10, 3);
         {
             let mut stream = stream_terminal::Stream::new(stream::Options {
-                handler: stream_terminal::Handler::new(&mut terminal),
+                // SAFETY: `terminal` lives until the stream is dropped.
+                handler: unsafe { stream_terminal::Handler::new(&mut terminal) },
                 allocator: true,
                 continuation_max_bytes: None,
                 osc_unknown_max_bytes: 0,

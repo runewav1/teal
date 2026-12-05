@@ -47,7 +47,7 @@ pub(crate) struct Link {
 
 pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
     let mut pin = screen.pages.pin(Point::Viewport(point))?;
-    let cell = unsafe { *screen.pages.pin_row_and_cell(pin).cell };
+    let cell = screen.pages.pin_cell(pin);
     if cell.wide() == Wide::SpacerTail {
         pin.x = pin.x.checked_sub(1)?;
     } else if !cell.has_text() || char::from_u32(cell.codepoint()).is_some_and(char::is_whitespace)
@@ -125,7 +125,7 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
         }
         let point = Coordinate { x: current.x, y };
         cells.insert(point);
-        let cell = unsafe { *screen.pages.pin_row_and_cell(current).cell };
+        let cell = screen.pages.pin_cell(current);
         if cell.wide() == Wide::Wide && point.x + 1 < screen.pages.cols {
             cells.insert(Coordinate {
                 x: point.x + 1,

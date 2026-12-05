@@ -74,6 +74,18 @@ pub fn init(options: stream::Options<Handler>) -> Stream {
     Stream::init(options)
 }
 
+impl stream::Stream<Handler> {
+    /// Feed `input` after rebinding the handler to `terminal`.
+    ///
+    /// This is the safe way to use a terminal stream after any other access to
+    /// the terminal, such as rendering or snapshotting, which would otherwise
+    /// invalidate the stream's stored pointer.
+    pub fn next_slice_with(&mut self, input: &[u8], terminal: &mut Terminal) {
+        self.handler_mut().rebind_terminal(terminal);
+        self.next_slice(input);
+    }
+}
+
 /// The kind of a semantic prompt lifecycle event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticPromptKind {
@@ -353,7 +365,10 @@ impl Handler {
     /// `terminal` must outlive the returned handler and every stream that owns
     /// the handler. The handler stores it as a raw pointer so streams stay
     /// movable without a lifetime parameter on the public `Stream` alias.
-    pub fn new(terminal: &mut Terminal) -> Self {
+    /// Callers must not move or drop the terminal while the handler or a
+    /// stream using it is alive. [`Terminal::vt_stream`] and
+    /// [`Terminal::vt_handler`] forward the same requirement.
+    pub unsafe fn new(terminal: &mut Terminal) -> Self {
         Self {
             terminal: terminal as *mut Terminal,
             semantic_failure: false,
@@ -375,9 +390,24 @@ impl Handler {
     }
 
     /// Create a handler for `terminal`. Equivalent to [`Handler::new`].
+    ///
+    /// # Safety
+    ///
+    /// `terminal` must outlive the returned handler. Do not move or drop it
+    /// while the handler is alive.
     #[allow(clippy::should_implement_trait)]
-    pub fn init(terminal: &mut Terminal) -> Self {
-        Self::new(terminal)
+    pub unsafe fn init(terminal: &mut Terminal) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe { Self::new(terminal) }
+    }
+
+    /// Refresh the terminal pointer before a parser or effect call.
+    ///
+    /// Any other `&mut Terminal` access invalidates the previously stored
+    /// pointer under the aliasing rules, so callers use this immediately before
+    /// handing control back to the handler.
+    pub fn rebind_terminal(&mut self, terminal: &mut Terminal) {
+        self.terminal = terminal as *mut Terminal;
     }
 
     /// Effect callback that forwards PTY-bound output to [`Self::write_pty_hook`].
@@ -2447,7 +2477,8 @@ mod tests {
     }
 
     fn stream_with(t: &mut Terminal, configure: impl FnOnce(&mut Handler)) -> Stream {
-        let mut handler = Handler::new(t);
+        // SAFETY: `t` outlives the returned stream at every call site.
+        let mut handler = unsafe { Handler::new(t) };
         configure(&mut handler);
         init(stream::Options {
             handler,
@@ -2786,7 +2817,8 @@ mod tests {
     fn unknown_osc_effect_callback() {
         reset();
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.unknown_sequence = Some(unknown_sequence);
         let mut s = init(stream::Options {
             handler,
@@ -2937,6 +2969,18 @@ mod tests {
         assert_eq!(5, t.screens.active().cursor.x);
         assert_eq!(0, t.screens.active().cursor.y);
         assert_eq!("Hello", plain(&mut t));
+    }
+
+    #[test]
+    fn next_slice_with_rebinds_after_external_terminal_access() {
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |_| {});
+        s.next_slice(b"A");
+        // Reading through `t` invalidates the stream's stored pointer.
+        assert_eq!("A", plain(&mut t));
+        s.next_slice_with(b"B", &mut t);
+        assert_eq!("AB", plain(&mut t));
     }
 
     #[test]
@@ -5534,7 +5578,8 @@ mod tests {
         let mut source_terminal = terminal(80, 24);
         let mut source = init(stream::Options {
             handler: {
-                let mut handler = Handler::new(&mut source_terminal);
+                // SAFETY: `source_terminal` lives until `source` is dropped.
+                let mut handler = unsafe { Handler::new(&mut source_terminal) };
                 all_effects(&mut handler);
                 handler
             },
@@ -5569,7 +5614,8 @@ mod tests {
 
         let mut restored = init(stream::Options {
             handler: {
-                let mut handler = Handler::new(&mut restored_terminal);
+                // SAFETY: `restored_terminal` lives until `restored` is dropped.
+                let mut handler = unsafe { Handler::new(&mut restored_terminal) };
                 all_effects(&mut handler);
                 handler
             },
@@ -5763,7 +5809,8 @@ mod tests {
     #[test]
     fn paste_no_write_pty_effect_is_an_error() {
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         let contents = [clipboard::Content {
             mime: "text/plain",
             data: b"hello",
@@ -5783,9 +5830,11 @@ mod tests {
     fn paste_plain_text_converts_newlines_and_strips_unsafe_bytes() {
         reset();
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.deinit();
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
 
         let contents = [clipboard::Content {
@@ -5835,7 +5884,8 @@ mod tests {
     fn paste_unsafe_text_is_refused_unless_allowed() {
         reset();
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
 
         let contents = [clipboard::Content {
@@ -5893,7 +5943,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::BracketedPaste, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
 
         let contents = [clipboard::Content {
@@ -5956,7 +6007,8 @@ mod tests {
     fn paste_no_text_representation_writes_nothing() {
         reset();
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
 
         for contents in [
@@ -5988,7 +6040,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::BracketedPaste, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
         let data = vec![b'x'; 10_000];
         let contents = [clipboard::Content {
@@ -6061,7 +6114,8 @@ mod tests {
     fn paste_reader_contents_are_read_on_demand() {
         reset();
         let mut t = terminal(80, 24);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
         handler.effects.clipboard_read = Some(clipboard_read);
 
@@ -6168,7 +6222,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::BracketedPaste, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
 
         let mut reader = PasteReader {
@@ -6302,7 +6357,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::KittyPasteEvents, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         all_effects(&mut handler);
         handler.random_io = Some(&TEST_ENTROPY);
         cap(|c| {
@@ -6358,7 +6414,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::KittyPasteEvents, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         handler.effects.write_pty = Some(write_pty);
         let contents = [clipboard::Content {
             mime: "text/plain",
@@ -6381,7 +6438,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::KittyPasteEvents, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         all_effects(&mut handler);
         handler.random_io = Some(&TEST_ENTROPY);
         let contents = [clipboard::Content {
@@ -6405,7 +6463,8 @@ mod tests {
         reset();
         let mut t = terminal(80, 24);
         t.modes.set(modes::Mode::KittyPasteEvents, true);
-        let mut handler = Handler::new(&mut t);
+        // SAFETY: `t` lives until the handler is dropped at the end of the test.
+        let mut handler = unsafe { Handler::new(&mut t) };
         all_effects(&mut handler);
         handler.random_io = Some(&FAILING_ENTROPY);
         let contents = [clipboard::Content {

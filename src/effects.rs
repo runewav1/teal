@@ -306,7 +306,8 @@ mod tests {
     #[test]
     fn clipboard_policy_defaults_to_write_only_and_honors_config() {
         let mut terminal = Terminal::init(Options::default()).unwrap();
-        let mut handler = terminal.vt_handler();
+        // SAFETY: `terminal` lives until the handler is dropped below.
+        let mut handler = unsafe { terminal.vt_handler() };
         let mut config = Config::default();
         install(&mut handler, &config);
         assert!(permitted(&handler, |host| host.clipboard_write, false));
@@ -323,7 +324,8 @@ mod tests {
     #[test]
     fn stale_paste_offer_denies_the_read_even_when_clipboard_reads_are_allowed() {
         let mut terminal = Terminal::init(Options::default()).unwrap();
-        let mut handler = terminal.vt_handler();
+        // SAFETY: `terminal` lives until the handler is dropped below.
+        let mut handler = unsafe { terminal.vt_handler() };
         let mut config = Config::default();
         config.terminal.clipboard_read = ClipboardAccess::Allow;
         install(&mut handler, &config);

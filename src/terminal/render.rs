@@ -3785,7 +3785,8 @@ mod tests {
     fn kitty_streamed_image_disappears_after_complete_erase() {
         let mut t = terminal(10, 5);
         setup_kitty(&mut t);
-        let mut stream = t.vt_stream();
+        // SAFETY: `t` lives until the stream is dropped at the end of the test.
+        let mut stream = unsafe { t.vt_stream() };
         stream.next_slice(b"\x1b_Ga=T,t=d,f=24,s=1,v=1,i=1,c=2,r=2,C=1,q=2;/wAA\x1b\\");
 
         let mut state = RenderState::empty();
@@ -3809,7 +3810,8 @@ mod tests {
     fn kitty_scroll_clear_preserves_images_wholly_in_history() {
         let mut t = terminal(10, 5);
         setup_kitty(&mut t);
-        let mut stream = t.vt_stream();
+        // SAFETY: `t` lives until the stream is dropped at the end of the test.
+        let mut stream = unsafe { t.vt_stream() };
         // Only the first row has text. Both images start there, but the
         // second extends below it and would still be visible after scrolling.
         stream.next_slice(b"output\r");

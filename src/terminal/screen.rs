@@ -787,30 +787,21 @@ impl Screen {
     ///
     /// The source must not be on `node`. If capacity cannot be increased this
     /// panics, matching the upstream behavior for a mid-mutation failure.
-    ///
-    /// # Safety
-    ///
-    /// `src_row` must point at a row belonging to `src_node`'s page, and
-    /// `src_node` must not be `node`.
-    pub unsafe fn clone_partial_row_grow_capacity(
+    pub fn clone_partial_row_grow_capacity(
         &mut self,
         mut node: NodeId,
         dst_y: usize,
         src_node: NodeId,
-        src_row: *const Row,
+        src_row: usize,
         x_start: usize,
         x_end: usize,
     ) -> NodeId {
         assert_ne!(src_node, node);
-        let src_page = self.pages.page(src_node) as *const Page;
 
         loop {
             let copy_result = {
-                let page = self.pages.page(node);
-                let dst_row = page.get_row(dst_y);
-                // SAFETY: both rows belong to their respective pages and the
-                // source page is not the destination page.
-                unsafe { page.clone_partial_row_from(src_page, dst_row, src_row, x_start, x_end) }
+                let (src_page, page) = self.pages.pages_mut(src_node, node);
+                page.clone_partial_row_from(src_page, dst_y, src_row, x_start, x_end)
             };
 
             match copy_result {
@@ -836,12 +827,12 @@ impl Screen {
         unsafe { rac.cell.add(usize::from(n)) }
     }
 
-    /// A pointer to the cell `n` columns to the left of the cursor.
-    pub fn cursor_cell_left(&mut self, n: CellCountInt) -> *mut Cell {
+    /// A read-only pointer to the cell `n` columns to the left of the cursor.
+    pub fn cursor_cell_left(&mut self, n: CellCountInt) -> *const Cell {
         let rac = self.cursor_row_and_cell();
         // SAFETY: `rac.cell` points at the cursor cell and the caller
         // guarantees the resulting offset stays in the row.
-        unsafe { rac.cell.sub(usize::from(n)) }
+        unsafe { rac.cell.sub(usize::from(n)) }.cast_const()
     }
 
     /// A pointer to the final cell of the previous row.
@@ -1333,86 +1324,52 @@ impl Screen {
         Ok(())
     }
 
-    /// The column index of a cell within the cursor row.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must point at a cell within the cursor row.
-    fn cursor_cell_index(&mut self, cell: *mut Cell) -> usize {
-        let rac = self.cursor_row_and_cell();
-        let pin = self.cursor_pin();
-        let page = self.pages.page(pin.node);
-        // SAFETY: the cursor row belongs to the cursor page.
-        let base = unsafe { page.get_cells(rac.row) }.as_ptr();
-        (cell as usize - base as usize) / std::mem::size_of::<Cell>()
-    }
-
-    /// Append a grapheme codepoint to a cell within the cursor row.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must point at a cell in the cursor's current row.
-    pub unsafe fn append_grapheme(
+    /// Append a grapheme codepoint `left` columns before the cursor.
+    fn append_grapheme_left(
         &mut self,
-        cell: *mut Cell,
+        left: CellCountInt,
         cp: u32,
     ) -> Result<(), pagelist::IncreaseCapacityError> {
-        let idx = self.cursor_cell_index(cell);
         let pin = self.cursor_pin();
-        let rac = self.pages.pin_row_and_cell(pin);
-        let result = {
-            let page = self.pages.page(pin.node);
-            // SAFETY: `cell` and `rac.row` belong to this page.
-            unsafe { page.append_grapheme(rac.row, cell, cp) }
-        };
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.increase_capacity(pin.node, Some(pagelist::IncreaseCapacity::GraphemeBytes))?;
-                let rac = self.pages.pin_row_and_cell(self.cursor_pin());
-                let page = self.pages.page(self.cursor_pin().node);
-                // SAFETY: the reloaded row belongs to the reloaded page and
-                // `idx` was within its column count.
-                let cell = unsafe { page.get_cells(rac.row).as_ptr().add(idx).cast_mut() };
-                unsafe { page.append_grapheme(rac.row, cell, cp) }
-                    .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
-            }
+        let x = usize::from(pin.x.checked_sub(left).expect("cell left of row"));
+        if self
+            .pages
+            .page(pin.node)
+            .append_grapheme_at(x, usize::from(pin.y), cp)
+            .is_ok()
+        {
+            return Ok(());
         }
+        self.increase_capacity(pin.node, Some(pagelist::IncreaseCapacity::GraphemeBytes))?;
+        let pin = self.cursor_pin();
+        self.pages
+            .page(pin.node)
+            .append_grapheme_at(x, usize::from(pin.y), cp)
+            .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
     }
 
-    /// Set the grapheme codepoints of a cell within the cursor row.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must point at a cell in the cursor's current row.
-    pub unsafe fn set_graphemes(
+    /// Set the grapheme codepoints `left` columns before the cursor.
+    pub(crate) fn set_graphemes_left(
         &mut self,
-        cell: *mut Cell,
+        left: CellCountInt,
         cps: &[u32],
     ) -> Result<(), pagelist::IncreaseCapacityError> {
-        let idx = self.cursor_cell_index(cell);
         let pin = self.cursor_pin();
-        let rac = self.pages.pin_row_and_cell(pin);
-        let result = {
-            let page = self.pages.page(pin.node);
-            // SAFETY: `cell` and `rac.row` belong to this page.
-            unsafe { page.set_graphemes(rac.row, cell, cps) }
-        };
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.increase_capacity(pin.node, Some(pagelist::IncreaseCapacity::GraphemeBytes))?;
-                let rac = self.pages.pin_row_and_cell(self.cursor_pin());
-                let page = self.pages.page(self.cursor_pin().node);
-                // SAFETY: the reloaded row belongs to the reloaded page and
-                // `idx` was within its column count.
-                let cell = unsafe { page.get_cells(rac.row).as_ptr().add(idx).cast_mut() };
-                unsafe { page.set_graphemes(rac.row, cell, cps) }
-                    .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
-            }
+        let x = usize::from(pin.x.checked_sub(left).expect("cell left of row"));
+        if self
+            .pages
+            .page(pin.node)
+            .set_graphemes_at(x, usize::from(pin.y), cps)
+            .is_ok()
+        {
+            return Ok(());
         }
+        self.increase_capacity(pin.node, Some(pagelist::IncreaseCapacity::GraphemeBytes))?;
+        let pin = self.cursor_pin();
+        self.pages
+            .page(pin.node)
+            .set_graphemes_at(x, usize::from(pin.y), cps)
+            .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
     }
 
     /// Write a cell under the cursor without changing the cursor position.
@@ -1847,15 +1804,10 @@ impl Screen {
                                     self.clear_cursor_grapheme();
                                     self.write_cell(prev_cp, Wide::Wide);
                                     if prev_grapheme_len > 0 {
-                                        let cell = self.cursor_cell_left(0);
-                                        // SAFETY: `cell` is the wide base under
-                                        // the cursor.
-                                        unsafe {
-                                            self.set_graphemes(
-                                                cell,
-                                                &prev_grapheme_buf[..prev_grapheme_len],
-                                            )?;
-                                        }
+                                        self.set_graphemes_left(
+                                            0,
+                                            &prev_grapheme_buf[..prev_grapheme_len],
+                                        )?;
                                     }
                                 } else {
                                     // SAFETY: `prev_cell` belongs to
@@ -1918,13 +1870,9 @@ impl Screen {
 
                     self.cursor_mark_dirty();
 
-                    // Re-derive the cell pointer immediately before
-                    // appending. Any write above may have grown or replaced
-                    // the cursor page, and the cursor may have moved, so a
-                    // saved `*mut Cell` cannot be trusted.
-                    let cell = self.cursor_cell_left(prev_left);
-                    // SAFETY: `cell` is within the cursor row.
-                    unsafe { self.append_grapheme(cell, c)? };
+                    // Resolve against the current page: a write above may
+                    // have replaced the page while making the base wide.
+                    self.append_grapheme_left(prev_left, c)?;
                     return Ok(());
                 }
             }
@@ -1961,41 +1909,18 @@ impl Screen {
                 self.pages.pin_left_clamp(pin, left)
             };
 
-            let rac = self.pages.pin_row_and_cell(prev);
-            // SAFETY: `rac.cell` belongs to the pin's page.
-            if unsafe { (*rac.cell).wide() } == Wide::SpacerTail {
+            let page = self.pages.page(prev.node);
+            if page.get_cells_at(usize::from(prev.y))[usize::from(prev.x)].wide()
+                == Wide::SpacerTail
+            {
                 prev = self.pages.pin_left_clamp(pin, left + 1);
             }
 
-            let rac = self.pages.pin_row_and_cell(prev);
-            // SAFETY: `rac.cell` belongs to the pin's page.
-            if !unsafe { (*rac.cell).has_text() } {
+            let page = self.pages.page(prev.node);
+            if !page.get_cells_at(usize::from(prev.y))[usize::from(prev.x)].has_text() {
                 return Ok(());
             }
-            // SAFETY: `rac.cell` belongs to the pin's page.
-            let attached = {
-                let page = self.pages.page(prev.node);
-                unsafe { page.append_grapheme(rac.row, rac.cell, c) }
-            };
-            if attached.is_err() {
-                let idx = self.cursor.x.saturating_sub(1);
-                self.increase_capacity(
-                    self.cursor_pin().node,
-                    Some(pagelist::IncreaseCapacity::GraphemeBytes),
-                )?;
-                let pin = self.cursor_pin();
-                let target = if left == 0 {
-                    pin
-                } else {
-                    self.pages.pin_left_clamp(pin, left)
-                };
-                let rac = self.pages.pin_row_and_cell(target);
-                let page = self.pages.page(target.node);
-                // SAFETY: the reloaded `rac` belongs to the reloaded page.
-                unsafe { page.append_grapheme(rac.row, rac.cell, c) }
-                    .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)?;
-                let _ = idx;
-            }
+            self.append_grapheme_left(pin.x - prev.x, c)?;
             self.cursor_mark_dirty();
             return Ok(());
         }
@@ -2314,19 +2239,15 @@ impl Screen {
                 rows.rotate_right(1);
             }
 
-            let src_page = self.pages.page(prev) as *const page::Page;
-            let src_rows = unsafe { (*src_page).rows.ptr((*src_page).memory) };
-            let src_row = unsafe { src_rows.add(self.pages.node_rows(prev) - 1) };
-            current = unsafe {
-                self.clone_partial_row_grow_capacity(
-                    current,
-                    0,
-                    prev,
-                    src_row,
-                    0,
-                    usize::from(self.pages.cols),
-                )
-            };
+            let src_row = self.pages.node_rows(prev) - 1;
+            current = self.clone_partial_row_grow_capacity(
+                current,
+                0,
+                prev,
+                src_row,
+                0,
+                usize::from(self.pages.cols),
+            );
 
             self.pages.page(current).dirty = true;
 
@@ -6131,9 +6052,7 @@ mod tests_regrow {
         s.test_write_string("A").unwrap();
 
         s.test_write_string("a").unwrap();
-        let left = s.cursor_cell_left(1);
-        // SAFETY: the cell is in the cursor row.
-        unsafe { s.append_grapheme(left, 0x0301) }.unwrap();
+        s.append_grapheme_left(1, 0x0301).unwrap();
 
         s.start_hyperlink(b"https://example.com/", None).unwrap();
         s.test_write_string("B").unwrap();

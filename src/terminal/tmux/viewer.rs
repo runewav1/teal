@@ -239,11 +239,20 @@ impl Pane {
     }
 
     fn stream_for_write(&mut self) -> &mut Stream {
-        if self.output_stream.is_none() {
-            let stream = self.terminal.vt_stream();
-            self.output_stream = Some(Box::new(stream));
+        let Self {
+            terminal,
+            output_stream,
+            ..
+        } = self;
+        if let Some(stream) = output_stream {
+            stream.handler_mut().rebind_terminal(terminal);
+        } else {
+            // SAFETY: `terminal` is boxed and both it and the stream live in
+            // this value until the viewer is dropped.
+            let stream = unsafe { terminal.vt_stream() };
+            *output_stream = Some(Box::new(stream));
         }
-        self.output_stream.as_mut().expect("stream initialized")
+        output_stream.as_mut().expect("stream initialized")
     }
 }
 
@@ -781,7 +790,8 @@ impl Viewer {
         // Feed the history through the terminal parser. This also populates the
         // active area; it is cleared below because only history is wanted.
         {
-            let mut stream = t.vt_stream();
+            // SAFETY: `t` is borrowed from the pane for this whole block.
+            let mut stream = unsafe { t.vt_stream() };
             stream.next_slice(content);
             stream.deinit();
         }
@@ -812,7 +822,8 @@ impl Viewer {
         t.erase_display(csi::EraseDisplay::Complete, false);
         t.set_cursor_pos(1, 1);
 
-        let mut stream = t.vt_stream();
+        // SAFETY: `t` is borrowed from the pane for this whole function.
+        let mut stream = unsafe { t.vt_stream() };
         stream.next_slice(content);
         stream.deinit();
 

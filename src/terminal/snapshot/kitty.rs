@@ -1451,7 +1451,8 @@ mod tests {
     }
 
     fn test_feed(terminal: &mut Terminal, bytes: &[u8]) {
-        let mut stream = terminal.vt_stream();
+        // SAFETY: `terminal` outlives the stream for this call.
+        let mut stream = unsafe { terminal.vt_stream() };
         stream.next_slice(bytes);
     }
 

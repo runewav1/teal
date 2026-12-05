@@ -3,6 +3,10 @@
 //! The terminal VT core lives in [`terminal`]. The application, renderer,
 //! font, PTY, and windowing layers will be added on top of it.
 
+// Every unsafe operation inside an `unsafe fn` must carry its own explicit
+// block, so the preconditions it relies on are visible at the operation.
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod action;
 pub mod app;
 pub mod cli;
