@@ -690,9 +690,7 @@ impl Handler {
                 .terminal_mut()
                 .configure_charset(value.slot, value.charset),
             Action::SetAttributes(value) => {
-                if self.terminal_mut().set_attributes(value.parser()).is_err() {
-                    self.fail();
-                }
+                stream::Handler::sgr_dispatch(self, &value.params, value.params_sep);
             }
             Action::ProtectedModeOff => self
                 .terminal_mut()
@@ -2193,6 +2191,22 @@ impl stream::Handler for Handler {
 
     fn vt(&mut self, action: stream::Action) {
         self.dispatch(action);
+    }
+
+    fn csi_dispatch_borrowed(&mut self, csi: super::parser::CsiRef<'_>) -> bool {
+        stream::dispatch_csi(self, csi);
+        true
+    }
+
+    fn sgr_dispatch(&mut self, params: &[u16], params_sep: super::parser::SepList) {
+        let parser = super::sgr::Parser {
+            params,
+            params_sep,
+            idx: 0,
+        };
+        if self.terminal_mut().set_attributes(parser).is_err() {
+            self.fail();
+        }
     }
 
     fn print(&mut self, cp: u32) {

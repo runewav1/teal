@@ -24,9 +24,9 @@
 //!   actions for everything the bulk paths do not dispatch directly, and sees
 //!   APC/OSC payloads through `apc_put_slice`/the OSC parser rather than as
 //!   raw `apc_put`/`osc_put` parser actions.
-//! - Action payload slices are owned (`Vec<u32>`, `Vec<u8>`) because the
-//!   stream cannot borrow its input buffers across a handler call in Rust.
-//!   The parser already owns its CSI/ESC/DCS payloads, so those are moved in.
+//! - Actions own their variable-length payloads so handlers can retain them.
+//!   Handlers can opt in to borrowing CSI parameters for the duration of
+//!   dispatch.
 //! - ASCII, APC, and OSC runs use shared SIMD byte scanners. Mixed UTF-8
 //!   runs use Rust's bulk validation and decoding; malformed or split
 //!   codepoints and CSI parameters still use the scalar state machine.
@@ -613,7 +613,21 @@ pub trait Handler {
     }
 
     fn csi_dispatch(&mut self, csi: &parser::CSI) {
-        dispatch_csi(self, csi);
+        dispatch_csi(self, csi.as_ref());
+    }
+
+    /// Return `true` after consuming a CSI directly from the parser's buffers.
+    /// Returning `false` preserves the owned raw-action and CSI dispatch hooks.
+    fn csi_dispatch_borrowed(&mut self, _csi: parser::CsiRef<'_>) -> bool {
+        false
+    }
+
+    /// Dispatch SGR using the raw parameters and separator positions.
+    fn sgr_dispatch(&mut self, params: &[u16], params_sep: parser::SepList) {
+        self.vt(Action::SetAttributes(SetAttributes {
+            params: params.to_vec(),
+            params_sep,
+        }));
     }
 
     fn esc_dispatch(&mut self, esc: &parser::ESC) {
@@ -1078,7 +1092,10 @@ impl<H: Handler> Stream<H> {
             return;
         }
 
-        let actions = self.parser.next(c);
+        let handler = &mut self.handler;
+        let actions = self
+            .parser
+            .next_with_csi(c, |csi| handler.csi_dispatch_borrowed(csi));
         for action in actions.into_iter().flatten() {
             if self.handler.vt_raw(&action) {
                 continue;
@@ -1468,9 +1485,9 @@ const fn configure_charset_action(intermediates: &[u8], set: charsets::Charset) 
     }))
 }
 
-fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: &parser::CSI) {
-    let params = &input.params;
-    let inter = &input.intermediates;
+pub(super) fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: parser::CsiRef<'_>) {
+    let params = input.params;
+    let inter = input.intermediates;
     let one = |default: u16| -> Option<u16> {
         match params.len() {
             0 => Some(default),
@@ -1768,12 +1785,7 @@ fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: &parser::CSI) {
             }
         }
         b'm' => match inter.len() {
-            0 => {
-                handler.vt(Action::SetAttributes(SetAttributes {
-                    params: params.clone(),
-                    params_sep: input.params_sep,
-                }));
-            }
+            0 => handler.sgr_dispatch(params, input.params_sep),
             1 if inter[0] == b'>' => {
                 if params.is_empty() {
                     handler.vt(Action::ModifyKeyFormat(ansi::ModifyKeyFormat::Legacy));
@@ -2449,6 +2461,33 @@ mod tests {
         assert_eq!(before, s.handler.count(ActionKey::CursorRight));
         s.next_slice(b"\x1b[?3C");
         assert_eq!(before, s.handler.count(ActionKey::CursorRight));
+    }
+
+    #[test]
+    fn raw_csi_hook_can_still_suppress_dispatch() {
+        struct Intercepted(bool);
+
+        impl Handler for Intercepted {
+            fn vt_raw(&mut self, action: &parser::Action) -> bool {
+                let parser::Action::CsiDispatch(csi) = action else {
+                    return false;
+                };
+                assert_eq!(csi.params, [4, 3, 31]);
+                assert!(csi.params_sep.is_set(0));
+                assert!(!csi.params_sep.is_set(1));
+                self.0 = true;
+                true
+            }
+
+            fn csi_dispatch(&mut self, _: &parser::CSI) {
+                panic!("raw CSI hook did not suppress dispatch");
+            }
+        }
+
+        let mut stream = Stream::new(Options::new(Intercepted(false)));
+        stream.next_slice(b"\x1b[4:3;");
+        stream.next_slice(b"31m");
+        assert!(stream.handler.0);
     }
 
     #[test]

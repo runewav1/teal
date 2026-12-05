@@ -216,6 +216,26 @@ pub struct CSI {
     pub final_: u8,
 }
 
+/// A completed CSI sequence borrowing its parameters from the parser.
+#[derive(Debug, Clone, Copy)]
+pub struct CsiRef<'a> {
+    pub intermediates: &'a [u8],
+    pub params: &'a [u16],
+    pub params_sep: SepList,
+    pub final_: u8,
+}
+
+impl CSI {
+    pub(crate) fn as_ref(&self) -> CsiRef<'_> {
+        CsiRef {
+            intermediates: &self.intermediates,
+            params: &self.params,
+            params_sep: self.params_sep,
+            final_: self.final_,
+        }
+    }
+}
+
 /// An ESC dispatch payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ESC {
@@ -307,9 +327,36 @@ impl Parser {
     /// execute. Up to 3 actions may need to be executed -- in order --
     /// representing the state exit, transition, and entry actions.
     pub fn next(&mut self, c: u8) -> [Option<Action>; 3] {
+        self.next_with_csi(c, |_| false)
+    }
+
+    /// Try dispatching a completed CSI before creating an owned action for it.
+    pub(crate) fn next_with_csi(
+        &mut self,
+        c: u8,
+        dispatch_csi: impl FnOnce(CsiRef<'_>) -> bool,
+    ) -> [Option<Action>; 3] {
         let effect = parse_table::table()[usize::from(c)][self.state as usize];
         let next_state = effect.state;
         let action = effect.action;
+
+        // CSI dispatch always transitions from a CSI state to Ground, with
+        // no entry or exit actions to deliver around it.
+        if action == TransitionAction::CsiDispatch {
+            debug_assert_eq!(next_state, State::Ground);
+            self.state = next_state;
+            let action = self.finish_csi(c).and_then(|csi| {
+                (!dispatch_csi(csi)).then(|| {
+                    Action::CsiDispatch(CSI {
+                        intermediates: csi.intermediates.to_vec(),
+                        params: csi.params.to_vec(),
+                        params_sep: csi.params_sep,
+                        final_: csi.final_,
+                    })
+                })
+            });
+            return [None, action, None];
+        }
 
         // When going from one state to another, the actions take place in
         // this order:
@@ -375,6 +422,26 @@ impl Parser {
         [exit_action, transition_action, entry_action]
     }
 
+    fn finish_csi(&mut self, final_: u8) -> Option<CsiRef<'_>> {
+        if usize::from(self.params_idx) >= MAX_PARAMS {
+            return None;
+        }
+        if self.param_acc_idx > 0 {
+            self.params[usize::from(self.params_idx)] = self.param_acc;
+            self.params_idx += 1;
+        }
+        // Only SGR accepts colon or mixed separators.
+        if final_ != b'm' && self.params_sep.count() > 0 {
+            return None;
+        }
+        Some(CsiRef {
+            intermediates: &self.intermediates[..usize::from(self.intermediates_idx)],
+            params: &self.params[..usize::from(self.params_idx)],
+            params_sep: self.params_sep,
+            final_,
+        })
+    }
+
     /// Collect an intermediate byte.
     pub fn collect(&mut self, c: u8) {
         if usize::from(self.intermediates_idx) >= MAX_INTERMEDIATE {
@@ -438,32 +505,7 @@ impl Parser {
                 self.osc_parser.next(c);
                 None
             }
-            TransitionAction::CsiDispatch => {
-                // Ignore too many parameters.
-                if usize::from(self.params_idx) >= MAX_PARAMS {
-                    return None;
-                }
-
-                // Finalize parameters if we have one.
-                if self.param_acc_idx > 0 {
-                    self.params[usize::from(self.params_idx)] = self.param_acc;
-                    self.params_idx += 1;
-                }
-
-                // We only allow colon or mixed separators for the 'm'
-                // command.
-                if c != b'm' && self.params_sep.count() > 0 {
-                    return None;
-                }
-
-                Some(Action::CsiDispatch(CSI {
-                    intermediates: self.intermediates[..usize::from(self.intermediates_idx)]
-                        .to_vec(),
-                    params: self.params[..usize::from(self.params_idx)].to_vec(),
-                    params_sep: self.params_sep,
-                    final_: c,
-                }))
-            }
+            TransitionAction::CsiDispatch => unreachable!("CSI dispatch handled by next_with_csi"),
             TransitionAction::EscDispatch => Some(Action::EscDispatch(ESC {
                 intermediates: self.intermediates[..usize::from(self.intermediates_idx)].to_vec(),
                 final_: c,
