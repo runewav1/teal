@@ -52,7 +52,7 @@ use super::point::{self, Coordinate, Point, Tag};
 use super::size::{self, CellCountInt};
 use super::style;
 
-/// The number of pages we preheat the page pool with.
+/// The maximum number of idle standard-size pages retained for reuse.
 pub const PAGE_PREHEAT: usize = 4;
 
 /// The number of nodes we preheat the node pool with.
@@ -746,7 +746,7 @@ impl PageList {
         let cols = opts.cols;
         let rows = opts.rows;
 
-        let mut pool = MemoryPool::init(PAGE_PREHEAT)?;
+        let mut pool = MemoryPool::new();
         let mut page_serial = 0u64;
         let mut page_size = 0usize;
         let (first, last) =
@@ -793,9 +793,10 @@ impl PageList {
         }
         self.deinited = true;
         self.assert_integrity();
-        self.release_pages();
+        self.first = None;
+        self.last = None;
         self.tracked_pins.clear();
-        // The pool's `Drop` frees idle pages and remaining slots.
+        self.pool.deinit();
     }
 
     /// Reset the page list to an empty active area.
@@ -1251,20 +1252,21 @@ fn create_page_ext(
 
     let pooled = !exact_size && layout.total_size <= std_size();
     let (page, item_size, owned) = if pooled {
-        let mut page = if let Some(page) = pool.pages.pop() {
-            page
+        let size = std_size();
+        let memory = if let Some(page) = pool.pages.pop() {
+            // The recycled item can have a different layout from the new
+            // page. Clear the entire range the new layout will use.
+            unsafe { std::ptr::write_bytes(page.memory, 0, layout.total_size) };
+            page.memory
         } else {
-            Page::init(STD_CAPACITY)?
+            PageAlloc::alloc(size, PAGE_SIZE_MIN)
+                .ok_or(PageError::OutOfMemory)?
+                .as_ptr()
         };
 
-        // The pool contract is that items are zeroed before reuse. Re-lay
-        // the page out over the standard-size item at the requested capacity.
-        // SAFETY: the item is at least `layout.total_size` bytes and aligned.
-        unsafe {
-            std::ptr::write_bytes(page.memory, 0, layout.total_size);
-            page = Page::init_buf(size::OffsetBuf::init(page.memory), layout);
-        }
-        let size = std_size();
+        // SAFETY: both paths supply an aligned standard-size allocation
+        // with at least `layout.total_size` zeroed bytes.
+        let page = unsafe { Page::init_buf(size::OffsetBuf::init(memory), layout) };
         (page, size, Owned::Pool)
     } else {
         let page = Page::init(cap)?;
@@ -5571,13 +5573,7 @@ impl PageList {
     /// Clone a region of the page list into a new page list.
     pub fn clone_region(&mut self, mut opts: CloneOptions<'_>) -> Result<Self, PageError> {
         let mut it = self.page_iterator(Direction::RightDown, opts.top, opts.bot);
-        let mut count = 0usize;
-        let mut counter = it;
-        while counter.next(self).is_some() {
-            count += 1;
-        }
-
-        let mut pool = MemoryPool::init(count)?;
+        let mut pool = MemoryPool::new();
         let viewport_pin = pool.alloc_pin(Pin::new(NodeId(0)));
         let mut tracked_pins = Vec::with_capacity(PIN_PREHEAT);
         tracked_pins.push(viewport_pin);
@@ -6259,7 +6255,7 @@ impl Builder {
     /// Initialize an empty builder.
     pub fn init(options: Options) -> Result<Self, PageError> {
         Ok(Self {
-            pool: MemoryPool::init(PAGE_PREHEAT)?,
+            pool: MemoryPool::new(),
             first: None,
             last: None,
             page_serial: 0,
@@ -7628,7 +7624,8 @@ mod stage2_tests {
             stats.raw_bytes,
             Page::layout(initial_capacity(80)).total_size
         );
-        assert_eq!(s.memory_usage().virtual_bytes, PAGE_PREHEAT * std_size());
+        assert_eq!(s.memory_usage().virtual_bytes, std_size());
+        assert_eq!(s.free_pool_pages(), 0);
         s.deinit();
     }
 }
@@ -8174,7 +8171,7 @@ mod stage3_tests {
         let mut s = init(80, 24);
         let fresh = s.memory_usage();
         assert_eq!(fresh.pages, s.total_pages());
-        assert_eq!(fresh.virtual_bytes, PAGE_PREHEAT * std_size());
+        assert_eq!(fresh.virtual_bytes, std_size());
         assert_eq!(fresh.resident_bytes, s.page_size());
         assert!(fresh.resident_bytes <= fresh.virtual_bytes);
         assert_eq!(fresh.compressed_pages, 0);
@@ -12843,14 +12840,18 @@ mod stage7_tests {
     }
 
     #[test]
-    fn memory_pool_grow_takes_preheated_page() {
+    fn memory_pool_grow_reuses_erased_page() {
         let mut s = init(80, 24);
+        grow_cold_pages(&mut s, 1);
+        s.erase_history(None);
         let free = s.free_pool_pages();
+        assert!(free > 0);
         fill_last_page(&mut s);
         let next = s.grow().unwrap().unwrap();
         assert!(next == s.last().unwrap());
         assert_eq!(s.free_pool_pages(), free - 1);
         s.deinit();
+        assert_eq!(s.free_pool_pages(), 0);
     }
 
     #[test]
@@ -13142,6 +13143,8 @@ mod stage8_tests {
     #[test]
     fn memory_pool_never_touches_idle_page_memory() {
         let mut s = init(80, 24);
+        grow_cold_pages(&mut s, 1);
+        s.erase_history(None);
         let page = s.pool.pages.pop().unwrap();
         let len = Page::layout(page.capacity).total_size;
         let ptr = page.memory;
