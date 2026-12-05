@@ -22,6 +22,7 @@ pub mod key_encode;
 pub mod key_mods;
 pub mod keycodes;
 pub mod kitty;
+pub(crate) mod link;
 pub mod mouse;
 pub mod mouse_encode;
 pub mod paste;

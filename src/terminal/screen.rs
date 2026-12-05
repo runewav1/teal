@@ -6627,6 +6627,16 @@ impl<'a> SelectLine<'a> {
 impl Screen {
     /// Select the logical line under `opts.pin`, across soft wraps.
     pub fn select_line(&mut self, opts: SelectLine<'_>) -> Option<Selection> {
+        self.select_line_bounded(opts, usize::MAX)
+    }
+
+    /// Reject logical lines longer than the caller's row budget.
+    pub(crate) fn select_line_bounded(
+        &mut self,
+        opts: SelectLine<'_>,
+        max_rows: usize,
+    ) -> Option<Selection> {
+        let mut remaining = max_rows.checked_sub(1)?;
         let semantic_state = if opts.semantic_prompt_boundary {
             let cell = unsafe { *self.pages.pin_row_and_cell(opts.pin).cell };
             Some(cell.semantic_content())
@@ -6672,6 +6682,7 @@ impl Screen {
                     copy.x = 0;
                     break 'start copy;
                 }
+                remaining = remaining.checked_sub(1)?;
 
                 if let Some(v) = semantic_state {
                     let boundary = {
@@ -6753,6 +6764,7 @@ impl Screen {
                     copy.x = self.pages.node_cols(p.node) as CellCountInt - 1;
                     break 'end copy;
                 }
+                remaining = remaining.checked_sub(1)?;
             }
             return None;
         };

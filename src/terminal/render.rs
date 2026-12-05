@@ -587,6 +587,9 @@ pub struct RenderState {
     /// it has handled it.
     pub dirty: Dirty,
 
+    /// Visible cells underlined by the host's current link hover.
+    pub(crate) link_highlight: CellSet,
+
     /// The screen this state represents.
     pub screen: screen_set::Key,
 
@@ -626,6 +629,7 @@ impl RenderState {
             cursor: RenderCursor::default(),
             row_data: Vec::new(),
             dirty: Dirty::False,
+            link_highlight: CellSet::new(),
             screen: screen_set::Key::Primary,
             viewport_pin: None,
             overscan_request: Overscan::default(),
@@ -1168,36 +1172,51 @@ impl RenderState {
     /// Only viewport rows are searched, never overscan rows. The terminal must
     /// not have changed since the last update.
     pub fn link_cells(&self, pages: &mut PageList, viewport_point: Coordinate) -> CellSet {
+        self.osc8_link(pages, viewport_point)
+            .map_or_else(CellSet::new, |(_, cells)| cells)
+    }
+
+    pub(crate) fn osc8_link(
+        &self,
+        pages: &mut PageList,
+        viewport_point: Coordinate,
+    ) -> Option<(String, CellSet)> {
         let mut result = CellSet::new();
         let vp_start = self.viewport_start();
         let y = viewport_point.y as usize;
         if viewport_point.x >= self.cols || y >= usize::from(self.rows) {
-            return result;
+            return None;
         }
         let index = vp_start + y;
-        if index >= self.row_data.len() {
-            return result;
+        let row = self.row_data.get(index)?;
+        let mut x = usize::from(viewport_point.x);
+        if row.cells.get(x)?.raw.wide() == page::Wide::SpacerTail {
+            x = x.checked_sub(1)?;
+        }
+        if !row.cells.get(x)?.raw.is_hyperlink() {
+            return None;
         }
 
-        let link_pin = self.row_data[index].pin;
+        let link_pin = row.pin;
         let (link, link_memory) = {
             let page = pages.page(link_pin.node);
-            let rac = page.get_row_and_cell(usize::from(viewport_point.x), usize::from(link_pin.y));
+            let rac = page.get_row_and_cell(x, usize::from(link_pin.y));
             // SAFETY: `rac.cell` belongs to this page.
-            if !unsafe { (*rac.cell).is_hyperlink() } {
-                return result;
-            }
-            // SAFETY: `rac.cell` belongs to this page.
-            let Some(id) = (unsafe { page.lookup_hyperlink(rac.cell) }) else {
-                return result;
-            };
+            let id = unsafe { page.lookup_hyperlink(rac.cell) }?;
             // SAFETY: the id was interned by this page.
             let entry = unsafe { *page.hyperlink_set.get(page.memory, id) };
             (entry, page.memory)
         };
+        // SAFETY: the entry references its owning page, still resident here.
+        let uri = std::str::from_utf8(unsafe { link.uri.slice(link_memory) })
+            .ok()?
+            .to_owned();
 
-        for row_index in 0..usize::from(self.rows) {
-            let row = &self.row_data[vp_start + row_index];
+        for (row_index, row) in self.row_data[vp_start..]
+            .iter()
+            .take(usize::from(self.rows))
+            .enumerate()
+        {
             for (x, cell) in row.cells.iter().enumerate() {
                 if !cell.raw.is_hyperlink() {
                     continue;
@@ -1216,11 +1235,35 @@ impl RenderState {
                         x: x as CellCountInt,
                         y: row_index as u32,
                     });
+                    if cell.raw.wide() == page::Wide::Wide && x + 1 < usize::from(self.cols) {
+                        result.insert(Coordinate {
+                            x: (x + 1) as CellCountInt,
+                            y: row_index as u32,
+                        });
+                    }
                 }
             }
         }
 
-        result
+        Some((uri, result))
+    }
+
+    /// Mark only the rows affected by a link hover change.
+    pub(crate) fn set_link_highlight(&mut self, cells: CellSet) -> bool {
+        if cells == self.link_highlight {
+            return false;
+        }
+        let start = self.viewport_start();
+        for point in self.link_highlight.symmetric_difference(&cells) {
+            if let Some(row) = self.row_data.get_mut(start + point.y as usize) {
+                row.dirty = true;
+            }
+        }
+        self.link_highlight = cells;
+        if self.dirty == Dirty::False {
+            self.dirty = Dirty::Partial;
+        }
+        true
     }
 }
 
@@ -2649,6 +2692,42 @@ mod tests {
             state.link_cells(pages, Coordinate { x: 4, y: 0 })
         };
         assert!(cells2.is_empty());
+    }
+
+    #[test]
+    fn osc8_wide_tail_resolves_destination_and_only_dirties_link_rows() {
+        let mut t = terminal(10, 5);
+        let url = "https://example.org/target";
+        t.screens
+            .active_mut()
+            .start_hyperlink(url.as_bytes(), None)
+            .unwrap();
+        print(&mut t, "界");
+        t.screens.active_mut().end_hyperlink();
+        t.set_cursor_pos(3, 1);
+        t.screens
+            .active_mut()
+            .start_hyperlink(url.as_bytes(), None)
+            .unwrap();
+        print(&mut t, "separate");
+        t.screens.active_mut().end_hyperlink();
+
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        state.clean();
+        let point = Coordinate { x: 1, y: 0 };
+        let (target, cells) = state
+            .osc8_link(&mut t.screens.active_mut().pages, point)
+            .unwrap();
+        assert_eq!(target, url);
+        assert_eq!(cells, CellSet::from([Coordinate { x: 0, y: 0 }, point]));
+        assert!(state.set_link_highlight(cells));
+        assert!(state.row_data[0].dirty);
+        assert!(!state.row_data[2].dirty);
+        state.clean();
+        assert!(state.set_link_highlight(CellSet::new()));
+        assert!(state.row_data[0].dirty);
+        assert!(!state.row_data[2].dirty);
     }
 
     #[test]

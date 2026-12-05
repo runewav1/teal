@@ -858,8 +858,13 @@ impl TextPipeline {
                     continue;
                 }
 
+                let link = !state.link_highlight.is_empty()
+                    && state
+                        .link_highlight
+                        .contains(&crate::terminal::point::Coordinate { x: x as u16, y });
                 let codepoint = cell.raw.codepoint();
                 let plain = plain_row
+                    && !link
                     && cell.style == Style::DEFAULT
                     && !matches!(
                         cell.raw.content_tag(),
@@ -964,7 +969,7 @@ impl TextPipeline {
                 let cell_origin_x = x_u as f32 * cell_width;
                 let cell_width_px = cell_width * width_cells as f32;
 
-                if cell.style.underline() != crate::terminal::sgr::Underline::None {
+                if link || cell.style.underline() != crate::terminal::sgr::Underline::None {
                     let color = cell
                         .style
                         .resolved_underline_color(&state.colors.palette)

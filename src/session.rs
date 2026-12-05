@@ -388,6 +388,39 @@ impl Session {
         f(self.lock_termio().terminal())
     }
 
+    pub(crate) fn link_at(
+        &self,
+        point: crate::terminal::point::Coordinate,
+        osc8: bool,
+        detected: bool,
+    ) -> Option<crate::input::link::Link> {
+        use crate::input::link::{self, Link};
+        let mut termio = self.lock_termio();
+        let dirty = termio.dirty() || self.snapshot_pending || self.render_held;
+        let terminal = termio.terminal_mut();
+        // Don't activate a target from a newer grid than the one on screen,
+        // or dereference render-state pins after the parser has recycled them.
+        if dirty || self.render_state.screen != terminal.screens.active_key() {
+            return None;
+        }
+        let screen = terminal.screens.active_mut();
+        if osc8 && let Some((url, cells)) = self.render_state.osc8_link(&mut screen.pages, point) {
+            return (!url.chars().any(char::is_control)).then_some(Link { url, cells });
+        }
+        if detected {
+            return link::detect(screen, point);
+        }
+        None
+    }
+
+    pub(crate) fn set_link_highlight(&mut self, cells: crate::terminal::render::CellSet) -> bool {
+        if !self.render_state.set_link_highlight(cells) {
+            return false;
+        }
+        self.render_generation = self.render_generation.wrapping_add(1);
+        true
+    }
+
     /// The terminal title set by the program (OSC 0/2), if any.
     pub fn title(&self) -> Option<String> {
         self.with_terminal(|terminal| {

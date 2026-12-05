@@ -62,6 +62,7 @@ const DEFAULTS: &[&str] = &[
     "Copy=copy_to_clipboard",
     "Paste=paste_from_clipboard",
     "super+c=copy_to_clipboard",
+    "performable:super+shift+u=copy_url_to_clipboard",
     "super+v=paste_from_clipboard",
     // `+==` is ctrl/super plus the '=' key; `++` is plus on a dedicated key.
     "super+==increase_font_size:1",
@@ -105,6 +106,7 @@ const DEFAULTS: &[&str] = &[
     "shift+Insert=paste_from_clipboard",
     "performable:ctrl+c=copy_to_clipboard",
     "ctrl+shift+c=copy_to_clipboard",
+    "performable:ctrl+shift+u=copy_url_to_clipboard",
     "ctrl+shift+v=paste_from_clipboard",
     // Increase font size on both the '=' and '+' unshifted keys so layouts
     // with a dedicated plus key work like upstream. `+==` is the '=' key;

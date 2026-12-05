@@ -324,6 +324,20 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     Ok(())
 }
 
+struct LinkHover {
+    pane: PaneId,
+    point: Coordinate,
+    generation: u64,
+    hit: bool,
+}
+
+struct LinkPress {
+    pane: PaneId,
+    point: Coordinate,
+    url: String,
+    canceled: bool,
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -360,6 +374,8 @@ struct App {
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
+    link_hover: Option<LinkHover>,
+    link_press: Option<LinkPress>,
     /// The pane that owns the held left button during local text selection.
     selection_pane: Option<PaneId>,
     selection_clock: Instant,
@@ -488,6 +504,8 @@ impl App {
             // not lost on platforms that do not synthesize CursorEntered for
             // a window created under the pointer.
             cursor_inside: true,
+            link_hover: None,
+            link_press: None,
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
             consumed_keys: HashMap::new(),
@@ -529,6 +547,7 @@ impl App {
             }
             renderer.update_backdrop_material(BackdropOptions::from_config(&next));
         }
+        self.clear_link_hover();
         self.config = next;
         if let Some(workspace) = &mut self.workspace {
             for (_, session) in workspace.sessions_mut() {
@@ -573,29 +592,30 @@ impl App {
         let Some(session) = self.workspace.as_ref().map(Workspace::focused) else {
             return false;
         };
-        let mouse_event = session.with_terminal(|terminal| terminal.flags.mouse_event);
-        if !self.config.terminal.mouse_reporting || mouse_event == MouseEvent::None {
-            return false;
-        }
-        !self.modifiers.shift_key() || self.mouse_shift_capture()
+        self.mouse_reporting_for(session)
     }
 
-    /// Ghostty's `Surface.mouseShiftCapture`.
-    fn mouse_shift_capture(&self) -> bool {
+    fn mouse_reporting_for(&self, session: &Session) -> bool {
         use crate::config::terminal::MouseShiftCapture as Config;
         use crate::terminal::terminal::MouseShiftCapture as Program;
-        match self.config.terminal.mouse_shift_capture {
-            Config::Never => false,
-            Config::Always => true,
-            configured => match self.workspace.as_ref().map(|w| {
-                w.focused()
-                    .with_terminal(|terminal| terminal.flags.mouse_shift_capture)
-            }) {
-                Some(Program::False) => false,
-                Some(Program::True) => true,
-                _ => configured == Config::True,
-            },
-        }
+        self.config.terminal.mouse_reporting
+            && session.with_terminal(|terminal| {
+                if terminal.flags.mouse_event == MouseEvent::None {
+                    return false;
+                }
+                if !self.modifiers.shift_key() {
+                    return true;
+                }
+                match self.config.terminal.mouse_shift_capture {
+                    Config::Never => false,
+                    Config::Always => true,
+                    configured => match terminal.flags.mouse_shift_capture {
+                        Program::False => false,
+                        Program::True => true,
+                        _ => configured == Config::True,
+                    },
+                }
+            })
     }
 
     /// The window title: the configured `title`, else the program's title
@@ -992,11 +1012,15 @@ impl App {
         else {
             return;
         };
-        let icon = cursor::cursor_icon(
-            workspace
-                .focused()
-                .with_terminal(|terminal| terminal.mouse_shape),
-        );
+        let icon = if self.link_hover.as_ref().is_some_and(|hover| hover.hit) {
+            CursorIcon::Pointer
+        } else {
+            cursor::cursor_icon(
+                workspace
+                    .focused()
+                    .with_terminal(|terminal| terminal.mouse_shape),
+            )
+        };
         if icon == self.cursor_icon {
             return;
         }
@@ -1115,6 +1139,135 @@ impl App {
                 },
             },
         ))
+    }
+
+    fn link_pointer(&self) -> Option<(PaneId, Coordinate)> {
+        if !self.focused
+            || !self.cursor_inside
+            || self.hover_resize
+            || self.pane_drag.is_some()
+            || self.window_resize.is_some()
+            || self.selection_pane.is_some()
+            || self.pane_motion_active()
+            || !(self.config.link_osc8 || self.config.link_url)
+        {
+            return None;
+        }
+        let (x, y) = pane_pointer_point(self.mouse_position)?;
+        let workspace = self.workspace.as_ref()?;
+        let id = workspace.pane_at(self.layout.as_ref()?, x, y)?;
+        let session = workspace.session(id)?;
+        let (rect, geometry) = self.mouse_geometry(session, id)?;
+        let (cols, rows) = session.grid_size();
+        let x = x.checked_sub(rect.x)?.checked_sub(geometry.padding.left)? / geometry.cell.width;
+        let y = y.checked_sub(rect.y)?.checked_sub(geometry.padding.top)? / geometry.cell.height;
+        (x < u32::from(cols) && y < u32::from(rows)).then_some((id, Coordinate { x: x as u16, y }))
+    }
+
+    fn link_gesture_pointer(&self) -> Option<(PaneId, Coordinate)> {
+        let primary = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        if (self.modifiers - ModifiersState::SHIFT) != primary || !self.pressed_buttons.is_empty() {
+            return None;
+        }
+        let (pane, point) = self.link_pointer()?;
+        let session = self.workspace.as_ref()?.session(pane)?;
+        (!self.mouse_reporting_for(session)).then_some((pane, point))
+    }
+
+    fn link_at(&self, pane: PaneId, point: Coordinate) -> Option<crate::input::link::Link> {
+        self.workspace.as_ref()?.session(pane)?.link_at(
+            point,
+            self.config.link_osc8,
+            self.config.link_url,
+        )
+    }
+
+    fn clear_link_hover(&mut self) -> bool {
+        let Some(old) = self.link_hover.take() else {
+            return false;
+        };
+        if let Some(session) = self
+            .workspace
+            .as_mut()
+            .and_then(|w| w.session_mut(old.pane))
+        {
+            session.set_link_highlight(Default::default());
+        }
+        old.hit
+    }
+
+    fn refresh_link_hover(&mut self) -> bool {
+        let target = self.link_gesture_pointer();
+        let mut changed = false;
+        if self
+            .link_hover
+            .as_ref()
+            .is_some_and(|old| target.is_none_or(|(id, _)| id != old.pane))
+        {
+            changed = self.clear_link_hover();
+        }
+        if let Some((pane, point)) = target
+            && let Some(session) = self.workspace.as_mut().and_then(|w| w.session_mut(pane))
+            && !self.link_hover.as_ref().is_some_and(|old| {
+                old.pane == pane
+                    && old.point == point
+                    && old.generation == session.render_generation()
+            })
+        {
+            let link = session.link_at(point, self.config.link_osc8, self.config.link_url);
+            let hit = link.is_some();
+            changed |=
+                session.set_link_highlight(link.map_or_else(Default::default, |link| link.cells));
+            self.link_hover = Some(LinkHover {
+                pane,
+                point,
+                generation: session.render_generation(),
+                hit,
+            });
+        }
+        if changed {
+            self.sync_cursor();
+        }
+        changed
+    }
+
+    fn handle_link_button(&mut self, state: ElementState) -> bool {
+        match state {
+            ElementState::Pressed => {
+                let Some((pane, point)) = self.link_gesture_pointer() else {
+                    return false;
+                };
+                let Some(link) = self.link_at(pane, point) else {
+                    return false;
+                };
+                self.link_press = Some(LinkPress {
+                    pane,
+                    point,
+                    url: link.url,
+                    canceled: false,
+                });
+                true
+            }
+            ElementState::Released => {
+                let Some(press) = self.link_press.take() else {
+                    return false;
+                };
+                if !press.canceled
+                    && self.link_gesture_pointer() == Some((press.pane, press.point))
+                    && self
+                        .link_at(press.pane, press.point)
+                        .is_some_and(|link| link.url == press.url)
+                    && let Err(err) = crate::input::link::open(&press.url)
+                {
+                    eprintln!("teal: could not open the link: {err}");
+                }
+                true
+            }
+        }
     }
 
     fn selection_pointer<'a>(
@@ -1296,6 +1449,13 @@ impl App {
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
+        let link_url = actions
+            .contains(&Action::CopyUrlToClipboard)
+            .then(|| {
+                let (pane, point) = self.link_pointer()?;
+                Some(self.link_at(pane, point)?.url)
+            })
+            .flatten();
         {
             let mut context = action::Context {
                 config: &mut self.config,
@@ -1305,6 +1465,7 @@ impl App {
                 proxy: &self.proxy,
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
+                link_url: link_url.as_deref(),
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,
@@ -1640,6 +1801,7 @@ impl App {
                 proxy: &self.proxy,
                 event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
+                link_url: None,
                 pasted: false,
                 reload_requested: false,
                 layout_changed: false,
@@ -2200,6 +2362,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.wheel_zoom_remainder = 0.0;
                 }
                 self.update_resize_cursor(self.mouse_position);
+                if self.refresh_link_hover() {
+                    self.request_content_redraw();
+                }
             }
             WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. }
@@ -2249,6 +2414,10 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.hover_resize = false;
                     self.last_mouse_cell = None;
                     self.modifiers = ModifiersState::empty();
+                    self.link_press = None;
+                    if self.clear_link_hover() {
+                        self.sync_cursor();
+                    }
                 }
                 if let Some(id) = self.workspace.as_ref().map(Workspace::focused_id) {
                     self.send_focus_event(
@@ -2280,6 +2449,12 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.cursor_inside = false;
                 self.wheel_zoom_remainder = 0.0;
                 self.last_mouse_cell = None;
+                if let Some(press) = &mut self.link_press {
+                    press.canceled = true;
+                }
+                if self.refresh_link_hover() {
+                    self.request_content_redraw();
+                }
                 // Motion outside the window can still extend a captured
                 // selection, but is never reported to the PTY.
             }
@@ -2287,6 +2462,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
+                if self.link_press.is_some() {
+                    let target = self.link_pointer();
+                    if let Some(press) = &mut self.link_press {
+                        press.canceled |= target != Some((press.pane, press.point));
+                    }
+                    if self.refresh_link_hover() {
+                        self.request_content_redraw();
+                    }
+                    return;
+                }
                 if self.drag_window_resize(position) {
                     return;
                 }
@@ -2310,6 +2495,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 {
                     self.focus_pane_at_pointer();
                 }
+                if self.refresh_link_hover() {
+                    self.request_content_redraw();
+                }
                 let button = self.pressed_buttons.first().copied();
                 self.write_mouse(mouse::Action::Motion, button);
             }
@@ -2317,6 +2505,12 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
+                if button == mouse::Button::Left
+                    && state == ElementState::Released
+                    && self.handle_link_button(state)
+                {
+                    return;
+                }
                 if let Some(pane) = self.selection_pane {
                     if button == mouse::Button::Left && state == ElementState::Released {
                         self.selection_pane = None;
@@ -2358,6 +2552,12 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 }
                 if state == ElementState::Pressed && self.begin_pane_drag(button) {
+                    return;
+                }
+                if button == mouse::Button::Left
+                    && state == ElementState::Pressed
+                    && self.handle_link_button(state)
+                {
                     return;
                 }
                 match state {
@@ -2630,7 +2830,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(target_layout) = self.layout.as_ref() else {
                     return;
                 };
-                let layout = self.presented_motion.as_ref().unwrap_or(target_layout);
                 let backing = self
                     .layout_motion
                     .as_ref()
@@ -2656,6 +2855,19 @@ impl ApplicationHandler<SessionEvent> for App {
                     }
                 }
                 renderer.record_snapshot(capture_start.elapsed());
+                self.refresh_link_hover();
+                let (Some(renderer), Some(workspace), Some(target_layout)) = (
+                    self.renderer.as_mut(),
+                    self.workspace.as_mut(),
+                    self.layout.as_ref(),
+                ) else {
+                    return;
+                };
+                let layout = self.presented_motion.as_ref().unwrap_or(target_layout);
+                let backing = self
+                    .layout_motion
+                    .as_ref()
+                    .map_or(target_layout, |motion| &motion.backing);
                 let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len() + self.pane_exits.len());
                 for (index, (pane, target)) in layout.panes.iter().zip(&backing.panes).enumerate() {
