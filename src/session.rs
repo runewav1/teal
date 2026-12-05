@@ -91,7 +91,7 @@ pub struct Session {
     /// Latest selection auto-scroll tick from the IO thread, if unread.
     selection_scroll_tick: Option<bool>,
     selection_gesture: SelectionGesture,
-    close_on_exit: bool,
+    is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
 }
@@ -231,7 +231,7 @@ impl Session {
             configure_command(builder, config, cwd),
             Some(config),
         )?;
-        session.close_on_exit = true;
+        session.is_config_editor = true;
         Ok(session)
     }
 
@@ -353,7 +353,7 @@ impl Session {
             render_held: false,
             selection_scroll_tick: None,
             selection_gesture: SelectionGesture::init(),
-            close_on_exit: false,
+            is_config_editor: false,
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
         })
@@ -364,8 +364,8 @@ impl Session {
         self.spawned_at
     }
 
-    pub(crate) const fn close_on_exit(&self) -> bool {
-        self.close_on_exit
+    pub(crate) const fn is_config_editor(&self) -> bool {
+        self.is_config_editor
     }
 
     /// Take the effect events (bell, title, resize requests) produced by the

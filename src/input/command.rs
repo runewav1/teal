@@ -1,4 +1,4 @@
-//! Named commands for a command palette.
+//! Named keybinding actions for command-line discovery.
 //!
 //! This is a port of `src/input/command.zig`.
 //!
@@ -31,8 +31,7 @@ use crate::input::binding::{
     WriteScreenFormat,
 };
 
-/// A named binding action that can be executed from something like a command
-/// palette.
+/// A named binding action listed by `teal +list-actions`.
 ///
 /// Every command is associated with a normal binding action, so it can also be
 /// mapped with a traditional `keybind` configuration entry.
@@ -659,9 +658,8 @@ fn build_defaults() -> Vec<Command> {
     //   resize_split, activate_key_table, activate_key_table_once,
     //   deactivate_key_table, deactivate_all_key_tables, end_key_sequence,
     //   crash
-    // - actions that don't make sense in a command palette: toggle_command_palette,
-    //   toggle_quick_terminal, toggle_visibility, previous_tab, next_tab,
-    //   last_tab
+    // - actions omitted from the list: toggle_quick_terminal, toggle_visibility,
+    //   previous_tab, next_tab, last_tab
     // - ignore and unbind.
 
     result.sort_unstable_by(Command::compare);

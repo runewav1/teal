@@ -215,26 +215,6 @@ fn write_all(config: &Config) -> String {
     writeln!(out, "palette-generate = {}", config.palette_generate).ok();
     writeln!(out, "palette-harmonious = {}", config.palette_harmonious).ok();
 
-    writeln!(
-        out,
-        "ui:font-family = {}",
-        config
-            .ui
-            .font_family
-            .as_deref()
-            .map_or_else(|| "system".into(), quote)
-    )
-    .ok();
-    writeln!(
-        out,
-        "ui:font-size = {}",
-        config
-            .ui
-            .font_size
-            .map_or_else(|| "system".into(), |size| size.to_string())
-    )
-    .ok();
-
     // ---- Font -------------------------------------------------------------
     for family in &config.font.family.0 {
         writeln!(out, "font-family = {}", quote(family)).ok();
@@ -1283,9 +1263,6 @@ fn write_all(config: &Config) -> String {
 
     for remap in &config.key_remap {
         writeln!(out, "key-remap = {}", quote(remap)).ok();
-    }
-    for entry in &config.command_palette_entry {
-        writeln!(out, "command-palette-entry = {}", quote(entry)).ok();
     }
     for input in &config.input {
         writeln!(out, "input = {}", quote(input)).ok();

@@ -188,8 +188,6 @@ impl Context<'_> {
             | Action::CloseTab(_)
             | Action::CloseSurface => self.workspace.is_some(),
 
-            Action::ToggleCommandPalette => self.window.is_some() && self.renderer.is_some(),
-
             Action::OpenConfig(_)
             | Action::ReloadConfig
             | Action::Quit
@@ -749,6 +747,15 @@ impl Context<'_> {
     }
 
     fn open_config(&mut self) {
+        #[cfg(windows)]
+        if self.workspace.as_deref_mut().is_some_and(|workspace| {
+            workspace
+                .sessions_mut()
+                .any(|(_, session)| session.is_config_editor())
+        }) {
+            return;
+        }
+
         let Some(path) = crate::config::file::default_path() else {
             eprintln!("teal: cannot locate the configuration file");
             return;

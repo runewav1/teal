@@ -3,7 +3,7 @@
 mod acrylic;
 mod composite;
 mod image;
-mod shell;
+mod quad;
 mod text;
 mod trail;
 
@@ -50,15 +50,14 @@ use crate::renderer::cursor_trail::{
 };
 use crate::renderer::effects::RoundedMask;
 use crate::renderer::{
-    BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, ShellFrame, ShellItem,
-    ShellLineLayout, SurfaceRect, TabBarFrame,
+    BackdropOptions, GridFit, Insets, PaneFrame, RendererConfig, SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::{ImageLayer, RenderState};
 
 use self::acrylic::Backdrop;
 use self::composite::{CompositeEffect, Compositor};
 use self::image::{FrameImages, ImageDraws, ImagePipeline};
-use self::shell::{Pipeline, ShellFont, ShellPipeline};
+use self::quad::Pipeline;
 use self::text::{FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
@@ -164,7 +163,6 @@ pub struct Renderer {
     text: TextPipeline,
     images: ImagePipeline,
     glyph_cache: GlyphCache,
-    shell_font: Option<ShellFont>,
     /// Grid metrics for the configured font, independent of whichever pane
     /// font size was last selected in the shared shaping cache.
     default_cell: (u32, u32),
@@ -172,8 +170,6 @@ pub struct Renderer {
     trail_view: Option<TrailView>,
     hopping_trail: bool,
     trail: TrailPipeline,
-    /// Rounded panels for window chrome and the command island.
-    shell: ShellPipeline,
     compositor: Option<Compositor>,
     composite_pipeline: Option<Pipeline>,
     layer_pipeline: Option<Pipeline>,
@@ -340,8 +336,6 @@ impl Renderer {
         text.set_cache_enabled(cache_enabled);
         let mut trail = TrailPipeline::new(&device);
         trail.set_viewport(width, height);
-        let mut shell = ShellPipeline::new(&device);
-        shell.set_viewport(width, height);
         let mut cursor_trail = CursorTrail::new(config.cursor_trail.with_env_overrides());
         cursor_trail.set_reduced_motion(os_reduced_motion());
 
@@ -367,13 +361,11 @@ impl Renderer {
             text,
             images: ImagePipeline::default(),
             glyph_cache,
-            shell_font: None,
             default_cell,
             cursor_trail,
             trail_view: None,
             hopping_trail: false,
             trail,
-            shell,
             compositor: None,
             composite_pipeline: None,
             layer_pipeline: None,
@@ -564,8 +556,6 @@ impl Renderer {
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
         let font_px = super::raster_font_px(config.font_size, self.scale_factor);
         let family_changed = config.font_family != self.config.font_family;
-        let ui_family_changed =
-            self.shell_font.is_some() && config.ui.font_family != self.config.ui.font_family;
         let size_changed =
             (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
                 > f32::EPSILON;
@@ -577,18 +567,10 @@ impl Renderer {
             let metrics = self.glyph_cache.metrics();
             self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
             self.text.invalidate_atlas_geometry();
-        } else if config.font_hinting != self.config.font_hinting || ui_family_changed {
+        } else if config.font_hinting != self.config.font_hinting {
             self.wait_for_all_frames()?;
-            if config.font_hinting != self.config.font_hinting {
-                self.glyph_cache.set_hinting(config.font_hinting);
-            }
-            if ui_family_changed {
-                self.glyph_cache.clear_glyphs();
-            }
+            self.glyph_cache.set_hinting(config.font_hinting);
             self.text.invalidate_atlas_geometry();
-        }
-        if ui_family_changed {
-            self.shell_font = None;
         }
         self.glyph_cache
             .set_terminal_shaping(config.font_ligatures, &config.font_features);
@@ -600,20 +582,6 @@ impl Renderer {
         // replaces the atlas, so no cached geometry survives.
         self.text.invalidate_geometry();
         Ok(())
-    }
-
-    /// Measure a single line with the same font, size and DPI as a shell label.
-    pub fn layout_shell_text(
-        &mut self,
-        label: &crate::renderer::ShellText<'_>,
-    ) -> Result<std::sync::Arc<ShellLineLayout>> {
-        let font = ShellFont::select(
-            &mut self.shell_font,
-            &self.config.ui,
-            self.scale_factor,
-            label.size,
-        )?;
-        Ok(font.measure(label))
     }
 
     /// Fit existing panes with the font metrics and padding at the new DPI.
@@ -748,7 +716,6 @@ impl Renderer {
         self.buffer_states = vec![D3D12_RESOURCE_STATE_COMMON; FRAME_COUNT];
         self.text.set_viewport(width, height);
         self.trail.set_viewport(width, height);
-        self.shell.set_viewport(width, height);
         self.built_generation = None;
         self.text.invalidate_geometry();
         Ok(())
@@ -773,25 +740,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// Render multiple panes (and an optional tab bar and shell frame) into
-    /// one frame.
+    /// Render panes and an optional tab bar into one frame.
     ///
     /// Each pane is built and drawn sequentially with a scissor matching its
     /// rectangle. The cursor trail runs only for the focused pane. Per-pane
     /// geometry is cached, so a frame where no pane's generation, rectangle,
     /// or focus changed reuses the previous instances and batches and only
-    /// redraws them; when one pane changes, only that pane is rebuilt. Panes
-    /// and shell items compose together in z-index order.
+    /// redraws them; when one pane changes, only that pane is rebuilt.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
-        shell: ShellFrame<'_>,
         clear_rgb: [u8; 3],
     ) -> Result<()> {
         self.built_generation = None;
         let opacity = self.frame_opacity();
-        self.present_panes(panes, tab_bar, shell, clear_rgb, opacity)
+        self.present_panes(panes, tab_bar, clear_rgb, opacity)
     }
 
     const fn cell_background_opacity(&self, frame_opacity: f32) -> f32 {
@@ -917,7 +881,6 @@ impl Renderer {
         &mut self,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
-        shell: ShellFrame<'_>,
         clear_rgb: [u8; 3],
         opacity: f32,
     ) -> Result<()> {
@@ -945,13 +908,6 @@ impl Renderer {
                     && !pane.rect.intersection(surface).is_empty())
                 .then(|| composite::blur_scale(blur.radius()))
             })
-            .chain(shell.items.iter().filter_map(|item| {
-                let ShellItem::Panel(panel) = item else {
-                    return None;
-                };
-                (panel.backdrop_blur.enabled() && !panel.mask().visible_in(surface).is_empty())
-                    .then(|| composite::blur_scale(panel.backdrop_blur.radius()))
-            }))
             .min();
         self.prepare_compositor(needs_isolation, blur_scale)?;
         self.render_stats.wait_ns += wait_start.elapsed().as_nanos() as u64;
@@ -977,7 +933,6 @@ impl Renderer {
             state_before,
             panes,
             tab_bar,
-            shell,
             FrameParams {
                 clear_rgb,
                 opacity,
@@ -1160,7 +1115,6 @@ impl Renderer {
         state_before: D3D12_RESOURCE_STATES,
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
-        shell: ShellFrame<'_>,
         params: FrameParams,
     ) -> Result<Vec<ID3D12Resource>> {
         let FrameParams {
@@ -1223,30 +1177,6 @@ impl Renderer {
             self.config.background_opacity_cells,
         )?;
         let surface = self.surface_rect();
-        let shell_batches = shell
-            .items
-            .iter()
-            .map(|item| match item {
-                ShellItem::Text(label)
-                    if !label
-                        .clip
-                        .unwrap_or(surface)
-                        .intersection(surface)
-                        .is_empty() =>
-                {
-                    let font = ShellFont::select(
-                        &mut self.shell_font,
-                        &self.config.ui,
-                        self.scale_factor,
-                        label.size,
-                    )?;
-                    Ok(self
-                        .text
-                        .append_shell_text(&mut self.glyph_cache, &mut font.stack, label))
-                }
-                _ => Ok(0..0),
-            })
-            .collect::<Result<Vec<_>>>()?;
         self.glyph_cache.select_size(super::raster_font_px(
             self.config.font_size,
             self.scale_factor,
@@ -1308,25 +1238,16 @@ impl Renderer {
         enum Draw {
             Pane(usize),
             HoppingTrail,
-            Shell(usize),
         }
         let mut layers: Vec<_> = panes
             .iter()
             .enumerate()
             .map(|(index, pane)| (pane.z_index, Draw::Pane(index)))
-            // Draw across all terminal panes, below shell layers that stack
-            // above the workspace. Equal z keeps insertion order.
+            // Draw the trail across all terminal panes.
             .chain(self.hopping_trail.then(|| {
                 let z = panes.iter().map(|pane| pane.z_index).max().unwrap_or(0);
                 (z, Draw::HoppingTrail)
             }))
-            .chain(
-                shell
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| (item.z_index(), Draw::Shell(index))),
-            )
             .collect();
         layers.sort_by_key(|(z, _)| *z);
 
@@ -1337,39 +1258,6 @@ impl Renderer {
                 Draw::HoppingTrail => {
                     if let Some(quad) = &hopping_quad {
                         self.trail.draw(&self.command_list, quad, None)?;
-                    }
-                    continue;
-                }
-                Draw::Shell(index) => {
-                    match &shell.items[index] {
-                        ShellItem::Panel(panel) => {
-                            if panel.backdrop_blur.enabled()
-                                && let Some(compositor) = &self.compositor
-                                && let Some(pipeline) = &self.composite_pipeline
-                            {
-                                compositor.draw(
-                                    pipeline,
-                                    self.blur_pipeline.as_ref(),
-                                    &self.command_list,
-                                    back_buffer,
-                                    rtv,
-                                    CompositeEffect {
-                                        mask: panel.mask(),
-                                        blur: panel.backdrop_blur,
-                                        layer_dim: None,
-                                        layer_opacity: 1.0,
-                                    },
-                                );
-                            }
-                            self.shell.draw(&self.command_list, panel)?;
-                        }
-                        ShellItem::Text(label) => {
-                            self.text
-                                .set_scissor(label.clip.unwrap_or(surface).intersection(surface));
-                            self.text.set_draw_transform([0.0; 2], 1.0);
-                            self.text
-                                .draw_foreground_range(&self.command_list, &shell_batches[index]);
-                        }
                     }
                     continue;
                 }

@@ -27,14 +27,6 @@ pub use cursor_trail::CursorTrailOptions;
 pub mod effects;
 pub use effects::BackdropBlur;
 
-/// Application-shell drawing primitives and layout geometry.
-pub mod shell;
-
-pub use shell::{
-    IslandLayout, ShellFrame, ShellItem, ShellLayer, ShellLineLayout, ShellPanel, ShellText,
-    TextAlign, TextCaret, island_layout,
-};
-
 /// A pixel rectangle in the render surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SurfaceRect {
@@ -118,7 +110,7 @@ pub struct PaneFrame<'a> {
     pub rect: SurfaceRect,
     /// Size used to fit the backing grid, independent of the animated clip.
     pub layout_size: [u32; 2],
-    /// Back-to-front order, shared with shell panels. Equal values keep submission order.
+    /// Back-to-front order. Equal values keep submission order.
     pub z_index: u64,
     /// Whether the pane overlays other terminal content.
     pub floating: bool,
@@ -680,8 +672,6 @@ pub struct RendererConfig {
     pub font_ligatures: bool,
     /// OpenType feature overrides for terminal text.
     pub font_features: Vec<String>,
-    /// Native shell typography and user overrides.
-    pub ui: crate::config::ui::UiConfig,
     /// Window padding, in logical units before the scale factor is applied.
     pub padding: Insets,
     /// Distribution of leftover pixels around the grid.
@@ -708,7 +698,6 @@ impl Default for RendererConfig {
             font_hinting: true,
             font_ligatures: false,
             font_features: Vec::new(),
-            ui: Default::default(),
             padding: Insets {
                 top: 8,
                 right: 8,
@@ -737,7 +726,6 @@ impl RendererConfig {
             font_hinting: config.font.freetype_load_flags.hinting,
             font_ligatures: config.font.ligatures,
             font_features: config.font.feature.0.clone(),
-            ui: config.ui.clone(),
             padding: Insets {
                 top: config.window.padding_y.top_left,
                 right: config.window.padding_x.bottom_right,

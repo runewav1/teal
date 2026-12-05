@@ -5,9 +5,6 @@
 //! terminal, VT stream, render state, and PTY. PTY output arrives as a user
 //! event and is drained on the event-loop thread.
 
-mod palette;
-mod shell;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,9 +25,7 @@ use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
 use crate::input::binding::{Action, Value};
 use crate::input::{cursor, ime, key, mouse, mouse_encode, scroll, winit_bridge};
-use crate::renderer::{
-    BackdropOptions, PaneFrame, Renderer, RendererConfig, ShellFrame, SurfaceRect,
-};
+use crate::renderer::{BackdropOptions, PaneFrame, Renderer, RendererConfig, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::focus;
 use crate::terminal::modes::Mode;
@@ -380,8 +375,6 @@ struct App {
     cursor_icon: CursorIcon,
     /// IME enablement and preedit state.
     ime: ime::State,
-    palette: Option<palette::Palette>,
-    island: shell::IslandHost,
     /// Consumed presses, with a flag for one-shot clipboard shortcuts.
     consumed_keys: HashMap<PhysicalKey, bool>,
     key_bytes: Vec<u8>,
@@ -497,8 +490,6 @@ impl App {
             cursor_inside: true,
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
-            palette: None,
-            island: shell::IslandHost::default(),
             consumed_keys: HashMap::new(),
             key_bytes: Vec::new(),
             key_debug,
@@ -1001,20 +992,11 @@ impl App {
         else {
             return;
         };
-        let icon = self
-            .palette
-            .as_ref()
-            .filter(|_| self.island.active())
-            .map_or_else(
-                || {
-                    cursor::cursor_icon(
-                        workspace
-                            .focused()
-                            .with_terminal(|terminal| terminal.mouse_shape),
-                    )
-                },
-                |palette| palette.cursor(self.mouse_position),
-            );
+        let icon = cursor::cursor_icon(
+            workspace
+                .focused()
+                .with_terminal(|terminal| terminal.mouse_shape),
+        );
         if icon == self.cursor_icon {
             return;
         }
@@ -1258,47 +1240,6 @@ impl App {
         }
     }
 
-    fn toggle_palette(&mut self) {
-        let Some(window) = self.window.as_ref().cloned() else {
-            return;
-        };
-        let now = Instant::now();
-        let animated = !crate::renderer::os_reduced_motion();
-        let palette = self.palette.get_or_insert_with(palette::Palette::default);
-        let showing = !self.island.active();
-        self.island.show(showing, now, animated);
-        if !showing {
-            palette.blur();
-            window.set_ime_cursor_area(PhysicalPosition::new(0, 0), PhysicalSize::new(0, 0));
-        } else {
-            self.reset_selection_gesture(self.selection_pane);
-            self.window_resize = None;
-            self.hover_resize = false;
-            self.scroller.cancel();
-            self.wheel_zoom_remainder = 0.0;
-            self.ime.reset();
-            self.show_cursor_after_typing();
-        }
-        self.last_mouse_cell = None;
-        self.sync_cursor();
-        if animated {
-            self.schedule_motion(now);
-        }
-        window.request_redraw();
-    }
-
-    fn palette_outcome(&mut self, event_loop: &ActiveEventLoop, outcome: palette::Outcome) {
-        match outcome {
-            palette::Outcome::Stay => {
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            palette::Outcome::Dismiss => self.toggle_palette(),
-            palette::Outcome::Quit => event_loop.exit(),
-        }
-    }
-
     /// Look up and execute a keybinding for a press or repeat.
     ///
     /// Returns true when the event was consumed and must not be encoded and
@@ -1355,7 +1296,6 @@ impl App {
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
-        let mut toggle_palette = false;
         {
             let mut context = action::Context {
                 config: &mut self.config,
@@ -1393,9 +1333,7 @@ impl App {
                 None
             };
             for action in actions {
-                if *action == Action::ToggleCommandPalette {
-                    toggle_palette ^= true;
-                } else if let Some(text) = &selected
+                if let Some(text) = &selected
                     && is_copy(action)
                 {
                     context.copy_text(text);
@@ -1420,15 +1358,6 @@ impl App {
         if reload_requested {
             self.reload_config();
         }
-        if toggle_palette {
-            // Leave a terminal composition with the terminal until it commits.
-            if !self.ime.composing() {
-                self.toggle_palette();
-            }
-            self.consumed_keys.insert(physical_key, true);
-            return true;
-        }
-
         // Holding a copy shortcut must not turn it into an interrupt after
         // selection-clear-on-copy removes the selection.
         if pasted || (interrupt_copy && flags.consumed) {
@@ -1996,7 +1925,7 @@ impl App {
 
         let pane_count = workspace.sessions_mut().count();
         if pane_count == 1 && exited.len() == 1 {
-            if workspace.focused().close_on_exit() {
+            if workspace.focused().is_config_editor() {
                 event_loop.exit();
             } else {
                 self.handle_child_exit(event_loop);
@@ -2270,9 +2199,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if self.modifiers != ModifiersState::CONTROL {
                     self.wheel_zoom_remainder = 0.0;
                 }
-                if !self.island.active() {
-                    self.update_resize_cursor(self.mouse_position);
-                }
+                self.update_resize_cursor(self.mouse_position);
             }
             WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. }
@@ -2284,7 +2211,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::DroppedFile(path) if !self.island.active() => {
+            WindowEvent::DroppedFile(path) => {
                 if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) {
                     match session.quote_paste_paths(&[path]) {
                         Ok(mut text) => {
@@ -2309,9 +2236,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 // stale preedit does not suppress typing after refocus.
                 if !focused {
                     self.ime.reset();
-                    if let Some(palette) = &mut self.palette {
-                        palette.blur();
-                    }
                     self.consumed_keys.clear();
                     self.scroller.cancel();
                     self.wheel_zoom_remainder = 0.0;
@@ -2363,16 +2287,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
-                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
-                    if moved
-                        && palette.pointer_move(position)
-                        && let Some(window) = &self.window
-                    {
-                        window.request_redraw();
-                    }
-                    self.sync_cursor();
-                    return;
-                }
                 if self.drag_window_resize(position) {
                     return;
                 }
@@ -2403,21 +2317,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
-                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
-                    if state == ElementState::Released && self.pressed_buttons.contains(&button) {
-                        // Balance a terminal press that preceded the palette.
-                        self.pressed_buttons.retain(|&pressed| pressed != button);
-                        self.write_mouse(mouse::Action::Release, Some(button));
-                    } else if button == mouse::Button::Left {
-                        let outcome = palette.pointer_button(
-                            self.mouse_position,
-                            state == ElementState::Pressed,
-                            self.modifiers.shift_key(),
-                        );
-                        self.palette_outcome(event_loop, outcome);
-                    }
-                    return;
-                }
                 if let Some(pane) = self.selection_pane {
                     if button == mouse::Button::Left && state == ElementState::Released {
                         self.selection_pane = None;
@@ -2495,9 +2394,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                if self.island.active() {
-                    return;
-                }
                 if self.handle_wheel_zoom(event_loop, delta, phase) {
                     return;
                 }
@@ -2565,43 +2461,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     mods,
                     self.ime.composing(),
                 );
-                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
-                    if event.state == ElementState::Pressed {
-                        // Only repeat keys whose press was also owned by the palette.
-                        if event.repeat && !self.consumed_keys.contains_key(&physical) {
-                            return;
-                        }
-                        let toggle =
-                            self.config
-                                .keybinds
-                                .set
-                                .get_event(&key_event)
-                                .is_some_and(|value| match value {
-                                    Value::Leaf(leaf) => {
-                                        leaf.action == Action::ToggleCommandPalette
-                                    }
-                                    Value::LeafChained(leaf) => {
-                                        leaf.actions.contains(&Action::ToggleCommandPalette)
-                                    }
-                                    Value::Leader(_) => false,
-                                });
-                        self.consumed_keys.insert(physical, toggle);
-                        if let Some(renderer) = &mut self.renderer {
-                            match palette.key(renderer, &event, mods, toggle) {
-                                Ok(outcome) => {
-                                    if outcome == palette::Outcome::Dismiss {
-                                        self.consumed_keys.insert(physical, true);
-                                    }
-                                    self.palette_outcome(event_loop, outcome);
-                                }
-                                Err(err) => eprintln!("teal: palette input failed: {err:#}"),
-                            }
-                        }
-                        return;
-                    }
-                    // A release still reaching here belongs to a key pressed
-                    // before the palette opened. Preserve its terminal pairing.
-                }
                 let interrupt = mods == ModifiersState::CONTROL
                     && (key_event.key == key::Key::KeyC
                         || key_event.unshifted_codepoint == u32::from('c'));
@@ -2664,11 +2523,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Ime(event) => {
-                if let Some(palette) = self.palette.as_mut().filter(|_| self.island.active()) {
-                    palette.ime(&event);
-                    self.request_content_redraw();
-                    return;
-                }
                 if self.key_debug {
                     eprintln!("teal: ime {event:?}");
                 }
@@ -2722,11 +2576,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.update_layout_for_size(size);
                 let now = Instant::now();
                 let pane_motion = self.pane_motion_active() || !self.pane_exits.is_empty();
-                let shell_motion = self.island.next_frame(now, self.motion_interval).is_some();
-                let reduced_motion =
-                    (pane_motion || shell_motion) && crate::renderer::os_reduced_motion();
+                let reduced_motion = pane_motion && crate::renderer::os_reduced_motion();
                 if dpi_changed
-                    || (pane_motion && reduced_motion)
+                    || reduced_motion
                     || previous_content != self.layout.as_ref().map(|layout| layout.content)
                     || self
                         .layout_motion
@@ -2743,12 +2595,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.presented_motion = None;
                 }
                 self.pane_exits.retain(|exit| !exit.timeline.finished(now));
-                if reduced_motion {
-                    self.island.finish_motion();
-                }
-                if self.island.finished_exit(now) {
-                    self.palette = None;
-                }
                 if self.font_motion.as_ref().is_some_and(|motion| {
                     motion.timeline.finished(now)
                         || reduced_motion
@@ -2773,7 +2619,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 .flatten()
                 .chain(self.pane_exits.iter().map(|exit| &exit.timeline))
                 .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
-                .chain(self.island.next_frame(now, self.motion_interval))
                 .min();
 
                 self.image_frame_at = None;
@@ -2889,22 +2734,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
-                let draw = |renderer: &mut Renderer, shell: ShellFrame<'_>| {
-                    renderer.render_panes(&panes, None, shell, clear_rgb)
-                };
-                let result =
-                    if let (Some(palette), Some(window)) = (&mut self.palette, &self.window) {
-                        palette.draw(
-                            renderer,
-                            window,
-                            now,
-                            (&self.island, (&self.config.colors).into()),
-                            draw,
-                        )
-                    } else {
-                        draw(renderer, ShellFrame::EMPTY)
-                    };
-                if let Err(err) = result {
+                if let Err(err) = renderer.render_panes(&panes, None, clear_rgb) {
                     eprintln!("teal: render failed: {err:#}");
                     return;
                 }
@@ -2918,9 +2748,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     {
                         session.render_state_mut().clean();
                     }
-                }
-                if self.palette.is_some() {
-                    self.sync_cursor();
                 }
             }
             _ => {}

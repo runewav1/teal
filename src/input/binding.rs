@@ -783,9 +783,6 @@ pub enum Action {
     /// Toggle mouse reporting.
     ToggleMouseReporting,
 
-    /// Toggle the command palette.
-    ToggleCommandPalette,
-
     /// Toggle the quick terminal.
     ToggleQuickTerminal,
 
@@ -1164,10 +1161,6 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::ToggleMouseReporting)
             }
-            "toggle_command_palette" => {
-                no_param(param)?;
-                Ok(Self::ToggleCommandPalette)
-            }
             "toggle_quick_terminal" => {
                 no_param(param)?;
                 Ok(Self::ToggleQuickTerminal)
@@ -1288,7 +1281,6 @@ impl Action {
             | Self::ToggleWindowFloatOnTop
             | Self::ToggleSecureInput
             | Self::ToggleMouseReporting
-            | Self::ToggleCommandPalette
             | Self::ToggleBackgroundOpacity
             | Self::ShowOnScreenKeyboard
             | Self::ResetWindowSize
@@ -1416,7 +1408,6 @@ impl Action {
             Self::ToggleWindowFloatOnTop => "toggle_window_float_on_top",
             Self::ToggleSecureInput => "toggle_secure_input",
             Self::ToggleMouseReporting => "toggle_mouse_reporting",
-            Self::ToggleCommandPalette => "toggle_command_palette",
             Self::ToggleQuickTerminal => "toggle_quick_terminal",
             Self::ToggleVisibility => "toggle_visibility",
             Self::ToggleBackgroundOpacity => "toggle_background_opacity",
@@ -1489,7 +1480,6 @@ impl fmt::Display for Action {
             | Self::ToggleWindowFloatOnTop
             | Self::ToggleSecureInput
             | Self::ToggleMouseReporting
-            | Self::ToggleCommandPalette
             | Self::ToggleQuickTerminal
             | Self::ToggleVisibility
             | Self::ToggleBackgroundOpacity

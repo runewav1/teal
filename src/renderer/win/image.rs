@@ -13,7 +13,7 @@ use crate::renderer::SurfaceRect;
 use crate::terminal::kitty::{graphics_command::Format, graphics_pixel::rgba_from_format};
 use crate::terminal::render::{ImageLayer, ImagePixels, ImagePlacement, RenderState};
 
-use super::shell::{IMAGE_CONSTANT_COUNT as CONSTANT_COUNT, Pipeline, Shader, create_pipeline};
+use super::quad::{IMAGE_CONSTANT_COUNT as CONSTANT_COUNT, Pipeline, Shader, create_pipeline};
 use super::text::create_upload_buffer;
 use super::transition_resource;
 

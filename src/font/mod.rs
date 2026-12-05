@@ -23,7 +23,6 @@ pub use atlas::{Atlas, AtlasKind, AtlasPage, AtlasRegion, AtlasSet, DirtyRegion,
 pub use cache::{GlyphCache, SimpleGlyph};
 pub use metrics::{FaceMetrics, Metrics};
 pub use raster::{GlyphContent, GlyphKey, PixelSize, RasterizedGlyph, Rasterizer};
-pub(crate) use shape::grapheme_ranges;
 pub use shape::{ShapedGlyph, ShapedRun};
 
 /// Families tried in order when the user has not configured a font.
@@ -142,35 +141,11 @@ impl FontStack {
     /// `family` overrides the default monospace search. `size_px` is the
     /// requested pixel size; metrics are computed from it immediately.
     pub fn load(family: Option<&str>, size_px: f32) -> Result<Self> {
-        Self::load_with_primary(size_px, |db| resolve_primary(db, family), family)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn load_ui(family: Option<&str>, system_family: &str, size_px: f32) -> Result<Self> {
-        Self::load_with_primary(
-            size_px,
-            |db| {
-                [family, Some(system_family), Some("Segoe UI")]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|family| query_family(db, family))
-                    .or_else(|| db.query(&query(&[Family::SansSerif])))
-                    .context("no UI font is available")
-            },
-            None,
-        )
-    }
-
-    fn load_with_primary(
-        size_px: f32,
-        resolve: impl FnOnce(&Database) -> Result<fontdb::ID>,
-        family: Option<&str>,
-    ) -> Result<Self> {
         let size_px = size_px.max(1.0);
         let mut db = Database::new();
         db.load_system_fonts();
 
-        let primary_id = resolve(&db)?;
+        let primary_id = resolve_primary(&db, family)?;
         let mut source_data = HashMap::new();
         let primary = FaceId(0);
         let primary_face = load_face(&db, &mut source_data, primary_id, primary, None)
@@ -438,11 +413,6 @@ impl FontStack {
     /// Shape complete graphemes with the same face preference as simple cells.
     pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
         shape::shape_text(self, text, bold, &[])
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn shape_ui(&mut self, text: &str, bold: bool) -> Vec<(ShapedRun, bool)> {
-        shape::shape_ui(self, text, bold)
     }
 }
 

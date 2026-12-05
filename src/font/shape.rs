@@ -55,36 +55,6 @@ pub(super) fn shape_text(
     shape_direction(stack, text, bold, features, Direction::LeftToRight)
 }
 
-#[cfg(any(windows, test))]
-pub(super) fn shape_ui(stack: &mut FontStack, text: &str, bold: bool) -> Vec<(ShapedRun, bool)> {
-    let bidi = unicode_bidi::BidiInfo::new(text, None);
-    let mut result = Vec::new();
-    for paragraph in &bidi.paragraphs {
-        let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
-        for range in runs.into_iter().filter(|range| !range.is_empty()) {
-            let rtl = levels[range.start].is_rtl();
-            let direction = if rtl {
-                Direction::RightToLeft
-            } else {
-                Direction::LeftToRight
-            };
-            let mut shaped = shape_direction(stack, &text[range.clone()], bold, &[], direction);
-            if rtl {
-                shaped.reverse();
-            }
-            for run in &mut shaped {
-                run.byte_range.start += range.start;
-                run.byte_range.end += range.start;
-                for glyph in &mut run.glyphs {
-                    glyph.cluster += range.start as u32;
-                }
-            }
-            result.extend(shaped.into_iter().map(|run| (run, rtl)));
-        }
-    }
-    result
-}
-
 fn shape_direction(
     stack: &mut FontStack,
     text: &str,

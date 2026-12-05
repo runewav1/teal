@@ -123,7 +123,7 @@ Options:
             "\
 Usage: teal +list-actions [options]
 
-List the actions available to the command palette and keybindings.
+List named actions available for keybindings.
 
 Options:
   --docs  Include each command's title and description"

@@ -9,7 +9,7 @@
 //!   reflects every variant of the keybind action enum. Teal has no equivalent
 //!   runtime reflection, so this command lists the actions that appear in
 //!   [`crate::input::command::defaults`]. That table covers the actions exposed
-//!   through the command palette but not every parseable action.
+//!   by the named action table rather than every parseable action.
 //! - `--docs` prints the command title and description instead of generated
 //!   documentation.
 

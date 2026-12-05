@@ -40,11 +40,11 @@
 //!   continues. `Config::load_file` still returns I/O errors, like upstream.
 //! - An empty value resets repeatable lists, optional values, and most scalar
 //!   fields to their declared default. A few verbatim keys (`key-remap`,
-//!   `command-palette-entry`, `input`) only clear their list.
+//!   `input`) only clear their list.
 //! - `window-padding-x` and `window-padding-y` reuse one
 //!   [`window::WindowPadding`] type; Ghostty names the fields
 //!   `top_left`/`bottom_right` for both.
-//! - `link`, `key-remap`, `command-palette-entry`, and `input` are recorded but
+//! - `link`, `key-remap`, and `input` are recorded but
 //!   not interpreted. `link` reports `not implemented`, matching upstream's
 //!   current parser. The other three are stored verbatim for a future input
 //!   layer.
@@ -66,7 +66,6 @@ pub mod path;
 pub mod platform;
 pub mod quick_terminal;
 pub mod terminal;
-pub mod ui;
 pub mod value;
 pub(crate) mod watch;
 pub mod window;
@@ -338,8 +337,6 @@ pub struct Config {
     pub colors: Colors,
     /// Font options.
     pub font: FontConfig,
-    /// Application shell typography, independent of the terminal grid.
-    pub ui: ui::UiConfig,
     /// Window options.
     pub window: WindowConfig,
     /// Cursor options.
@@ -379,8 +376,6 @@ pub struct Config {
     /// `key-remap` entries, stored verbatim until the input layer consumes
     /// them.
     pub key_remap: Vec<String>,
-    /// `command-palette-entry` entries, stored verbatim.
-    pub command_palette_entry: Vec<String>,
     /// `input` entries, stored verbatim.
     pub input: Vec<String>,
     /// Keybindings, including platform defaults.
@@ -408,7 +403,6 @@ impl Default for Config {
             theme: None,
             colors: Colors::default(),
             font: FontConfig::default(),
-            ui: ui::UiConfig::default(),
             window: WindowConfig::default(),
             cursor: CursorConfig::default(),
             mouse: MouseConfig::default(),
@@ -427,7 +421,6 @@ impl Default for Config {
             link_osc8: true,
             link_previews: LinkPreviews::True,
             key_remap: Vec::new(),
-            command_palette_entry: Vec::new(),
             input: Vec::new(),
             keybinds: Keybinds::default(),
             diagnostics: Vec::new(),
@@ -995,22 +988,8 @@ impl Config {
                 self.font.size = or_default(value, FontConfig::default().size, value::parse_f32)?;
             }
             "font-ligatures" => self.font.ligatures = bool_value(value, false)?,
-            "ui:font-family" => {
-                self.ui.font_family = optional_string(value)?.filter(|family| family != "system");
-            }
-            "ui:font-size" => {
-                self.ui.font_size = match value {
-                    Some("system" | "") => None,
-                    Some(value) => {
-                        let size = value::parse_f32(value)?;
-                        if !(1.0..=256.0).contains(&size) {
-                            return Err(ValueError::InvalidValue.into());
-                        }
-                        Some(size)
-                    }
-                    None => return Err(ValueError::ValueRequired.into()),
-                };
-            }
+            // Accept settings from configs written before the palette was removed.
+            "ui:font-family" | "ui:font-size" | "command-palette-entry" => {}
             "font-feature" => self.font.feature.parse(value)?,
             "font-variation" => {
                 if value == Some("") {
@@ -1904,14 +1883,6 @@ impl Config {
                     self.key_remap.clear();
                 } else {
                     self.key_remap.push(value::required(value)?.to_owned());
-                }
-            }
-            "command-palette-entry" => {
-                if value == Some("") {
-                    self.command_palette_entry.clear();
-                } else {
-                    self.command_palette_entry
-                        .push(value::required(value)?.to_owned());
                 }
             }
             "input" => {

@@ -46,8 +46,6 @@ pub struct SimpleGlyph {
 pub struct GlyphCache {
     stack: FontStack,
     rasterizer: Rasterizer,
-    #[cfg(windows)]
-    ui_rasterizer: Rasterizer,
     atlas: AtlasSet,
     /// Resolved `(face, glyph id)` for single-codepoint ASCII cells.
     ///
@@ -89,8 +87,6 @@ impl GlyphCache {
         Self {
             stack,
             rasterizer: Rasterizer::with_hinting(hinting),
-            #[cfg(windows)]
-            ui_rasterizer: Rasterizer::new(),
             atlas: AtlasSet::new(),
             simple_ascii: [[None; 128]; 2],
             ascii_region: [[None; 128]; 2],
@@ -320,29 +316,6 @@ impl GlyphCache {
         self.atlas.insert(key, raster)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn ui_glyph(
-        &mut self,
-        stack: &FontStack,
-        face: FaceId,
-        glyph_id: u16,
-        bold: bool,
-    ) -> Option<AtlasRegion> {
-        // Face IDs are local to a stack. Reserve the high bit for UI glyphs
-        // so both stacks can share the GPU atlas and draw pipeline.
-        let key = GlyphKey {
-            face: FaceId(face.0 | (1 << (usize::BITS - 1))),
-            glyph_id,
-            size: PixelSize::from_px(stack.size_px()),
-            bold: bold && !stack.is_bold_face(face),
-        };
-        if let Some(region) = self.atlas.get(&key) {
-            return Some(*region);
-        }
-        let raster = self.ui_rasterizer.rasterize(stack.face(face), key)?;
-        self.atlas.insert(key, raster)
-    }
-
     /// Whether a glyph is already in the atlas.
     pub fn contains(&self, face: FaceId, glyph_id: u16, bold: bool) -> bool {
         let synthetic = bold && !self.stack.is_bold_face(face);
@@ -374,8 +347,6 @@ impl GlyphCache {
     /// Drop size-keyed glyphs and reset the CPU atlas.
     pub fn clear_glyphs(&mut self) {
         self.rasterizer.clear();
-        #[cfg(windows)]
-        self.ui_rasterizer.clear();
         self.atlas = AtlasSet::new();
         self.simple_ascii = [[None; 128]; 2];
         self.ascii_region = [[None; 128]; 2];

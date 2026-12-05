@@ -1,23 +1,10 @@
-// Teal shell vertex shader.
-//
-// One panel is one quad generated from SV_VertexID. Panel geometry and colors
-// arrive as root constants, so the shell needs no vertex or instance buffer.
+// Generate a textured quad from its rectangle and SV_VertexID.
 
-cbuffer Panel : register(b0)
+cbuffer Quad : register(b0)
 {
     float4 rect;          // x, y, width, height
     float4 radii;         // top-left, top-right, bottom-right, bottom-left
     float2 positionScale; // pixels -> clip space
-#ifdef ISLAND_MASK
-    float2 padding;
-    float4 materialA;
-    float4 materialB;
-    float2 shoulders;
-#endif
-    float borderWidth;
-    float padding0;
-    float4 fill;          // premultiplied
-    float4 border;        // premultiplied
 };
 
 struct PSInput
@@ -36,9 +23,6 @@ PSInput main(uint vertexId : SV_VertexID)
 
     PSInput output;
     output.local = corner * rect.zw;
-#ifdef ISLAND_MASK
-    output.local.x += shoulders.x * (2.0 * corner.x - 1.0);
-#endif
     float2 pixel = rect.xy + output.local;
     output.position = float4(pixel * positionScale + float2(-1.0, 1.0), 0.0, 1.0);
     output.size = rect.zw;

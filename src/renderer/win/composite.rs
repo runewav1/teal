@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SA
 
 use crate::renderer::{BackdropBlur, SurfaceRect, effects::RoundedMask};
 
-use super::shell::{
+use super::quad::{
     CONSTANT_COUNT, FILTER_CONSTANT_COUNT, Pipeline, Shader, create_pipeline, mask_constants,
     scissor,
 };

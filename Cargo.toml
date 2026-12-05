@@ -23,7 +23,6 @@ portable-pty = { path = "vendor/portable-pty" }
 rustybuzz = "0.20"
 swash = "0.2"
 tempfile = "3"
-unicode-bidi = "0.3"
 winit = "0.30"
 
 [target.'cfg(target_os = "linux")'.dependencies]

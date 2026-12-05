@@ -62,7 +62,7 @@ use windows::core::{PCSTR, s};
 use std::sync::Arc;
 
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, PAGE_SIZE, ShapedRun};
-use crate::renderer::{ColorConfig, PaneFrame, ShellText, TextAlign};
+use crate::renderer::{ColorConfig, PaneFrame};
 use crate::terminal::color::RGB;
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
@@ -280,8 +280,6 @@ pub(super) struct TextPipeline {
     frame_draws: Vec<PaneDraw>,
     /// Cell-color bitmaps for the current frame, indexed by [`PaneDraw::bg_index`].
     frame_bgs: Vec<Arc<Vec<[u8; 4]>>>,
-    /// End of the cached pane data, before any temporary shell labels.
-    pane_geometry_end: (usize, usize),
     /// Whether the cached pane geometry matches `frame_keys`.
     frame_valid: bool,
     /// Per-pane geometry reuse; `TEAL_RENDER_CACHE=0` rebuilds every frame.
@@ -386,7 +384,6 @@ impl TextPipeline {
             frame_generations: Vec::new(),
             frame_draws: Vec::new(),
             frame_bgs: Vec::new(),
-            pane_geometry_end: (0, 0),
             frame_valid: false,
             cache_enabled: true,
             bg_texture: None,
@@ -549,8 +546,6 @@ impl TextPipeline {
                 .map(|pane| pane.generation)
                 .eq(self.frame_generations.iter().copied())
         {
-            self.instances.truncate(self.pane_geometry_end.0);
-            self.batches.truncate(self.pane_geometry_end.1);
             return Ok(FrameBuild {
                 panes_rebuilt: 0,
                 rows_rebuilt: 0,
@@ -682,7 +677,6 @@ impl TextPipeline {
         self.panes
             .retain(|entry| self.frame_keys.iter().any(|key| key.id == entry.key.id));
 
-        self.pane_geometry_end = (self.instances.len(), self.batches.len());
         self.frame_valid = true;
 
         Ok(FrameBuild {
@@ -692,64 +686,6 @@ impl TextPipeline {
             assemble_ns,
             upload_ns: 0,
         })
-    }
-
-    pub(super) fn append_shell_text(
-        &mut self,
-        cache: &mut GlyphCache,
-        stack: &mut crate::font::FontStack,
-        label: &ShellText<'_>,
-    ) -> Range<usize> {
-        let start = self.batches.len();
-        if label.text.is_empty()
-            || label.color[3] == 0
-            || !label.anchor.iter().all(|coordinate| coordinate.is_finite())
-        {
-            return start..start;
-        }
-        let runs = stack.shape_ui(label.text, label.bold);
-        let advance: f32 = runs
-            .iter()
-            .flat_map(|(run, _)| &run.glyphs)
-            .map(|glyph| glyph.x_advance)
-            .sum();
-        let [x, baseline] = label.anchor;
-        let x = x - match label.align {
-            TextAlign::Left => 0.0,
-            TextAlign::Center => advance * 0.5,
-            TextAlign::Right => advance,
-        };
-        position_glyph_runs(
-            |face, id| cache.ui_glyph(stack, face, id, label.bold),
-            runs.iter().map(|(run, _)| run),
-            [x, baseline],
-            None,
-            label.color,
-            |kind, instance| {
-                // Merge neighboring glyphs on the same page without reordering
-                // overlapping glyphs from different faces/atlas pages.
-                let previous = self
-                    .batches
-                    .len()
-                    .checked_sub(1)
-                    .filter(|&index| index >= start);
-                if let Some(batch) = previous.map(|index| &mut self.batches[index])
-                    && batch.kind == kind
-                {
-                    batch.count += 1;
-                } else {
-                    self.batches.push(Batch {
-                        layer: Layer::Text,
-                        kind,
-                        start: self.instances.len() as u32,
-                        count: 1,
-                    });
-                }
-                self.instances.push(instance);
-            },
-        );
-        collect_atlas_damage(&mut self.pending_uploads, cache);
-        start..self.batches.len()
     }
 
     pub(super) fn pane_draw(&self, index: usize) -> &PaneDraw {
