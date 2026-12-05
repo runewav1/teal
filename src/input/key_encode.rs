@@ -238,9 +238,14 @@ fn kitty(out: &mut Vec<u8>, event: &KeyEvent<'_>, opts: Options) {
                 }
             }
 
-            // Send plain-text non-modified text directly to the terminal.
-            // We don't send release events because those are specially encoded.
-            if !event.utf8.is_empty() && binding_mods.empty() && event.action != Action::Release {
+            // Shift can produce printable text such as ':' or 'A'. Keep that
+            // text on press and repeat; release events use the encoded key.
+            if !event.utf8.is_empty()
+                && !binding_mods.ctrl
+                && !binding_mods.alt
+                && !binding_mods.super_key
+                && event.action != Action::Release
+            {
                 // We only do this for printable characters. We should
                 // inspect the real unicode codepoint properties here but
                 // the real world issue is usually control characters.
@@ -1889,7 +1894,7 @@ mod tests {
                 ..Options::default()
             },
         );
-        assert_eq!(b"\x1b[97:65;2u", out.as_slice());
+        assert_eq!(b"A", out.as_slice());
     }
 
     #[test]
@@ -1908,6 +1913,7 @@ mod tests {
             Options {
                 kitty_flags: KittyFlags {
                     disambiguate: true,
+                    report_all: true,
                     report_alternates: true,
                     ..KittyFlags::default()
                 },
@@ -1946,6 +1952,35 @@ mod tests {
             },
         );
         assert_eq!(b"\x1b[106;65;74u", out.as_slice());
+    }
+
+    #[test]
+    fn kitty_shifted_colon_is_text_when_reporting_events() {
+        let opts = Options {
+            kitty_flags: KittyFlags {
+                disambiguate: true,
+                report_events: true,
+                ..KittyFlags::default()
+            },
+            ..Options::default()
+        };
+        for action in [Action::Press, Action::Repeat] {
+            let out = enc_kitty(
+                &KeyEvent {
+                    action,
+                    key: Key::Semicolon,
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::default()
+                    },
+                    utf8: ":",
+                    unshifted_codepoint: u32::from(';'),
+                    ..Default::default()
+                },
+                opts,
+            );
+            assert_eq!(out, b":");
+        }
     }
 
     #[test]
