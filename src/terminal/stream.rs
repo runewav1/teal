@@ -1717,7 +1717,7 @@ pub(super) fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: parser:
         }
         b'c' => {
             let req = match inter.len() {
-                0 => Some(device_attributes::Req::Primary),
+                0 if matches!(params, [] | [0]) => Some(device_attributes::Req::Primary),
                 1 if inter[0] == b'>' => Some(device_attributes::Req::Secondary),
                 1 if inter[0] == b'=' => Some(device_attributes::Req::Tertiary),
                 _ => None,

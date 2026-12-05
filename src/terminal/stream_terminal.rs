@@ -297,6 +297,9 @@ pub struct Handler {
     /// Whether CSI 21 t may report the terminal title.
     pub title_report: bool,
 
+    /// Answer DA1 with the default attributes when no host callback is installed.
+    pub(crate) primary_device_attributes_report: bool,
+
     /// Whether DECRQCRA / XTCHECKSUM may report screen contents.
     pub xt_checksum_report: bool,
 
@@ -358,6 +361,7 @@ impl Handler {
             write_pty_hook: None,
             host: None,
             title_report: false,
+            primary_device_attributes_report: false,
             xt_checksum_report: false,
             apc_handler: apc::Handler::new(),
             dcs_handler: dcs::Handler::default(),
@@ -1213,12 +1217,16 @@ impl Handler {
     }
 
     fn report_device_attributes(&mut self, request: device_attributes::Req) {
-        let Some(func) = self.effects.device_attributes else {
-            return;
-        };
-        let attrs = func(self);
         let mut out = String::new();
-        attrs.encode(request, &mut out);
+        if let Some(func) = self.effects.device_attributes {
+            func(self).encode(request, &mut out);
+        } else if request == device_attributes::Req::Primary
+            && self.primary_device_attributes_report
+        {
+            device_attributes::Primary::default().encode(&mut out);
+        } else {
+            return;
+        }
         self.write_pty(out.as_bytes());
     }
 

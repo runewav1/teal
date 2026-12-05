@@ -636,6 +636,31 @@ mod tests {
     }
 
     #[test]
+    fn terminal_answers_primary_device_attributes_only() {
+        use crate::terminal::terminal::{Options, Terminal};
+
+        let buffer = SharedBuffer::default();
+        let io = IoThread::spawn(
+            Box::new(buffer.clone()),
+            SharedResize(Arc::default()),
+            || {},
+        )
+        .unwrap();
+        let terminal = Terminal::init(Options::default()).unwrap();
+        let mut termio = Termio::new(
+            Box::new(terminal),
+            io.writer(),
+            None,
+            Some(&crate::config::Config::default()),
+        );
+
+        termio.feed(b"\x1b[");
+        termio.feed(b"c\x1b[0c\x1b[1c\x1b[>c\x1b[=c\x1b[?62;22c");
+        drop(io);
+        assert_eq!(buffer.take(), b"\x1b[?62;22c\x1b[?62;22c");
+    }
+
+    #[test]
     fn terminal_resize_reports_grid_and_pixel_only_changes() {
         use crate::terminal::terminal::{CellSizePx, Options, Resize, Terminal};
 

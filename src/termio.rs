@@ -74,6 +74,8 @@ impl Termio {
     ) -> Self {
         let mut handler = terminal.vt_handler();
         handler.random_io = Some(&ClipboardEntropy);
+        // OpenConsole waits for DA1 when returning from VT passthrough.
+        handler.primary_device_attributes_report = true;
         let reply_writer = writer.clone();
         handler.set_write_pty_hook(move |data| {
             // Effect replies (DSR, DA, clipboard) are never linefeed
