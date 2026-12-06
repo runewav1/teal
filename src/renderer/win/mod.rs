@@ -1,9 +1,30 @@
 //! Windows renderer: Direct3D 12 drawing, DXGI presentation, and DirectComposition.
 
+// Built-ins share their bytecode across pipeline variants. Debug builds and
+// cross-builds without the Windows compiler DLL still use the HLSL sources.
+macro_rules! shader_bytecode {
+    ($name:literal, $profile:literal $(, $header:literal)?) => {{
+        #[cfg(teal_embedded_shaders)]
+        {
+            let bytes: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".dxbc"));
+            Ok::<_, anyhow::Error>(std::borrow::Cow::Borrowed(bytes))
+        }
+        #[cfg(not(teal_embedded_shaders))]
+        {
+            $crate::renderer::win::shader::compile(
+                concat!($(include_str!($header), "\n",)? include_str!(concat!("shaders/", $name, ".hlsl"))),
+                windows::core::s!($profile),
+                cfg!(debug_assertions),
+            ).map(std::borrow::Cow::<'static, [u8]>::Owned)
+        }
+    }};
+}
+
 mod acrylic;
 mod composite;
 mod image;
 mod quad;
+mod shader;
 mod text;
 mod trail;
 

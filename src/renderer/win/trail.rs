@@ -27,9 +27,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use windows::core::s;
 
-use super::text::{blob_message, compile_shader};
+use super::shader::blob_message;
 use crate::renderer::cursor_trail::TrailQuad;
 
 /// `Trail` cbuffer size in 32-bit values; see `trail_vs.hlsl`.
@@ -141,8 +140,8 @@ impl TrailPipeline {
 }
 
 fn create_pipeline(device: &ID3D12Device) -> Result<Pipeline> {
-    let vertex_shader = compile_shader(include_str!("shaders/trail_vs.hlsl"), s!("vs_5_1"))?;
-    let pixel_shader = compile_shader(include_str!("shaders/trail_ps.hlsl"), s!("ps_5_1"))?;
+    let vertex_shader = shader_bytecode!("trail_vs", "vs_5_1")?;
+    let pixel_shader = shader_bytecode!("trail_ps", "ps_5_1")?;
     let root_signature = create_root_signature(device)?;
 
     let mut blend = D3D12_BLEND_DESC::default();

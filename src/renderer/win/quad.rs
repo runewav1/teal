@@ -1,6 +1,6 @@
 //! Shared Direct3D 12 quad pipelines for pane composition, blur, and images.
 
-use std::mem::ManuallyDrop;
+use std::{borrow::Cow, mem::ManuallyDrop};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::RECT;
@@ -24,9 +24,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use windows::core::s;
 
-use super::text::{blob_message, compile_shader};
+use super::shader::blob_message;
 use crate::renderer::{SurfaceRect, effects::RoundedMask};
 
 /// Root-constant count for pane composition.
@@ -85,8 +84,8 @@ pub(super) fn mask_constants(
 }
 
 pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<Pipeline> {
-    let vertex_shader = compile_shader(include_str!("shaders/quad_vs.hlsl"), s!("vs_5_1"))?;
-    let pixel_shader = compile_pixel_shader(shader)?;
+    let vertex_shader = shader_bytecode!("quad_vs", "vs_5_1")?;
+    let pixel_shader = pixel_shader(shader)?;
     let root_signature = create_root_signature(device, shader)?;
 
     let mut blend = D3D12_BLEND_DESC::default();
@@ -165,16 +164,16 @@ pub(super) fn create_pipeline(device: &ID3D12Device, shader: Shader) -> Result<P
     })
 }
 
-fn compile_pixel_shader(shader: Shader) -> Result<Vec<u8>> {
-    const MASK: &str = include_str!("shaders/rounded_mask.hlsl");
-    let shader = match shader {
-        Shader::Composite | Shader::Layer => include_str!("shaders/composite_ps.hlsl"),
-        Shader::Blur => include_str!("shaders/backdrop_blur_ps.hlsl"),
-        Shader::Image => {
-            return compile_shader(include_str!("shaders/image_ps.hlsl"), s!("ps_5_1"));
+fn pixel_shader(shader: Shader) -> Result<Cow<'static, [u8]>> {
+    match shader {
+        Shader::Composite | Shader::Layer => {
+            shader_bytecode!("composite_ps", "ps_5_1", "shaders/rounded_mask.hlsl")
         }
-    };
-    compile_shader(&format!("{MASK}\n{shader}"), s!("ps_5_1"))
+        Shader::Blur => {
+            shader_bytecode!("backdrop_blur_ps", "ps_5_1", "shaders/rounded_mask.hlsl")
+        }
+        Shader::Image => shader_bytecode!("image_ps", "ps_5_1"),
+    }
 }
 
 fn create_root_signature(device: &ID3D12Device, shader: Shader) -> Result<ID3D12RootSignature> {
@@ -260,11 +259,10 @@ mod tests {
     use super::*;
     #[test]
     fn shaders_compile() {
-        compile_shader(include_str!("shaders/quad_vs.hlsl"), s!("vs_5_1"))
-            .expect("quad vertex shader");
-        compile_pixel_shader(Shader::Composite).expect("compositor pixel shader");
-        compile_pixel_shader(Shader::Blur).expect("backdrop blur pixel shader");
-        compile_pixel_shader(Shader::Image).expect("Kitty image pixel shader");
+        shader_bytecode!("quad_vs", "vs_5_1").expect("quad vertex shader");
+        pixel_shader(Shader::Composite).expect("compositor pixel shader");
+        pixel_shader(Shader::Blur).expect("backdrop blur pixel shader");
+        pixel_shader(Shader::Image).expect("Kitty image pixel shader");
     }
 
     #[test]

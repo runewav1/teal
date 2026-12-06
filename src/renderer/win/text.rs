@@ -15,10 +15,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_DEBUG, D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile,
-};
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DInclude};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
     D3D12_BLEND_OP_ADD, D3D12_BLEND_SRC_ALPHA, D3D12_COLOR_WRITE_ENABLE_ALL,
@@ -68,6 +65,8 @@ use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
 use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
+
+use super::shader::blob_message;
 
 const MAX_SRV_DESCRIPTORS: u32 = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
@@ -308,16 +307,21 @@ pub(super) struct TextPipeline {
 
 impl TextPipeline {
     pub(super) fn new(device: &ID3D12Device) -> Result<Self> {
-        let vertex_shader = compile_shader(include_str!("shaders/text_vs.hlsl"), s!("vs_5_1"))?;
-        let pixel_shader = compile_shader(include_str!("shaders/text_ps.hlsl"), s!("ps_5_1"))?;
+        let vertex_shader = shader_bytecode!("text_vs", "vs_5_1")?;
+        let pixel_shader = shader_bytecode!("text_ps", "ps_5_1")?;
         let root_signature = create_root_signature(device)?;
-        let pipeline_state =
-            create_pipeline_state(device, &root_signature, &vertex_shader, &pixel_shader, true)?;
+        let pipeline_state = create_pipeline_state(
+            device,
+            &root_signature,
+            vertex_shader.as_ref(),
+            pixel_shader.as_ref(),
+            true,
+        )?;
         let background_pipeline_state = create_pipeline_state(
             device,
             &root_signature,
-            &vertex_shader,
-            &pixel_shader,
+            vertex_shader.as_ref(),
+            pixel_shader.as_ref(),
             false,
         )?;
 
@@ -2678,53 +2682,8 @@ fn box_drawing_stays_opaque_and_joins_over_translucent_cells() {
 #[cfg(test)]
 #[test]
 fn text_shaders_compile_with_pane_draw_constants() {
-    compile_shader(include_str!("shaders/text_vs.hlsl"), s!("vs_5_1")).unwrap();
-    compile_shader(include_str!("shaders/text_ps.hlsl"), s!("ps_5_1")).unwrap();
-}
-
-pub(super) fn compile_shader(source: &str, target: PCSTR) -> Result<Vec<u8>> {
-    let mut blob: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    let mut flags = D3DCOMPILE_ENABLE_STRICTNESS;
-    if cfg!(debug_assertions) {
-        flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-    }
-
-    let result = unsafe {
-        D3DCompile(
-            source.as_ptr() as *const c_void,
-            source.len(),
-            s!("teal_text.hlsl"),
-            None,
-            None::<&ID3DInclude>,
-            s!("main"),
-            target,
-            flags,
-            0,
-            &mut blob,
-            Some(&mut errors),
-        )
-    };
-
-    if let Err(error) = result {
-        let message = errors
-            .map(|blob| blob_message(&blob))
-            .unwrap_or_else(|| error.message());
-        bail!("text shader compilation failed: {message}");
-    }
-
-    let blob = blob.context("shader compilation returned no bytecode")?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    };
-    Ok(bytes.to_vec())
-}
-
-pub(super) fn blob_message(blob: &ID3DBlob) -> String {
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    };
-    String::from_utf8_lossy(bytes).into_owned()
+    shader_bytecode!("text_vs", "vs_5_1").unwrap();
+    shader_bytecode!("text_ps", "ps_5_1").unwrap();
 }
 
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {

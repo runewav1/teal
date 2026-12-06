@@ -65,6 +65,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(windows)'.build-dependencies]
+anyhow = "1"
+windows = { version = "0.101", features = ["Win32_Graphics_Direct3D_Fxc"] }
+
 [workspace]
 resolver = "3"
 exclude = ["vendor/portable-pty", "vendor/filedescriptor"]
