@@ -61,6 +61,12 @@ if (!$Architecture) {
     $Architecture = @($hostArch)
 }
 
+$repoUrl = $Homepage.AbsoluteUri.TrimEnd('/')
+$isGithub = $ScoopBaseUrl -and
+    $repoUrl -match '^https://github\.com/[^/]+/[^/]+$' -and
+    $ScoopBaseUrl.AbsoluteUri -match '/releases/download/'
+$autoupdateBase = $repoUrl + '/releases/download/v$version'
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 Push-Location $repo
@@ -75,6 +81,7 @@ try {
 
     $null = New-Item -ItemType Directory -Force $OutputDirectory
     $manifestArchitectures = [ordered]@{}
+    $autoupdateArchitectures = [ordered]@{}
 
     foreach ($arch in ($Architecture | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)) {
         $target = $targets[$arch]
@@ -106,6 +113,9 @@ try {
         }
         $null = New-Item -ItemType Directory -Force $stage
         Copy-Item -LiteralPath $exe -Destination $stage
+        # The empty resources/ directory lets Scoop's nested persist create
+        # resources/cache without any pre-install hook.
+        $null = New-Item -ItemType Directory -Force (Join-Path $stage 'resources')
 
         $fetchArgs = @{ Architecture = $arch; Destination = $stage }
         if ($Pinned) {
@@ -134,39 +144,34 @@ try {
                 url = "$base/$([IO.Path]::GetFileName($zip))"
                 hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
             }
+            if ($isGithub) {
+                $autoupdateArchitectures[$scoopArchitectures[$arch]] = @{
+                    url = $autoupdateBase + '/teal-$version-windows-' + $arch + '.zip'
+                }
+            }
         }
     }
 
     if ($ScoopBaseUrl) {
-        # Scoop extracts into its own versioned app directory. The post-install
-        # junction makes the same tree visible at ~/.teal/app, and resources/cache
-        # is persisted so shell-integration scripts survive updates.
+        # The executable and resources live under Scoop's own app directory.
+        # Teal creates ~/.teal for config/themes on first launch, so uninstall
+        # and update leave user data alone without any hook scripts.
         $manifest = [ordered]@{
             version = $version
             description = $package.description
             homepage = $Homepage.AbsoluteUri
             license = $package.license
+            notes = 'Config: ~/.teal/config | Themes: ~/.teal/themes (kept on uninstall)'
             architecture = $manifestArchitectures
             bin = 'teal.exe'
             shortcuts = @(, @('teal.exe', 'Teal'))
-            pre_install = 'New-Item -ItemType Directory -Force "$dir\resources" | Out-Null'
             persist = 'resources/cache'
-            post_install = @(
-                '$link = Join-Path $env:USERPROFILE ''.teal\app'''
-                '$null = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE ''.teal'')'
-                '$null = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE ''.teal\themes'')'
-                '$item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue'
-                'if ($item -and !$item.LinkType) { throw "Refusing to replace $link; it is not a junction." }'
-                'attrib -R /L "$link" 2>$null'
-                'cmd /c rmdir "$link" 2>$null'
-                'New-Item -ItemType Junction -Path $link -Value $dir | Out-Null'
-            )
-            post_uninstall = @(
-                '$link = Join-Path $env:USERPROFILE ''.teal\app'''
-                'attrib -R /L "$link" 2>$null'
-                'cmd /c rmdir "$link" 2>$null'
-            )
-            notes = 'Config: ~/.teal/config | Themes: ~/.teal/themes | App: ~/.teal/app'
+        }
+        if ($isGithub) {
+            $manifest.checkver = @{ github = $repoUrl }
+            $manifest.autoupdate = [ordered]@{ architecture = $autoupdateArchitectures }
+        } else {
+            Write-Warning 'Homepage is not a GitHub repository; omitting checkver/autoupdate.'
         }
         $manifestPath = Join-Path $OutputDirectory 'teal.json'
         $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8

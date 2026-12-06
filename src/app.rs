@@ -309,6 +309,10 @@ pub fn run_with_config(config: Config) -> Result<()> {
 /// The first element of `command` is the program; the rest are arguments. When
 /// absent, the platform default shell is spawned.
 pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> Result<()> {
+    if let Err(err) = crate::config::file::ensure_user_dirs() {
+        eprintln!("teal: could not create the user data directory: {err}");
+    }
+
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
     }

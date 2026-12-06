@@ -2,7 +2,8 @@
 
 param(
     # Defaults to the development resource directory. Installed builds can use
-    # $env:USERPROFILE\.teal\app\resources (or ~/.teal/themes for user themes).
+    # the resources directory next to teal.exe, or ~/.teal/themes for user
+    # themes.
     [string]$ResourcesDir = $env:TEAL_RESOURCES_DIR
 )
 

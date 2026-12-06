@@ -21,10 +21,13 @@
 //!   `ghostty/config.ghostty` and its legacy paths.
 //! - Theme lookup searches the user theme directory, the pre-rebrand user
 //!   theme directory, and then the installed resources directory. Windows uses
-//!   `~/.teal/themes` for user themes and `~/.teal/app/resources` (when the
-//!   installed layout exists) for resources; other platforms keep
-//!   `TEAL_RESOURCES_DIR` or `<prefix>/share/teal`. Ghostty's theme collection
-//!   can be installed with `scripts/install-ghostty-themes.ps1`.
+//!   `~/.teal/themes` for user themes and `<exe>/resources` for resources;
+//!   other platforms keep `TEAL_RESOURCES_DIR` or `<prefix>/share/teal`.
+//!   Ghostty's theme collection can be installed with
+//!   `scripts/install-ghostty-themes.ps1`.
+//! - On Windows the application creates `~/.teal` and `~/.teal/themes` on
+//!   startup. Scoop only owns the executable and resources, so uninstalling or
+//!   updating leaves the user configuration and themes in place.
 
 use std::fs;
 use std::io;
@@ -160,6 +163,28 @@ fn windows_user_dir() -> Option<PathBuf> {
     super::path::home_dir().map(|home| home.join(".teal"))
 }
 
+/// Create the Windows user data directories (`~/.teal` and `~/.teal/themes`).
+///
+/// This is called once at application startup. The configuration file is left
+/// alone until the user creates it (for example with `+edit-config`), so first
+/// launch does not invent a config. On other platforms the existing XDG
+/// directories are used by their owners and nothing is created here.
+pub fn ensure_user_dirs() -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let Some(root) = windows_user_dir() else {
+            return Ok(());
+        };
+        ensure_user_dirs_at(&root)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_user_dirs_at(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root.join("themes"))
+}
+
 /// The pre-rebrand Mina configuration directory.
 ///
 /// This is a fallback for existing configuration and themes so those files
@@ -186,34 +211,41 @@ pub fn theme_dir() -> Option<PathBuf> {
 
 /// The installed resources directory, used for bundled themes and assets.
 ///
-/// `TEAL_RESOURCES_DIR` overrides the location. On Windows the Scoop layout
-/// puts resources at `~/.teal/app/resources`; when that app directory does not
-/// exist (a source build), the conventional `<prefix>/share/teal` layout is
-/// used relative to the executable instead.
+/// `TEAL_RESOURCES_DIR` overrides the location. On Windows an installed build
+/// keeps resources next to the executable (`<exe>/resources`); a source build
+/// with the older `<prefix>/share/teal` layout keeps using that. Other
+/// platforms keep `<prefix>/share/teal`.
 pub fn resources_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {
         return Some(PathBuf::from(dir));
     }
 
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+
     #[cfg(windows)]
-    if let Some(app) = windows_user_dir().map(|dir| dir.join("app"))
-        && app.exists()
     {
-        return Some(app.join("resources"));
+        let local = parent.join("resources");
+        if local.exists() {
+            return Some(local);
+        }
     }
 
-    let exe = std::env::current_exe().ok()?;
-    let canonical = exe.parent()?.join("..").join("share").join("teal");
+    let canonical = parent.join("..").join("share").join("teal");
     if canonical.exists() {
         return Some(canonical);
     }
 
     // An existing pre-rebrand installation keeps its bundled resources.
-    let legacy = exe.parent()?.join("..").join("share").join("mina");
+    let legacy = parent.join("..").join("share").join("mina");
     if legacy.exists() {
         return Some(legacy);
     }
 
+    #[cfg(windows)]
+    return Some(parent.join("resources"));
+
+    #[cfg(not(windows))]
     Some(canonical)
 }
 
@@ -334,5 +366,15 @@ mod tests {
     fn strips_one_layer_of_quotes() {
         let parsed: Vec<_> = lines("title = \"hello world\"\n").collect();
         assert_eq!(parsed[0].value, Some("hello world"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_windows_theme_dir() {
+        let root = std::env::temp_dir().join(format!("teal-user-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        ensure_user_dirs_at(&root).expect("create user dirs");
+        assert!(root.join("themes").is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -30,6 +30,7 @@ Each ZIP has a flat root and contains:
 teal.exe
 OpenConsole.exe
 conpty.dll
+resources/
 third_party/windows-terminal/LICENSE
 third_party/windows-terminal/NOTICE.md
 ```
@@ -50,26 +51,35 @@ NuGet package hash for pinned versions.
 ## Runtime layout (Windows)
 
 ```
-~/.teal/config                         configuration file
-~/.teal/themes/                        user themes
-~/.teal/app/                           teal.exe, OpenConsole.exe, conpty.dll
-~/.teal/app/resources/cache/           shell-integration scripts (persisted)
-~/.teal/app/resources/docs/            bundled documentation (future)
+~/.teal/config                        configuration file
+~/.teal/themes/                       user themes
+<scoop app>/teal.exe                  executable plus ConPTY host
+<scoop app>/OpenConsole.exe
+<scoop app>/conpty.dll
+<scoop app>/resources/cache/          shell-integration scripts (persisted)
+<scoop app>/resources/docs/           bundled documentation (future)
 ```
 
-`~/.teal/app` is the app directory. With Scoop it is a junction to the current
-Scoop version, so `~/.teal/app/teal.exe` follows updates. `resources/cache` is
-a Scoop persisted path, so caches survive version upgrades.
+The application creates `~/.teal` and `~/.teal/themes` on first launch. The
+config file is only created by an explicit `+edit-config` (or manually). User
+data is intentionally outside Scoop's app directory: uninstalling, updating, or
+even `scoop uninstall --purge` leaves the config and themes in `~/.teal`.
+`resources/cache` is the only Scoop-managed mutable path and uses the standard
+`persist` field, so it survives upgrades.
+
+The executable lives under Scoop's normal versioned app directory. The old
+`~/.teal/app` junction is gone; Teal does not depend on its own location for
+config or themes.
 
 ## Scoop
 
-The generated `dist/teal.json` is a complete manifest. To publish:
+The generated `dist/teal.json` is a complete, script-free manifest. To publish:
 
 1. Upload the ZIPs to the directory used for `-ScoopBaseUrl` (for example a
    GitHub release).
-2. Copy `dist/teal.json` into a bucket repository (for example
-   `runewav1/scoop-bucket`) under `bucket/teal.json`, then commit and push.
-3. Users install once with:
+2. Copy `dist/teal.json` into a bucket repository under `bucket/teal.json`
+   (for example `runewav1/scoop-bucket`), then commit and push.
+3. Users install with:
 
    ```powershell
    scoop bucket add runewav1 https://github.com/runewav1/scoop-bucket
@@ -78,15 +88,24 @@ The generated `dist/teal.json` is a complete manifest. To publish:
 
 Scoop verifies the ZIP hash, extracts into its own versioned app directory,
 creates the `teal` shim in `~/scoop/shims` (on `PATH`), writes the Start menu
-shortcut, and runs the manifest hooks that expose the tree at `~/.teal/app`.
+shortcut, and persists `resources/cache`. There are no pre/post install or
+uninstall scripts.
 
-To update, `scoop update teal` installs the next manifest version and
-re-points the current version. There is one Windows constraint: a running
-`teal.exe` cannot be replaced. Scoop refuses updates while Teal is running, and
-a `scoop update teal` typed inside Teal itself will fail for the same reason.
+When the homepage is a GitHub repository, the manifest also gets `checkver`
+(GitHub) and an `autoupdate` block for the `teal-$version-windows-<arch>.zip`
+asset names. The generated manifest still contains a hash for the current
+release; Scoop's updater recomputes hashes when it parks a new version. If the
+artifacts are not hosted on GitHub releases, `checkver`/`autoupdate` are
+omitted and the manifest has to be updated by the publish script.
+
+This shape is intended to be acceptable for `ScoopInstaller/Extras`: GUI app,
+standard install, declarative `persist`, and no hook scripts. Submit an issue
+first, then a PR once the release is considered stable.
+
+To update, `scoop update teal` installs the next manifest version and re-points
+the current version. There is one Windows constraint: a running `teal.exe`
+cannot be replaced. Scoop refuses updates while Teal is running, and a
+`scoop update teal` typed inside Teal itself will fail for the same reason.
 Updating from inside the terminal therefore needs a small detached updater
 that waits for Teal to exit, runs `scoop update teal`, and optionally relaunches
 Teal. Until that exists, close Teal and update from another shell.
-
-Future manifests can add Scoop `checkver` and `autoupdate` entries once the
-release asset naming and bucket repository are final.

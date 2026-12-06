@@ -36,10 +36,10 @@ impl ScriptKind {
 /// Directory for extracted scripts.
 ///
 /// `TEAL_RESOURCES_DIR/cache/shell-integration` when that variable is set. On
-/// Windows the installed Scoop layout uses
-/// `~/.teal/app/resources/cache/shell-integration`; a source build falls back
-/// to `<exe>/../share/teal/cache/shell-integration`. Other platforms keep
-/// `$XDG_DATA_HOME/teal/shell-integration` (or
+/// Windows the installed layout uses `<exe>/resources/cache/shell-integration`
+/// (Scoop persists `resources/cache` across updates); a source build with the
+/// older `<prefix>/share/teal` layout uses that directory. Other platforms
+/// keep `$XDG_DATA_HOME/teal/shell-integration` (or
 /// `~/.local/share/teal/shell-integration`).
 pub fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {

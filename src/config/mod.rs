@@ -34,10 +34,10 @@
 //!   the configuration and re-reads the variant's theme file.
 //! - Theme lookup searches [`file::theme_dirs`]: the user theme directory, the
 //!   pre-rebrand user theme directory, and then the installed resources
-//!   directory. Windows uses `~/.teal/themes` and
-//!   `~/.teal/app/resources/themes`; other platforms keep
-//!   `TEAL_RESOURCES_DIR/themes` or `<prefix>/share/teal/themes`. Ghostty ships
-//!   built-in themes; Teal does not.
+//!   directory. Windows uses `~/.teal/themes` and `<exe>/resources/themes`;
+//!   other platforms keep `TEAL_RESOURCES_DIR/themes` or
+//!   `<prefix>/share/teal/themes`. Ghostty ships built-in themes; Teal does
+//!   not.
 //! - Diagnostics are recoverable: a bad entry is recorded and loading
 //!   continues. `Config::load_file` still returns I/O errors, like upstream.
 //! - An empty value resets repeatable lists, optional values, and most scalar
