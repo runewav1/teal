@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::input::paste;
 use crate::pty::PtySize;
 use crate::termio::{self, Termio};
 
@@ -94,6 +95,8 @@ pub enum IoEvent {
     ResizeFailed(String),
     /// Writing to the PTY failed; further writes are dropped.
     WriteFailed(String),
+    /// The destination did not advertise bracketed paste when the result was sent.
+    ActionPasteNeedsBracketedMode,
 }
 
 /// A sink that applies PTY size changes.
@@ -136,14 +139,19 @@ impl WriteRequest {
     }
 }
 
-/// One mailbox message.
-enum Message {
-    /// Write bytes to the child.
-    Write {
+enum InputWrite {
+    Bytes {
         request: WriteRequest,
         /// Whether CR bytes are expanded to CRLF (DEC linefeed mode).
         linefeed: bool,
     },
+    /// An action result, encoded using the mode at the time of the write.
+    ActionPaste(String),
+}
+
+/// One mailbox message.
+enum Message {
+    Write(InputWrite),
     /// Attach the terminal state shared with the application thread.
     InstallTermio(Arc<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
@@ -169,10 +177,10 @@ pub struct IoWriter {
 impl IoWriter {
     /// Write input to the child, expanding CR to CRLF when `linefeed` is on.
     pub fn write(&self, data: &[u8], linefeed: bool) -> io::Result<()> {
-        self.send(Message::Write {
+        self.send(Message::Write(InputWrite::Bytes {
             request: WriteRequest::new(data),
             linefeed,
-        })
+        }))
     }
 
     /// Write terminal effect output (DSR, DA, clipboard replies). These are
@@ -268,6 +276,11 @@ impl IoThread {
 
     pub(crate) fn write(&self, bytes: &[u8], linefeed: bool) -> io::Result<()> {
         self.writer.write(bytes, linefeed)
+    }
+
+    pub(crate) fn write_action_paste(&self, text: String) -> io::Result<()> {
+        self.writer
+            .send(Message::Write(InputWrite::ActionPaste(text)))
     }
 
     /// Attach the terminal state so the watchdog can clear synchronized output.
@@ -382,9 +395,33 @@ fn run(
         while let Some(message) = next.take() {
             match message {
                 Message::InstallTermio(installed) => termio = Some(installed),
-                Message::Write { request, linefeed } => {
+                Message::Write(input) => {
                     if !exited {
-                        match write_request(&mut writer, request.as_slice(), linefeed) {
+                        let encoded;
+                        let (bytes, linefeed) = match input {
+                            InputWrite::Bytes {
+                                ref request,
+                                linefeed,
+                            } => (request.as_slice(), linefeed),
+                            InputWrite::ActionPaste(text) => {
+                                let opts = termio.as_ref().map_or_else(
+                                    paste::Options::default,
+                                    |termio| {
+                                        paste::Options::from_terminal(
+                                            termio::lock(termio).terminal(),
+                                        )
+                                    },
+                                );
+                                let Some(data) = paste::encode_action_paste(text, opts) else {
+                                    emit(&events, &wake, IoEvent::ActionPasteNeedsBracketedMode);
+                                    next = rx.try_recv().ok();
+                                    continue;
+                                };
+                                encoded = data;
+                                (encoded.as_slice(), false)
+                            }
+                        };
+                        match write_request(&mut writer, bytes, linefeed) {
                             Ok(()) => wrote = true,
                             Err(err) => {
                                 exited = true;

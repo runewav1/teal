@@ -139,12 +139,16 @@ Options:
         Action::Exec => {
             "\
 Usage: teal +action [--pid=PID] <ACTION | --stdin>
+       teal +action --paste --stdin
+       teal +action --paste=TEXT
 
 Run an action in a running Teal window. +exec is an alias.
 Use an ID (new_split:right) or a display label (Split Right).
 With --stdin, read one ID, display label, or --format=picker row; empty input does nothing.
 By default the action uses the calling pane's Teal process and that window's current focus.
 Inside an action terminal, it submits one result for the originating pane on successful exit.
+Use --paste to return UTF-8 text (up to 1 MiB) without submitting it.
+Text with line breaks or tabs requires bracketed paste in the originating application.
 Scripts can use TEAL_EXE, TEAL_ACTION_SHELL, and TEAL_ACTION_CWD (when known).
 In PowerShell, use a pipeline or pipe a direct submission to Out-Null so it finishes before the script exits."
         }

@@ -12,16 +12,46 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
     let mut pid = None;
     let mut words = Vec::new();
     let mut stdin = false;
+    let mut paste = None;
     for arg in args::command_args(argv) {
         if let Some(value) = arg.strip_prefix("--pid=") {
             pid = Some(parse_pid(value)?);
         } else if arg == "--stdin" {
             stdin = true;
+        } else if arg == "--paste" {
+            paste = Some(None);
+        } else if let Some(text) = arg.strip_prefix("--paste=") {
+            paste = Some(Some(text));
         } else if arg.starts_with('-') {
             bail!("usage: teal +action [--pid=PID] <ACTION | --stdin>");
         } else {
             words.push(arg);
         }
+    }
+
+    if let Some(paste) = paste {
+        ensure!(
+            pid.is_none(),
+            "--paste returns text to the originating pane; omit --pid"
+        );
+        ensure!(
+            words.is_empty() && stdin == paste.is_none(),
+            "use --paste --stdin or --paste=TEXT"
+        );
+        let path = std::env::var_os(crate::user_actions::RESULT_ENV)
+            .context("--paste is only available inside an action terminal")?;
+        let text = if let Some(text) = paste {
+            Cow::Borrowed(text)
+        } else {
+            let mut text = String::new();
+            io::stdin()
+                .lock()
+                .take((crate::user_actions::MAX_PASTE_BYTES + 1) as u64)
+                .read_to_string(&mut text)?;
+            Cow::Owned(text)
+        };
+        crate::user_actions::submit_paste(std::path::Path::new(&path), &text)?;
+        return Ok(0);
     }
 
     if stdin {

@@ -648,6 +648,11 @@ impl Session {
                 }
                 IoEvent::ResizeFailed(err) => eprintln!("teal: PTY resize failed: {err}"),
                 IoEvent::WriteFailed(err) => eprintln!("teal: PTY write failed: {err}"),
+                IoEvent::ActionPasteNeedsBracketedMode => {
+                    eprintln!(
+                        "teal: action paste requires bracketed paste for line breaks or tabs"
+                    );
+                }
             }
         }
         changed
@@ -1021,6 +1026,10 @@ impl Session {
         let linefeed = data.contains(&b'\r')
             && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
         self.io.write(data, linefeed)
+    }
+
+    pub(crate) fn write_action_paste(&mut self, text: String) -> io::Result<()> {
+        self.io.write_action_paste(text)
     }
 
     /// Return text for ordinary paste, or `None` if a Kitty paste event was sent.

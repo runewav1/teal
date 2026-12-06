@@ -272,9 +272,56 @@ fn contains_bracketed_suffix(data: &[u8]) -> bool {
         .any(|window| window == BRACKETED_SUFFIX)
 }
 
+/// An action may return plain text, indentation, and line endings. Other
+/// control characters could act as keypresses or escape a paste frame.
+pub(crate) fn is_action_paste_text(text: &str) -> bool {
+    text.chars()
+        .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+}
+
+/// Encode an action's validated result without sending Enter or Tab as keys.
+/// With no bracketed paste, only a single line of printable text can be sent.
+pub(crate) fn encode_action_paste(text: String, opts: Options) -> Option<Vec<u8>> {
+    if !opts.bracketed {
+        return (!text.contains(['\r', '\n', '\t'])).then(|| text.into_bytes());
+    }
+    // Keep line boundaries, but never send a physical Enter (CR) within the
+    // frame. In particular, don't expand Windows CRLF into two line breaks.
+    let mut data = if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into_bytes()
+    } else {
+        text.into_bytes()
+    };
+    Some(encode(&mut data, opts).concat())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_paste_keeps_indented_lines_in_one_bracketed_frame() {
+        let text = "first\r\n\tsecond\n\nlast\r".to_owned();
+        assert!(is_action_paste_text(&text));
+        assert_eq!(
+            encode_action_paste(text, Options { bracketed: true }).unwrap(),
+            b"\x1b[200~first\n\tsecond\n\nlast\n\x1b[201~",
+        );
+    }
+
+    #[test]
+    fn action_paste_rejects_control_keys_and_unsafe_unbracketed_input() {
+        for text in ["\x1b[201~text", "word\x03", "word\x7f", "text\u{9b}201~"] {
+            assert!(!is_action_paste_text(text));
+        }
+        for text in ["first\nsecond", "first\rsecond", "\tfirst"] {
+            assert!(encode_action_paste(text.to_owned(), Options::default()).is_none());
+        }
+        assert_eq!(
+            encode_action_paste("curl --head example.com".to_owned(), Options::default()).unwrap(),
+            b"curl --head example.com",
+        );
+    }
 
     #[test]
     fn is_safe_data() {

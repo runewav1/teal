@@ -13,6 +13,8 @@ use crate::workspace::PaneId;
 
 pub(crate) const RESULT_ENV: &str = "TEAL_ACTION_RESULT";
 pub(crate) const AVAILABLE_ENV: &str = "TEAL_ACTION_AVAILABLE";
+pub(crate) const MAX_PASTE_BYTES: usize = 1024 * 1024;
+const PASTE_RESULT_PREFIX: &str = "paste\n";
 const NAME_ENV: &str = "TEAL_ACTION_NAME";
 const DIR_ENV: &str = "TEAL_ACTION_DIR";
 const ORIGIN_ENV: &str = "TEAL_ACTION_ORIGIN";
@@ -160,22 +162,40 @@ pub(crate) struct Running {
     result: tempfile::TempDir,
 }
 
+pub(crate) enum ActionResult {
+    Binding(Action),
+    Paste(String),
+}
+
 impl Running {
-    pub(crate) fn read_result(&self) -> Result<Option<Action>> {
+    pub(crate) fn read_result(&self) -> Result<Option<ActionResult>> {
         let file = match File::open(self.result.path().join("result")) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let mut id = String::new();
-        file.take((crate::control::MAX_REQUEST + 1) as u64)
-            .read_to_string(&mut id)?;
-        ensure!(
-            id.len() <= crate::control::MAX_REQUEST,
-            "action result is too long"
-        );
-        Ok(Some(Action::parse(&id)?))
+        read_result_file(file)
     }
+}
+
+fn read_result_file(file: File) -> Result<Option<ActionResult>> {
+    let mut data = String::new();
+    file.take((PASTE_RESULT_PREFIX.len() + MAX_PASTE_BYTES + 1) as u64)
+        .read_to_string(&mut data)?;
+    if data.starts_with(PASTE_RESULT_PREFIX) {
+        let text = data.split_off(PASTE_RESULT_PREFIX.len());
+        ensure!(text.len() <= MAX_PASTE_BYTES, "action paste exceeds 1 MiB");
+        ensure!(
+            crate::input::paste::is_action_paste_text(&text),
+            "action paste contains control characters"
+        );
+        return Ok((!text.is_empty()).then_some(ActionResult::Paste(text)));
+    }
+    ensure!(
+        data.len() <= crate::control::MAX_REQUEST,
+        "action result is too long"
+    );
+    Ok(Some(ActionResult::Binding(Action::parse(&data)?)))
 }
 
 pub(crate) fn submit_result(path: &Path, id: &str) -> Result<()> {
@@ -183,9 +203,27 @@ pub(crate) fn submit_result(path: &Path, id: &str) -> Result<()> {
         id.len() <= crate::control::MAX_REQUEST,
         "action result is too long"
     );
+    persist_result(path, &[id.as_bytes()])
+}
+
+pub(crate) fn submit_paste(path: &Path, text: &str) -> Result<()> {
+    ensure!(text.len() <= MAX_PASTE_BYTES, "action paste exceeds 1 MiB");
+    ensure!(
+        crate::input::paste::is_action_paste_text(text),
+        "action paste contains control characters"
+    );
+    if text.is_empty() {
+        return Ok(());
+    }
+    persist_result(path, &[PASTE_RESULT_PREFIX.as_bytes(), text.as_bytes()])
+}
+
+fn persist_result(path: &Path, parts: &[&[u8]]) -> Result<()> {
     let parent = path.parent().context("action result path has no parent")?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(id.as_bytes())?;
+    for part in parts {
+        file.write_all(part)?;
+    }
     file.persist_noclobber(path)?;
     Ok(())
 }
@@ -201,6 +239,23 @@ mod tests {
         submit_result(&path, "new_split:right").unwrap();
         assert!(submit_result(&path, "quit").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "new_split:right");
+    }
+
+    #[test]
+    fn paste_result_is_distinct_from_a_binding_and_preserves_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result");
+        submit_paste(&path, "").unwrap();
+        assert!(!path.exists());
+        assert!(submit_paste(&path, "bad\x1b[201~").is_err());
+        assert!(!path.exists());
+
+        let text = "  line 1\r\n\tline 2\n\n";
+        submit_paste(&path, text).unwrap();
+        assert!(submit_result(&path, "quit").is_err());
+        assert!(
+            matches!(read_result_file(File::open(path).unwrap()).unwrap(), Some(ActionResult::Paste(value)) if value == text)
+        );
     }
 
     #[test]

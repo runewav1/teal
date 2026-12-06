@@ -2346,6 +2346,17 @@ impl App {
                 continue;
             }
             self.pane_focus_changed(before);
+            let result = match result {
+                crate::user_actions::ActionResult::Binding(action) => action,
+                crate::user_actions::ActionResult::Paste(text) => {
+                    if let Some(workspace) = self.workspace.as_mut()
+                        && let Err(err) = workspace.focused_mut().write_action_paste(text)
+                    {
+                        eprintln!("teal: action paste failed: {err}");
+                    }
+                    continue;
+                }
+            };
             let bounds = self.action_content_bounds();
             let link = self
                 .link_pointer()
