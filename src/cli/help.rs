@@ -102,7 +102,8 @@ Options:
             "\
 Usage: teal +list-themes [options]
 
-List themes from the user theme directory and TEAL_RESOURCES_DIR/themes.
+List themes from the user theme directory (~/.teal/themes on Windows) and
+TEAL_RESOURCES_DIR/themes.
 
 Options:
   --path                 Show the full path to each theme

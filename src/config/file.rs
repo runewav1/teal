@@ -13,16 +13,18 @@
 //!
 //! - Lines are yielded from a `&str` instead of a streaming `std.Io.Reader`.
 //!   The 4096-byte line cap is not enforced; see [`MAX_LINE_SIZE`].
-//! - The default config path is `$TEAL_CONFIG`, then `$XDG_CONFIG_HOME/teal/config`
-//!   or `~/.config/teal/config` on every platform, including Windows. When the
-//!   canonical file is absent, an existing `mina/config` from the pre-rebrand
-//!   layout is read as a fallback; files are never moved automatically.
-//!   Ghostty uses `ghostty/config.ghostty` and its legacy paths.
+//! - The default config path is `$TEAL_CONFIG`, then `~/.teal/config` on
+//!   Windows or `$XDG_CONFIG_HOME/teal/config` (falling back to
+//!   `~/.config/teal/config`) elsewhere. When the canonical file is absent, an
+//!   existing `mina/config` from the pre-rebrand layout is read as a fallback;
+//!   files are never moved automatically. Ghostty uses
+//!   `ghostty/config.ghostty` and its legacy paths.
 //! - Theme lookup searches the user theme directory, the pre-rebrand user
-//!   theme directory, and then the installed resources directory
-//!   (`TEAL_RESOURCES_DIR`, or `<prefix>/share/teal`). Ghostty's theme
-//!   collection can be installed as resources with
-//!   `scripts/install-ghostty-themes.ps1`.
+//!   theme directory, and then the installed resources directory. Windows uses
+//!   `~/.teal/themes` for user themes and `~/.teal/app/resources` (when the
+//!   installed layout exists) for resources; other platforms keep
+//!   `TEAL_RESOURCES_DIR` or `<prefix>/share/teal`. Ghostty's theme collection
+//!   can be installed with `scripts/install-ghostty-themes.ps1`.
 
 use std::fs;
 use std::io;
@@ -137,11 +139,25 @@ impl SourceStamp {
 
 /// The user configuration directory.
 ///
-/// The same `teal` directory under the XDG config root is used on every
-/// platform so a config file is portable between them: `$XDG_CONFIG_HOME/teal`
-/// when set, otherwise `~/.config/teal`. On Windows `~` is the user profile.
+/// Windows uses the single `~/.teal` dotfolder so the config, themes, and the
+/// Scoop-managed application live together. Other platforms use
+/// `$XDG_CONFIG_HOME/teal` when set, otherwise `~/.config/teal`, so the same
+/// config file is portable between them.
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_named("teal")
+    #[cfg(windows)]
+    {
+        windows_user_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        config_dir_named("teal")
+    }
+}
+
+/// The per-user Teal directory on Windows (`~/.teal`).
+#[cfg(windows)]
+fn windows_user_dir() -> Option<PathBuf> {
+    super::path::home_dir().map(|home| home.join(".teal"))
 }
 
 /// The pre-rebrand Mina configuration directory.
@@ -170,11 +186,20 @@ pub fn theme_dir() -> Option<PathBuf> {
 
 /// The installed resources directory, used for bundled themes and assets.
 ///
-/// `TEAL_RESOURCES_DIR` overrides the location. Otherwise the conventional
-/// `<prefix>/share/teal` layout is assumed relative to the executable.
+/// `TEAL_RESOURCES_DIR` overrides the location. On Windows the Scoop layout
+/// puts resources at `~/.teal/app/resources`; when that app directory does not
+/// exist (a source build), the conventional `<prefix>/share/teal` layout is
+/// used relative to the executable instead.
 pub fn resources_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {
         return Some(PathBuf::from(dir));
+    }
+
+    #[cfg(windows)]
+    if let Some(app) = windows_user_dir().map(|dir| dir.join("app"))
+        && app.exists()
+    {
+        return Some(app.join("resources"));
     }
 
     let exe = std::env::current_exe().ok()?;
@@ -219,10 +244,11 @@ pub(crate) fn theme_sources() -> impl Iterator<Item = (PathBuf, &'static str)> {
 /// The preferred configuration file path.
 ///
 /// `TEAL_CONFIG` overrides the default. The canonical path is
-/// `$XDG_CONFIG_HOME/teal/config` (or `~/.config/teal/config`); when it does
-/// not exist, an existing `mina/config` file from the pre-rebrand layout is
-/// used instead. The path is not required to exist, so `+edit-config` creates
-/// the canonical file when neither location has one.
+/// `~/.teal/config` on Windows and `$XDG_CONFIG_HOME/teal/config` (or
+/// `~/.config/teal/config`) elsewhere; when it does not exist, an existing
+/// `mina/config` file from the pre-rebrand layout is used instead. The path is
+/// not required to exist, so `+edit-config` creates the canonical file when
+/// neither location has one.
 pub fn default_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("TEAL_CONFIG") {
         return Some(PathBuf::from(path));

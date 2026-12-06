@@ -1,8 +1,9 @@
-# Fetch the pinned Windows Terminal ConPTY host.
+# Fetch the Windows Terminal ConPTY host.
 #
 # The package is built and signed by the Windows Terminal release pipeline.
-# We verify the package hash before extracting conpty.dll and OpenConsole.exe
-# for one architecture and copying them next to a Teal build.
+# By default the newest stable version is fetched for bundling; the pinned
+# version in third_party/windows-terminal is used with -Pinned. Conpty.dll and
+# OpenConsole.exe are extracted together with the Microsoft notices.
 [CmdletBinding()]
 param(
     [ValidateSet('x86', 'x64', 'arm64')]
@@ -21,10 +22,17 @@ param(
     # Move the pin to the latest stable version (or -Version), then fetch.
     [switch]$Update,
 
+    # Fetch the newest stable version without changing the pin.
+    [switch]$Latest,
+
+    # Use the pinned version in third_party/windows-terminal. This is the
+    # default when neither -Latest nor -Update is passed.
+    [switch]$Pinned,
+
     # Include preview versions when selecting the latest version.
     [switch]$IncludePreview,
 
-    # Explicit version for -Update.
+    # Explicit version for -Update or -Latest.
     [string]$Version
 )
 
@@ -56,22 +64,31 @@ function Get-LatestVersion([bool]$preview) {
     return $versions | Sort-Object { [version]$_ } | Select-Object -Last 1
 }
 
-$pinned = (Get-Content $versionFile -Raw).Trim()
+$pinnedVersion = (Get-Content $versionFile -Raw).Trim()
 if ($Check) {
-    $latest = Get-LatestVersion ([bool]$IncludePreview)
-    "pinned=$pinned latest=$latest"
-    if ($latest -ne $pinned) {
+    $latestVersion = Get-LatestVersion ([bool]$IncludePreview)
+    "pinned=$pinnedVersion latest=$latestVersion"
+    if ($latestVersion -ne $pinnedVersion) {
         'update available: pwsh scripts/fetch-conpty.ps1 -Update'
     }
     return
 }
 
-if ($Update) {
+if ($Latest -and $Update) {
+    throw '-Latest and -Update are mutually exclusive; -Update already selects the latest version.'
+}
+if ($Pinned -and ($Latest -or $Update)) {
+    throw '-Pinned cannot be combined with -Latest or -Update.'
+}
+
+if ($Latest) {
+    $targetVersion = if ($Version) { $Version.Trim() } else { Get-LatestVersion ([bool]$IncludePreview) }
+} elseif ($Update) {
     $targetVersion = if ($Version) { $Version.Trim() } else { Get-LatestVersion ([bool]$IncludePreview) }
 } elseif ($Version) {
-    throw '-Version is only valid with -Update; edit conpty.version or use -Update -Version <version>'
+    throw '-Version requires -Latest or -Update; edit conpty.version to change the pin'
 } else {
-    $targetVersion = $pinned
+    $targetVersion = $pinnedVersion
 }
 
 $cache = Join-Path $repo "target/conpty-cache/$targetVersion"
@@ -94,7 +111,7 @@ if (!(Test-Path $nupkg)) {
 }
 
 $actual = (Get-FileHash $nupkg -Algorithm SHA256).Hash.ToUpperInvariant()
-if (!$Update) {
+if (!$Update -and !$Latest) {
     $expected = (Get-Content $hashFile -Raw).Trim().ToUpperInvariant()
     if ($actual -ne $expected) {
         throw "SHA256 mismatch for $packageId $targetVersion`nexpected $expected`nactual   $actual`nRemove '$nupkg' to retry the download."
@@ -142,6 +159,16 @@ $signatures = @($dllPath, $hostPath) | ForEach-Object {
     "$([IO.Path]::GetFileName($_)) signature=$status"
 }
 $signatures
+if ($Latest) {
+    # A floating version has no pinned package hash, so the Microsoft
+    # Authenticode signature is the integrity check.
+    foreach ($path in @($dllPath, $hostPath)) {
+        $status = (Get-AuthenticodeSignature $path).Status
+        if ($status -ne 'Valid') {
+            throw "Refusing to bundle $([IO.Path]::GetFileName($path)): Authenticode status is $status"
+        }
+    }
+}
 if ($Update) {
     "pinned $targetVersion in third_party/windows-terminal"
 }

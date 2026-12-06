@@ -6,8 +6,9 @@ conhost. The Windows Terminal host forwards DCS/APC sequences that the inbox
 host drops, which Kitty graphics and Sixel need.
 
 The binaries are **not** committed. `scripts/fetch-conpty.ps1` downloads the
-pinned NuGet package, verifies its SHA256, extracts the requested
-architecture, and copies the two files next to a Teal build.
+NuGet package, verifies it, extracts the requested architecture, and copies the
+two files next to a Teal build. Release bundles always include the pair; dev
+builds fetch it next to `target/<profile>/teal.exe`.
 
 ## Pin
 
@@ -26,7 +27,10 @@ ARM64. Teal only uses the pair for the architecture it was built for.
 ## Fetch
 
 ```powershell
-# Release x64, next to target/release/teal.exe
+# Newest stable version next to target/release/teal.exe
+pwsh scripts/fetch-conpty.ps1 -Latest
+
+# Pinned version
 pwsh scripts/fetch-conpty.ps1
 
 # Debug build, or a distribution directory
@@ -34,7 +38,7 @@ pwsh scripts/fetch-conpty.ps1 -Profile debug
 pwsh scripts/fetch-conpty.ps1 -Destination dist
 
 # Windows on ARM
-pwsh scripts/fetch-conpty.ps1 -Architecture arm64
+pwsh scripts/fetch-conpty.ps1 -Architecture arm64 -Latest
 
 # Cross-compiled output (target/<triple>/<profile>)
 pwsh scripts/fetch-conpty.ps1 -Architecture arm64 -Destination target/aarch64-pc-windows-msvc/release
@@ -42,20 +46,12 @@ pwsh scripts/fetch-conpty.ps1 -Architecture arm64 -Destination target/aarch64-pc
 
 The script also copies `LICENSE` and `NOTICE.md` to
 `<Destination>/third_party/windows-terminal/`. Ship that directory with any
-distribution that includes the two binaries. Close Teal before
-re-fetching; the loaded DLL cannot be replaced.
+distribution that includes the two binaries. Close Teal before re-fetching; the
+loaded DLL cannot be replaced.
 
-Then run Teal with:
-
-```powershell
-$env:TEAL_CONPTY = 'openconsole'
-```
-
-Installed Teal automatically uses the bundled pair in `teal-conpty\` next to
-`teal.exe`. A manually fetched pair next to `teal.exe` still requires
-`TEAL_CONPTY=openconsole`. Set `TEAL_CONPTY=inbox` to override either layout.
-If the pair is incomplete or its DLL cannot be loaded, Teal uses the inbox
-ConPTY. The choice is fixed when the first PTY starts.
+Teal loads the host from the directory containing `teal.exe`; there is no
+environment override. If the pair is incomplete or its DLL cannot be loaded,
+Teal uses the inbox ConPTY. The choice is fixed when the first PTY starts.
 
 ## Update
 
@@ -67,13 +63,14 @@ pwsh scripts/fetch-conpty.ps1 -Update -IncludePreview
 ```
 
 `-Update` rewrites `conpty.version` and `conpty.sha256` only after the new
-package downloads successfully. Review the diff, refresh `LICENSE` and
+package downloads successfully. `-Latest` fetches the newest stable version
+without changing the pin; the Microsoft Authenticode signature is checked
+instead of a pinned package hash. Review the diff, refresh `LICENSE` and
 `NOTICE.md` from the matching Windows Terminal source when they change, then
 re-run the Windows smoke and performance checks.
 
 ## Packaging
 
-Use [`scripts/build-windows-installer.ps1`](../../scripts/build-windows-installer.ps1)
-to stage the pinned package for Windows Setup and Scoop. See the
-[Windows packaging guide](../../installer/windows/BUILDING.md) for commands
-and install modes. Ordinary Cargo builds do not download or install ConPTY.
+[`scripts/bundle-windows.ps1`](../../scripts/bundle-windows.ps1) builds Teal,
+fetches the host, and writes the flat Windows ZIP. See the
+[build guide](../../BUILDING.md) for the artifact layout and Scoop flow.

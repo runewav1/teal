@@ -33,26 +33,40 @@ impl ScriptKind {
     }
 }
 
-/// Directory for extracted scripts (`%LOCALAPPDATA%/teal/shell-integration`
-/// on Windows, `~/.local/share/teal/shell-integration` elsewhere), or
-/// `TEAL_RESOURCES_DIR/shell-integration` when that env is set and writable.
+/// Directory for extracted scripts.
+///
+/// `TEAL_RESOURCES_DIR/cache/shell-integration` when that variable is set. On
+/// Windows the installed Scoop layout uses
+/// `~/.teal/app/resources/cache/shell-integration`; a source build falls back
+/// to `<exe>/../share/teal/cache/shell-integration`. Other platforms keep
+/// `$XDG_DATA_HOME/teal/shell-integration` (or
+/// `~/.local/share/teal/shell-integration`).
 pub fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TEAL_RESOURCES_DIR") {
-        let dir = PathBuf::from(dir).join("shell-integration");
+        let dir = PathBuf::from(dir).join("cache").join("shell-integration");
         if ensure_dir(&dir).is_ok() {
             return Some(dir);
         }
     }
 
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-    }?;
+    cache_dir_default()
+}
+
+#[cfg(windows)]
+fn cache_dir_default() -> Option<PathBuf> {
+    let dir = crate::config::file::resources_dir()?
+        .join("cache")
+        .join("shell-integration");
+    ensure_dir(&dir).ok().map(|()| dir)
+}
+
+#[cfg(not(windows))]
+fn cache_dir_default() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+        })?;
     let dir = base.join("teal").join("shell-integration");
     ensure_dir(&dir).ok()?;
     Some(dir)

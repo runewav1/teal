@@ -64,32 +64,21 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Use the packaged OpenConsole host by default. Development builds can
-/// opt into a pair next to the executable with `TEAL_CONPTY=openconsole`.
+/// Load the ConPTY host bundled next to `teal.exe`.
+///
+/// Release zips put `teal.exe`, `OpenConsole.exe`, and `conpty.dll` in the
+/// same directory, so the app directory is always the loader directory. If the
+/// pair is missing (a plain `cargo build`), portable-pty falls back to the
+/// Windows inbox conhost.
 #[cfg(windows)]
 fn configure_conpty() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let packaged = exe.with_file_name("teal-conpty");
-    let mode = std::env::var("TEAL_CONPTY").unwrap_or_else(|_| "auto".into());
-    let directory = match mode.trim().to_ascii_lowercase().as_str() {
-        "auto" => packaged,
-        "openconsole" | "sideload"
-            if packaged.join("conpty.dll").is_file()
-                && packaged.join("OpenConsole.exe").is_file() =>
-        {
-            packaged
-        }
-        "openconsole" | "sideload" => {
-            let Some(parent) = exe.parent() else {
-                return;
-            };
-            parent.to_owned()
-        }
-        _ => return,
+    let Some(directory) = exe.parent() else {
+        return;
     };
-    portable_pty::win::set_openconsole_directory(directory);
+    portable_pty::win::set_openconsole_directory(directory.to_owned());
 }
 
 #[cfg(windows)]

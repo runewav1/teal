@@ -40,6 +40,18 @@ options.
 
 Window management bindings, binding configuration. 
 
+## Building
+
+Windows release bundles (teal.exe, OpenConsole.exe, conpty.dll, and a Scoop
+manifest) are produced with:
+
+```powershell
+pwsh scripts/bundle-windows.ps1
+```
+
+See [BUILDING.md](BUILDING.md) for prerequisites, artifact layout, and the
+Scoop install/update flow.
+
 ## Roadmap?
 
 A *whole* lot. Keep watching.
