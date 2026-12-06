@@ -132,6 +132,17 @@ impl GlyphCache {
         &self.atlas
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cell_mask(
+        &mut self,
+        codepoint: u32,
+        size: [u32; 2],
+        thickness: u32,
+        rasterize: impl FnOnce() -> super::RasterizedGlyph,
+    ) -> Option<AtlasRegion> {
+        self.atlas.cell_mask(codepoint, size, thickness, rasterize)
+    }
+
     /// Shape text with per-cluster fallback.
     pub fn shape(&mut self, text: &str) -> Vec<ShapedRun> {
         self.stack.shape(text)

@@ -302,7 +302,12 @@ impl Atlas {
         if let Some(region) = self.regions.get(&key) {
             return Some(*region);
         }
+        let region = self.place(glyph)?;
+        self.regions.insert(key, region);
+        Some(region)
+    }
 
+    fn place(&mut self, glyph: &RasterizedGlyph) -> Option<AtlasRegion> {
         let width = glyph.width.checked_add(2 * PADDING)?;
         let height = glyph.height.checked_add(2 * PADDING)?;
         if width > PAGE_SIZE || height > PAGE_SIZE {
@@ -325,7 +330,7 @@ impl Atlas {
         let page = &mut self.pages[page_index];
         page.copy_glyph(x, y, glyph);
 
-        let region = AtlasRegion {
+        Some(AtlasRegion {
             page: page_index as u32,
             x: x + PADDING,
             y: y + PADDING,
@@ -334,9 +339,7 @@ impl Atlas {
             left: glyph.left,
             top: glyph.top,
             kind: self.kind,
-        };
-        self.regions.insert(key, region);
-        Some(region)
+        })
     }
 
     /// Take every dirty page region for upload.
@@ -365,6 +368,8 @@ impl Atlas {
 pub struct AtlasSet {
     alpha: Atlas,
     color: Atlas,
+    #[cfg(windows)]
+    cell_masks: HashMap<(u32, [u32; 2], u32), AtlasRegion>,
 }
 
 impl AtlasSet {
@@ -373,6 +378,8 @@ impl AtlasSet {
         Self {
             alpha: Atlas::new(AtlasKind::Alpha),
             color: Atlas::new(AtlasKind::Color),
+            #[cfg(windows)]
+            cell_masks: HashMap::new(),
         }
     }
 
@@ -397,6 +404,29 @@ impl AtlasSet {
             GlyphContent::Alpha => self.alpha.insert(key, glyph),
             GlyphContent::Color => self.color.insert(key, glyph),
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cell_mask(
+        &mut self,
+        codepoint: u32,
+        size: [u32; 2],
+        thickness: u32,
+        rasterize: impl FnOnce() -> RasterizedGlyph,
+    ) -> Option<AtlasRegion> {
+        let key = (codepoint, size, thickness);
+        if let Some(region) = self.cell_masks.get(&key) {
+            return Some(*region);
+        }
+        if size
+            .into_iter()
+            .any(|axis| !(1..=PAGE_SIZE - 2 * PADDING).contains(&axis))
+        {
+            return None;
+        }
+        let region = self.alpha.place(&rasterize())?;
+        self.cell_masks.insert(key, region);
+        Some(region)
     }
 
     /// Take dirty regions from both atlases.

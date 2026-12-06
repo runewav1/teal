@@ -1039,19 +1039,46 @@ impl TextPipeline {
                         },
                     );
                 if !builtin {
-                    push_terminal_glyphs(
-                        cache,
-                        ligature_run.as_mut(),
-                        &cell,
-                        x,
-                        [cell_width, baseline],
-                        CellGlyphPaint {
-                            fg,
-                            selected,
-                            cursor_block,
-                        },
-                        &mut items,
-                    );
+                    let cell_size = [cell_width_px as u32, metrics.cell_height];
+                    if (0x256D..=0x2570).contains(&codepoint)
+                        && cell.grapheme.is_empty()
+                        && let Some(region) =
+                            cache.cell_mask(codepoint, cell_size, metrics.box_thickness, || {
+                                crate::renderer::cell_glyph::rounded_corner(
+                                    codepoint,
+                                    cell_size,
+                                    metrics.box_thickness,
+                                )
+                            })
+                    {
+                        items.push((
+                            Layer::Text,
+                            BatchKind::Atlas {
+                                kind: region.kind,
+                                page: region.page,
+                            },
+                            Instance {
+                                position: [cell_origin_x, row_top],
+                                size: [cell_width_px, cell_height],
+                                uv: region.uv(),
+                                color: fg,
+                            },
+                        ));
+                    } else {
+                        push_terminal_glyphs(
+                            cache,
+                            ligature_run.as_mut(),
+                            &cell,
+                            x,
+                            [cell_width, baseline],
+                            CellGlyphPaint {
+                                fg,
+                                selected,
+                                cursor_block,
+                            },
+                            &mut items,
+                        );
+                    }
                 }
 
                 if cell.style.strikethrough() {

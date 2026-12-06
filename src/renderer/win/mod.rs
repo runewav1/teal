@@ -525,7 +525,7 @@ impl Renderer {
         self.config.font_size
     }
 
-    /// Change the font size in points and reset the glyph cache.
+    /// Change the font size in points, reusing size-keyed glyphs.
     ///
     /// The caller should read [`Self::cell_size`] afterwards, forward the new
     /// cell geometry to the terminal session, and recompute the grid.
@@ -536,44 +536,60 @@ impl Renderer {
             self.config.font_size
         };
         let px = super::raster_font_px(size, self.scale_factor);
-        self.wait_for_all_frames()?;
+        self.prepare_pane_font_change()?;
         self.glyph_cache
-            .set_size(px)
+            .select_size(px)
             .context("failed to change the font size")?;
         let metrics = self.glyph_cache.metrics();
         self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         self.config.font_size = size;
         self.built_generation = None;
-        self.text.invalidate_atlas_geometry();
+        self.text.invalidate_geometry();
         Ok(())
     }
 
     /// Apply a new text and layout configuration.
     ///
-    /// A font family or size change reloads the font stack and drops the old
-    /// atlas. Padding changes only affect the grid and draw origin, so they
-    /// apply on the next frame.
+    /// A family change reloads the stack. Size changes reuse the loaded faces
+    /// and size-keyed atlas. Padding changes apply on the next frame.
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
         let font_px = super::raster_font_px(config.font_size, self.scale_factor);
         let family_changed = config.font_family != self.config.font_family;
         let size_changed =
             (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
                 > f32::EPSILON;
-        if family_changed || size_changed {
+        let hinting_changed = config.font_hinting != self.config.font_hinting;
+        if family_changed {
             let stack = FontStack::load(config.font_family.as_deref(), font_px)
                 .context("failed to reload the terminal font")?;
             self.wait_for_all_frames()?;
             self.glyph_cache = GlyphCache::with_hinting(stack, config.font_hinting);
+            self.text.invalidate_atlas_geometry();
+        } else {
+            if hinting_changed {
+                self.wait_for_all_frames()?;
+            } else if size_changed {
+                self.prepare_pane_font_change()?;
+            }
+            if size_changed {
+                self.glyph_cache.select_size(font_px)?;
+            }
+            if hinting_changed {
+                self.glyph_cache.set_hinting(config.font_hinting);
+                self.text.invalidate_atlas_geometry();
+            }
+        }
+        if family_changed || size_changed {
             let metrics = self.glyph_cache.metrics();
             self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
-            self.text.invalidate_atlas_geometry();
-        } else if config.font_hinting != self.config.font_hinting {
-            self.wait_for_all_frames()?;
-            self.glyph_cache.set_hinting(config.font_hinting);
-            self.text.invalidate_atlas_geometry();
         }
-        self.glyph_cache
-            .set_terminal_shaping(config.font_ligatures, &config.font_features);
+        if family_changed
+            || config.font_ligatures != self.config.font_ligatures
+            || config.font_features != self.config.font_features
+        {
+            self.glyph_cache
+                .set_terminal_shaping(config.font_ligatures, &config.font_features);
+        }
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail.with_env_overrides());
         self.config = config;
