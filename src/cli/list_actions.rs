@@ -56,7 +56,14 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
     anyhow::ensure!(live || pid.is_none(), "--pid requires --available");
     let live_ids = if live {
-        Some(crate::control::request(pid, "list")?)
+        let snapshot = pid
+            .is_none()
+            .then(|| std::env::var(crate::user_actions::AVAILABLE_ENV).ok())
+            .flatten();
+        Some(match snapshot {
+            Some(snapshot) => snapshot,
+            None => crate::control::request(pid, "list")?,
+        })
     } else {
         None
     };
@@ -81,6 +88,14 @@ pub fn run(argv: &[String]) -> Result<u8> {
             println!("  {}", entry.title);
             println!("  {}", entry.description);
             println!();
+        }
+    }
+    for name in crate::user_actions::installed() {
+        let id = format!("run_action:{name}");
+        if docs {
+            println!("{id}\n  Run {name} in an action terminal.\n");
+        } else {
+            seen.insert(id);
         }
     }
     if !docs {

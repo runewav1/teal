@@ -125,6 +125,8 @@ Options:
 Usage: teal +list-actions [options]
 
 List named actions available for keybindings.
+User actions are listed as run_action:<name> from ~/.teal/actions/<name>/.
+Use run.ps1 or run.exe on Windows, or run.sh or an executable run on Unix.
 
 Options:
   --docs       Include each command's title and description
@@ -138,7 +140,10 @@ Usage: teal +action [--pid=PID] <ACTION | --stdin>
 
 Run a keybind action in a running Teal window. +exec is an alias.
 With --stdin, read one action ID; empty input does nothing.
-By default the action uses the calling pane's Teal process and that window's current focus."
+By default the action uses the calling pane's Teal process and that window's current focus.
+Inside an action terminal, it submits one result for the originating pane on successful exit.
+Scripts can use TEAL_EXE, TEAL_ACTION_SHELL, and TEAL_ACTION_CWD (when known).
+In PowerShell, use a pipeline or pipe a direct submission to Out-Null so it finishes before the script exits."
         }
         Action::EditConfig => {
             "\

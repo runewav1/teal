@@ -158,7 +158,7 @@ fn detect_shell(builder: &CommandBuilder) -> Option<Shell> {
 /// Resolve `pwsh.exe` then `powershell.exe` from PATH and common install
 /// locations. Returns `None` only when neither exists (rare).
 #[cfg(windows)]
-fn windows_default_shell() -> Option<PathBuf> {
+pub(crate) fn windows_default_shell() -> Option<PathBuf> {
     for name in ["pwsh.exe", "powershell.exe"] {
         if let Some(path) = find_on_path(name) {
             return Some(path);

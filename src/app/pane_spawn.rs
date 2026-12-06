@@ -22,6 +22,7 @@ const MAX_PENDING_LAUNCHES: usize = 32;
 pub(crate) enum Placement {
     Tab { after_current: bool },
     Split(Direction),
+    Action,
 }
 
 pub(crate) struct Launch {
@@ -31,6 +32,7 @@ pub(crate) struct Launch {
     pub(crate) grid: (u16, u16, u32, u32),
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) config: Config,
+    pub(crate) action: Option<crate::user_actions::Launch>,
 }
 
 pub(super) struct Completion {
@@ -128,15 +130,25 @@ impl Worker {
                         Job::Launch(launch, config_generation, remaining) => {
                             let (cols, rows, width, height) = launch.grid;
                             let cwd = launch.cwd.filter(|cwd| pwd::is_spawnable_cwd(cwd));
-                            let session = Session::spawn_with_config_cwd(
-                                cols,
-                                rows,
-                                width,
-                                height,
-                                proxy.clone(),
-                                &launch.config,
-                                cwd.as_deref(),
-                            )
+                            let session = match launch.action {
+                                Some(action) => Session::spawn_action(
+                                    launch.grid,
+                                    proxy.clone(),
+                                    &launch.config,
+                                    action,
+                                    launch.source,
+                                    cwd.as_deref(),
+                                ),
+                                None => Session::spawn_with_config_cwd(
+                                    cols,
+                                    rows,
+                                    width,
+                                    height,
+                                    proxy.clone(),
+                                    &launch.config,
+                                    cwd.as_deref(),
+                                ),
+                            }
                             .map(Box::new);
                             if stop.load(Ordering::Acquire)
                                 || done

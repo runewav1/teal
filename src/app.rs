@@ -1495,7 +1495,8 @@ impl App {
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
         let link_text = actions
-            .contains(&Action::CopyUrlToClipboard)
+            .iter()
+            .any(|action| matches!(action, Action::CopyUrlToClipboard | Action::RunAction(_)))
             .then(|| {
                 let (pane, point) = self.link_pointer()?;
                 Some(self.link_at(pane, point)?.target.into_text())
@@ -1584,70 +1585,43 @@ impl App {
 
     #[cfg(windows)]
     fn control_command(&mut self, event_loop: &ActiveEventLoop, command: &str) -> Result<String> {
-        use crate::input::binding::CloseTabMode;
-
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
-        let tab_count = workspace.tab_count();
-        let active_tab = workspace.active_tab_index();
-        anyhow::ensure!(!self.awaiting_close && tab_count != 0, "Teal is closing");
+        anyhow::ensure!(
+            !self.awaiting_close && workspace.tab_count() != 0,
+            "Teal is closing"
+        );
         let link = self
             .link_pointer()
             .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
-        let available = |action: &Action| {
-            action::can_perform(
-                action,
-                Some(workspace),
-                self.renderer.is_some(),
-                self.window.is_some(),
-                link,
-            ) && match action {
-                Action::NewSplit(_) => !workspace.is_floating(workspace.focused_id()),
-                Action::GotoSplit(direction) => self.window.as_ref().is_some_and(|window| {
-                    let size = window.inner_size();
-                    workspace
-                        .split_focus_target(
-                            *direction,
-                            RectPx {
-                                x: 0,
-                                y: 0,
-                                width: size.width,
-                                height: size.height,
-                            },
-                        )
-                        .is_some_and(|pane| pane != workspace.focused_id())
-                }),
-                Action::PreviousTab | Action::NextTab | Action::CloseTab(CloseTabMode::Other) => {
-                    tab_count > 1
-                }
-                Action::LastTab | Action::CloseTab(CloseTabMode::Right) => {
-                    active_tab + 1 < tab_count
-                }
-                Action::MoveTab(delta) => *delta % tab_count as isize != 0,
-                Action::GotoTab(index) => {
-                    let index = if *index == 0 { tab_count } else { *index };
-                    index <= tab_count && index - 1 != active_tab
-                }
-                Action::ToggleSplitZoom => !workspace.is_floating(workspace.focused_id()),
-                Action::ToggleFloatFollow => workspace.is_floating(workspace.focused_id()),
-                _ => true,
-            }
-        };
+        let bounds = self.action_content_bounds();
         if command == "list" {
-            return Ok(crate::input::command::defaults()
-                .iter()
-                .filter(|entry| available(&entry.action))
-                .map(|entry| entry.action.to_string())
-                .collect::<Vec<_>>()
-                .join("\n"));
+            return Ok(action::available_ids(
+                workspace,
+                self.renderer.is_some(),
+                bounds,
+                link,
+            ));
         }
         let id = command
             .strip_prefix("exec\n")
             .context("unknown control request")?;
         let action = Action::parse(id)?;
-        anyhow::ensure!(available(&action), "action is unavailable: {id}");
+        anyhow::ensure!(
+            action::available(&action, workspace, self.renderer.is_some(), bounds, link),
+            "action is unavailable: {id}"
+        );
         self.execute_actions(event_loop, &[action], true, false)
             .context("action is no longer available")?;
         Ok(String::new())
+    }
+
+    fn action_content_bounds(&self) -> Option<RectPx> {
+        let size = self.window.as_ref()?.inner_size();
+        Some(RectPx {
+            width: size.width,
+            height: size.height,
+            ..RectPx::default()
+        })
     }
 
     fn finish_pane_launch(&mut self, event_loop: &ActiveEventLoop) {
@@ -1683,7 +1657,9 @@ impl App {
         };
         let visible = match completion.placement {
             pane_spawn::Placement::Tab { .. } => focus,
-            pane_spawn::Placement::Split(_) => tab_before == Some(completion.tab),
+            pane_spawn::Placement::Split(_) | pane_spawn::Placement::Action => {
+                tab_before == Some(completion.tab)
+            }
         };
         if visible {
             self.finish_pane_drag();
@@ -1708,6 +1684,15 @@ impl App {
                 match workspace.insert_split_at(index, completion.source, direction, session, focus)
                 {
                     Ok(split) => (split.pane, Some(split)),
+                    Err(session) => {
+                        self.pane_spawner.discard(session);
+                        return;
+                    }
+                }
+            }
+            pane_spawn::Placement::Action => {
+                match workspace.insert_action_pane(index, completion.source, session, focus) {
+                    Ok(pane) => (pane, None),
                     Err(session) => {
                         self.pane_spawner.discard(session);
                         return;
@@ -2284,16 +2269,22 @@ impl App {
         };
 
         let focused_before = workspace.focused_id();
-        let exited: Vec<PaneId> = workspace
+        let exited: Vec<_> = workspace
             .sessions_mut()
-            .filter_map(|(id, session)| session.try_wait().ok().flatten().map(|_| id))
+            .filter_map(|(id, session)| {
+                session
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .map(|status| (id, status.success()))
+            })
             .collect();
         if exited.is_empty() {
             return;
         }
 
         let pane_count = workspace.sessions_mut().count();
-        if pane_count == 1 && exited.len() == 1 {
+        if pane_count == 1 && exited.len() == 1 && workspace.focused().action.is_none() {
             if workspace.focused().is_config_editor() {
                 event_loop.exit();
             } else {
@@ -2306,7 +2297,19 @@ impl App {
             && !crate::renderer::os_reduced_motion();
         let mut closed = false;
         let mut snapshots = Vec::new();
-        for id in exited {
+        let mut results = Vec::new();
+        for (id, success) in exited {
+            if success
+                && let Some(action) = workspace
+                    .session(id)
+                    .and_then(|session| session.action.as_ref())
+            {
+                match action.read_result() {
+                    Ok(Some(result)) => results.push((action.origin, result)),
+                    Ok(None) => {}
+                    Err(err) => eprintln!("teal: invalid action result: {err:#}"),
+                }
+            }
             let snapshot = if animate {
                 workspace
                     .session_mut(id)
@@ -2333,6 +2336,25 @@ impl App {
         if closed {
             self.start_layout_motion(tab_before, &[], snapshots);
             self.pane_focus_changed(Some(focused_before));
+        }
+        for (origin, result) in results {
+            let Some(workspace) = self.workspace.as_mut() else {
+                break;
+            };
+            let before = Some(workspace.focused_id());
+            if self.awaiting_close || !workspace.focus(origin) {
+                continue;
+            }
+            self.pane_focus_changed(before);
+            let bounds = self.action_content_bounds();
+            let link = self
+                .link_pointer()
+                .is_some_and(|(pane, point)| pane == origin && self.link_at(pane, point).is_some());
+            if self.workspace.as_ref().is_some_and(|workspace| {
+                action::available(&result, workspace, self.renderer.is_some(), bounds, link)
+            }) {
+                self.execute_actions(event_loop, &[result], true, false);
+            }
         }
     }
 

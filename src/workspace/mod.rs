@@ -349,23 +349,84 @@ impl Workspace {
     /// Create a new floating pane grafted beside a tiled anchor.
     pub fn new_floating_pane(&mut self, session: Session) -> Option<PaneId> {
         let anchor = self.tiled_insert_anchor()?;
-        let new_id = self.alloc_pane(session);
-        let z = self.alloc_z();
-        let tab = self.tabs.get_mut(self.active_tab)?;
+        let tab = self.tabs.get(self.active_tab)?;
         let at = tab.tree.locate(&anchor)?;
+        let state = FloatingState::cascade(tab.floating.values().chain(self.follow.values()));
+        Some(self.insert_float(self.active_tab, at, session, state, true))
+    }
+
+    const ACTION_FLOAT: FloatingState = FloatingState {
+        x: 0.14,
+        y: 0.16,
+        width: 0.72,
+        height: 0.68,
+        z: 0,
+        follow: false,
+    };
+
+    pub(crate) fn action_bounds(content: RectPx) -> RectPx {
+        Self::ACTION_FLOAT.to_rect(content)
+    }
+
+    pub(crate) fn insert_action_pane(
+        &mut self,
+        index: usize,
+        source: PaneId,
+        session: Box<Session>,
+        activate: bool,
+    ) -> Result<PaneId, Box<Session>> {
+        if !self.panes.contains_key(&source) {
+            return Err(session);
+        }
+        let Some(at) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.tree.locate(&first_tiled_leaf(tab)?))
+        else {
+            return Err(session);
+        };
+        Ok(self.insert_float(index, at, *session, Self::ACTION_FLOAT, activate))
+    }
+
+    fn insert_float(
+        &mut self,
+        index: usize,
+        at: Handle,
+        session: Session,
+        mut state: FloatingState,
+        activate: bool,
+    ) -> PaneId {
+        let is_action = session.action.is_some();
+        let new_id = self.alloc_pane(session);
+        state.z = self.alloc_z();
+        let tab = &mut self.tabs[index];
+        let zoomed = if is_action {
+            tab.tree
+                .zoomed()
+                .and_then(|handle| tab.tree.view(handle))
+                .copied()
+        } else {
+            None
+        };
         let insert = SplitTree::new(new_id);
         tab.tree = tab.tree.split(at, Direction::Right, 0.5, &insert);
-        let mut state = FloatingState::cascade(tab.floating.values().chain(self.follow.values()));
-        state.z = z;
+        if let Some(zoomed) = zoomed {
+            tab.tree.zoom(tab.tree.locate(&zoomed));
+        }
         tab.floating.insert(new_id, state);
-        tab.focused = new_id;
-        self.focused = new_id;
-        Some(new_id)
+        if activate {
+            tab.focused = new_id;
+            self.focused = new_id;
+        }
+        new_id
     }
 
     /// Toggle floating for the focused pane. Refuses to float the last tiled
     /// pane on the tab.
     pub fn toggle_float(&mut self) -> bool {
+        if self.focused().action.is_some() {
+            return false;
+        }
         let id = self.focused;
         if self.follow.contains_key(&id) {
             // Unfollow + unfloat: move back into the owning tab as tiled.
@@ -429,6 +490,9 @@ impl Workspace {
 
     /// Toggle follow on the focused floating pane.
     pub fn toggle_float_follow(&mut self) -> bool {
+        if self.focused().action.is_some() {
+            return false;
+        }
         let id = self.focused;
         if let Some(mut state) = self.follow.remove(&id) {
             state.follow = false;
@@ -944,6 +1008,10 @@ impl Workspace {
             return self.close_tab_at(index);
         }
 
+        let action_origin = self
+            .session(id)
+            .and_then(|session| session.action.as_ref())
+            .map(|action| action.origin);
         let tab = &mut self.tabs[index];
         tab.floating.remove(&id);
         if let Some(handle) = tab.tree.locate(&id) {
@@ -951,11 +1019,9 @@ impl Workspace {
         }
         self.panes.remove(&id);
         if tab.focused == id {
-            tab.focused = tab
-                .tree
-                .iter()
-                .map(|(_, id)| *id)
-                .next()
+            tab.focused = action_origin
+                .filter(|origin| tab.tree.locate(origin).is_some())
+                .or_else(|| tab.tree.iter().map(|(_, id)| *id).next())
                 .expect("tree still has a leaf");
         }
         if self.focused == id {

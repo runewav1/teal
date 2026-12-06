@@ -60,6 +60,7 @@ pub enum SessionEvent {
 
 /// A terminal session and its child process.
 pub struct Session {
+    pub(crate) program: std::ffi::OsString,
     render_state: RenderState,
     /// Parser and terminal state, shared with the reader and IO threads.
     termio: Arc<Mutex<Termio>>,
@@ -72,6 +73,7 @@ pub struct Session {
     // the platform pipe then returns instead of stalling shutdown.
     pty: Pty,
     io: IoThread,
+    pub(crate) action: Option<crate::user_actions::Running>,
     cell_width: u32,
     cell_height: u32,
     font_size_override: Option<f32>,
@@ -240,6 +242,32 @@ impl Session {
         Ok(session)
     }
 
+    pub(crate) fn spawn_action(
+        grid: (u16, u16, u32, u32),
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        launch: crate::user_actions::Launch,
+        origin: crate::workspace::PaneId,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        let (builder, dir) = launch.command()?;
+        let mut builder = configure_command(builder, config, cwd);
+        let action = launch.prepare(&mut builder, dir, origin, cwd)?;
+        let (cols, rows, cell_width, cell_height) = grid;
+        let mut session = Self::spawn_inner(
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            proxy,
+            terminal_options(config),
+            builder,
+            Some(config),
+        )?;
+        session.action = Some(action);
+        Ok(session)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner(
         cols: u16,
@@ -280,6 +308,11 @@ impl Session {
         let terminfo_name = builder
             .get_env("TERM")
             .map(|term| term.to_string_lossy().into_owned().into_bytes());
+        let program = builder
+            .get_argv()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| builder.get_shell().into());
         let mut pty = Pty::spawn(
             builder,
             PtySize {
@@ -338,6 +371,8 @@ impl Session {
             .context("failed to start the PTY reader thread")?;
 
         Ok(Self {
+            action: None,
+            program,
             render_state,
             termio,
             wakeup_pending,
@@ -1232,6 +1267,7 @@ fn configure_command(
     for (key, value) in &config.app.env.entries {
         builder.env(key, value);
     }
+    crate::user_actions::clear_context(&mut builder);
     #[cfg(windows)]
     builder.env(crate::control::PID_ENV, std::process::id().to_string());
 

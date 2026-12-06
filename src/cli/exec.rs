@@ -43,6 +43,12 @@ pub(super) fn new_tab(argv: &[String]) -> Result<u8> {
 
 fn execute(pid: Option<u32>, id: &str) -> Result<u8> {
     Action::parse(id).with_context(|| format!("invalid keybind action: {id}"))?;
+    if pid.is_none()
+        && let Some(path) = std::env::var_os(crate::user_actions::RESULT_ENV)
+    {
+        crate::user_actions::submit_result(std::path::Path::new(&path), id)?;
+        return Ok(0);
+    }
     control::request(pid, &format!("exec\n{id}"))?;
     Ok(0)
 }

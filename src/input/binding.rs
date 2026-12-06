@@ -722,6 +722,8 @@ pub enum Action {
 
     /// Create a new floating pane (Teal / Partty).
     NewFloatingPane,
+    /// Run an action from the user's actions directory in a temporary pane.
+    RunAction(String),
 
     /// Toggle whether a floating pane follows across tabs (Teal / Partty).
     ToggleFloatFollow,
@@ -1075,6 +1077,13 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::NewFloatingPane)
             }
+            "run_action" => {
+                let name = required(param)?;
+                if !crate::user_actions::valid_name(name) {
+                    return Err(Error::InvalidFormat);
+                }
+                Ok(Self::RunAction(name.to_owned()))
+            }
             "toggle_float_follow" => {
                 no_param(param)?;
                 Ok(Self::ToggleFloatFollow)
@@ -1313,6 +1322,7 @@ impl Action {
             | Self::EqualizeSplits
             | Self::ToggleFloat
             | Self::NewFloatingPane
+            | Self::RunAction(_)
             | Self::ToggleFloatFollow
             | Self::Inspector(_) => Scope::Surface,
         }
@@ -1386,6 +1396,7 @@ impl Action {
             Self::EqualizeSplits => "equalize_splits",
             Self::ToggleFloat => "toggle_float",
             Self::NewFloatingPane => "new_floating_pane",
+            Self::RunAction(_) => "run_action",
             Self::ToggleFloatFollow => "toggle_float_follow",
             Self::ResetWindowSize => "reset_window_size",
             Self::Inspector(_) => "inspector",
@@ -1509,6 +1520,7 @@ impl fmt::Display for Action {
             Self::ScrollToRow(v) | Self::GotoTab(v) => write!(f, ":{v}"),
             Self::ScrollPageLines(v) | Self::JumpToPrompt(v) => write!(f, ":{v}"),
             Self::MoveTab(v) => write!(f, ":{v}"),
+            Self::RunAction(name) => write!(f, ":{name}"),
 
             Self::CopyToClipboard(v) => write!(f, ":{v}"),
             Self::NavigateSearch(v) => write!(f, ":{v}"),

@@ -187,6 +187,11 @@ pub(crate) fn can_perform(
         Action::LastAccessedTab => {
             workspace.is_some_and(|workspace| workspace.last_accessed_tab_index().is_some())
         }
+        Action::RunAction(_) => {
+            renderer
+                && window
+                && workspace.is_some_and(|workspace| workspace.focused().action.is_none())
+        }
 
         Action::NewSplit(_)
         | Action::GotoSplit(_)
@@ -218,6 +223,55 @@ pub(crate) fn can_perform(
 
         _ => false,
     }
+}
+
+pub(crate) fn available(
+    action: &Action,
+    workspace: &Workspace,
+    renderer: bool,
+    bounds: Option<RectPx>,
+    link: bool,
+) -> bool {
+    use crate::input::binding::CloseTabMode;
+
+    let tab_count = workspace.tab_count();
+    let active_tab = workspace.active_tab_index();
+    let focused = workspace.focused_id();
+    tab_count != 0
+        && can_perform(action, Some(workspace), renderer, bounds.is_some(), link)
+        && match action {
+            Action::NewSplit(_) | Action::ToggleSplitZoom => !workspace.is_floating(focused),
+            Action::GotoSplit(direction) => bounds.is_some_and(|bounds| {
+                workspace
+                    .split_focus_target(*direction, bounds)
+                    .is_some_and(|pane| pane != focused)
+            }),
+            Action::PreviousTab | Action::NextTab | Action::CloseTab(CloseTabMode::Other) => {
+                tab_count > 1
+            }
+            Action::LastTab | Action::CloseTab(CloseTabMode::Right) => active_tab + 1 < tab_count,
+            Action::MoveTab(delta) => *delta % tab_count as isize != 0,
+            Action::GotoTab(index) => {
+                let index = if *index == 0 { tab_count } else { *index };
+                index <= tab_count && index - 1 != active_tab
+            }
+            Action::ToggleFloatFollow => workspace.is_floating(focused),
+            _ => true,
+        }
+}
+
+pub(crate) fn available_ids(
+    workspace: &Workspace,
+    renderer: bool,
+    bounds: Option<RectPx>,
+    link: bool,
+) -> String {
+    crate::input::command::defaults()
+        .iter()
+        .filter(|entry| available(&entry.action, workspace, renderer, bounds, link))
+        .map(|entry| entry.action.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Context<'_> {
@@ -453,6 +507,35 @@ impl Context<'_> {
                     self.layout_changed |= workspace.new_floating_pane(session).is_some();
                 }
             }
+            Action::RunAction(name) => {
+                let (Some(workspace), Some(bounds)) =
+                    (self.workspace.as_deref(), self.content_bounds())
+                else {
+                    return;
+                };
+                if workspace.focused().action.is_some() {
+                    return;
+                }
+                let Some(mut launch) = self.prepare_launch(
+                    Placement::Action,
+                    Workspace::action_bounds(bounds),
+                    InheritKind::Split,
+                ) else {
+                    return;
+                };
+                launch.cwd = workspace.focused().cwd();
+                launch.action = Some(crate::user_actions::Launch {
+                    name: name.clone(),
+                    program: workspace.focused().program.clone(),
+                    available: available_ids(
+                        workspace,
+                        self.renderer.is_some(),
+                        Some(bounds),
+                        self.link_text.is_some(),
+                    ),
+                });
+                self.pane_launch = Some(launch);
+            }
             Action::ToggleFloatFollow => {
                 if let Some(workspace) = self.workspace.as_deref_mut() {
                     let _ = workspace.toggle_float_follow();
@@ -645,6 +728,7 @@ impl Context<'_> {
             grid: (cols, rows, width, height),
             cwd: self.inherited_cwd(inherit),
             config: self.config.clone(),
+            action: None,
         })
     }
 
