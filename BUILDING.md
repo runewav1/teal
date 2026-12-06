@@ -51,25 +51,32 @@ NuGet package hash for pinned versions.
 ## Runtime layout (Windows)
 
 ```
-~/.teal/config                        configuration file
-~/.teal/themes/                       user themes
-<scoop app>/teal.exe                  executable plus ConPTY host
+~/.teal/config                         configuration file
+~/.teal/themes/                        user themes
+~/.teal/cache/shell/<content-hash>/    extracted shell-integration scripts
+<scoop app>/teal.exe                   executable plus ConPTY host
 <scoop app>/OpenConsole.exe
 <scoop app>/conpty.dll
-<scoop app>/resources/cache/          shell-integration scripts (persisted)
-<scoop app>/resources/docs/           bundled documentation (future)
+<scoop app>/resources/docs/            bundled documentation (future)
 ```
 
 The application creates `~/.teal` and `~/.teal/themes` on first launch. The
 config file is only created by an explicit `+edit-config` (or manually). User
 data is intentionally outside Scoop's app directory: uninstalling, updating, or
-even `scoop uninstall --purge` leaves the config and themes in `~/.teal`.
-`resources/cache` is the only Scoop-managed mutable path and uses the standard
-`persist` field, so it survives upgrades.
+even `scoop uninstall --purge` leaves the config, themes, and cache in
+`~/.teal`.
+
+Shell-integration scripts are embedded in the executable and written lazily to
+a content-addressed cache directory, for example
+`~/.teal/cache/shell/4f2c9a1d0b7e6c33/`. The directory name is a compile-time
+hash of the script bytes plus a cache-format version. An update that changes a
+script selects a new directory, which is written exactly once; app startup
+never scans or hashes the cache. Old hashes are pruned best-effort only when a
+new one is written.
 
 The executable lives under Scoop's normal versioned app directory. The old
 `~/.teal/app` junction is gone; Teal does not depend on its own location for
-config or themes.
+config, themes, or cache.
 
 ## Scoop
 
@@ -87,9 +94,9 @@ The generated `dist/teal.json` is a complete, script-free manifest. To publish:
    ```
 
 Scoop verifies the ZIP hash, extracts into its own versioned app directory,
-creates the `teal` shim in `~/scoop/shims` (on `PATH`), writes the Start menu
-shortcut, and persists `resources/cache`. There are no pre/post install or
-uninstall scripts.
+creates the `teal` shim in `~/scoop/shims` (on `PATH`), and writes the Start
+menu shortcut. There are no pre/post install or uninstall scripts and no
+`persist` paths; all mutable user data is app-owned under `~/.teal`.
 
 When the homepage is a GitHub repository, the manifest also gets `checkver`
 (GitHub) and an `autoupdate` block for the `teal-$version-windows-<arch>.zip`
@@ -99,8 +106,8 @@ artifacts are not hosted on GitHub releases, `checkver`/`autoupdate` are
 omitted and the manifest has to be updated by the publish script.
 
 This shape is intended to be acceptable for `ScoopInstaller/Extras`: GUI app,
-standard install, declarative `persist`, and no hook scripts. Submit an issue
-first, then a PR once the release is considered stable.
+standard install, no `persist` requirement, and no hook scripts. Submit an
+issue first, then a PR once the release is considered stable.
 
 To update, `scoop update teal` installs the next manifest version and re-points
 the current version. There is one Windows constraint: a running `teal.exe`

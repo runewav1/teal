@@ -113,8 +113,8 @@ try {
         }
         $null = New-Item -ItemType Directory -Force $stage
         Copy-Item -LiteralPath $exe -Destination $stage
-        # The empty resources/ directory lets Scoop's nested persist create
-        # resources/cache without any pre-install hook.
+        # Keep the resources directory in the archive for future bundled
+        # docs/themes. Mutable cache lives in ~/.teal, not here.
         $null = New-Item -ItemType Directory -Force (Join-Path $stage 'resources')
 
         $fetchArgs = @{ Architecture = $arch; Destination = $stage }
@@ -154,18 +154,17 @@ try {
 
     if ($ScoopBaseUrl) {
         # The executable and resources live under Scoop's own app directory.
-        # Teal creates ~/.teal for config/themes on first launch, so uninstall
+        # Teal creates ~/.teal for config/themes/cache on demand, so uninstall
         # and update leave user data alone without any hook scripts.
         $manifest = [ordered]@{
             version = $version
             description = $package.description
             homepage = $Homepage.AbsoluteUri
             license = $package.license
-            notes = 'Config: ~/.teal/config | Themes: ~/.teal/themes (kept on uninstall)'
+            notes = 'Config: ~/.teal/config | Themes: ~/.teal/themes | Cache: ~/.teal/cache (kept on uninstall)'
             architecture = $manifestArchitectures
             bin = 'teal.exe'
             shortcuts = @(, @('teal.exe', 'Teal'))
-            persist = 'resources/cache'
         }
         if ($isGithub) {
             $manifest.checkver = @{ github = $repoUrl }

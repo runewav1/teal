@@ -363,7 +363,7 @@ fn argv_has_bash_c(argv: &[std::ffi::OsString]) -> bool {
     })
 }
 
-/// Directory used for extracted shell-integration scripts.
+/// The content-addressed directory holding the extracted shell scripts.
 pub fn script_cache_dir() -> Option<PathBuf> {
     scripts::cache_dir()
 }
