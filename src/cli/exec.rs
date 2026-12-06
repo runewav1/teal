@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,28 +10,33 @@ use crate::input::binding::Action;
 
 pub(super) fn run(argv: &[String]) -> Result<u8> {
     let mut pid = None;
-    let mut id = None;
+    let mut words = Vec::new();
     let mut stdin = false;
     for arg in args::command_args(argv) {
         if let Some(value) = arg.strip_prefix("--pid=") {
             pid = Some(parse_pid(value)?);
         } else if arg == "--stdin" {
             stdin = true;
-        } else if arg.starts_with('-') || id.replace(arg).is_some() {
+        } else if arg.starts_with('-') {
             bail!("usage: teal +action [--pid=PID] <ACTION | --stdin>");
+        } else {
+            words.push(arg);
         }
     }
 
-    let input;
     if stdin {
-        ensure!(id.is_none(), "use an action argument or --stdin, not both");
-        input = read_choice(io::stdin().lock())?;
+        ensure!(
+            words.is_empty(),
+            "use an action argument or --stdin, not both"
+        );
+        let input = read_choice(io::stdin().lock())?;
         if input.is_empty() {
             return Ok(0);
         }
-        id = Some(&input);
+        return execute(pid, &input);
     }
-    execute(pid, id.context("provide a keybind action or --stdin")?)
+    ensure!(!words.is_empty(), "provide an action name, ID, or --stdin");
+    execute(pid, &words.join(" "))
 }
 
 pub(super) fn new_tab(argv: &[String]) -> Result<u8> {
@@ -41,16 +48,47 @@ pub(super) fn new_tab(argv: &[String]) -> Result<u8> {
     execute(pid, "new_tab")
 }
 
-fn execute(pid: Option<u32>, id: &str) -> Result<u8> {
-    Action::parse(id).with_context(|| format!("invalid keybind action: {id}"))?;
+fn execute(pid: Option<u32>, input: &str) -> Result<u8> {
+    let id = resolve_id(input, crate::user_actions::installed)?;
     if pid.is_none()
         && let Some(path) = std::env::var_os(crate::user_actions::RESULT_ENV)
     {
-        crate::user_actions::submit_result(std::path::Path::new(&path), id)?;
+        crate::user_actions::submit_result(std::path::Path::new(&path), &id)?;
         return Ok(0);
     }
     control::request(pid, &format!("exec\n{id}"))?;
     Ok(0)
+}
+
+fn resolve_id(input: &str, user_actions: impl FnOnce() -> Vec<String>) -> Result<Cow<'_, str>> {
+    if Action::parse(input).is_ok() {
+        return Ok(Cow::Borrowed(input));
+    }
+    if let Some((_, id)) = input.split_once('\t') {
+        Action::parse(id).with_context(|| format!("invalid action ID in picker row: {id}"))?;
+        return Ok(Cow::Borrowed(id));
+    }
+
+    let label = input.trim();
+    let mut matches = BTreeSet::new();
+    for command in crate::input::command::defaults() {
+        if command.title.eq_ignore_ascii_case(label) {
+            matches.insert(command.action.to_string());
+        }
+    }
+    for name in user_actions() {
+        if crate::user_actions::display_name(&name).eq_ignore_ascii_case(label) {
+            matches.insert(format!("run_action:{name}"));
+        }
+    }
+    match matches.len() {
+        0 => bail!("unknown action: {input}"),
+        1 => Ok(Cow::Owned(matches.pop_first().expect("one matching ID"))),
+        _ => bail!(
+            "ambiguous action name {label:?}; use an ID: {}",
+            matches.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
 fn read_choice(input: impl Read) -> Result<String> {
@@ -75,4 +113,49 @@ pub(super) fn parse_pid(value: &str) -> Result<u32> {
     let pid = value.parse()?;
     ensure!(pid != 0, "expected a nonzero Teal process ID");
     Ok(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_labels_ids_and_picker_rows() {
+        for input in [
+            "Split Right",
+            "split right",
+            "new_split:right",
+            "Split Right\tnew_split:right",
+        ] {
+            assert_eq!(resolve_id(input, Vec::new).unwrap(), "new_split:right");
+        }
+        assert!(resolve_id("Split Right\tnot_an_action", Vec::new).is_err());
+    }
+
+    #[test]
+    fn tabs_inside_an_action_id_are_kept() {
+        assert_eq!(
+            resolve_id("text:one\ttwo", Vec::new).unwrap(),
+            "text:one\ttwo"
+        );
+    }
+
+    #[test]
+    fn resolves_user_labels_and_rejects_ambiguous_labels() {
+        let installed = || vec!["theme-picker".to_owned(), "split-right".to_owned()];
+        assert_eq!(
+            resolve_id("Theme Picker", installed).unwrap(),
+            "run_action:theme-picker"
+        );
+        assert!(
+            resolve_id("Split Right", installed)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(
+            resolve_id("Split Right\trun_action:split-right", installed).unwrap(),
+            "run_action:split-right"
+        );
+    }
 }

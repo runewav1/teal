@@ -131,6 +131,8 @@ Use run.ps1 or run.exe on Windows, or run.sh or an executable run on Unix.
 Options:
   --docs       Include each command's title and description
   --ids        Print executable IDs, including arguments such as new_split:right
+  --format=picker
+               Print one row per action: display label, tab, executable ID
   --available  Query the running window for actions available now
   --pid=PID    Select the running Teal process (defaults to the calling pane's Teal)"
         }
@@ -138,8 +140,9 @@ Options:
             "\
 Usage: teal +action [--pid=PID] <ACTION | --stdin>
 
-Run a keybind action in a running Teal window. +exec is an alias.
-With --stdin, read one action ID; empty input does nothing.
+Run an action in a running Teal window. +exec is an alias.
+Use an ID (new_split:right) or a display label (Split Right).
+With --stdin, read one ID, display label, or --format=picker row; empty input does nothing.
 By default the action uses the calling pane's Teal process and that window's current focus.
 Inside an action terminal, it submits one result for the originating pane on successful exit.
 Scripts can use TEAL_EXE, TEAL_ACTION_SHELL, and TEAL_ACTION_CWD (when known).

@@ -81,6 +81,24 @@ pub(crate) fn installed() -> Vec<String> {
     names
 }
 
+pub(crate) fn display_name(name: &str) -> String {
+    let label = name
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '_'))
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            let first = chars.next().expect("nonempty word");
+            first.to_uppercase().chain(chars).collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if label.is_empty() {
+        name.to_owned()
+    } else {
+        label
+    }
+}
+
 pub(crate) struct Launch {
     pub(crate) name: String,
     pub(crate) program: OsString,
