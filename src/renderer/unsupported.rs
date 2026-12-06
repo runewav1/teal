@@ -42,6 +42,15 @@ impl Renderer {
         bail!("teal: no renderer backend for this platform yet")
     }
 
+    pub(crate) fn new_configured_with_grid<T>(
+        _window: &Window,
+        _options: BackdropOptions,
+        _config: RendererConfig,
+        _start: impl FnOnce((u32, u32), Insets) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        bail!("teal: no renderer backend for this platform yet")
+    }
+
     pub fn cell_size(&self) -> (u32, u32) {
         (8, 16)
     }

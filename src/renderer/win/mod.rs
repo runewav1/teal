@@ -194,6 +194,36 @@ pub struct Renderer {
 impl Renderer {
     pub(crate) const SUPPORTS_PANE_SWAP: bool = true;
 
+    /// Seed the opaque HWND's redirection surface while DX12 is starting.
+    pub(crate) fn show_startup_background(window: &Window, [r, g, b]: [u8; 3]) {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            DC_BRUSH, FillRect, GdiFlush, GetDC, GetStockObject, HBRUSH, ReleaseDC, SetDCBrushColor,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+        let Ok(hwnd) = win32_hwnd(window) else {
+            return;
+        };
+        // This path runs on the window thread, before the swap chain exists.
+        // The stock brush is shared; the acquired DC is released on this thread.
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            if dc.is_invalid() {
+                return;
+            }
+            window.set_visible(true);
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                let rgb = u32::from_le_bytes([r, g, b, 0]);
+                SetDCBrushColor(dc, COLORREF(rgb));
+                FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+                let _ = GdiFlush();
+            }
+            ReleaseDC(Some(hwnd), dc);
+        }
+    }
+
     pub fn new(window: &Window) -> Result<Self> {
         Self::new_with(window, BackdropOptions::from_env())
     }
@@ -204,7 +234,7 @@ impl Renderer {
     /// [`BackdropOptions::from_config`]. The window must already have been
     /// created with `WS_EX_NOREDIRECTIONBITMAP` when the backdrop is enabled.
     pub fn new_with(window: &Window, options: BackdropOptions) -> Result<Self> {
-        Self::new_inner(window, options, RendererConfig::default())
+        Self::new_configured(window, options, RendererConfig::default())
     }
 
     /// Create the renderer with backdrop and text/layout configuration.
@@ -216,14 +246,28 @@ impl Renderer {
         options: BackdropOptions,
         config: RendererConfig,
     ) -> Result<Self> {
-        Self::new_inner(window, options, config)
+        Self::new_configured_with_grid(window, options, config, |_, _| Ok(()))
+            .map(|(renderer, ())| renderer)
     }
 
-    fn new_inner(
+    /// Give the host the configured grid metrics before allocating GPU resources.
+    pub(crate) fn new_configured_with_grid<T>(
         window: &Window,
         options: BackdropOptions,
         config: RendererConfig,
-    ) -> Result<Self> {
+        start: impl FnOnce((u32, u32), super::Insets) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let scale_factor = window.scale_factor() as f32;
+        let font_px = super::raster_font_px(config.font_size, scale_factor);
+        let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
+            .context("failed to load a terminal font")?;
+        let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
+        glyph_cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
+        let metrics = glyph_cache.metrics();
+        let default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
+        let padding = config.padding.scaled(scale_factor);
+        let startup = start(default_cell, padding)?;
+
         let debug = std::env::var_os("TEAL_DX12_DEBUG").is_some();
         enable_debug_layer(debug);
 
@@ -315,15 +359,6 @@ impl Renderer {
         let fence_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .context("failed to create the frame fence event")?;
 
-        let scale_factor = window.scale_factor() as f32;
-        let font_px = super::raster_font_px(config.font_size, scale_factor);
-        let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
-            .context("failed to load a terminal font")?;
-        let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
-        glyph_cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
-        let metrics = glyph_cache.metrics();
-        let default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
-        let padding = config.padding.scaled(scale_factor);
         let mut text = TextPipeline::new(&device)?;
         text.set_viewport(width, height);
         // Development override: compare against an uncached frame.
@@ -339,7 +374,7 @@ impl Renderer {
         let mut cursor_trail = CursorTrail::new(config.cursor_trail.with_env_overrides());
         cursor_trail.set_reduced_motion(os_reduced_motion());
 
-        Ok(Self {
+        let renderer = Self {
             device,
             queue,
             factory,
@@ -381,7 +416,8 @@ impl Renderer {
             scale_factor,
             width,
             height,
-        })
+        };
+        Ok((renderer, startup))
     }
 
     /// Replace the cursor trail configuration. Takes effect on the next

@@ -293,7 +293,7 @@ struct MouseReportContext {
 
 /// Run the application event loop.
 pub fn run() -> Result<()> {
-    run_with_config(Config::load())
+    run_with_config_args(&[], None)
 }
 
 /// Run the application with an already-loaded configuration.
@@ -309,17 +309,43 @@ pub fn run_with_config(config: Config) -> Result<()> {
 /// The first element of `command` is the program; the rest are arguments. When
 /// absent, the platform default shell is spawned.
 pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> Result<()> {
+    run_event_loop(build_event_loop()?, config, command)
+}
+
+/// Load the GUI configuration while setting up the native event loop.
+pub fn run_with_config_args(args: &[String], command: Option<Vec<String>>) -> Result<()> {
+    let (event_loop, config) = std::thread::scope(|scope| {
+        let config = std::thread::Builder::new()
+            .name("teal-config".into())
+            .spawn_scoped(scope, || Config::load_with_cli_args(args))
+            .context("failed to start the configuration loader")?;
+        let event_loop = build_event_loop();
+        let config = config
+            .join()
+            .map_err(|_| anyhow::anyhow!("configuration loader panicked"))?;
+        Ok::<_, anyhow::Error>((event_loop?, config))
+    })?;
+    run_event_loop(event_loop, config, command)
+}
+
+fn build_event_loop() -> Result<EventLoop<SessionEvent>> {
     if let Err(err) = crate::config::file::ensure_user_dirs() {
         eprintln!("teal: could not create the user data directory: {err}");
     }
+    EventLoop::<SessionEvent>::with_user_event()
+        .build()
+        .context("failed to create the event loop")
+}
 
+fn run_event_loop(
+    event_loop: EventLoop<SessionEvent>,
+    config: Config,
+    command: Option<Vec<String>>,
+) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
     }
 
-    let event_loop = EventLoop::<SessionEvent>::with_user_event()
-        .build()
-        .context("failed to create the event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
@@ -2378,8 +2404,8 @@ impl App {
         let backdrop = BackdropOptions::from_config(&self.config);
         let title = self.config.window.title.as_deref().unwrap_or("Teal");
         let window_config = &self.config.window;
-        // `window-width`/`window-height` are in cells, which needs the
-        // renderer's cell size: start hidden, size the window, then show it.
+        // `window-width`/`window-height` are in cells; finish sizing the
+        // hidden window before launching the PTY.
         let sized_in_cells = window_config.width > 0 && window_config.height > 0;
         // Windows `auto` is client-side: the native caption is removed and the
         // tab strip becomes the drag region. `server` keeps the native frame.
@@ -2387,7 +2413,7 @@ impl App {
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
-            .with_visible(!sized_in_cells)
+            .with_visible(false)
             .with_decorations(!client_side)
             .with_theme(window_theme(&self.config))
             .with_maximized(window_config.maximize);
@@ -2437,8 +2463,64 @@ impl App {
             )
         });
         window.set_ime_allowed(ime_allowed);
+        #[cfg(windows)]
+        let startup_color = {
+            let bg = self.config.colors.background;
+            [bg.r, bg.g, bg.b]
+        };
+        #[cfg(windows)]
+        if !backdrop.enabled && !sized_in_cells {
+            Renderer::show_startup_background(&window, startup_color);
+        }
         let renderer_config = RendererConfig::from_config(&self.config);
-        let mut renderer = Renderer::new_configured(&window, backdrop, renderer_config)?;
+        let balance = renderer_config.padding_balance;
+        let (mut renderer, session) = std::thread::scope(|scope| {
+            let (renderer, session) = Renderer::new_configured_with_grid(
+                &window,
+                backdrop,
+                renderer_config,
+                |cell, padding| {
+                    if sized_in_cells {
+                        let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
+                        let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
+                        let _ = window
+                            .request_inner_size(grid_inner_size(cell, padding, columns, rows));
+                        #[cfg(windows)]
+                        if !backdrop.enabled {
+                            Renderer::show_startup_background(&window, startup_color);
+                        }
+                    }
+                    let size = window.inner_size();
+                    let (cols, rows) = crate::renderer::GridFit {
+                        rect: SurfaceRect {
+                            x: 0,
+                            y: 0,
+                            width: size.width,
+                            height: size.height,
+                        },
+                        padding,
+                        balance,
+                        cell,
+                    }
+                    .grid_size();
+                    let config = &self.config;
+                    let command = self.initial_command.as_deref();
+                    let proxy = self.proxy.clone();
+                    std::thread::Builder::new()
+                        .name("teal-first-pane".into())
+                        .spawn_scoped(scope, move || {
+                            Session::spawn_with_config_command(
+                                cols, rows, cell.0, cell.1, proxy, config, command,
+                            )
+                        })
+                        .context("failed to start the first pane launcher")
+                },
+            )?;
+            let session = session
+                .join()
+                .map_err(|_| anyhow::anyhow!("first pane launcher panicked"))??;
+            Ok::<_, anyhow::Error>((renderer, session))
+        })?;
         // Animations (the cursor trail) run at the display refresh rate.
         if let Some(millihertz) = window
             .current_monitor()
@@ -2447,29 +2529,6 @@ impl App {
         {
             renderer.set_frame_interval(Duration::from_secs_f64(1000.0 / f64::from(millihertz)));
         }
-        if sized_in_cells {
-            let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
-            let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
-            let _ = window.request_inner_size(grid_inner_size(
-                renderer.cell_size(),
-                renderer.padding_insets(),
-                columns,
-                rows,
-            ));
-            window.set_visible(true);
-        }
-        let size = window.inner_size();
-        let (cols, rows) = renderer.grid_size(size.width, size.height);
-        let (cell_width, cell_height) = renderer.cell_size();
-        let session = Session::spawn_with_config_command(
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            self.proxy.clone(),
-            &self.config,
-            self.initial_command.as_deref(),
-        )?;
         Ok((window, renderer, Workspace::new(session)))
     }
 }
@@ -2504,11 +2563,20 @@ impl ApplicationHandler<SessionEvent> for App {
 
         match self.initialize(event_loop) {
             Ok((window, renderer, workspace)) => {
+                let window_id = window.id();
                 self.window = Some(window);
                 self.renderer = Some(renderer);
                 self.workspace = Some(workspace);
                 self.apply_layout();
                 self.drain_session_wakeups();
+                // Composited windows have no native background to show during
+                // startup; paint their configured surface before exposing it.
+                if self.window.as_ref().and_then(|window| window.is_visible()) != Some(true) {
+                    self.window_event(event_loop, window_id, WindowEvent::RedrawRequested);
+                    if let Some(window) = &self.window {
+                        window.set_visible(true);
+                    }
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

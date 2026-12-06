@@ -57,11 +57,7 @@ fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    let config = teal::config::Config::load_with_cli_args(&parsed.config_args);
-    match command {
-        Some(command) => teal::app::run_with_config_command(config, Some(command)),
-        None => teal::app::run_with_config(config),
-    }
+    teal::app::run_with_config_args(&parsed.config_args, command)
 }
 
 /// Load the ConPTY host bundled next to `teal.exe`.
