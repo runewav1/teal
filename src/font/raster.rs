@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 
-use swash::FontRef;
 use swash::scale::image::{Content, Image};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
@@ -179,7 +178,7 @@ fn render(
     key: GlyphKey,
     hinting: bool,
 ) -> Option<RasterizedGlyph> {
-    let font = FontRef::from_index(&face.data, face.index as usize)?;
+    let font = face.swash_ref();
     let size_px = key.size.to_px();
     let mut scaler = context.builder(font).size(size_px).hint(hinting).build();
 

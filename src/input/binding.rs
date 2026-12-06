@@ -574,16 +574,16 @@ pub enum Action {
     /// Copy the terminal title to the clipboard.
     CopyTitleToClipboard,
 
-    /// Increase the font size by the given number of points.
+    /// Increase the font size by the given number of logical pixels.
     IncreaseFontSize(ActionFloat),
 
-    /// Decrease the font size by the given number of points.
+    /// Decrease the font size by the given number of logical pixels.
     DecreaseFontSize(ActionFloat),
 
     /// Reset the font size to the configured size.
     ResetFontSize,
 
-    /// Set the font size to the given number of points.
+    /// Set the font size to the given number of logical pixels.
     SetFontSize(ActionFloat),
 
     /// Start (or replace) a search.

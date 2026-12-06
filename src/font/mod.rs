@@ -104,6 +104,20 @@ pub struct FaceData {
 
     /// Whether this face is a color emoji/symbol face.
     pub emoji: bool,
+
+    swash_offset: u32,
+    swash_key: swash::CacheKey,
+}
+
+impl FaceData {
+    /// Retain Swash's cache identity across transient borrows of this face.
+    fn swash_ref(&self) -> swash::FontRef<'_> {
+        swash::FontRef {
+            data: &self.data,
+            offset: self.swash_offset,
+            key: self.swash_key,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -490,6 +504,8 @@ fn load_face(
             data
         }
     };
+    let font = swash::FontRef::from_index(&data, info.index as usize)?;
+    let (swash_offset, swash_key) = (font.offset, font.key);
     let family = face_family(db, id).to_owned();
     let emoji = is_emoji_family(&family);
     Some(FaceData {
@@ -499,6 +515,8 @@ fn load_face(
         index: info.index,
         monospace: info.monospaced,
         emoji,
+        swash_offset,
+        swash_key,
     })
 }
 

@@ -177,13 +177,13 @@ fn build_defaults() -> Vec<Command> {
     command!(
         Action::IncreaseFontSize(1.0.into()),
         "Increase Font Size",
-        "Increase the font size by 1 point."
+        "Increase the font size by 1 logical pixel."
     );
 
     command!(
         Action::DecreaseFontSize(1.0.into()),
         "Decrease Font Size",
-        "Decrease the font size by 1 point."
+        "Decrease the font size by 1 logical pixel."
     );
 
     command!(

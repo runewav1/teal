@@ -278,7 +278,7 @@ pub struct FontConfig {
     pub style_italic: FontStyle,
     /// `font-style-bold-italic`.
     pub style_bold_italic: FontStyle,
-    /// `font-size`, in points.
+    /// `font-size`, in logical pixels (one physical pixel at 96 DPI).
     pub size: f32,
     /// `font-ligatures`: enable shaping across terminal cells.
     pub ligatures: bool,

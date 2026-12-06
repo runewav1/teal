@@ -520,12 +520,12 @@ impl Renderer {
         }
     }
 
-    /// The configured font size in points.
+    /// The configured font size in logical pixels.
     pub const fn font_size(&self) -> f32 {
         self.config.font_size
     }
 
-    /// Change the font size in points, reusing size-keyed glyphs.
+    /// Change the font size in logical pixels, reusing size-keyed glyphs.
     ///
     /// The caller should read [`Self::cell_size`] afterwards, forward the new
     /// cell geometry to the terminal session, and recompute the grid.

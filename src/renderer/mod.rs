@@ -124,7 +124,7 @@ pub struct PaneFrame<'a> {
     pub moving: bool,
     /// Opacity of the complete pane during presentation, independent of its material.
     pub opacity: f32,
-    /// Optional pane-specific font size in points.
+    /// Optional pane-specific font size in logical pixels.
     pub font_size: Option<f32>,
     /// Visual scale around the pane's grid origin, used during font zoom.
     pub font_scale: f32,
