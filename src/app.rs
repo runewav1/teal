@@ -323,6 +323,14 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
+    #[cfg(windows)]
+    let _control = match crate::control::Server::start(proxy.clone()) {
+        Ok(server) => Some(server),
+        Err(err) => {
+            eprintln!("teal: could not start CLI control: {err}");
+            None
+        }
+    };
     let mut app = App::new(proxy, config, command);
     event_loop
         .run_app(&mut app)
@@ -1574,6 +1582,74 @@ impl App {
         Some(pasted)
     }
 
+    #[cfg(windows)]
+    fn control_command(&mut self, event_loop: &ActiveEventLoop, command: &str) -> Result<String> {
+        use crate::input::binding::CloseTabMode;
+
+        let workspace = self.workspace.as_ref().context("Teal is not ready")?;
+        let tab_count = workspace.tab_count();
+        let active_tab = workspace.active_tab_index();
+        anyhow::ensure!(!self.awaiting_close && tab_count != 0, "Teal is closing");
+        let link = self
+            .link_pointer()
+            .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+        let available = |action: &Action| {
+            action::can_perform(
+                action,
+                Some(workspace),
+                self.renderer.is_some(),
+                self.window.is_some(),
+                link,
+            ) && match action {
+                Action::NewSplit(_) => !workspace.is_floating(workspace.focused_id()),
+                Action::GotoSplit(direction) => self.window.as_ref().is_some_and(|window| {
+                    let size = window.inner_size();
+                    workspace
+                        .split_focus_target(
+                            *direction,
+                            RectPx {
+                                x: 0,
+                                y: 0,
+                                width: size.width,
+                                height: size.height,
+                            },
+                        )
+                        .is_some_and(|pane| pane != workspace.focused_id())
+                }),
+                Action::PreviousTab | Action::NextTab | Action::CloseTab(CloseTabMode::Other) => {
+                    tab_count > 1
+                }
+                Action::LastTab | Action::CloseTab(CloseTabMode::Right) => {
+                    active_tab + 1 < tab_count
+                }
+                Action::MoveTab(delta) => *delta % tab_count as isize != 0,
+                Action::GotoTab(index) => {
+                    let index = if *index == 0 { tab_count } else { *index };
+                    index <= tab_count && index - 1 != active_tab
+                }
+                Action::ToggleSplitZoom => !workspace.is_floating(workspace.focused_id()),
+                Action::ToggleFloatFollow => workspace.is_floating(workspace.focused_id()),
+                _ => true,
+            }
+        };
+        if command == "list" {
+            return Ok(crate::input::command::defaults()
+                .iter()
+                .filter(|entry| available(&entry.action))
+                .map(|entry| entry.action.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        let id = command
+            .strip_prefix("exec\n")
+            .context("unknown control request")?;
+        let action = Action::parse(id)?;
+        anyhow::ensure!(available(&action), "action is unavailable: {id}");
+        self.execute_actions(event_loop, &[action], true, false)
+            .context("action is no longer available")?;
+        Ok(String::new())
+    }
+
     fn finish_pane_launch(&mut self, event_loop: &ActiveEventLoop) {
         let Some(completion) = self.pane_spawner.take_completion() else {
             return;
@@ -2469,6 +2545,15 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
+            #[cfg(windows)]
+            SessionEvent::Control(request) => {
+                let result = if Instant::now() < request.expires_at {
+                    self.control_command(event_loop, &request.command)
+                } else {
+                    Err(anyhow::anyhow!("action request expired"))
+                };
+                let _ = request.reply.send(result);
+            }
             SessionEvent::Closed => {
                 // Output can still be queued behind the EOF.
                 self.drain_session_wakeups();

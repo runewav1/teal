@@ -131,83 +131,96 @@ impl Context<'_> {
     /// This backs the binding `performable` flag: a binding marked performable
     /// only consumes the key when its action can actually do something.
     pub fn performable(&self, action: &Action) -> bool {
-        match action {
-            Action::Ignore
-            | Action::Unbind
-            | Action::Csi(_)
-            | Action::Esc(_)
-            | Action::Text(_)
-            | Action::CursorKey(_) => self.workspace.is_some(),
-
-            Action::CopyToClipboard(_) => self
-                .workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.focused().has_selection()),
-            Action::CopyTitleToClipboard => self.workspace.is_some(),
-            Action::CopyUrlToClipboard => self.link_text.is_some(),
-            Action::PasteFromClipboard | Action::PasteFromSelection | Action::PasteImagePath => {
-                self.workspace.is_some()
-            }
-
-            Action::IncreaseFontSize(_)
-            | Action::DecreaseFontSize(_)
-            | Action::ResetFontSize
-            | Action::SetFontSize(_) => {
-                self.renderer.is_some() && self.workspace.is_some() && self.window.is_some()
-            }
-
-            Action::Reset
-            | Action::ClearScreen
-            | Action::SelectAll
-            | Action::ScrollToTop
-            | Action::ScrollToBottom
-            | Action::ScrollToRow(_)
-            | Action::ScrollPageUp
-            | Action::ScrollPageDown
-            | Action::ScrollPageFractional(_)
-            | Action::ScrollPageLines(_) => self.workspace.is_some(),
-
-            Action::SwapSplit(direction) if Renderer::SUPPORTS_PANE_SWAP => self
-                .workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.can_swap_split(*direction)),
-            Action::LastAccessedTab => self
-                .workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.last_accessed_tab_index().is_some()),
-
-            Action::NewSplit(_)
-            | Action::GotoSplit(_)
-            | Action::ToggleSplitZoom
-            | Action::ResizeSplit(_)
-            | Action::EqualizeSplits
-            | Action::ToggleFloat
-            | Action::NewFloatingPane
-            | Action::ToggleFloatFollow
-            | Action::NewTab
-            | Action::PreviousTab
-            | Action::NextTab
-            | Action::LastTab
-            | Action::GotoTab(_)
-            | Action::MoveTab(_)
-            | Action::CloseTab(_)
-            | Action::CloseSurface => self.workspace.is_some(),
-
-            Action::OpenConfig(_)
-            | Action::ReloadConfig
-            | Action::Quit
-            | Action::CloseWindow
-            | Action::CloseAllWindows
-            | Action::MoveWindowToMonitor(_)
-            | Action::SetWindowMaximized(_)
-            | Action::ToggleFullscreen
-            | Action::ToggleMaximize
-            | Action::SetWindowTitle(_) => true,
-
-            _ => false,
-        }
+        can_perform(
+            action,
+            self.workspace.as_deref(),
+            self.renderer.is_some(),
+            self.window.is_some(),
+            self.link_text.is_some(),
+        )
     }
+}
 
+pub(crate) fn can_perform(
+    action: &Action,
+    workspace: Option<&Workspace>,
+    renderer: bool,
+    window: bool,
+    link: bool,
+) -> bool {
+    match action {
+        Action::Ignore
+        | Action::Unbind
+        | Action::Csi(_)
+        | Action::Esc(_)
+        | Action::Text(_)
+        | Action::CursorKey(_) => workspace.is_some(),
+
+        Action::CopyToClipboard(_) => {
+            workspace.is_some_and(|workspace| workspace.focused().has_selection())
+        }
+        Action::CopyTitleToClipboard => workspace.is_some(),
+        Action::CopyUrlToClipboard => link,
+        Action::PasteFromClipboard | Action::PasteFromSelection | Action::PasteImagePath => {
+            workspace.is_some()
+        }
+
+        Action::IncreaseFontSize(_)
+        | Action::DecreaseFontSize(_)
+        | Action::ResetFontSize
+        | Action::SetFontSize(_) => renderer && window && workspace.is_some(),
+
+        Action::Reset
+        | Action::ClearScreen
+        | Action::SelectAll
+        | Action::ScrollToTop
+        | Action::ScrollToBottom
+        | Action::ScrollToRow(_)
+        | Action::ScrollPageUp
+        | Action::ScrollPageDown
+        | Action::ScrollPageFractional(_)
+        | Action::ScrollPageLines(_) => workspace.is_some(),
+
+        Action::SwapSplit(direction) if Renderer::SUPPORTS_PANE_SWAP => {
+            workspace.is_some_and(|workspace| workspace.can_swap_split(*direction))
+        }
+        Action::LastAccessedTab => {
+            workspace.is_some_and(|workspace| workspace.last_accessed_tab_index().is_some())
+        }
+
+        Action::NewSplit(_)
+        | Action::GotoSplit(_)
+        | Action::ToggleSplitZoom
+        | Action::ResizeSplit(_)
+        | Action::EqualizeSplits
+        | Action::ToggleFloat
+        | Action::NewFloatingPane
+        | Action::ToggleFloatFollow
+        | Action::NewTab
+        | Action::PreviousTab
+        | Action::NextTab
+        | Action::LastTab
+        | Action::GotoTab(_)
+        | Action::MoveTab(_)
+        | Action::CloseTab(_)
+        | Action::CloseSurface => workspace.is_some(),
+
+        Action::OpenConfig(_)
+        | Action::ReloadConfig
+        | Action::Quit
+        | Action::CloseWindow
+        | Action::CloseAllWindows
+        | Action::MoveWindowToMonitor(_)
+        | Action::SetWindowMaximized(_)
+        | Action::ToggleFullscreen
+        | Action::ToggleMaximize
+        | Action::SetWindowTitle(_) => true,
+
+        _ => false,
+    }
+}
+
+impl Context<'_> {
     /// Execute one action.
     pub fn execute(&mut self, action: &Action) {
         match action {

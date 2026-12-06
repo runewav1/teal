@@ -24,6 +24,9 @@ use super::args;
 /// List keybind actions.
 pub fn run(argv: &[String]) -> Result<u8> {
     let mut docs = false;
+    let mut ids = false;
+    let mut live = false;
+    let mut pid = None;
 
     for arg in args::command_args(argv) {
         let Some((name, value)) = args::split_long(arg) else {
@@ -31,44 +34,59 @@ pub fn run(argv: &[String]) -> Result<u8> {
             return Ok(1);
         };
 
-        match name {
-            "docs" => match args::bool_value(value) {
-                Some(value) => docs = value,
-                None => {
-                    eprintln!("teal: +list-actions: invalid value for --docs");
-                    return Ok(1);
-                }
-            },
+        let flag = match name {
+            "ids" => &mut ids,
+            "available" => &mut live,
+            "docs" => &mut docs,
+            "pid" => {
+                pid = Some(super::exec::parse_pid(value.unwrap_or_default())?);
+                continue;
+            }
             _ => {
                 eprintln!("teal: +list-actions: unknown option `--{name}`");
                 return Ok(1);
             }
-        }
+        };
+        let Some(value) = args::bool_value(value) else {
+            eprintln!("teal: +list-actions: invalid value for --{name}");
+            return Ok(1);
+        };
+        *flag = value;
     }
 
-    if docs {
-        let mut seen = BTreeSet::new();
-        for command in command::defaults() {
-            let name = command.action.name();
-            if !seen.insert(name) {
-                continue;
-            }
+    anyhow::ensure!(live || pid.is_none(), "--pid requires --available");
+    let live_ids = if live {
+        Some(crate::control::request(pid, "list")?)
+    } else {
+        None
+    };
+    let live_ids = live_ids
+        .as_deref()
+        .map(|output| output.lines().collect::<BTreeSet<_>>());
+    let mut seen = BTreeSet::new();
+    for entry in command::defaults() {
+        let id = (ids || live).then(|| entry.action.to_string());
+        if let Some(available) = &live_ids
+            && !id.as_deref().is_some_and(|id| available.contains(id))
+        {
+            continue;
+        }
+        let name = if ids {
+            id.expect("formatted action ID")
+        } else {
+            entry.action.name().to_owned()
+        };
+        if seen.insert(name.clone()) && docs {
             println!("{name}");
-            println!("  {}", command.title);
-            println!("  {}", command.description);
+            println!("  {}", entry.title);
+            println!("  {}", entry.description);
             println!();
         }
-        return Ok(0);
     }
-
-    let names: BTreeSet<&str> = command::defaults()
-        .iter()
-        .map(|command| command.action.name())
-        .collect();
-
-    for name in names {
-        println!("{name}");
+    if !docs {
+        for name in seen {
+            println!("{name}");
+        }
     }
-
     Ok(0)
 }

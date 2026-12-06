@@ -127,7 +127,18 @@ Usage: teal +list-actions [options]
 List named actions available for keybindings.
 
 Options:
-  --docs  Include each command's title and description"
+  --docs       Include each command's title and description
+  --ids        Print executable IDs, including arguments such as new_split:right
+  --available  Query the running window for actions available now
+  --pid=PID    Select the running Teal process (defaults to the calling pane's Teal)"
+        }
+        Action::Exec => {
+            "\
+Usage: teal +action [--pid=PID] <ACTION | --stdin>
+
+Run a keybind action in a running Teal window. +exec is an alias.
+With --stdin, read one action ID; empty input does nothing.
+By default the action uses the calling pane's Teal process and that window's current focus."
         }
         Action::EditConfig => {
             "\
@@ -212,19 +223,19 @@ Not implemented yet."
             "\
 Usage: teal +new-window
 
-Not implemented yet. Teal has no app IPC."
+Opening a new window over IPC is not implemented yet."
         }
         Action::NewTab => {
             "\
-Usage: teal +new-tab
+Usage: teal +new-tab [--pid=PID]
 
-Not implemented yet. Teal has no app IPC."
+Open a tab in the running Teal window. Equivalent to teal +action new_tab."
         }
         Action::ToggleQuickTerminal => {
             "\
 Usage: teal +toggle-quick-terminal
 
-Not implemented yet. Teal has no quick terminal or app IPC."
+Teal's quick terminal is not implemented yet."
         }
     }
 }

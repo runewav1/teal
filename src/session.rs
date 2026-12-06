@@ -49,6 +49,9 @@ pub enum SessionEvent {
     Wakeup,
     /// The pane launcher has delivered a completed session.
     Spawned,
+    /// A command-line client requested an action or the live action list.
+    #[cfg(windows)]
+    Control(crate::control::Request),
     /// The PTY reader reached EOF.
     Closed,
     /// The PTY reader failed.
@@ -1229,6 +1232,8 @@ fn configure_command(
     for (key, value) in &config.app.env.entries {
         builder.env(key, value);
     }
+    #[cfg(windows)]
+    builder.env(crate::control::PID_ENV, std::process::id().to_string());
 
     // Shell integration runs after user `env` so feature vars win over a
     // stale GHOSTTY_SHELL_FEATURES the user might have inherited.

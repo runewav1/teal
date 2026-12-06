@@ -462,6 +462,15 @@ impl Workspace {
 
     /// Cycle visible panes, or move focus to a spatial neighbor in `window`.
     pub fn goto_split(&mut self, direction: SplitFocusDirection, window: RectPx) -> bool {
+        self.split_focus_target(direction, window)
+            .is_some_and(|id| self.focus(id))
+    }
+
+    pub(crate) fn split_focus_target(
+        &self,
+        direction: SplitFocusDirection,
+        window: RectPx,
+    ) -> Option<PaneId> {
         let tab = &self.tabs[self.active_tab];
         if matches!(
             direction,
@@ -485,8 +494,7 @@ impl Workspace {
                 &visible,
                 self.focused,
                 direction == SplitFocusDirection::Previous,
-            )
-            .is_some_and(|id| self.focus(id));
+            );
         }
 
         let direction = match direction {
@@ -498,18 +506,15 @@ impl Workspace {
         };
         if !tab.floating.is_empty() || !self.follow.is_empty() {
             let layout = self.layout(window, false);
-            return layout
-                .focus_neighbor(self.focused, direction)
-                .is_some_and(|id| self.focus(id));
+            return layout.focus_neighbor(self.focused, direction);
         }
         if tab.tree.zoomed().is_some() {
-            return false;
+            return None;
         }
         tab.tree
             .locate(&self.focused)
             .and_then(|from| tab.tree.goto(from, Goto::Spatial(direction)))
             .and_then(|handle| tab.tree.view(handle).copied())
-            .is_some_and(|id| self.focus(id))
     }
 
     /// Whether a visible tiled neighbor exists in the requested direction.

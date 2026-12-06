@@ -369,6 +369,17 @@ fn build_defaults() -> Vec<Command> {
     command!(Action::NewWindow, "New Window", "Open a new window.");
 
     command!(Action::NewTab, "New Tab", "Open a new tab.");
+    command!(
+        Action::PreviousTab,
+        "Previous Tab",
+        "Activate the previous tab."
+    );
+    command!(Action::NextTab, "Next Tab", "Activate the next tab.");
+    command!(
+        Action::LastAccessedTab,
+        "Last Accessed Tab",
+        "Return to the most recently used tab."
+    );
 
     command!(
         Action::MoveTab(-1),
@@ -658,8 +669,7 @@ fn build_defaults() -> Vec<Command> {
     //   resize_split, activate_key_table, activate_key_table_once,
     //   deactivate_key_table, deactivate_all_key_tables, end_key_sequence,
     //   crash
-    // - actions omitted from the list: toggle_quick_terminal, toggle_visibility,
-    //   previous_tab, next_tab, last_tab
+    // - actions omitted from the list: toggle_quick_terminal, toggle_visibility, last_tab
     // - ignore and unbind.
 
     result.sort_unstable_by(Command::compare);
@@ -699,5 +709,13 @@ mod tests {
     fn command_defaults() {
         // Ensures the defaults table is analyzed and works.
         assert!(!defaults().is_empty());
+    }
+
+    #[test]
+    fn cli_ids_round_trip() {
+        for command in defaults() {
+            let id = command.action.to_string();
+            assert_eq!(Action::parse(&id), Ok(command.action.clone()), "{id}");
+        }
     }
 }

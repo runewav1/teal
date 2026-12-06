@@ -1,24 +1,17 @@
 //! Automatic shell-integration injection at PTY spawn.
 //!
-//! Ports Ghostty's `termio/shell_integration.zig` detect/inject flow for
-//! bash (ENV + `--posix`) and adds a Windows PowerShell path (Partty-shaped
-//! OSC 7 / OSC 133) so default ConPTY shells report cwd for
-//! `*-inherit-working-directory`.
-//!
-//! Ghostty bash scripts keep their `GHOSTTY_*` env names. Teal also sets
-//! `TEAL_SHELL_FEATURES` / `TEAL_SHELL_INTEGRATION` for branding and the
-//! PowerShell script.
+//! Uses Ghostty's shell startup mechanisms and Teal's OSC 7/133 hooks.
 
 mod scripts;
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::config::app::{ShellIntegration, ShellIntegrationFeatures};
 use crate::pty::CommandBuilder;
-
-use scripts::ScriptKind;
 
 /// Shells Teal can inject integration for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +51,9 @@ pub fn apply(builder: &mut CommandBuilder, config: &Config) {
     if let Some(value) = features_env_value(&features, cursor_blink) {
         builder.env("GHOSTTY_SHELL_FEATURES", &value);
         builder.env("TEAL_SHELL_FEATURES", &value);
+    } else {
+        builder.env_remove("GHOSTTY_SHELL_FEATURES");
+        builder.env_remove("TEAL_SHELL_FEATURES");
     }
     builder.env("TEAL_SHELL_INTEGRATION", "1");
 
@@ -69,13 +65,32 @@ pub fn apply(builder: &mut CommandBuilder, config: &Config) {
         Some(shell) => shell,
         None => return,
     };
+    if features.path {
+        add_bin_to_path(builder);
+    }
 
     match shell {
         Shell::Pwsh => inject_pwsh(builder),
         Shell::Bash => inject_bash(builder),
-        // Fish / elvish / nushell / zsh need a resource tree (XDG / ZDOTDIR).
-        // Scripts are not vendored yet; detect still succeeds for features.
-        Shell::Fish | Shell::Elvish | Shell::Nushell | Shell::Zsh => {}
+        Shell::Fish | Shell::Elvish => inject_xdg(builder),
+        Shell::Nushell => inject_nushell(builder, features.sudo),
+        Shell::Zsh => inject_zsh(builder),
+    }
+}
+
+fn add_bin_to_path(builder: &mut CommandBuilder) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let (Some(bin), Some(path)) = (exe.parent(), builder.get_env("PATH")) else {
+        return;
+    };
+    let mut paths: Vec<_> = std::env::split_paths(path).collect();
+    if !paths.iter().any(|path| path == bin) {
+        paths.push(bin.to_owned());
+        if let Ok(path) = std::env::join_paths(paths) {
+            builder.env("PATH", path);
+        }
     }
 }
 
@@ -221,6 +236,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 fn executable_exists(path: &Path) -> bool {
     path.is_file()
         || std::fs::symlink_metadata(path)
@@ -242,6 +258,100 @@ pub fn detect_shell_basename(name: &str) -> Option<Shell> {
     }
 }
 
+fn inject_xdg(builder: &mut CommandBuilder) {
+    let Some(dir) = scripts::cache_dir() else {
+        return;
+    };
+    let mut paths = vec![dir.clone()];
+    match builder.get_env("XDG_DATA_DIRS") {
+        Some(value) if !value.is_empty() => paths.extend(std::env::split_paths(value)),
+        None if cfg!(unix) => paths.extend([
+            PathBuf::from("/usr/local/share"),
+            PathBuf::from("/usr/share"),
+        ]),
+        _ => {}
+    }
+    let Ok(value) = std::env::join_paths(paths) else {
+        return;
+    };
+    builder.env("TEAL_SHELL_XDG_DIR", dir);
+    builder.env("XDG_DATA_DIRS", value);
+}
+
+fn inject_zsh(builder: &mut CommandBuilder) {
+    if argv_has_option(builder.get_argv(), &["--command"], b"c") {
+        return;
+    }
+    let Some(dir) = scripts::cache_dir() else {
+        return;
+    };
+    if let Some(original) = builder.get_env("ZDOTDIR").map(OsStr::to_owned) {
+        builder.env("TEAL_ZSH_ORIGINAL_ZDOTDIR", original);
+    } else {
+        builder.env_remove("TEAL_ZSH_ORIGINAL_ZDOTDIR");
+    }
+    builder.env("ZDOTDIR", dir.join("zsh"));
+}
+
+fn inject_nushell(builder: &mut CommandBuilder, sudo: bool) {
+    // Modern Nu already reports cwd and prompt marks, including on Windows.
+    // A CLI command, script or custom --execute should keep its original scope.
+    if (cfg!(windows) && builder.is_default_prog())
+        || !sudo
+        || builder.get_env("TERMINFO").is_none_or(OsStr::is_empty)
+        || !builder.get_argv().iter().skip(1).all(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("-i" | "--interactive" | "-l" | "--login" | "--no-config-file")
+            )
+        })
+    {
+        return;
+    }
+    let Some(dir) = scripts::cache_dir() else {
+        return;
+    };
+    let path = dir.join("teal.nu");
+    let Some(path) = path.to_str() else {
+        return;
+    };
+    // Nu raw strings use a variable number of hashes as the delimiter.
+    let mut delimiter = String::from("#");
+    while path.contains(&format!("'{delimiter}")) {
+        delimiter.push('#');
+    }
+    let command = format!("use r{delimiter}'{path}'{delimiter} *");
+    materialize_login_shell(builder);
+    builder.arg("--execute");
+    builder.arg(command);
+}
+
+fn materialize_login_shell(builder: &mut CommandBuilder) {
+    if builder.is_default_prog() {
+        let shell = builder.get_shell();
+        builder.get_argv_mut().extend([shell.into(), "-l".into()]);
+    }
+}
+
+fn argv_has_option(argv: &[OsString], long: &[&str], short: &[u8]) -> bool {
+    argv.iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--" && *arg != "-")
+        .any(|arg| {
+            let Some(arg) = arg.to_str() else {
+                return false;
+            };
+            if let Some(option) = arg.strip_prefix("--") {
+                let name = option.split('=').next().unwrap_or_default();
+                return long
+                    .iter()
+                    .any(|flag| flag.strip_prefix("--") == Some(name));
+            }
+            arg.strip_prefix('-')
+                .is_some_and(|flags| flags.as_bytes().iter().any(|byte| short.contains(byte)))
+        })
+}
+
 fn inject_pwsh(builder: &mut CommandBuilder) {
     if builder.is_default_prog() {
         // Empty argv means portable-pty's ComSpec path; leave cmd alone.
@@ -251,9 +361,10 @@ fn inject_pwsh(builder: &mut CommandBuilder) {
     if argv_has_pwsh_script_flag(argv) {
         return;
     }
-    let Ok(script) = scripts::ensure_script(ScriptKind::TealPs1) else {
+    let Some(dir) = scripts::cache_dir() else {
         return;
     };
+    let script = dir.join("teal.ps1");
     let path = script.to_string_lossy().replace('\'', "''");
     let command = format!(". '{path}'");
     let mut next = Vec::with_capacity(argv.len() + 3);
@@ -261,10 +372,10 @@ fn inject_pwsh(builder: &mut CommandBuilder) {
     for arg in argv.iter().skip(1) {
         next.push(arg.clone());
     }
-    if !argv_has_flag(argv, "-NoLogo") && !argv_has_flag(argv, "-nologo") {
+    if !argv_has_flag(argv, "-NoLogo") {
         next.push(OsStr::new("-NoLogo").into());
     }
-    if !argv_has_flag(argv, "-NoExit") && !argv_has_flag(argv, "-noexit") {
+    if !argv_has_flag(argv, "-NoExit") {
         next.push(OsStr::new("-NoExit").into());
     }
     next.push(OsStr::new("-Command").into());
@@ -273,19 +384,32 @@ fn inject_pwsh(builder: &mut CommandBuilder) {
 }
 
 fn inject_bash(builder: &mut CommandBuilder) {
-    if builder.is_default_prog() {
-        return;
-    }
-    let argv = builder.get_argv();
-    if argv_has_bash_c(argv) || argv_has_flag(argv, "--posix") {
+    if (cfg!(windows) && builder.is_default_prog())
+        || argv_has_option(builder.get_argv(), &["--command", "--posix"], b"c")
+    {
         return;
     }
 
-    let Ok(script) = scripts::ensure_script(ScriptKind::GhosttyBash) else {
+    #[cfg(target_os = "macos")]
+    {
+        // The system Bash 3.2 does not load ENV far enough into startup to
+        // undo our temporary POSIX mode. Leave it usable for manual sourcing.
+        let system_bash = if builder.is_default_prog() {
+            builder.get_shell() == "/bin/bash"
+        } else {
+            builder.get_argv()[0] == "/bin/bash"
+        };
+        if system_bash {
+            return;
+        }
+    }
+
+    let Some(dir) = scripts::cache_dir() else {
         return;
     };
-    // bash-preexec must sit next to ghostty.bash (sourced by relative path).
-    let _ = scripts::ensure_script(ScriptKind::BashPreexec);
+    let script = dir.join("ghostty.bash");
+    materialize_login_shell(builder);
+    let argv = builder.get_argv();
 
     let mut inject_flags = String::from("1");
     let mut rcfile: Option<OsString> = None;
@@ -327,40 +451,40 @@ fn inject_bash(builder: &mut CommandBuilder) {
     if let Some(rcfile) = rcfile {
         builder.env("GHOSTTY_BASH_RCFILE", rcfile);
     }
+    if builder.get_env("HISTFILE").is_none()
+        && let Some(home) = builder.get_env("HOME")
+    {
+        let history = PathBuf::from(home).join(".bash_history");
+        builder.env("HISTFILE", history);
+        builder.env("GHOSTTY_BASH_UNEXPORT_HISTFILE", "1");
+    }
     *builder.get_argv_mut() = next;
 }
 
 fn argv_has_flag(argv: &[std::ffi::OsString], flag: &str) -> bool {
-    argv.iter().any(|arg| {
-        arg.eq_ignore_ascii_case(flag) || arg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(flag))
-    })
+    argv.iter()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case(flag))
 }
 
 fn argv_has_pwsh_script_flag(argv: &[std::ffi::OsString]) -> bool {
-    argv.iter().any(|arg| {
-        let s = arg.to_string_lossy();
-        let lower = s.to_ascii_lowercase();
-        lower == "-command"
-            || lower == "-c"
-            || lower == "-file"
-            || lower == "-f"
-            || lower == "-encodedcommand"
-            || lower == "-enc"
-    })
-}
-
-fn argv_has_bash_c(argv: &[std::ffi::OsString]) -> bool {
-    argv.iter().any(|arg| {
-        let s = arg.to_string_lossy();
-        if s == "-c" || s == "--command" {
-            return true;
-        }
-        // Combined short options containing `c` (e.g. `-ic`).
-        s.len() > 1
-            && s.starts_with('-')
-            && !s.starts_with("--")
-            && s.as_bytes().iter().skip(1).any(|&b| b == b'c')
-    })
+    const FLAGS: &[&str] = &[
+        "-Command",
+        "-c",
+        "-CommandWithArgs",
+        "-cwa",
+        "-File",
+        "-f",
+        "-EncodedCommand",
+        "-enc",
+        "-ec",
+        "-e",
+        "-NonInteractive",
+        "-noni",
+    ];
+    argv.iter()
+        .skip(1)
+        .any(|arg| FLAGS.iter().any(|flag| arg.eq_ignore_ascii_case(flag)))
 }
 
 /// The content-addressed directory holding the extracted shell scripts.
@@ -517,6 +641,56 @@ mod tests {
                 .and_then(|v| v.to_str()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn prepares_zsh_startup_without_losing_user_zdotdir() {
+        let mut builder = CommandBuilder::new("zsh");
+        builder.args(["-l", "-i"]);
+        builder.env("ZDOTDIR", "user-zsh-config");
+        apply(&mut builder, &Config::default());
+        assert_eq!(builder.get_argv(), &["zsh", "-l", "-i"]);
+        assert_eq!(
+            builder.get_env("TEAL_ZSH_ORIGINAL_ZDOTDIR"),
+            Some(OsStr::new("user-zsh-config"))
+        );
+        let dir = Path::new(builder.get_env("ZDOTDIR").unwrap());
+        assert!(dir.join(".zshenv").is_file());
+    }
+
+    #[test]
+    fn adds_fish_and_elvish_resources_without_replacing_data_dirs() {
+        for shell in ["fish", "elvish"] {
+            let mut builder = CommandBuilder::new(shell);
+            builder.env("XDG_DATA_DIRS", "user-data");
+            apply(&mut builder, &Config::default());
+            let dirs: Vec<_> =
+                std::env::split_paths(builder.get_env("XDG_DATA_DIRS").unwrap()).collect();
+            assert_eq!(dirs.len(), 2);
+            assert_eq!(dirs[1], Path::new("user-data"));
+            assert_eq!(
+                builder.get_env("TEAL_SHELL_XDG_DIR"),
+                Some(dirs[0].as_os_str())
+            );
+            assert!(dirs[0].join(shell).is_dir());
+        }
+    }
+
+    #[test]
+    fn preserves_nushell_commands() {
+        let mut config = Config::default();
+        config.app.shell_integration_features.sudo = true;
+        let mut builder = CommandBuilder::new("nu");
+        builder.env("TERMINFO", "custom-terminfo");
+        apply(&mut builder, &config);
+        assert_eq!(builder.get_argv()[1], "--execute");
+        assert!(builder.get_argv()[2].to_string_lossy().contains("teal.nu"));
+
+        let mut builder = CommandBuilder::new("nu");
+        builder.env("TERMINFO", "custom-terminfo");
+        builder.args(["-c", "pwd"]);
+        apply(&mut builder, &config);
+        assert_eq!(builder.get_argv(), &["nu", "-c", "pwd"]);
     }
 
     #[test]

@@ -80,7 +80,7 @@ if [ -n "$GHOSTTY_BASH_INJECT" ]; then
 fi
 
 # Add Ghostty binary to PATH if the path feature is enabled
-if [[ "$GHOSTTY_SHELL_FEATURES" == *"path"* && -n "$GHOSTTY_BIN_DIR" ]]; then
+if [[ "$TERM_PROGRAM" == ghostty && "$GHOSTTY_SHELL_FEATURES" == *"path"* && -n "$GHOSTTY_BIN_DIR" ]]; then
   if [[ ":$PATH:" != *":$GHOSTTY_BIN_DIR:"* ]]; then
     export PATH="$PATH:$GHOSTTY_BIN_DIR"
   fi
@@ -118,7 +118,7 @@ fi
 #
 # Wrap `ssh` with `ghostty +ssh` and translate the shell-integration
 # feature flags into command options.
-if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
+if [[ "$TERM_PROGRAM" == ghostty && "$GHOSTTY_SHELL_FEATURES" == *ssh-* && -n "$GHOSTTY_BIN_DIR" && -x "$GHOSTTY_BIN_DIR/ghostty" ]]; then
   function ssh() {
     builtin local -a flags
     flags=()
@@ -166,15 +166,14 @@ function __ghostty_precmd() {
       [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]' # reset
     fi
 
-    # Title (working directory)
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"title"* ]]; then
-      PS1=$PS1'\[\e]2;\w\a\]'
-    fi
   fi
 
   if test "$_ghostty_executing" != ""; then
     # End of current command. Report its status.
     builtin printf "\e]133;D;%s;aid=%s\a" "$ret" "$BASHPID"
+  fi
+  if [[ "$GHOSTTY_SHELL_FEATURES" == *"title"* ]]; then
+    builtin printf "\e]2;%s\a" "${PWD//[[:cntrl:]]/}"
   fi
 
   # Fresh line and start of prompt. When ble.sh is active, emit 133;P instead

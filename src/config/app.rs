@@ -113,7 +113,7 @@ flags_struct! {
         ssh_env = "ssh-env" : false,
         /// Set the SSH terminfo.
         ssh_terminfo = "ssh-terminfo" : false,
-        /// Report the working directory.
+        /// Add Teal's executable directory to the shell's PATH.
         path = "path" : true,
     }
 }

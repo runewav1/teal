@@ -11,6 +11,7 @@ pub mod action;
 pub mod app;
 pub mod cli;
 pub mod config;
+mod control;
 pub mod datastruct;
 #[cfg(windows)]
 #[doc(hidden)]

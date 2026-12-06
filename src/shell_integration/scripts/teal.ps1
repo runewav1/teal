@@ -14,6 +14,7 @@ $Global:__TealState = @{
     Initialized = $true
     OriginalPrompt = $null
     LastHistoryId = -1
+    SeenPrompt = $false
     IsInExecution = $false
     HasPSReadLine = $false
     OriginalPSConsoleHostReadLine = $null
@@ -23,15 +24,14 @@ function __Teal-UriEncode-Path {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return "" }
     $result = [System.Text.StringBuilder]::new($Path.Length * 2)
-    foreach ($ch in $Path.ToCharArray()) {
-        $code = [int]$ch
+    foreach ($code in [System.Text.Encoding]::UTF8.GetBytes($Path)) {
         if (($code -ge 0x41 -and $code -le 0x5A) -or
             ($code -ge 0x61 -and $code -le 0x7A) -or
             ($code -ge 0x30 -and $code -le 0x39) -or
             $code -eq 0x2D -or $code -eq 0x2E -or
             $code -eq 0x5F -or $code -eq 0x7E -or
             $code -eq 0x3A -or $code -eq 0x2F) {
-            [void]$result.Append($ch)
+            [void]$result.Append([char]$code)
         }
         else {
             [void]$result.Append('%{0:x2}' -f $code)
@@ -43,7 +43,10 @@ function __Teal-UriEncode-Path {
 function __Teal-Path-To-FileUri {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return "" }
-    $normalizedPath = $Path.Replace('\', '/')
+    $normalizedPath = $Path
+    if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+        $normalizedPath = $Path.Replace('\', '/')
+    }
     $encoded = __Teal-UriEncode-Path $normalizedPath
     if ($encoded.StartsWith('//')) {
         return "file:" + $encoded
@@ -88,12 +91,11 @@ function __Teal-Emit-OSC {
 $Global:__TealState.OriginalPrompt = $function:Prompt
 
 function Global:Prompt {
-    $realExitCode = $LASTEXITCODE
-    $successState = $?
+    $successState, $realExitCode = $?, $LASTEXITCODE
     $reportedExitCode = if (-not $successState) {
         if ($realExitCode -and $realExitCode -ne 0) { $realExitCode } else { 1 }
     } else {
-        if ($realExitCode) { $realExitCode } else { 0 }
+        0
     }
 
     Set-StrictMode -Off
@@ -101,8 +103,9 @@ function Global:Prompt {
     $currentHistoryId = if ($lastHistory) { $lastHistory.Id } else { -1 }
 
     # OSC 133;D — command finished
-    if ($Global:__TealState.LastHistoryId -ne -1) {
-        $wasExecuted = $Global:__TealState.IsInExecution -or (-not $Global:__TealState.HasPSReadLine)
+    if ($Global:__TealState.SeenPrompt) {
+        $wasExecuted = $Global:__TealState.IsInExecution -or
+            (-not $Global:__TealState.HasPSReadLine -and $currentHistoryId -ne $Global:__TealState.LastHistoryId)
         if ($wasExecuted) {
             $Global:__TealState.IsInExecution = $false
             if ($currentHistoryId -eq $Global:__TealState.LastHistoryId) {
@@ -145,6 +148,7 @@ function Global:Prompt {
     $result += "${esc}]133;B${bel}"
 
     $Global:__TealState.LastHistoryId = $currentHistoryId
+    $Global:__TealState.SeenPrompt = $true
     return $result
 }
 
@@ -154,8 +158,10 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
 
     function Global:PSConsoleHostReadLine {
         $commandLine = $Global:__TealState.OriginalPSConsoleHostReadLine.Invoke()
-        $Global:__TealState.IsInExecution = $true
-        __Teal-Emit-OSC "133" @("C")
+        if (-not [string]::IsNullOrWhiteSpace($commandLine)) {
+            $Global:__TealState.IsInExecution = $true
+            __Teal-Emit-OSC "133" @("C")
+        }
         return $commandLine
     }
 }

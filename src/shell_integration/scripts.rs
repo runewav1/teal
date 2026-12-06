@@ -10,21 +10,37 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const TEAL_PS1: &str = include_str!("scripts/teal.ps1");
-const GHOSTTY_BASH: &str = include_str!("scripts/ghostty.bash");
-const BASH_PREEXEC: &str = include_str!("scripts/bash-preexec.sh");
-
 /// Bump when the cache layout changes even if the script bytes do not.
-const CACHE_FORMAT: &[u8] = b"teal-shell-cache-v1";
+const CACHE_FORMAT: &[u8] = b"teal-shell-cache-v2";
+
+const SCRIPTS: &[(&str, &[u8])] = &[
+    ("teal.ps1", include_bytes!("scripts/teal.ps1")),
+    ("ghostty.bash", include_bytes!("scripts/ghostty.bash")),
+    ("bash-preexec.sh", include_bytes!("scripts/bash-preexec.sh")),
+    (
+        "fish/vendor_conf.d/teal.fish",
+        include_bytes!("scripts/fish/vendor_conf.d/teal.fish"),
+    ),
+    (
+        "elvish/lib/teal-integration.elv",
+        include_bytes!("scripts/elvish/lib/teal-integration.elv"),
+    ),
+    ("zsh/.zshenv", include_bytes!("scripts/zsh/.zshenv")),
+    ("zsh/teal.zsh", include_bytes!("scripts/zsh/teal.zsh")),
+    ("teal.nu", include_bytes!("scripts/teal.nu")),
+];
 
 /// FNV-1a over the format marker and all embedded scripts, evaluated at
 /// compile time. The resulting hash is the cache directory name.
 const SHELL_CACHE_ID: u64 = {
-    let mut hash = 0xcbf29ce484222325u64;
-    hash = fnv1a(hash, CACHE_FORMAT);
-    hash = fnv1a(hash, include_bytes!("scripts/teal.ps1"));
-    hash = fnv1a(hash, include_bytes!("scripts/ghostty.bash"));
-    hash = fnv1a(hash, include_bytes!("scripts/bash-preexec.sh"));
+    let mut hash = fnv1a(0xcbf29ce484222325u64, CACHE_FORMAT);
+    let mut index = 0;
+    while index < SCRIPTS.len() {
+        let (path, contents) = SCRIPTS[index];
+        hash = fnv1a(hash, path.as_bytes());
+        hash = fnv1a(hash, contents);
+        index += 1;
+    }
     hash
 };
 
@@ -36,33 +52,6 @@ const fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
         index += 1;
     }
     hash
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScriptKind {
-    TealPs1,
-    GhosttyBash,
-    BashPreexec,
-}
-
-impl ScriptKind {
-    const ALL: [Self; 3] = [Self::TealPs1, Self::GhosttyBash, Self::BashPreexec];
-
-    const fn file_name(self) -> &'static str {
-        match self {
-            Self::TealPs1 => "teal.ps1",
-            Self::GhosttyBash => "ghostty.bash",
-            Self::BashPreexec => "bash-preexec.sh",
-        }
-    }
-
-    const fn contents(self) -> &'static str {
-        match self {
-            Self::TealPs1 => TEAL_PS1,
-            Self::GhosttyBash => GHOSTTY_BASH,
-            Self::BashPreexec => BASH_PREEXEC,
-        }
-    }
 }
 
 /// The directory containing the extracted scripts for this build.
@@ -94,15 +83,17 @@ fn cache_name() -> String {
 }
 
 fn all_scripts_present(dir: &Path) -> bool {
-    ScriptKind::ALL
-        .into_iter()
-        .all(|kind| dir.join(kind.file_name()).is_file())
+    SCRIPTS.iter().all(|(path, _)| dir.join(path).is_file())
 }
 
 fn write_scripts(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    for kind in ScriptKind::ALL {
-        fs::write(dir.join(kind.file_name()), kind.contents())?;
+    for (path, contents) in SCRIPTS {
+        let path = dir.join(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, contents)?;
     }
     Ok(())
 }
@@ -141,28 +132,7 @@ fn ensure_cache(root: &Path) -> io::Result<PathBuf> {
         }
     }
 
-    prune_old(root, &dir);
     Ok(dir)
-}
-
-/// Best-effort removal of prior content hashes and abandoned temp dirs. This
-/// runs only when a new cache directory is written, never at startup.
-fn prune_old(root: &Path, keep: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let is_hash = name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
-        if is_hash || name.starts_with(".tmp-") {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
 }
 
 fn nonce() -> u128 {
@@ -172,33 +142,20 @@ fn nonce() -> u128 {
         .as_nanos()
 }
 
-/// Ensure the cache exists and return the path to `kind`.
-pub fn ensure_script(kind: ScriptKind) -> io::Result<PathBuf> {
-    let dir = cache_dir().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no shell-integration cache directory",
-        )
-    })?;
-    Ok(dir.join(kind.file_name()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn writes_teal_ps1_once() {
-        let path = ensure_script(ScriptKind::TealPs1).expect("write teal.ps1");
+        let dir = cache_dir().expect("write integration scripts");
+        let path = dir.join("teal.ps1");
         assert!(path.ends_with("teal.ps1"));
         assert!(path.is_file());
 
-        let dir = path.parent().expect("cache directory");
-        assert!(dir.join("ghostty.bash").is_file());
-        assert!(dir.join("bash-preexec.sh").is_file());
+        assert!(all_scripts_present(&dir));
         assert_eq!(dir.file_name().unwrap().to_string_lossy().len(), 16);
 
-        let again = ensure_script(ScriptKind::TealPs1).expect("reuse teal.ps1");
-        assert_eq!(path, again);
+        assert_eq!(Some(dir), cache_dir());
     }
 }

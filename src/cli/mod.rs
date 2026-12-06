@@ -15,18 +15,16 @@
 //!   generated from Zig doc comments.
 //! - There is no pager or terminal UI. Output is always the plain listing that
 //!   upstream emits when stdout is not a TTY.
-//! - `-e` is parsed and retained by [`args`], but the GUI host cannot spawn an
-//!   initial command yet. Launching `teal -e cmd` opens the terminal and warns
-//!   that the command was ignored; see [`args::Parsed::command`].
-//! - Upstream actions that depend on app IPC, SSH integration, crash reporting,
-//!   or renderer diagnostics are stubs that print `not implemented` and exit
-//!   with status 1.
+//! - Live action control uses the Windows GUI's local IPC endpoint.
+//! - SSH integration, crash reporting and renderer diagnostic commands remain
+//!   stubs.
 //! - `+edit-config` uses the OS default opener when `$VISUAL`/`$EDITOR` is
 //!   unset. Upstream always requires an editor on Unix and rejects Windows.
 
 pub mod args;
 
 mod edit_config;
+mod exec;
 mod explain_config;
 mod help;
 mod list_actions;
@@ -60,6 +58,8 @@ pub enum Action {
     ListColors,
     /// List keybind actions.
     ListActions,
+    /// Run a binding action in a running window.
+    Exec,
     /// Wrap `ssh` to configure terminal integration on a remote host.
     Ssh,
     /// Manage the SSH terminfo cache.
@@ -96,6 +96,7 @@ impl Action {
         Self::ListThemes,
         Self::ListColors,
         Self::ListActions,
+        Self::Exec,
         Self::Ssh,
         Self::SshCache,
         Self::EditConfig,
@@ -120,6 +121,7 @@ impl Action {
             Self::ListThemes => "list-themes",
             Self::ListColors => "list-colors",
             Self::ListActions => "list-actions",
+            Self::Exec => "action",
             Self::Ssh => "ssh",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
@@ -137,6 +139,9 @@ impl Action {
 
     /// Parse an action name, without the leading `+`.
     pub fn from_name(name: &str) -> Option<Self> {
+        if name == "exec" {
+            return Some(Self::Exec);
+        }
         Self::ALL
             .iter()
             .copied()
@@ -162,6 +167,8 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ListThemes => list_themes::run(args),
         Action::ListColors => list_colors::run(args),
         Action::ListActions => list_actions::run(args),
+        Action::Exec => exec::run(args),
+        Action::NewTab => exec::new_tab(args),
         Action::EditConfig => edit_config::run(args),
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
@@ -172,7 +179,6 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         | Action::CrashReport
         | Action::Boo
         | Action::NewWindow
-        | Action::NewTab
         | Action::ToggleQuickTerminal => not_implemented(action),
     }
 }
