@@ -53,6 +53,70 @@ const FLAG_UNDERLINE_MASK: u128 = 0b111 << UNDERLINE_SHIFT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Style(u128);
 
+/// The rendition fields selected by XTPUSHSGR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenditionMask {
+    bits: u128,
+    underline: bool,
+    double_underline: bool,
+}
+
+impl RenditionMask {
+    pub(super) fn from_params(params: &[u16]) -> Self {
+        let mut mask = Self {
+            bits: 0,
+            underline: false,
+            double_underline: false,
+        };
+        if params.is_empty() {
+            mask.bits = u128::MAX;
+            return mask;
+        }
+
+        for &param in params {
+            mask.bits |= match param {
+                1 => FLAG_BOLD,
+                2 => FLAG_FAINT,
+                3 => FLAG_ITALIC,
+                4 => {
+                    mask.underline = true;
+                    0
+                }
+                5 => FLAG_BLINK,
+                7 => FLAG_INVERSE,
+                8 => FLAG_INVISIBLE,
+                9 => FLAG_STRIKETHROUGH,
+                21 => {
+                    mask.double_underline = true;
+                    0
+                }
+                10 | 30 => COLOR_MASK << FG_SHIFT,
+                11 | 31 => COLOR_MASK << BG_SHIFT,
+                _ => 0,
+            };
+        }
+        mask
+    }
+
+    pub(super) fn restore(self, current: Style, saved: Style) -> Style {
+        let mut result = Style((current.0 & !self.bits) | (saved.0 & self.bits));
+        // Single/extended and double underline are separate selectors, but
+        // the grid stores only one style. Restore the selected kind without
+        // clearing an unselected kind when the saved kind was off.
+        let selected = |underline| match underline {
+            sgr::Underline::None => false,
+            sgr::Underline::Double => self.double_underline,
+            _ => self.underline,
+        };
+        if selected(saved.underline()) {
+            result.set_underline(saved.underline());
+        } else if selected(current.underline()) {
+            result.set_underline(sgr::Underline::None);
+        }
+        result
+    }
+}
+
 /// The color to use for bold text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoldColor {

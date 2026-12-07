@@ -1201,6 +1201,15 @@ impl Screen {
         self.commit_style(old)
     }
 
+    /// Replace the current rendition and update its page-local style ID.
+    pub(super) fn set_style(
+        &mut self,
+        style: style::Style,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        let old = std::mem::replace(&mut self.cursor.style, style);
+        self.commit_style(old)
+    }
+
     /// Set the cursor style after one or more attributes changed.
     fn commit_style(
         &mut self,

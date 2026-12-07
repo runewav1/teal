@@ -726,6 +726,12 @@ impl Handler {
             Action::SetAttributes(value) => {
                 stream::Handler::sgr_dispatch(self, &value.params, value.params_sep);
             }
+            Action::PushRendition(mask) => self.terminal_mut().push_rendition(mask),
+            Action::PopRendition => {
+                if self.terminal_mut().pop_rendition().is_err() {
+                    self.fail();
+                }
+            }
             Action::ProtectedModeOff => self
                 .terminal_mut()
                 .set_protected_mode(ansi::ProtectedMode::Off),
@@ -5032,6 +5038,89 @@ mod tests {
         // Both forms are no-ops once the slot has been consumed.
         s.next_slice(b"\x1b[23;2;1t\x1b[23t");
         assert_eq!(5, cap(|c| c.title));
+    }
+
+    #[test]
+    fn rendition_stack_restores_nested_styles_and_writes_the_restored_style() {
+        use crate::terminal::style::{Color, Style};
+
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+        s.next_slice_with(b"\x1b[1;31;53;58;5;12m", &mut t);
+        let original = t.screens.active().cursor.style;
+        s.next_slice_with(b"\x1b[#", &mut t);
+        s.next_slice_with(b"{\x1b[0;3;32m\x1b[#p\x1b[0m\x1b[#q", &mut t);
+        let inner = t.screens.active().cursor.style;
+        assert!(inner.italic());
+        assert!(!inner.bold());
+        assert_eq!(inner.fg_color(), Color::palette(2));
+
+        s.next_slice_with(b"\x1b[#}X\x1b[#}", &mut t);
+        let screen = t.screens.active_mut();
+        assert_ne!(original, Style::DEFAULT);
+        assert_eq!(screen.cursor.style, original);
+        // SAFETY: the cell is inside the cursor's row and the screen is borrowed.
+        let printed = unsafe { *screen.cursor_cell_left(1) };
+        assert_eq!(printed.codepoint(), b'X' as u32);
+        assert_eq!(printed.style_id(), screen.cursor.style_id);
+    }
+
+    #[test]
+    fn rendition_stack_selectively_restores_colors_and_underline_kinds() {
+        use crate::terminal::{sgr::Underline, style::Color};
+
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+        s.next_slice_with(
+            b"\x1b[1;31;42;21m\x1b[1;4;30#{\x1b[0;3;34;45;21m\x1b[#}",
+            &mut t,
+        );
+        let style = t.screens.active().cursor.style;
+        assert!(style.bold() && style.italic());
+        assert_eq!(style.fg_color(), Color::palette(1));
+        assert_eq!(style.bg_color(), Color::palette(5));
+        assert_eq!(style.underline(), Underline::Double);
+
+        s.next_slice_with(b"\x1b[21;11#{\x1b[4:3;46m\x1b[#}", &mut t);
+        let style = t.screens.active().cursor.style;
+        assert_eq!(style.bg_color(), Color::palette(5));
+        assert_eq!(style.underline(), Underline::Double);
+
+        s.next_slice_with(b"\x1b[4;21#{\x1b[24m\x1b[999#{\x1b[#}", &mut t);
+        assert_eq!(t.screens.active().cursor.style.underline(), Underline::None);
+        s.next_slice_with(b"\x1b[#}", &mut t);
+        assert_eq!(
+            t.screens.active().cursor.style.underline(),
+            Underline::Double
+        );
+    }
+
+    #[test]
+    fn rendition_stack_is_bounded_and_cleared_by_ris() {
+        use crate::terminal::style::{Color, Style};
+
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+        for index in 0..=10 {
+            s.next_slice_with(format!("\x1b[38;5;{index}m\x1b[#{{").as_bytes(), &mut t);
+        }
+        s.next_slice_with(b"\x1b[!p", &mut t);
+        assert_eq!(t.screens.active().cursor.style, Style::DEFAULT);
+        for index in (1..=10).rev() {
+            s.next_slice_with(b"\x1b[#}", &mut t);
+            assert_eq!(
+                t.screens.active().cursor.style.fg_color(),
+                Color::palette(index)
+            );
+        }
+        s.next_slice_with(b"\x1b[#}", &mut t);
+        assert_eq!(
+            t.screens.active().cursor.style.fg_color(),
+            Color::palette(1)
+        );
+
+        s.next_slice_with(b"\x1b[1m\x1b[#{\x1bc\x1b[#}", &mut t);
+        assert_eq!(t.screens.active().cursor.style, Style::DEFAULT);
     }
 
     #[test]

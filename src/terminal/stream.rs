@@ -149,6 +149,8 @@ pub enum Action {
     MouseShape(mouse::Shape),
     ConfigureCharset(ConfigureCharset),
     SetAttributes(SetAttributes),
+    PushRendition(super::style::RenditionMask),
+    PopRendition,
     KittyColorReport(kitty::color::OSC),
     ColorOperation(ColorOperation),
     SemanticPrompt(SemanticPrompt),
@@ -266,6 +268,8 @@ impl Action {
             Self::MouseShape(_) => ActionKey::MouseShape,
             Self::ConfigureCharset(_) => ActionKey::ConfigureCharset,
             Self::SetAttributes(_) => ActionKey::SetAttributes,
+            Self::PushRendition(_) => ActionKey::PushRendition,
+            Self::PopRendition => ActionKey::PopRendition,
             Self::KittyColorReport(_) => ActionKey::KittyColorReport,
             Self::ColorOperation(_) => ActionKey::ColorOperation,
             Self::SemanticPrompt(_) => ActionKey::SemanticPrompt,
@@ -384,6 +388,8 @@ pub enum ActionKey {
     MouseShape,
     ConfigureCharset,
     SetAttributes,
+    PushRendition,
+    PopRendition,
     KittyColorReport,
     ColorOperation,
     SemanticPrompt,
@@ -1500,6 +1506,12 @@ pub(super) fn dispatch_csi(handler: &mut (impl Handler + ?Sized), input: parser:
     };
 
     match input.final_ {
+        b'{' | b'p' if inter == b"#" => {
+            handler.vt(Action::PushRendition(
+                super::style::RenditionMask::from_params(params),
+            ));
+        }
+        b'}' | b'q' if inter == b"#" => handler.vt(Action::PopRendition),
         b'A' | b'k' => {
             if inter.is_empty()
                 && let Some(value) = one(1)

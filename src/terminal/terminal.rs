@@ -70,6 +70,8 @@ const TABSTOP_INTERVAL: usize = 8;
 /// addresses those same ten slots directly.
 const TITLE_STACK_MAX_DEPTH: usize = 10;
 
+const RENDITION_STACK_MAX_DEPTH: usize = 10;
+
 /// The set of screens behind this terminal (primary and alternate).
 pub struct Terminal {
     /// The terminal screens.
@@ -101,6 +103,9 @@ pub struct Terminal {
 
     /// Titles saved by xterm's `CSI 22/23 t`.
     title_stack: TitleStack,
+
+    /// SGR values saved by XTPUSHSGR, independent of the active screen.
+    rendition_stack: std::collections::VecDeque<(style::Style, style::RenditionMask)>,
 
     /// The color state for this terminal.
     pub colors: Colors,
@@ -568,6 +573,7 @@ impl Terminal {
             pwd: Vec::new(),
             title: Vec::new(),
             title_stack: TitleStack::default(),
+            rendition_stack: std::collections::VecDeque::new(),
             colors: opts.colors,
             previous_char: None,
             modes: ModeState {
@@ -2744,6 +2750,24 @@ impl Terminal {
         self.screens.active_mut().set_attribute(attr)
     }
 
+    pub(super) fn push_rendition(&mut self, mask: style::RenditionMask) {
+        if self.rendition_stack.len() == RENDITION_STACK_MAX_DEPTH {
+            // Like Windows Terminal, retain the ten most recent pushes.
+            self.rendition_stack.pop_front();
+        }
+        self.rendition_stack
+            .push_back((self.screens.active().cursor.style, mask));
+    }
+
+    pub(super) fn pop_rendition(&mut self) -> Result<(), pagelist::IncreaseCapacityError> {
+        if let Some(&(saved, mask)) = self.rendition_stack.back() {
+            let screen = self.screens.active_mut();
+            screen.set_style(mask.restore(screen.cursor.style, saved))?;
+            self.rendition_stack.pop_back();
+        }
+        Ok(())
+    }
+
     /// Set all attributes of one SGR sequence.
     pub fn set_attributes(
         &mut self,
@@ -3144,6 +3168,7 @@ impl Terminal {
         self.pwd.clear();
         self.title.clear();
         self.title_stack.clear();
+        self.rendition_stack.clear();
         self.glyph_glossary.clear_and_free();
         if let Some(dnd) = self.kitty_dnd.as_mut() {
             dnd.chunking = kitty::dnd::Chunking::default();
