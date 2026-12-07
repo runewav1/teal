@@ -882,8 +882,6 @@ impl Renderer {
                 self.config.background_opacity_cells,
             )?;
         } else {
-            // Cached geometry still has to move into this frame's instance
-            // slot; the slot belongs to the back buffer, not the content.
             self.text.finish_frame()?;
         }
         if self.text.bg_growth_needed() {
@@ -1255,8 +1253,7 @@ impl Renderer {
             self.scale_factor,
         ))?;
         let upload_start = Instant::now();
-        // Even reused pane geometry must be copied into the current back-buffer slot.
-        self.text.finish_frame()?;
+        let instances_uploaded = self.text.finish_frame()?;
         build.upload_ns = upload_start.elapsed().as_nanos() as u64;
         self.render_stats.build_ns += build_start.elapsed().as_nanos() as u64;
         if self.text.bg_growth_needed() {
@@ -1282,7 +1279,7 @@ impl Renderer {
             .text
             .upload_atlases(&self.command_list, &self.glyph_cache)?;
 
-        self.record_render_stats(now, &build);
+        self.record_render_stats(now, &build, instances_uploaded);
 
         let trail_pane = panes
             .iter()
@@ -1511,7 +1508,7 @@ impl Renderer {
     }
 
     /// Accumulate `TEAL_RENDER_DEBUG` counters and print a periodic summary.
-    fn record_render_stats(&mut self, now: Instant, build: &FrameBuild) {
+    fn record_render_stats(&mut self, now: Instant, build: &FrameBuild, instances_uploaded: bool) {
         self.render_stats.frames += 1;
         if build.panes_rebuilt > 0 {
             self.render_stats.rebuilt_frames += 1;
@@ -1521,8 +1518,10 @@ impl Renderer {
         self.render_stats.geom_ns += build.geometry_ns;
         self.render_stats.assemble_ns += build.assemble_ns;
         self.render_stats.upload_ns += build.upload_ns;
-        self.render_stats.instances_uploaded += self.text.instance_count() as u64;
-        self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
+        if instances_uploaded {
+            self.render_stats.instances_uploaded += self.text.instance_count() as u64;
+            self.render_stats.bytes_uploaded += self.text.instance_bytes() as u64;
+        }
 
         if !self.render_debug {
             return;

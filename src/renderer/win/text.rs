@@ -130,7 +130,7 @@ pub(super) struct PaneDraw {
     /// The pane's cursor, if visible.
     pub cursor: Option<DrawnCursor>,
     /// Index into [`TextPipeline::frame_bgs`] for the cell-color bitmap.
-    pub bg_index: usize,
+    bg_index: Option<usize>,
     pub bg_cols: u16,
     pub bg_rows: u16,
     /// Cell size used when the bitmap was built; the bg quad must match it.
@@ -140,7 +140,7 @@ pub(super) struct PaneDraw {
 fn required_bg_extent(draws: &[PaneDraw]) -> (u32, u32) {
     draws
         .iter()
-        .filter(|draw| draw.bg_cols != 0 && draw.bg_rows != 0)
+        .filter(|draw| draw.bg_index.is_some())
         .fold((0, 0), |(cols, rows), draw| {
             (
                 cols.max(u32::from(draw.bg_cols)),
@@ -151,17 +151,22 @@ fn required_bg_extent(draws: &[PaneDraw]) -> (u32, u32) {
 
 #[test]
 fn background_extent_covers_both_axes_before_the_first_pane_draw() {
-    let pane = |cols, rows| PaneDraw {
+    let pane = |cols, rows, bg_index| PaneDraw {
         batch_range: 0..0,
         cursor: None,
-        bg_index: 0,
+        bg_index,
         bg_cols: cols,
         bg_rows: rows,
         cell_size: [8.0, 16.0],
     };
-    assert_eq!(required_bg_extent(&[pane(0, 400)]), (0, 0));
+    assert_eq!(required_bg_extent(&[pane(400, 400, None)]), (0, 0));
     assert_eq!(
-        required_bg_extent(&[pane(80, 24), pane(160, 18), pane(40, 64), pane(0, 400)]),
+        required_bg_extent(&[
+            pane(80, 24, Some(0)),
+            pane(160, 18, Some(1)),
+            pane(40, 64, Some(2)),
+            pane(400, 400, None),
+        ]),
         (160, 64)
     );
 }
@@ -191,8 +196,10 @@ impl PaneKey {
 }
 
 /// One viewport row's instances before they are merged into pane batches.
+#[derive(Default)]
 struct RowGeometry {
     items: Vec<(Layer, BatchKind, Instance)>,
+    has_background: bool,
 }
 
 /// One pane's instances and batches, with batch starts relative to the pane.
@@ -203,6 +210,7 @@ struct RowGeometry {
 struct PaneGeometry {
     rows: Vec<RowGeometry>,
     bg_cells: Arc<Vec<[u8; 4]>>,
+    bg_row_count: u16,
     cols: u16,
     row_count: u16,
     cell_size: [f32; 2],
@@ -261,6 +269,8 @@ pub(super) struct TextPipeline {
     instance_buffer: ID3D12Resource,
     /// Per-frame instance capacity; the buffer holds `FRAME_COUNT` slots.
     instance_capacity: usize,
+    /// Slots already populated with the current assembled instances.
+    instance_slots_current: [bool; super::FRAME_COUNT],
     /// Slot currently being recorded.
     frame_index: usize,
     /// Replaced instance buffers kept alive while earlier frames still read
@@ -378,6 +388,7 @@ impl TextPipeline {
             pending_uploads: Vec::new(),
             instance_buffer,
             instance_capacity,
+            instance_slots_current: [false; super::FRAME_COUNT],
             frame_index: 0,
             retired_instance_buffers: Vec::new(),
             instances: Vec::new(),
@@ -469,15 +480,16 @@ impl TextPipeline {
         self.cursor = geometry.cursor.map(CursorState::drawn);
         let draw = self.append_geometry(geometry);
         self.frame_draws.push(draw);
-        self.finish_frame()
+        self.finish_frame().map(|_| ())
     }
 
     /// Start a multi-pane frame by clearing the previous frame's geometry.
     ///
     /// Per-pane cache entries are kept; only the assembled frame is dropped.
-    pub(super) fn begin_frame(&mut self) {
+    fn begin_frame(&mut self) {
         self.instances.clear();
         self.batches.clear();
+        self.instance_slots_current.fill(false);
         self.frame_valid = false;
     }
 
@@ -719,14 +731,9 @@ impl TextPipeline {
         let row_count = state.rows;
         let metrics = *cache.metrics();
         let mut geometry = PaneGeometry {
-            rows: (0..row_count)
-                .map(|_| RowGeometry { items: Vec::new() })
-                .collect(),
-            // Default cells keep the pane clear; encoded fills replace it.
-            bg_cells: Arc::new(vec![
-                [0, 0, 0, 0];
-                usize::from(cols) * usize::from(row_count)
-            ]),
+            rows: (0..row_count).map(|_| RowGeometry::default()).collect(),
+            bg_cells: Arc::default(),
+            bg_row_count: 0,
             cols,
             row_count,
             cell_size: [
@@ -843,10 +850,12 @@ impl TextPipeline {
             // plus a few decoration slots so a row does not grow its vector
             // several times per repaint.
             let mut items = Vec::with_capacity(cols.saturating_add(8));
-            let bg_row = &mut bg_cells[y as usize * cols..][..cols];
-            // Default cells keep the pane clear. Memset once and only write
-            // the cells that actually carry an explicit background.
-            bg_row.fill([0; 4]);
+            let row_start = y as usize * cols;
+            let had_background = geometry.rows[y as usize].has_background;
+            if had_background {
+                bg_cells[row_start..][..cols].fill([0; 4]);
+            }
+            let mut has_background = false;
             let cursor_block_row = cursor
                 .as_ref()
                 .is_some_and(|cursor| cursor.is_block() && cursor.y == y);
@@ -945,9 +954,13 @@ impl TextPipeline {
                 let fg = rgba(fg, alpha);
                 let cell_bg = cell_background(bg, explicit_bg.is_some(), selected || inverse);
                 if cell_bg != [0; 4] {
-                    bg_row[x] = cell_bg;
+                    if bg_cells.is_empty() {
+                        bg_cells.resize(cols * usize::from(state.rows), [0; 4]);
+                    }
+                    has_background = true;
+                    bg_cells[row_start + x] = cell_bg;
                     if width_cells == 2 && x + 1 < cols {
-                        bg_row[x + 1] = cell_bg;
+                        bg_cells[row_start + x + 1] = cell_bg;
                     }
                 }
 
@@ -1104,7 +1117,18 @@ impl TextPipeline {
                 run.flush(cache, [cell_width, baseline], &mut items);
             }
 
-            geometry.rows[y as usize] = RowGeometry { items };
+            geometry.bg_row_count =
+                geometry.bg_row_count - u16::from(had_background) + u16::from(has_background);
+            geometry.rows[y as usize] = RowGeometry {
+                items,
+                has_background,
+            };
+        }
+
+        // Default cells keep the pane clear. Release the bitmap once the
+        // last explicit fill or highlight is gone.
+        if geometry.bg_row_count == 0 && !bg_cells.is_empty() {
+            *bg_cells = Vec::new();
         }
 
         let mut cursor_items = Vec::new();
@@ -1122,8 +1146,11 @@ impl TextPipeline {
     /// Append a cached pane's geometry to the current frame.
     fn append_cached(&mut self, index: usize) -> PaneDraw {
         let entry = &self.panes[index];
-        let bg_index = self.frame_bgs.len();
-        self.frame_bgs.push(entry.geometry.bg_cells.clone());
+        let bg_index = (!entry.geometry.bg_cells.is_empty()).then(|| {
+            let index = self.frame_bgs.len();
+            self.frame_bgs.push(entry.geometry.bg_cells.clone());
+            index
+        });
         let bg_cols = entry.geometry.cols;
         let bg_rows = entry.geometry.row_count;
         let cell_size = entry.geometry.cell_size;
@@ -1150,8 +1177,11 @@ impl TextPipeline {
 
     /// Append a freshly built pane to the current frame.
     fn append_geometry(&mut self, geometry: PaneGeometry) -> PaneDraw {
-        let bg_index = self.frame_bgs.len();
-        self.frame_bgs.push(geometry.bg_cells);
+        let bg_index = (!geometry.bg_cells.is_empty()).then(|| {
+            let index = self.frame_bgs.len();
+            self.frame_bgs.push(geometry.bg_cells);
+            index
+        });
         let base = self.instances.len() as u32;
         let batch_start = self.batches.len();
         self.instances.extend_from_slice(&geometry.instances);
@@ -1204,10 +1234,15 @@ impl TextPipeline {
         self.instances.len() * size_of::<Instance>()
     }
 
-    /// Upload the completed frame's instance data.
-    pub(super) fn finish_frame(&mut self) -> Result<()> {
+    /// Populate this back buffer's instance slot if the geometry changed.
+    pub(super) fn finish_frame(&mut self) -> Result<bool> {
         self.ensure_instance_capacity(self.instances.len())?;
-        self.upload_instances()
+        if self.instances.is_empty() || self.instance_slots_current[self.frame_index] {
+            return Ok(false);
+        }
+        self.upload_instances()?;
+        self.instance_slots_current[self.frame_index] = true;
+        Ok(true)
     }
 
     /// Record atlas texture creation/uploads for the current frame.
@@ -1413,23 +1448,16 @@ impl TextPipeline {
         opacity: f32,
         extend: Option<(crate::renderer::SurfaceRect, u32)>,
     ) -> Result<()> {
-        if draw.bg_cols == 0 || draw.bg_rows == 0 {
+        let Some(bg_index) = draw.bg_index else {
             return Ok(());
-        }
+        };
         let cols = u32::from(draw.bg_cols);
         let rows = u32::from(draw.bg_rows);
-        let cells = self
-            .frame_bgs
-            .get(draw.bg_index)
-            .cloned()
-            .unwrap_or_default();
-        if cells.is_empty() {
-            return Ok(());
-        }
+        let cells = self.frame_bgs[bg_index].clone();
         if self.bg_texture.is_none() || cols > self.bg_capacity.0 || rows > self.bg_capacity.1 {
             bail!("cell-color bitmap was not prepared for the pane's {cols}x{rows} grid");
         }
-        self.upload_bg_cells(command_list, cells.as_slice(), cols, rows, draw.bg_index)?;
+        self.upload_bg_cells(command_list, cells.as_slice(), cols, rows, bg_index)?;
 
         let uv_max = [
             cols as f32 / self.bg_capacity.0.max(1) as f32,
@@ -1445,11 +1473,11 @@ impl TextPipeline {
             color: [255, 255, 255, 255],
         };
         let frame = self.frame_index;
-        while self.bg_quad_upload[frame].len() <= draw.bg_index {
+        while self.bg_quad_upload[frame].len() <= bg_index {
             let buffer = create_upload_buffer(&self.device, size_of::<Instance>() as u64)?;
             self.bg_quad_upload[frame].push(buffer);
         }
-        let instance_upload = self.bg_quad_upload[frame][draw.bg_index].clone();
+        let instance_upload = self.bg_quad_upload[frame][bg_index].clone();
         let mut mapped = std::ptr::null_mut();
         unsafe {
             instance_upload.Map(
@@ -1791,13 +1819,11 @@ impl TextPipeline {
         let old = std::mem::replace(&mut self.instance_buffer, buffer);
         self.retired_instance_buffers.push(old);
         self.instance_capacity = capacity;
+        self.instance_slots_current.fill(false);
         Ok(())
     }
 
     fn upload_instances(&self) -> Result<()> {
-        if self.instances.is_empty() {
-            return Ok(());
-        }
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 self.instances.as_ptr() as *const u8,
@@ -1941,6 +1967,7 @@ impl PaneGeometry {
         Self {
             rows: Vec::new(),
             bg_cells: Arc::default(),
+            bg_row_count: 0,
             cols: 0,
             row_count: 0,
             cell_size: [1.0, 1.0],
@@ -2580,11 +2607,6 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
         ..Options::default()
     })
     .unwrap();
-    terminal.set_cursor_pos(1, 10);
-    terminal
-        .set_attribute(Attribute::DirectColorBg(RGB::new(255, 0, 0)))
-        .unwrap();
-    terminal.print('x' as u32).unwrap();
     let mut state = RenderState::new();
     state.update(&mut terminal);
     let mut cache = GlyphCache::new(FontStack::load(None, 12.0).unwrap());
@@ -2595,6 +2617,26 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
         &state,
         &colors,
         false,
+        &mut uploads,
+        1.0,
+        false,
+    )
+    .unwrap();
+    assert!(geometry.bg_cells.is_empty());
+
+    state.clean();
+    terminal.set_cursor_pos(1, 10);
+    terminal
+        .set_attribute(Attribute::DirectColorBg(RGB::new(255, 0, 0)))
+        .unwrap();
+    terminal.print('x' as u32).unwrap();
+    state.update(&mut terminal);
+    TextPipeline::patch_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        false,
+        &mut geometry,
         &mut uploads,
         1.0,
         false,
@@ -2620,7 +2662,7 @@ fn dirty_row_replaces_old_background_at_a_wide_wrap() {
         false,
     )
     .unwrap();
-    assert_eq!(geometry.bg_cells[9], [0; 4]);
+    assert!(geometry.bg_cells.is_empty());
 }
 
 #[cfg(test)]
