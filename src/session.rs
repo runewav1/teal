@@ -921,7 +921,12 @@ impl Session {
         let mut termio = termio::lock(&handle);
         termio.apply_config(config);
         let terminal = termio.terminal_mut();
-        terminal.colors = terminal_colors(config);
+        let mut colors = terminal_colors(config);
+        colors.selection_background.override_color =
+            terminal.colors.selection_background.override_color;
+        colors.selection_foreground.override_color =
+            terminal.colors.selection_foreground.override_color;
+        terminal.colors = colors;
         // Existing ANSI-colored cells still reference palette indices. Refresh
         // the render snapshot's palette even when none of those rows changed.
         terminal.flags.dirty.palette = true;
@@ -1250,9 +1255,8 @@ impl Session {
 
 /// Map the terminal colors from the loaded configuration.
 ///
-/// The terminal core stores background, foreground, cursor, and the 256-color
-/// palette. `cursor-text`, `selection-*`, and `bold-color` are not represented
-/// there yet, so they are consumed by the renderer once it grows those layers.
+/// Fixed selection colors also seed OSC queries. Cell-relative selection
+/// colors are resolved by the renderer for each selected cell.
 fn terminal_colors(config: &Config) -> TerminalColors {
     let mut colors = TerminalColors::default_colors();
     colors.background = DynamicRGB::init(config.colors.background);
@@ -1260,6 +1264,8 @@ fn terminal_colors(config: &Config) -> TerminalColors {
     if let Some(color) = config.colors.cursor_color.and_then(|color| color.to_rgb()) {
         colors.cursor = DynamicRGB::init(color);
     }
+    colors.selection_background.default = config.colors.selection_background;
+    colors.selection_foreground.default = config.colors.selection_foreground;
     colors.palette = DynamicPalette::new(config.colors.palette.colors);
     colors
 }

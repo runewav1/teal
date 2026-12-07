@@ -1454,6 +1454,18 @@ impl Handler {
                         color::Dynamic::Cursor => {
                             self.terminal_mut().colors.cursor.set(set.color);
                         }
+                        color::Dynamic::HighlightBackground => {
+                            self.terminal_mut()
+                                .colors
+                                .selection_background
+                                .override_color = Some(set.color);
+                        }
+                        color::Dynamic::HighlightForeground => {
+                            self.terminal_mut()
+                                .colors
+                                .selection_foreground
+                                .override_color = Some(set.color);
+                        }
                         _ => {}
                     },
                     Target::Special(_) => {}
@@ -1467,6 +1479,18 @@ impl Handler {
                         color::Dynamic::Foreground => self.terminal_mut().colors.foreground.reset(),
                         color::Dynamic::Background => self.terminal_mut().colors.background.reset(),
                         color::Dynamic::Cursor => self.terminal_mut().colors.cursor.reset(),
+                        color::Dynamic::HighlightBackground => {
+                            self.terminal_mut()
+                                .colors
+                                .selection_background
+                                .override_color = None;
+                        }
+                        color::Dynamic::HighlightForeground => {
+                            self.terminal_mut()
+                                .colors
+                                .selection_foreground
+                                .override_color = None;
+                        }
                         _ => {}
                     },
                     Target::Special(_) => {}
@@ -2305,7 +2329,11 @@ fn write_xterm_color_report(
         Target::Dynamic(dynamic) => {
             if matches!(
                 dynamic,
-                color::Dynamic::Foreground | color::Dynamic::Background | color::Dynamic::Cursor
+                color::Dynamic::Foreground
+                    | color::Dynamic::Background
+                    | color::Dynamic::Cursor
+                    | color::Dynamic::HighlightBackground
+                    | color::Dynamic::HighlightForeground
             ) {
                 let _ = write!(out, "\x1b]{};", dynamic as u8);
                 let _ = color.encode_rgb16(out);
@@ -3417,6 +3445,36 @@ mod tests {
         let cursor = t.colors.cursor.get().unwrap();
         assert_eq!((0x00, 0x00, 0xff), (cursor.r, cursor.g, cursor.b));
         s.next_slice(b"\x1b]112\x1b\\");
+    }
+
+    #[test]
+    fn osc_selection_colors_set_query_and_reset_independently() {
+        use crate::terminal::color::{RGB, TerminalColor};
+
+        reset();
+        let mut t = terminal(10, 10);
+        t.colors.selection_background.default = Some(TerminalColor::CellBackground);
+        t.colors.selection_foreground.default = Some(TerminalColor::Rgb(RGB::new(7, 8, 9)));
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice_with(
+            b"\x1b]10;#010203\x1b\\\x1b]11;#040506\x1b\\\x1b]17;?\x07\x1b]19;?\x1b\\",
+            &mut t,
+        );
+        expect_write("\x1b]17;rgb:0404/0505/0606\x07\x1b]19;rgb:0707/0808/0909\x1b\\");
+        take_writes();
+
+        s.next_slice_with(b"\x1b]17;#abcdef\x1b\\\x1b]19;#112233\x07", &mut t);
+        s.next_slice_with(b"\x1b]17;?\x07\x1b]19;?\x1b\\", &mut t);
+        expect_write("\x1b]17;rgb:abab/cdcd/efef\x07\x1b]19;rgb:1111/2222/3333\x1b\\");
+        take_writes();
+
+        s.next_slice_with(
+            b"\x1b]117\x1b\\\x1b[?5h\x1b]17;?\x1b\\\x1b]19;?\x07\x1b]119\x07\x1b]19;?\x07",
+            &mut t,
+        );
+        expect_write(
+            "\x1b]17;rgb:0101/0202/0303\x1b\\\x1b]19;rgb:1111/2222/3333\x07\x1b]19;rgb:0707/0808/0909\x07",
+        );
     }
 
     #[test]

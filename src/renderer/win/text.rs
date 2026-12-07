@@ -937,16 +937,20 @@ impl TextPipeline {
                     (style_bg, style_fg)
                 };
                 if selected {
-                    bg = colors
-                        .selection_background
-                        .map_or(state.colors.foreground, |color| {
-                            color.resolve(style_fg, style_bg, inverse)
-                        });
-                    fg = colors
-                        .selection_foreground
-                        .map_or(state.colors.background, |color| {
-                            color.resolve(style_fg, style_bg, inverse)
-                        });
+                    bg = state.colors.selection_background.unwrap_or_else(|| {
+                        colors
+                            .selection_background
+                            .map_or(state.colors.foreground, |color| {
+                                color.resolve(style_fg, style_bg, inverse)
+                            })
+                    });
+                    fg = state.colors.selection_foreground.unwrap_or_else(|| {
+                        colors
+                            .selection_foreground
+                            .map_or(state.colors.background, |color| {
+                                color.resolve(style_fg, style_bg, inverse)
+                            })
+                    });
                 }
 
                 let cursor_block = cursor
@@ -2599,6 +2603,91 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
         );
         assert_eq!(build.rows_rebuilt, rebuilt);
         state.clean();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn osc_selection_colors_update_only_the_cached_selected_row() {
+    use crate::font::FontStack;
+    use crate::renderer::CellColor;
+    use crate::terminal::{
+        point::{Coordinate, Point},
+        selection::Selection,
+        terminal::{Options, Terminal},
+    };
+
+    let mut terminal = Terminal::init(Options {
+        cols: 4,
+        rows: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    // SAFETY: the terminal stays alive; the stream rebinds it for each feed.
+    let mut stream = unsafe { terminal.vt_stream() };
+    stream.next_slice_with(b"\x1b[2;1Hx", &mut terminal);
+    let screen = terminal.screens.active_mut();
+    let pin = screen
+        .pages
+        .pin(Point::Active(Coordinate { x: 0, y: 1 }))
+        .unwrap();
+    screen.select(Some(Selection::init(pin, pin, false)));
+
+    let mut state = RenderState::new();
+    let mut cache = GlyphCache::new(FontStack::load(None, 12.0).unwrap());
+    let colors = ColorConfig {
+        selection_background: Some(CellColor::Rgb(RGB::new(1, 2, 3))),
+        selection_foreground: Some(CellColor::Rgb(RGB::new(4, 5, 6))),
+        ..Default::default()
+    };
+    let mut uploads = Vec::new();
+    state.update(&mut terminal);
+    let (mut geometry, _) = TextPipeline::build_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        false,
+        &mut uploads,
+        1.0,
+        false,
+    )
+    .unwrap();
+
+    for (sequence, bg, fg) in [
+        (
+            b"\x1b]17;#112233\x1b\\\x1b]19;#445566\x1b\\".as_slice(),
+            [17, 34, 51, 255],
+            [68, 85, 102, 255],
+        ),
+        (
+            b"\x1b]117\x1b\\\x1b]119\x1b\\",
+            [1, 2, 3, 255],
+            [4, 5, 6, 255],
+        ),
+    ] {
+        state.clean();
+        stream.next_slice_with(sequence, &mut terminal);
+        state.update(&mut terminal);
+        let rebuilt = TextPipeline::patch_pane_geometry(
+            &mut cache,
+            &state,
+            &colors,
+            false,
+            &mut geometry,
+            &mut uploads,
+            1.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rebuilt, 1);
+        assert_eq!(geometry.bg_cells[4], bg);
+        assert_eq!(geometry.bg_cells[5], [0; 4]);
+        let (_, _, glyph) = geometry.rows[1]
+            .items
+            .iter()
+            .find(|(layer, _, _)| *layer == Layer::Text)
+            .unwrap();
+        assert_eq!(glyph.color, fg);
     }
 }
 

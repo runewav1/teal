@@ -21,15 +21,7 @@ use super::value::{ValueError, split_comma};
 pub use crate::terminal::color::RGB as Color;
 
 /// A color that can also reference the cell foreground or background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalColor {
-    /// A direct RGB color.
-    Rgb(Color),
-    /// Match the cell foreground at runtime.
-    CellForeground,
-    /// Match the cell background at runtime.
-    CellBackground,
-}
+pub use crate::terminal::color::TerminalColor;
 
 impl TerminalColor {
     /// Parse a direct color or one of the special cell references.
@@ -38,14 +30,6 @@ impl TerminalColor {
             "cell-foreground" => Ok(Self::CellForeground),
             "cell-background" => Ok(Self::CellBackground),
             _ => Ok(Self::Rgb(parse_color(value)?)),
-        }
-    }
-
-    /// Resolve to an RGB value, or `None` for a cell reference.
-    pub const fn to_rgb(self) -> Option<Color> {
-        match self {
-            Self::Rgb(color) => Some(color),
-            Self::CellForeground | Self::CellBackground => None,
         }
     }
 }

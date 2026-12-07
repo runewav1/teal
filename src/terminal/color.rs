@@ -842,6 +842,58 @@ impl Dynamic {
     }
 }
 
+/// A fixed RGB color or a reference to a cell's foreground or background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalColor {
+    Rgb(RGB),
+    CellForeground,
+    CellBackground,
+}
+
+impl TerminalColor {
+    /// Return the RGB value if the color is fixed.
+    pub const fn to_rgb(self) -> Option<RGB> {
+        match self {
+            Self::Rgb(color) => Some(color),
+            Self::CellForeground | Self::CellBackground => None,
+        }
+    }
+}
+
+/// A selection color changed by OSC, with a possibly cell-relative default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SelectionColor {
+    pub override_color: Option<RGB>,
+    pub default: Option<TerminalColor>,
+}
+
+impl SelectionColor {
+    pub const UNSET: Self = Self {
+        override_color: None,
+        default: None,
+    };
+
+    /// Fixed color to apply to every selected cell, if any.
+    pub fn fixed(self) -> Option<RGB> {
+        self.override_color
+            .or_else(|| self.default.and_then(TerminalColor::to_rgb))
+    }
+
+    /// Resolve a query against a default cell; there is no specific cell in OSC.
+    pub(super) fn resolve(
+        self,
+        fg: Option<RGB>,
+        bg: Option<RGB>,
+        fallback: Option<RGB>,
+    ) -> Option<RGB> {
+        self.fixed().or(match self.default {
+            Some(TerminalColor::CellForeground) => fg,
+            Some(TerminalColor::CellBackground) => bg,
+            _ => fallback,
+        })
+    }
+}
+
 /// An RGB value that can be changed and reset, or left entirely unset so the
 /// caller can choose its own ultimate default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

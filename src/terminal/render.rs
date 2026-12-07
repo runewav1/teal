@@ -96,6 +96,9 @@ pub struct RenderColors {
     pub foreground: color::RGB,
     /// The cursor color, if one is configured.
     pub cursor: Option<color::RGB>,
+    /// Fixed selection colors. If unset, the renderer chooses the fallback.
+    pub selection_background: Option<color::RGB>,
+    pub selection_foreground: Option<color::RGB>,
     /// The current 256-color palette.
     pub palette: color::Palette,
 }
@@ -106,6 +109,8 @@ impl Default for RenderColors {
             background: color::RGB::new(0, 0, 0),
             foreground: color::RGB::new(0xFF, 0xFF, 0xFF),
             cursor: None,
+            selection_background: None,
+            selection_foreground: None,
             palette: color::DEFAULT,
         }
     }
@@ -822,6 +827,12 @@ impl RenderState {
 
         // Colors.
         self.colors.cursor = t.colors.cursor.get();
+        let selection_background = t.colors.selection_background.fixed();
+        let selection_foreground = t.colors.selection_foreground.fixed();
+        let selection_colors_changed = self.colors.selection_background != selection_background
+            || self.colors.selection_foreground != selection_foreground;
+        self.colors.selection_background = selection_background;
+        self.colors.selection_foreground = selection_foreground;
         if redraw {
             self.colors.palette = t.colors.palette.current;
         }
@@ -943,6 +954,15 @@ impl RenderState {
                 any_dirty = self.mark_selection(&mut s.pages, sel, redraw, any_dirty);
             }
             s.dirty = super::screen::Dirty::default();
+        }
+        if selection_colors_changed && !redraw {
+            let range = self.row_data_range();
+            for row in &mut self.row_data[range.start..range.end] {
+                if row.selection.is_some() {
+                    row.dirty = true;
+                    any_dirty = true;
+                }
+            }
         }
         t.flags.dirty = super::terminal::Dirty::default();
 

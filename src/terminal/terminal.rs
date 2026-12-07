@@ -227,6 +227,8 @@ pub struct Colors {
     pub background: color::DynamicRGB,
     pub foreground: color::DynamicRGB,
     pub cursor: color::DynamicRGB,
+    pub selection_background: color::SelectionColor,
+    pub selection_foreground: color::SelectionColor,
     pub palette: color::DynamicPalette,
 }
 
@@ -237,6 +239,8 @@ impl Colors {
             background: color::DynamicRGB::UNSET,
             foreground: color::DynamicRGB::UNSET,
             cursor: color::DynamicRGB::UNSET,
+            selection_background: color::SelectionColor::UNSET,
+            selection_foreground: color::SelectionColor::UNSET,
             palette: color::DynamicPalette::new_builtin(),
         }
     }
@@ -637,8 +641,8 @@ impl Terminal {
 
     /// Return the current color for an xterm OSC color target.
     ///
-    /// Unsupported dynamic and special colors return `None`. The cursor color
-    /// falls back to the foreground color when unset, matching xterm.
+    /// Unsupported dynamic and special colors return `None`. When no fixed
+    /// selection color is set, report the default cell's selection colors.
     pub fn color_for_xterm(&self, target: osc::color::Target) -> Option<color::RGB> {
         match target {
             osc::color::Target::Palette(i) => Some(self.colors.palette.current[usize::from(i)]),
@@ -650,6 +654,18 @@ impl Terminal {
                     .cursor
                     .get()
                     .or_else(|| self.colors.foreground.get()),
+                color::Dynamic::HighlightBackground | color::Dynamic::HighlightForeground => {
+                    let mut fg = self.colors.foreground.get();
+                    let mut bg = self.colors.background.get();
+                    if self.modes.get(Mode::ReverseColors) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if dynamic == color::Dynamic::HighlightBackground {
+                        self.colors.selection_background.resolve(fg, bg, fg)
+                    } else {
+                        self.colors.selection_foreground.resolve(fg, bg, bg)
+                    }
+                }
                 _ => None,
             },
             osc::color::Target::Special(_) => None,

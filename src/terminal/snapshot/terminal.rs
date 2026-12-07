@@ -717,6 +717,7 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
             foreground: header.foreground,
             cursor: header.cursor_color,
             palette: decoded.palette,
+            ..Colors::default()
         },
         default_modes: header.default_modes,
         default_cursor_style: header.cursor_default_style,
