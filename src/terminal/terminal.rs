@@ -831,6 +831,21 @@ impl Terminal {
         &mut self,
         bytes: &[u8],
     ) -> Result<(), pagelist::IncreaseCapacityError> {
+        self.print_ascii_bytes::<false>(bytes)
+    }
+
+    /// Print a run the VT stream has already classified as printable ASCII.
+    pub(crate) fn print_ascii_run(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        self.print_ascii_bytes::<true>(bytes)
+    }
+
+    fn print_ascii_bytes<const CLASSIFIED: bool>(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
         debug_assert!(
             bytes.iter().all(|b| (0x20..=0x7F).contains(b)),
             "non-printable byte in printSliceAscii"
@@ -841,6 +856,10 @@ impl Terminal {
                 self.print(u32::from(b))?;
             }
             return Ok(());
+        }
+
+        if CLASSIFIED {
+            return self.print_narrow_slice(bytes);
         }
 
         let mut i = 0;

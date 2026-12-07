@@ -2260,7 +2260,7 @@ impl stream::Handler for Handler {
     }
 
     fn print_ascii(&mut self, bytes: &[u8]) {
-        if self.terminal_mut().print_slice_ascii(bytes).is_err() {
+        if self.terminal_mut().print_ascii_run(bytes).is_err() {
             self.fail();
         }
     }
