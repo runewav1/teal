@@ -1524,8 +1524,22 @@ impl Handler {
         use color::CellColorOverride;
         use kitty_color::Request;
 
-        let mut out = String::new();
+        let mut out = None;
+        let mut encoded_name = Vec::new();
+        let can_reply = self.effects.write_pty.is_some();
         for item in &request.list {
+            if let Some(name) = item.unknown_name() {
+                if can_reply {
+                    encoded_name.clear();
+                    kitty::clipboard_command::base64::encode_into(name, &mut encoded_name);
+                    let encoded = std::str::from_utf8(&encoded_name).expect("Base64 is ASCII");
+                    let out = out.get_or_insert_with(|| String::from("\x1b]21"));
+                    out.push_str(";unknown=");
+                    out.push_str(encoded.trim_end_matches('='));
+                }
+                continue;
+            }
+
             match *item {
                 Request::Set { key, color } => {
                     self.set_kitty_color(key, CellColorOverride::Rgb(color))
@@ -1533,28 +1547,23 @@ impl Handler {
                 Request::Reset(key) => self.set_kitty_color(key, CellColorOverride::Default),
                 Request::Dynamic(key) => self.set_kitty_color(key, CellColorOverride::Dynamic),
                 Request::Query(key) => {
-                    if self.effects.write_pty.is_none() {
+                    if !can_reply {
                         continue;
                     }
                     let color = self.terminal().color_for_kitty(key);
-                    if color.is_none() && !key.has_terminal_query_color() {
-                        continue;
-                    }
-
-                    if out.is_empty() {
-                        out.push_str("\x1b]21");
-                    }
+                    let out = out.get_or_insert_with(|| String::from("\x1b]21"));
                     out.push(';');
-                    key.write_string(&mut out);
+                    key.write_string(out);
                     out.push('=');
                     if let Some(color) = color {
-                        let _ = color.encode_rgb8(&mut out);
+                        let _ = color.encode_rgb8(out);
                     }
                 }
+                Request::Unknown(_) => unreachable!("unknown fields are handled before dispatch"),
             }
         }
 
-        if !out.is_empty() {
+        if let Some(mut out) = out {
             out.push_str(&String::from_utf8_lossy(request.terminator.as_bytes()));
             self.write_pty(out.as_bytes());
         }
@@ -3593,6 +3602,24 @@ mod tests {
         s.next_slice(b"\x1b]21;foreground=rgb:12/34/56;2=rgb:aa/bb/cc\x1b\\");
         s.next_slice(b"\x1b]21;foreground=?;background=?;2=?\x1b\\");
         expect_write("\x1b]21;foreground=rgb:12/34/56;background=;2=rgb:aa/bb/cc\x1b\\");
+    }
+
+    #[test]
+    fn kitty_color_protocol_reports_unknown_fields_in_request_order() {
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice_with(
+            b"\x1b]21;;foreground=#123456;nonsense=?;foreground=?;x=#aabbcc;xy;x=;visual_bell=?;256=?;selection_background=?;\x07",
+            &mut t,
+        );
+        expect_write(
+            "\x1b]21;unknown=bm9uc2Vuc2U;foreground=rgb:12/34/56;unknown=eA;unknown=eHk;unknown=eA;unknown=dmlzdWFsX2JlbGw;unknown=MjU2;selection_background=\x07",
+        );
+        take_writes();
+
+        s.next_slice_with(b"\x1b]21;z\xff=?\x1b\\", &mut t);
+        expect_write("\x1b]21;unknown=ev8\x1b\\");
     }
 
     #[test]

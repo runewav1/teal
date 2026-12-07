@@ -23,12 +23,29 @@ pub struct OSC {
 }
 
 /// A single request in an OSC 21 sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Query(Kind),
     Set { key: Kind, color: RGB },
     Reset(Kind),
     Dynamic(Kind),
+    Unknown(Vec<u8>),
+}
+
+impl Request {
+    /// Return the wire name of a field that has no implementation in Teal.
+    pub(crate) fn unknown_name(&self) -> Option<&[u8]> {
+        let key = match self {
+            Self::Unknown(name) => return Some(name),
+            Self::Set { key, .. } | Self::Query(key) | Self::Reset(key) | Self::Dynamic(key) => {
+                *key
+            }
+        };
+        match key {
+            Kind::Special(special) if !key.has_terminal_query_color() => Some(special.name()),
+            _ => None,
+        }
+    }
 }
 
 /// A special color understood by the Kitty color protocol.

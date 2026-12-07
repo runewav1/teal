@@ -18,21 +18,13 @@ pub(crate) fn parse(parser: &mut Parser, terminator_ch: Option<u8>) -> Option<()
         parser.state = State::Invalid;
         return None;
     }
-    let data = {
-        let Some(capture) = parser.capture.as_ref() else {
-            parser.state = State::Invalid;
-            return None;
-        };
-        capture.trailing().to_vec()
+    let Some(capture) = parser.capture.as_ref() else {
+        parser.state = State::Invalid;
+        return None;
     };
 
     let mut list = Vec::new();
-    for kv in data.split(|&b| b == b';') {
-        if list.len() >= Kind::MAX * 2 {
-            parser.state = State::Invalid;
-            return None;
-        }
-
+    for kv in capture.trailing().split(|&b| b == b';') {
         let (k, rest) = match kv.iter().position(|&b| b == b'=') {
             Some(eq) => (&kv[..eq], Some(trim_spaces(&kv[eq + 1..]))),
             None => (kv, None),
@@ -40,7 +32,12 @@ pub(crate) fn parse(parser: &mut Parser, terminator_ch: Option<u8>) -> Option<()
         if k.is_empty() {
             continue;
         }
+        if list.len() >= Kind::MAX * 2 {
+            parser.state = State::Invalid;
+            return None;
+        }
         let Some(key) = Kind::parse(k) else {
+            list.push(Request::Unknown(k.to_vec()));
             continue;
         };
         let Some(value) = rest else {
@@ -210,5 +207,16 @@ mod tests {
     fn kitty_color_protocol_no_key() {
         let osc = osc(b"21;");
         assert_eq!(osc.list.len(), 0);
+    }
+
+    #[test]
+    fn kitty_color_protocol_unknown_keys_count_toward_the_request_limit() {
+        let mut input = b"21;".to_vec();
+        for _ in 0..Kind::MAX * 2 {
+            input.extend_from_slice(b"x;");
+        }
+        assert_eq!(osc(&input).list.len(), Kind::MAX * 2);
+        input.extend_from_slice(b"x");
+        assert!(feed(&input).end(Some(0x1b)).is_none());
     }
 }
