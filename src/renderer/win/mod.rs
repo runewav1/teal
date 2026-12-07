@@ -79,7 +79,7 @@ use self::acrylic::Backdrop;
 use self::composite::{CompositeEffect, Compositor};
 use self::image::{FrameImages, ImageDraws, ImagePipeline};
 use self::quad::Pipeline;
-use self::text::{FrameBuild, TextPipeline};
+use self::text::{BackgroundPadding, FrameBuild, TextPipeline};
 use self::trail::TrailPipeline;
 
 pub(super) use acrylic::apply_env_overrides as apply_backdrop_env_overrides;
@@ -931,6 +931,7 @@ impl Renderer {
             origin,
             1.0,
             [cell_width as f32, cell_height as f32],
+            0.0,
         );
         let recorded = self.record(
             index,
@@ -1159,6 +1160,8 @@ impl Renderer {
                     state,
                     self.surface_rect(),
                     self.text.scissor(),
+                    0,
+                    draw.cell_size[1] as u32,
                 ),
             )?;
         }
@@ -1369,9 +1372,9 @@ impl Renderer {
                     },
                     cell,
                 )
-                .place((draw.bg_cols, draw.bg_rows), pane.font_scale);
+                .place((pane.state.cols, pane.state.rows), pane.font_scale);
             let mut clip = placement.clip;
-            let origin = if let Some([x, y]) = pane.font_origin {
+            let grid_origin = if let Some([x, y]) = pane.font_origin {
                 let x = pane.rect.x as f32 + x;
                 let y = pane.rect.y as f32 + y;
                 clip.width = clip
@@ -1388,11 +1391,19 @@ impl Renderer {
             } else {
                 [clip.x as f32, clip.y as f32]
             };
+            if pane.state.overscan.below != 0 {
+                let grid_height =
+                    (f32::from(pane.state.rows) * draw.cell_size[1] * pane.font_scale).ceil();
+                clip.height = clip.height.min(grid_height as u32);
+            }
+            let scroll_offset = pane.scroll_offset as f32 * pane.font_scale;
+            let origin = [grid_origin[0], grid_origin[1] - scroll_offset];
             self.text.set_scissor(clip.intersection(pane.rect));
             self.text.set_draw_transform(origin, pane.font_scale);
             let focused_trail = if pane.focused
                 && !pane.moving
                 && pane.font_origin.is_none()
+                && pane.scroll_offset == 0
                 && self.cursor_trail.is_enabled()
             {
                 let foreground = pane.state.colors.foreground;
@@ -1427,9 +1438,10 @@ impl Renderer {
                 pane.state,
                 surface,
                 self.text.scissor(),
-                origin,
+                grid_origin,
                 pane.font_scale,
                 draw.cell_size,
+                scroll_offset,
             );
             let draw_images = |layer| {
                 self.images
@@ -1437,17 +1449,16 @@ impl Renderer {
             };
             draw_images(ImageLayer::BelowBackground);
             let cell_opacity = self.cell_background_opacity(pane_opacity);
-            self.text.draw_cell_backgrounds(
-                &self.command_list,
-                &draw,
-                cell_opacity,
-                padding_extension(
-                    self.config.padding_color,
-                    pane.state,
-                    pane.rect,
-                    self.text.scissor(),
-                ),
-            )?;
+            let extend = padding_extension(
+                self.config.padding_color,
+                pane.state,
+                pane.rect,
+                self.text.scissor(),
+                pane.scroll_offset,
+                cell.1,
+            );
+            self.text
+                .draw_cell_backgrounds(&self.command_list, &draw, cell_opacity, extend)?;
             draw_images(ImageLayer::BelowText);
             self.text
                 .draw_background_range(&self.command_list, &draw.batch_range);
@@ -1619,12 +1630,21 @@ fn padding_extension(
     state: &RenderState,
     rect: SurfaceRect,
     grid_clip: RECT,
-) -> Option<(SurfaceRect, u32)> {
+    scroll_offset: u32,
+    cell_height: u32,
+) -> Option<BackgroundPadding> {
     if grid_clip.left >= grid_clip.right || grid_clip.top >= grid_clip.bottom {
         return None;
     }
-    let [top, bottom] = super::padding::extended_rows(mode, state)?;
-    Some((rect, u32::from(top) | (u32::from(bottom) << 1)))
+    let [extend_top, extend_bottom] =
+        super::padding::extended_rows_at_offset(mode, state, scroll_offset, cell_height)?;
+    Some(BackgroundPadding {
+        rect,
+        extend_top,
+        extend_bottom,
+        viewport_rows: state.rows,
+        scroll_offset,
+    })
 }
 
 fn transition_resource(

@@ -962,6 +962,21 @@ impl App {
         route
     }
 
+    fn pixel_scroll(&self, route: ScrollRoute) -> bool {
+        self.config.mouse.pixel_scroll_enabled() && route == ScrollRoute::Viewport
+    }
+
+    fn apply_pixel_scroll(&mut self, pixels: f64) {
+        if self
+            .workspace
+            .as_mut()
+            .is_some_and(|workspace| workspace.focused_mut().scroll_pixels(pixels))
+        {
+            self.drag_selection(false);
+            self.request_content_redraw();
+        }
+    }
+
     /// Deliver whole-line scroll steps, following Ghostty's routing: wheel
     /// reports when the program tracks the mouse, arrow keys on the alternate
     /// screen with alternate scroll mode (1007), and viewport scrolling
@@ -1205,8 +1220,12 @@ impl App {
         let (rect, geometry) = self.mouse_geometry(session, id)?;
         let (cols, rows) = session.grid_size();
         let x = x.checked_sub(rect.x)?.checked_sub(geometry.padding.left)? / geometry.cell.width;
-        let y = y.checked_sub(rect.y)?.checked_sub(geometry.padding.top)? / geometry.cell.height;
-        (x < u32::from(cols) && y < u32::from(rows)).then_some((id, Coordinate { x: x as u16, y }))
+        let y = y.checked_sub(rect.y)?.checked_sub(geometry.padding.top)?;
+        if x >= u32::from(cols) || y / geometry.cell.height >= u32::from(rows) {
+            return None;
+        }
+        let y = y.saturating_add(session.scroll_offset_px()) / geometry.cell.height;
+        Some((id, Coordinate { x: x as u16, y }))
     }
 
     fn link_gesture_pointer(&self) -> Option<(PaneId, Coordinate)> {
@@ -1329,6 +1348,9 @@ impl App {
         let (columns, rows) = session.grid_size();
         let x = self.mouse_position.x - f64::from(rect.x);
         let y = self.mouse_position.y - f64::from(rect.y);
+        let offset = session.scroll_offset_px();
+        let grid_y = (y - f64::from(size.padding.top))
+            .clamp(0.0, f64::from(rows) * f64::from(size.cell.height) - 1.0);
         let cell = |pos: f64, padding: u32, size: u32, count: u16| {
             (((pos - f64::from(padding)) / f64::from(size)) as u16).min(count.saturating_sub(1))
         };
@@ -1336,7 +1358,7 @@ impl App {
         Some(AutoscrollTick {
             viewport: Coordinate {
                 x: cell(x, size.padding.left, size.cell.width, columns),
-                y: u32::from(cell(y, size.padding.top, size.cell.height, rows)),
+                y: ((grid_y + f64::from(offset)) / f64::from(size.cell.height)) as u32,
             },
             xpos: x,
             ypos: y,
@@ -2598,8 +2620,13 @@ impl ApplicationHandler<SessionEvent> for App {
         }
         if self.scroller.next_wakeup().is_some_and(|at| at <= now) {
             let route = self.sync_scroll_route();
-            let steps = self.scroller.tick(self.scroll_cell_px(), now);
-            self.apply_scroll(steps, route);
+            if self.pixel_scroll(route) {
+                let [_, pixels] = self.scroller.tick_pixels(now);
+                self.apply_pixel_scroll(pixels);
+            } else {
+                let steps = self.scroller.tick(self.scroll_cell_px(), now);
+                self.apply_scroll(steps, route);
+            }
         }
 
         // Merge cursor, workspace, and terminal image animation deadlines.
@@ -2927,19 +2954,34 @@ impl ApplicationHandler<SessionEvent> for App {
                 let route = self.sync_scroll_route();
                 let delta = winit_bridge::scroll_delta(delta, INVERT_SCROLL);
                 let cell = self.scroll_cell_px();
+                let pixel_scroll = self.pixel_scroll(route);
                 #[cfg(windows)]
                 if delta.unit == scroll::Unit::Lines {
-                    let steps = if route == ScrollRoute::Viewport {
-                        self.scroller
-                            .native_wheel(delta, self.native_wheel_rows(), cell[1])
+                    if route != ScrollRoute::Viewport {
+                        let steps = self.scroller.native_wheel_reports(delta);
+                        self.apply_scroll(steps, route);
+                    } else if pixel_scroll {
+                        let pixels = self.scroller.native_wheel_pixels(
+                            delta,
+                            self.native_wheel_rows(),
+                            cell[1],
+                        );
+                        self.apply_pixel_scroll(pixels);
                     } else {
-                        self.scroller.native_wheel_reports(delta)
-                    };
-                    self.apply_scroll(steps, route);
+                        let steps =
+                            self.scroller
+                                .native_wheel(delta, self.native_wheel_rows(), cell[1]);
+                        self.apply_scroll(steps, route);
+                    }
                     return;
                 }
-                let steps = self.scroller.scroll(delta, cell, Instant::now());
-                self.apply_scroll(steps, route);
+                if pixel_scroll {
+                    let [_, pixels] = self.scroller.scroll_pixels(delta, cell, Instant::now());
+                    self.apply_pixel_scroll(pixels);
+                } else {
+                    let steps = self.scroller.scroll(delta, cell, Instant::now());
+                    self.apply_scroll(steps, route);
+                }
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3233,6 +3275,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         font_size: session.font_size_override(),
                         font_scale: zoom.as_ref().map_or(1.0, |sample| sample.scale),
                         font_origin: zoom.map(|sample| sample.origin),
+                        scroll_offset: session.scroll_offset_px(),
                         focused: self.focused && pane.id == focused_id,
                     });
                 }
@@ -3259,6 +3302,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         font_size: exit.pane.font_size,
                         font_scale: 1.0,
                         font_origin: None,
+                        scroll_offset: exit.pane.scroll_offset,
                         focused: false,
                     });
                 }

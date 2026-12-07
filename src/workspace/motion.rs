@@ -257,6 +257,7 @@ pub(crate) struct ClosedPane {
     pub state: RenderState,
     pub generation: u64,
     pub font_size: Option<f32>,
+    pub scroll_offset: u32,
 }
 
 impl ClosedPane {
@@ -266,6 +267,7 @@ impl ClosedPane {
             state: std::mem::take(session.render_state_mut()),
             generation: session.render_generation(),
             font_size: session.font_size_override(),
+            scroll_offset: session.scroll_offset_px(),
         }
     }
 }

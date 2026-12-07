@@ -45,7 +45,10 @@ pub(crate) struct Link {
     pub cells: CellSet,
 }
 
-pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
+pub(crate) fn detect(screen: &mut Screen, point: Coordinate, visible_rows: u32) -> Option<Link> {
+    if point.y >= visible_rows {
+        return None;
+    }
     let mut pin = screen.pages.pin(Point::Viewport(point))?;
     let cell = screen.pages.pin_cell(pin);
     if cell.wide() == Wide::SpacerTail {
@@ -120,7 +123,7 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
         let Some(y) = viewport_y else {
             continue;
         };
-        if y >= u32::from(screen.pages.rows) {
+        if y >= visible_rows {
             break;
         }
         let point = Coordinate { x: current.x, y };
@@ -475,13 +478,14 @@ mod tests {
             terminal.print(ch as u32).unwrap();
         }
         let screen = terminal.screens.active_mut();
-        let link = detect(screen, Coordinate { x: 5, y: 1 }).unwrap();
+        let rows = u32::from(screen.pages.rows);
+        let link = detect(screen, Coordinate { x: 5, y: 1 }, rows).unwrap();
         assert_eq!(link.target, Target::Url("https://e.test/界".into()));
         assert!(link.cells.contains(&Coordinate { x: 1, y: 0 }));
         assert!(link.cells.contains(&Coordinate { x: 4, y: 1 }));
         assert!(link.cells.contains(&Coordinate { x: 5, y: 1 }));
-        assert!(detect(screen, Coordinate { x: 0, y: 0 }).is_none());
-        assert!(detect(screen, Coordinate { x: 6, y: 1 }).is_none());
+        assert!(detect(screen, Coordinate { x: 0, y: 0 }, rows).is_none());
+        assert!(detect(screen, Coordinate { x: 6, y: 1 }, rows).is_none());
     }
 
     #[test]
@@ -527,7 +531,8 @@ mod tests {
                 x: (offset % 22) as u16,
                 y: (offset / 22) as u32,
             };
-            let link = detect(screen, point).unwrap();
+            let rows = u32::from(screen.pages.rows);
+            let link = detect(screen, point, rows).unwrap();
             assert_eq!(link.target, expected);
             assert!(link.cells.contains(&point));
         }

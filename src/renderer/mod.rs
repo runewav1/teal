@@ -130,6 +130,8 @@ pub struct PaneFrame<'a> {
     pub font_scale: f32,
     /// Transient zoom origin in pane-local pixels. Settled grids use fitted padding.
     pub font_origin: Option<[f32; 2]>,
+    /// Physical pixels by which the scrollback grid is translated upward.
+    pub scroll_offset: u32,
     /// Whether this pane has keyboard focus and may draw a cursor and trail.
     pub focused: bool,
 }

@@ -24,7 +24,7 @@ use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
 use crate::terminal::cursor;
 use crate::terminal::modes::Mode;
-use crate::terminal::pagelist::MemoryUsage;
+use crate::terminal::pagelist::{MemoryUsage, Pin};
 use crate::terminal::point::{Coordinate, Point, Tag};
 use crate::terminal::render::RenderState;
 use crate::terminal::screen::SelectionString;
@@ -86,6 +86,8 @@ pub struct Session {
     /// Whether the viewport was scrolled away from the active area at the
     /// last render state update.
     viewport_scrolled: bool,
+    /// Pixels into the first viewport row, kept separately from its pinned row.
+    scroll_offset: f64,
     /// When the child process was spawned.
     spawned_at: Instant,
     image_frame_at: Option<Instant>,
@@ -343,6 +345,8 @@ impl Session {
             .context("failed to start the terminal IO thread")?;
 
         let mut render_state = RenderState::new();
+        render_state.overscan_request.below =
+            u16::from(config.is_some_and(|config| config.mouse.pixel_scroll_enabled()));
         render_state.update(&mut terminal);
 
         let termio = Termio::new(terminal, io.writer(), terminfo_name, config);
@@ -386,6 +390,7 @@ impl Session {
             render_generation: 0,
             viewport_generation: 0,
             viewport_scrolled: false,
+            scroll_offset: 0.0,
             spawned_at: Instant::now(),
             image_frame_at: None,
             events: Vec::new(),
@@ -444,16 +449,23 @@ impl Session {
             return None;
         }
         let screen = terminal.screens.active_mut();
-        if osc8 && let Some((url, cells)) = self.render_state.osc8_link(&mut screen.pages, point) {
+        let visible_rows =
+            u32::from(self.render_state.rows) + u32::from(self.scroll_offset_px() != 0);
+        if osc8
+            && let Some((url, cells)) =
+                self.render_state
+                    .osc8_link(&mut screen.pages, point, visible_rows)
+        {
             return (!url.chars().any(char::is_control)).then(|| Link {
                 target: link::Target::uri(url),
                 cells,
             });
         }
         if detected {
-            return link::detect(screen, point);
+            link::detect(screen, point, visible_rows)
+        } else {
+            None
         }
-        None
     }
 
     pub(crate) fn set_link_highlight(&mut self, cells: crate::terminal::render::CellSet) -> bool {
@@ -531,7 +543,11 @@ impl Session {
     fn begin_render_update(&mut self, termio: &mut Termio) {
         self.snapshot_pending = false;
         let previous_viewport = self.render_state.viewport_pin;
+        let previous_screen = self.render_state.screen;
         self.render_state.begin_update(termio.terminal_mut());
+        if self.render_state.overscan.below == 0 || previous_screen != self.render_state.screen {
+            self.scroll_offset = 0.0;
+        }
         self.render_generation = self.render_generation.wrapping_add(1);
 
         // Output scrolling the live screen also moves the viewport; only
@@ -751,6 +767,9 @@ impl Session {
             )
         };
         let scrolled = !before.eql(terminal.screens.active().pages.get_top_left(Tag::Viewport));
+        if scrolled {
+            self.scroll_offset = 0.0;
+        }
         let autoscroll = self.selection_gesture.left_drag_autoscroll;
         if (previous_scroll == Autoscroll::None) != (autoscroll == Autoscroll::None) {
             self.selection_scroll(autoscroll != Autoscroll::None);
@@ -864,6 +883,7 @@ impl Session {
             // hold on resize. The terminal's resize may have cleared the mode,
             // so clear our copy as well.
             self.render_held = false;
+            self.scroll_offset = 0.0;
             self.update_render_state_locked(&mut termio);
             termio.clear_dirty();
         }
@@ -889,6 +909,7 @@ impl Session {
 
     /// Re-apply colors and cursor appearance from a reloaded configuration.
     pub fn apply_config(&mut self, config: &Config) {
+        self.render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         termio.apply_config(config);
@@ -949,6 +970,7 @@ impl Session {
 
     /// Scroll the viewport to the oldest row.
     pub fn scroll_to_top(&mut self) {
+        self.scroll_offset = 0.0;
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         termio.terminal_mut().scroll_viewport(ScrollViewport::Top);
@@ -958,6 +980,7 @@ impl Session {
 
     /// Scroll to an absolute row; the top row is zero.
     pub fn scroll_to_row(&mut self, row: usize) {
+        self.scroll_offset = 0.0;
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         termio
@@ -1104,8 +1127,56 @@ impl Session {
         if rows == 0 {
             return false;
         }
+        let shifted = self.scroll_offset_px() != 0;
+        self.scroll_offset = 0.0;
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
+        self.scroll_viewport_locked(&mut termio, rows).is_some() || shifted
+    }
+
+    /// Scroll with a fixed viewport clip and one captured row below it. Keep
+    /// sub-row motion out of the terminal lock and the geometry generation.
+    pub(crate) fn scroll_pixels(&mut self, pixels: f64) -> bool {
+        if pixels == 0.0 || !pixels.is_finite() {
+            return false;
+        }
+        let previous = self.scroll_offset_px();
+        let (rows, remainder) =
+            crate::input::scroll::split_pixels(self.scroll_offset + pixels, self.cell_height);
+        let mut clamped = false;
+        let moved = if rows != 0 {
+            let handle = Arc::clone(&self.termio);
+            let mut termio = termio::lock(&handle);
+            let previous = self.scroll_viewport_locked(&mut termio, rows);
+            if rows < 0 {
+                let pages = &termio.terminal().screens.active().pages;
+                // Only distinguish reaching the first row from overshooting
+                // it at that boundary. No scrollback lookup on other steps.
+                clamped = previous.is_none_or(|pin| {
+                    pages
+                        .get_top_left(Tag::Viewport)
+                        .eql(pages.get_top_left(Tag::Screen))
+                        && pages.pin_up(pin, rows.unsigned_abs()).is_none()
+                });
+            }
+            previous.is_some()
+        } else {
+            false
+        };
+        self.scroll_offset = if clamped || self.render_state.overscan.below == 0 {
+            0.0
+        } else {
+            remainder
+        };
+        moved || previous != self.scroll_offset_px()
+    }
+
+    pub(crate) fn scroll_offset_px(&self) -> u32 {
+        self.scroll_offset.round() as u32
+    }
+
+    /// Move by whole rows and return the old viewport pin if it moved.
+    fn scroll_viewport_locked(&mut self, termio: &mut Termio, rows: isize) -> Option<Pin> {
         let before = termio
             .terminal()
             .screens
@@ -1122,11 +1193,11 @@ impl Session {
             .pages
             .get_top_left(Tag::Viewport);
         if before.eql(after) {
-            return false;
+            return None;
         }
-        self.update_render_state_locked(&mut termio);
+        self.update_render_state_locked(termio);
         termio.clear_dirty();
-        true
+        Some(before)
     }
 
     /// Return the viewport to the active area. Returns whether it moved.

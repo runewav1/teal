@@ -13,6 +13,7 @@ cbuffer Constants : register(b0)
     uint paddingExtend;  // bit 0: top, bit 1: bottom
     float2 cellSize;
     uint2 gridSize;
+    uint scrollOffset;   // unscaled pixels into the first captured row
 };
 
 Texture2D<float4> glyphAtlas : register(t0);
@@ -44,10 +45,13 @@ float4 main(PSInput input) : SV_Target
         if (atlasMode == 5)
         {
             float2 grid = (input.position.xy - drawOrigin) / (drawScale * cellSize);
-            if ((grid.y < 0.0 && (paddingExtend & 1) == 0)
-                || (grid.y >= gridSize.y && (paddingExtend & 2) == 0))
+            float top = scrollOffset / cellSize.y;
+            float bottom = top + gridSize.y;
+            if ((grid.y < top && (paddingExtend & 1) == 0)
+                || (grid.y >= bottom && (paddingExtend & 2) == 0))
                 discard;
-            int2 edgeCell = clamp(int2(floor(grid)), int2(0, 0), int2(gridSize) - 1);
+            int2 edgeCell = clamp(int2(floor(grid)), int2(0, int(floor(top))),
+                                  int2(gridSize.x - 1, int(ceil(bottom)) - 1));
             cell = glyphAtlas.Load(int3(edgeCell, 0));
         }
         else

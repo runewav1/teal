@@ -137,6 +137,14 @@ pub(super) struct PaneDraw {
     pub cell_size: [f32; 2],
 }
 
+pub(super) struct BackgroundPadding {
+    pub rect: crate::renderer::SurfaceRect,
+    pub extend_top: bool,
+    pub extend_bottom: bool,
+    pub viewport_rows: u16,
+    pub scroll_offset: u32,
+}
+
 fn required_bg_extent(draws: &[PaneDraw]) -> (u32, u32) {
     draws
         .iter()
@@ -728,7 +736,7 @@ impl TextPipeline {
         background_opacity_cells: bool,
     ) -> Result<(PaneGeometry, usize)> {
         let cols = state.cols;
-        let row_count = state.rows;
+        let row_count = state.rows.saturating_add(state.overscan.below);
         let metrics = *cache.metrics();
         let mut geometry = PaneGeometry {
             rows: (0..row_count).map(|_| RowGeometry::default()).collect(),
@@ -771,7 +779,7 @@ impl TextPipeline {
         background_opacity_cells: bool,
     ) -> Result<usize> {
         let cols = state.cols;
-        let row_count = state.rows;
+        let row_count = state.rows.saturating_add(state.overscan.below);
         if geometry.cols != cols || geometry.row_count != row_count {
             *geometry = Self::build_pane_geometry(
                 cache,
@@ -831,14 +839,15 @@ impl TextPipeline {
         };
 
         let mut rows_rebuilt = 0;
-        let range = state.row_data_range();
         let bg_cells = Arc::make_mut(&mut geometry.bg_cells);
         let mut ligature_run = cache.terminal_ligatures().then(CellGlyphRun::default);
-        for (row_index, row) in state.row_data[range.start..range.end].iter().enumerate() {
-            let y = state.viewport_y(range.start + row_index);
-            if y < 0 || y >= i32::from(state.rows) as isize {
-                continue;
-            }
+        for (y, row) in state
+            .row_data
+            .iter()
+            .skip(state.viewport_start())
+            .take(usize::from(geometry.row_count))
+            .enumerate()
+        {
             let y = y as u32;
             if !all_rows && !row.dirty && !cursor_rows.contains(&Some(y)) {
                 continue;
@@ -955,7 +964,7 @@ impl TextPipeline {
                 let cell_bg = cell_background(bg, explicit_bg.is_some(), selected || inverse);
                 if cell_bg != [0; 4] {
                     if bg_cells.is_empty() {
-                        bg_cells.resize(cols * usize::from(state.rows), [0; 4]);
+                        bg_cells.resize(cols * usize::from(geometry.row_count), [0; 4]);
                     }
                     has_background = true;
                     bg_cells[row_start + x] = cell_bg;
@@ -1446,7 +1455,7 @@ impl TextPipeline {
         command_list: &ID3D12GraphicsCommandList,
         draw: &PaneDraw,
         opacity: f32,
-        extend: Option<(crate::renderer::SurfaceRect, u32)>,
+        padding: Option<BackgroundPadding>,
     ) -> Result<()> {
         let Some(bg_index) = draw.bg_index else {
             return Ok(());
@@ -1520,18 +1529,21 @@ impl TextPipeline {
             command_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             command_list.IASetVertexBuffers(0, Some(&[view]));
             command_list.RSSetViewports(&[viewport]);
-            let scissor = extend.map_or(self.scissor, |(rect, _)| self.scissor_for(rect));
+            let scissor = padding
+                .as_ref()
+                .map_or(self.scissor, |padding| self.scissor_for(padding.rect));
             command_list.RSSetScissorRects(&[scissor]);
             command_list.SetGraphicsRootDescriptorTable(0, gpu_handle);
         }
-        if let Some((_, flags)) = extend {
+        if let Some(padding) = padding {
             self.set_draw_constants(command_list, 5, opacity.to_bits());
             let grid = [
-                flags,
+                u32::from(padding.extend_top) | (u32::from(padding.extend_bottom) << 1),
                 draw.cell_size[0].to_bits(),
                 draw.cell_size[1].to_bits(),
                 cols,
-                rows,
+                u32::from(padding.viewport_rows),
+                padding.scroll_offset,
             ];
             unsafe {
                 command_list.SetGraphicsRoot32BitConstants(
@@ -2570,6 +2582,7 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
             font_size: None,
             font_scale: 1.0,
             font_origin: None,
+            scroll_offset: 0,
             focused: true,
         };
         let build = text
@@ -2753,7 +2766,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 12,
+                    Num32BitValues: 13,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,

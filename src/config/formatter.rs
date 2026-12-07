@@ -1255,6 +1255,12 @@ fn write_all(config: &Config) -> String {
         config.mouse.scroll_multiplier_precise, config.mouse.scroll_multiplier_discrete
     )
     .ok();
+    writeln!(
+        out,
+        "scrollback:pixel-scroll = {}",
+        config.mouse.pixel_scroll
+    )
+    .ok();
 
     // ---- Links and raw repeatable lists ----------------------------------
     writeln!(out, "link-url = {}", config.link_url).ok();

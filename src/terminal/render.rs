@@ -777,7 +777,7 @@ impl RenderState {
                 }
             };
 
-            let below = if below_req == 0 {
+            let below = if below_req == 0 || t.screens.active().viewport_is_bottom() {
                 0
             } else {
                 let bottom = pages
@@ -1243,7 +1243,7 @@ impl RenderState {
     /// Only viewport rows are searched, never overscan rows. The terminal must
     /// not have changed since the last update.
     pub fn link_cells(&self, pages: &mut PageList, viewport_point: Coordinate) -> CellSet {
-        self.osc8_link(pages, viewport_point)
+        self.osc8_link(pages, viewport_point, u32::from(self.rows))
             .map_or_else(CellSet::new, |(_, cells)| cells)
     }
 
@@ -1251,11 +1251,14 @@ impl RenderState {
         &self,
         pages: &mut PageList,
         viewport_point: Coordinate,
+        visible_rows: u32,
     ) -> Option<(String, CellSet)> {
         let mut result = CellSet::new();
         let vp_start = self.viewport_start();
         let y = viewport_point.y as usize;
-        if viewport_point.x >= self.cols || y >= usize::from(self.rows) {
+        let visible_rows =
+            (visible_rows as usize).min(usize::from(self.rows) + usize::from(self.overscan.below));
+        if viewport_point.x >= self.cols || y >= visible_rows {
             return None;
         }
         let index = vp_start + y;
@@ -1285,7 +1288,7 @@ impl RenderState {
 
         for (row_index, row) in self.row_data[vp_start..]
             .iter()
-            .take(usize::from(self.rows))
+            .take(visible_rows)
             .enumerate()
         {
             for (x, cell) in row.cells.iter().enumerate() {
@@ -2741,7 +2744,11 @@ mod tests {
         state.clean();
         let point = Coordinate { x: 1, y: 0 };
         let (target, cells) = state
-            .osc8_link(&mut t.screens.active_mut().pages, point)
+            .osc8_link(
+                &mut t.screens.active_mut().pages,
+                point,
+                u32::from(state.rows),
+            )
             .unwrap();
         assert_eq!(target, url);
         assert_eq!(cells, CellSet::from([Coordinate { x: 0, y: 0 }, point]));

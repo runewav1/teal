@@ -316,6 +316,8 @@ pub struct MouseConfig {
     pub scroll_multiplier_precise: f64,
     /// Multiplier for discrete wheel notches.
     pub scroll_multiplier_discrete: f64,
+    /// Move the scrollback viewport in physical pixels.
+    pub pixel_scroll: bool,
 }
 
 impl Default for MouseConfig {
@@ -326,7 +328,14 @@ impl Default for MouseConfig {
             scroll_zoom_step: 1.0,
             scroll_multiplier_precise: 1.0,
             scroll_multiplier_discrete: 3.0,
+            pixel_scroll: false,
         }
+    }
+}
+
+impl MouseConfig {
+    pub(crate) const fn pixel_scroll_enabled(&self) -> bool {
+        cfg!(windows) && self.pixel_scroll
     }
 }
 
@@ -1384,6 +1393,7 @@ impl Config {
             "mouse-hide-while-typing" => {
                 self.mouse.hide_while_typing = bool_value(value, false)?;
             }
+            "scrollback:pixel-scroll" => self.mouse.pixel_scroll = bool_value(value, false)?,
             "mouse-scroll-multiplier" => {
                 let (precise, discrete) = if value == Some("") {
                     (1.0, 3.0)

@@ -9,6 +9,15 @@ use crate::terminal::screen_set::Key;
 /// padding. `None` leaves the entire padding at the terminal background.
 /// `Some` also allows the side padding to use the edge cells' colors.
 pub fn extended_rows(mode: PaddingColor, state: &RenderState) -> Option<[bool; 2]> {
+    extended_rows_at_offset(mode, state, 0, 1)
+}
+
+pub(super) fn extended_rows_at_offset(
+    mode: PaddingColor,
+    state: &RenderState,
+    scroll_offset: u32,
+    cell_height: u32,
+) -> Option<[bool; 2]> {
     if mode == PaddingColor::Background || state.rows == 0 || state.cols == 0 {
         return None;
     }
@@ -31,5 +40,7 @@ pub fn extended_rows(mode: PaddingColor, state: &RenderState) -> Option<[bool; 2
         })
     };
     let start = state.viewport_start();
-    Some([extends(start), extends(start + usize::from(state.rows) - 1)])
+    let first = start + usize::from(scroll_offset >= cell_height.max(1));
+    let last = start + usize::from(state.rows) - 1 + usize::from(scroll_offset != 0);
+    Some([extends(first), extends(last)])
 }

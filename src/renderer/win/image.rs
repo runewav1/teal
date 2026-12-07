@@ -175,18 +175,20 @@ impl ImageDraws {
         state: &RenderState,
         surface: SurfaceRect,
         mut clip: RECT,
-        origin: [f32; 2],
+        grid_origin: [f32; 2],
         scale: f32,
         cell: [f32; 2],
+        scroll_offset: f32,
     ) -> Self {
         // The text scissor can include leftover space beyond the last cell.
         // Clip images to the grid as well, including during pane/font motion.
         clip.right = clip
             .right
-            .min((origin[0] + f32::from(state.cols) * cell[0] * scale).ceil() as i32);
+            .min((grid_origin[0] + f32::from(state.cols) * cell[0] * scale).ceil() as i32);
         clip.bottom = clip
             .bottom
-            .min((origin[1] + f32::from(state.rows) * cell[1] * scale).ceil() as i32);
+            .min((grid_origin[1] + f32::from(state.rows) * cell[1] * scale).ceil() as i32);
+        let origin = [grid_origin[0], grid_origin[1] - scroll_offset];
         let viewport = D3D12_VIEWPORT {
             Width: surface.width as f32,
             Height: surface.height as f32,

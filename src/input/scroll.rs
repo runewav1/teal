@@ -241,15 +241,10 @@ impl Scroller {
         if delta.y == 0.0 {
             return Steps::default();
         }
-        let sensitivity = if delta.is_precise() {
-            self.precise_multiplier
-        } else {
-            self.discrete_multiplier / DISCRETE_LINES
-        };
         let row_px = finite(row_px).max(1.0);
         // Like Windows Terminal's fractional scrollbar position, round to the
         // nearest row but keep the signed error, including on a reversal.
-        let rows = self.remainder[1] / row_px + finite(delta.y * rows_per_notch * sensitivity);
+        let rows = self.remainder[1] / row_px + self.native_wheel_distance(delta, rows_per_notch);
         let whole = rows.round();
         self.remainder[1] = (rows - whole) * row_px;
         Steps {
@@ -258,9 +253,41 @@ impl Scroller {
         }
     }
 
+    /// Native wheel travel for direct viewport motion rather than line steps.
+    #[cfg(windows)]
+    pub(crate) fn native_wheel_pixels(
+        &mut self,
+        delta: Delta,
+        rows_per_notch: f64,
+        row_px: f64,
+    ) -> f64 {
+        self.glide = None;
+        self.samples.clear();
+        finite(self.native_wheel_distance(delta, rows_per_notch) * finite(row_px).max(1.0))
+    }
+
+    fn native_wheel_distance(&self, delta: Delta, rows_per_notch: f64) -> f64 {
+        let sensitivity = if delta.is_precise() {
+            self.precise_multiplier
+        } else {
+            self.discrete_multiplier / DISCRETE_LINES
+        };
+        finite(delta.y * rows_per_notch * sensitivity)
+    }
+
     /// Feed one raw delta. `cell_px` is the cell width and height in physical pixels.
     pub fn scroll(&mut self, delta: Delta, cell_px: [f64; 2], now: Instant) -> Steps {
         let cell_px = cell_px.map(|axis| finite(axis).max(1.0));
+        let [x, y] = self.scroll_pixels(delta, cell_px, now);
+        self.accumulate(x, y, cell_px)
+    }
+
+    pub(crate) fn scroll_pixels(
+        &mut self,
+        delta: Delta,
+        cell_px: [f64; 2],
+        now: Instant,
+    ) -> [f64; 2] {
         let precise = delta.is_precise();
         let [x, y] = std::array::from_fn(|axis| {
             let scale = match (delta.unit, precise) {
@@ -271,7 +298,7 @@ impl Scroller {
             finite([delta.x, delta.y][axis] * scale)
         });
         if x == 0.0 && y == 0.0 {
-            return Steps::default();
+            return [0.0; 2];
         }
         // Any new input takes over from the glide, like a new touchstart.
         self.glide = None;
@@ -292,17 +319,22 @@ impl Scroller {
             self.samples.clear();
         }
 
-        self.accumulate(x, y, cell_px)
+        [x, y]
     }
 
     /// Advance momentum to `now`. Call this whenever [`Self::next_wakeup`]
     /// elapses.
     pub fn tick(&mut self, cell_px: [f64; 2], now: Instant) -> Steps {
-        if self.glide.is_none() && !self.start_glide(now) {
-            return Steps::default();
+        let [x, y] = self.tick_pixels(now);
+        self.accumulate(x, y, cell_px.map(|axis| finite(axis).max(1.0)))
+    }
+
+    pub(crate) fn tick_pixels(&mut self, now: Instant) -> [f64; 2] {
+        if self.glide.is_none() {
+            self.start_glide(now);
         }
         let Some(glide) = self.glide.as_mut() else {
-            return Steps::default();
+            return [0.0; 2];
         };
 
         let dt = now.saturating_duration_since(glide.at).as_secs_f64() * 1000.0;
@@ -313,7 +345,7 @@ impl Scroller {
             self.glide = None;
         }
 
-        self.accumulate(x, y, cell_px.map(|axis| finite(axis).max(1.0)))
+        [x, y]
     }
 
     /// When the host should call [`Self::tick`] next, if ever.
@@ -324,14 +356,13 @@ impl Scroller {
         self.samples.back().map(|last| last.at + RELEASE_GAP)
     }
 
-    /// Start a glide once the precise gesture has gone quiet. Returns whether
-    /// a glide is now active.
-    fn start_glide(&mut self, now: Instant) -> bool {
+    /// Start a glide once the precise gesture has gone quiet.
+    fn start_glide(&mut self, now: Instant) {
         let (Some(first), Some(last)) = (self.samples.front(), self.samples.back()) else {
-            return false;
+            return;
         };
         if now.saturating_duration_since(last.at) < RELEASE_GAP {
-            return false;
+            return;
         }
 
         // Velocity over the rolling window, as xterm.js measures from the
@@ -346,7 +377,7 @@ impl Scroller {
         let start = last.at + RELEASE_GAP;
         self.samples.clear();
         if ms <= 0.0 {
-            return false;
+            return;
         }
 
         let glide = Glide {
@@ -357,7 +388,6 @@ impl Scroller {
         if glide.x.speed > 0.0 || glide.y.speed > 0.0 {
             self.glide = Some(glide);
         }
-        self.glide.is_some()
     }
 
     fn accumulate(&mut self, x: f64, y: f64, [width, height]: [f64; 2]) -> Steps {
@@ -386,4 +416,26 @@ fn take_lines(remainder: &mut f64, px: f64, line_px: f64) -> i32 {
 
 const fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+/// Anchor a fractional viewport at the row containing its top edge, with
+/// the remainder always pointing toward newer output.
+pub(crate) fn split_pixels(pixels: f64, row_px: u32) -> (isize, f64) {
+    let height = f64::from(row_px.max(1));
+    if (0.0..height).contains(&pixels) {
+        return (0, pixels);
+    }
+    (
+        (pixels / height).floor() as isize,
+        pixels.rem_euclid(height),
+    )
+}
+
+#[test]
+fn pixel_scroll_keeps_its_position_when_crossing_or_reversing_a_row() {
+    assert_eq!(split_pixels(-1.0, 16), (-1, 15.0));
+    assert_eq!(split_pixels(15.0 + 1.0, 16), (1, 0.0));
+    assert_eq!(split_pixels(15.0 - 2.0, 16), (0, 13.0));
+    assert_eq!(split_pixels(-33.0, 16), (-3, 15.0));
+    assert_eq!(split_pixels(3.25, 16), (0, 3.25));
 }
