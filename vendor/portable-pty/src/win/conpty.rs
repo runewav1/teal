@@ -48,9 +48,11 @@ impl PtySystem for ConPtySystem {
 }
 
 struct Inner {
-    con: PsuedoCon,
+    // Close our copy of the output reader before shutting down ConPTY.
+    // A separate reader, if there is one, can still drain the final output.
     readable: FileDescriptor,
     writable: Option<FileDescriptor>,
+    con: PsuedoCon,
     size: PtySize,
 }
 

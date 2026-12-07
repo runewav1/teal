@@ -351,28 +351,35 @@ impl Session {
 
         let termio = Termio::new(terminal, io.writer(), terminfo_name, config);
         let termio = Arc::new(Mutex::new(termio));
-        io.install_termio(Arc::clone(&termio))
-            .context("failed to attach the terminal to the IO thread")?;
+        let start_threads = || -> Result<()> {
+            io.install_termio(Arc::clone(&termio))
+                .context("failed to attach the terminal to the IO thread")?;
 
-        // ConPTY keeps the output pipe open after the child exits (until the
-        // pseudoconsole is closed), so the reader never sees EOF there; watch
-        // the process itself instead.
-        #[cfg(windows)]
-        if let Some(pid) = pty.process_id() {
-            let exit_proxy = proxy.clone();
+            // A reader blocked in the platform pipe must not keep scrollback
+            // alive after the session and its IO thread are gone.
+            let reader_termio = Arc::downgrade(&termio);
+            let reader_proxy = proxy.clone();
             std::thread::Builder::new()
-                .name("teal-child-watch".into())
-                .spawn(move || watch_child_exit(pid, exit_proxy))
-                .context("failed to start the child exit watcher")?;
-        }
+                .name("teal-pty-reader".into())
+                .spawn(move || read_pty(reader, reader_termio, wake, reader_proxy))
+                .context("failed to start the PTY reader thread")?;
 
-        // A reader blocked in the platform pipe must not keep scrollback alive
-        // after the session and its IO thread are gone.
-        let reader_termio = Arc::downgrade(&termio);
-        std::thread::Builder::new()
-            .name("teal-pty-reader".into())
-            .spawn(move || read_pty(reader, reader_termio, wake, proxy))
-            .context("failed to start the PTY reader thread")?;
+            // ConPTY keeps output open after the child exits, so also watch
+            // the process directly.
+            #[cfg(windows)]
+            if let Some(pid) = pty.process_id() {
+                std::thread::Builder::new()
+                    .name("teal-child-watch".into())
+                    .spawn(move || watch_child_exit(pid, proxy))
+                    .context("failed to start the child exit watcher")?;
+            }
+            Ok(())
+        };
+        if let Err(err) = start_threads() {
+            // Match Session's drop order even during a partial launch.
+            drop(pty);
+            return Err(err);
+        }
 
         Ok(Self {
             action: None,
@@ -1504,6 +1511,11 @@ fn read_pty(
             Ok(0) => break,
             Ok(count) => {
                 let Some(termio) = termio.upgrade() else {
+                    // Older ConPTY closes synchronously and can still write
+                    // its final output while the session is being dropped.
+                    if cfg!(windows) {
+                        continue;
+                    }
                     break;
                 };
                 // Finish parsing each read before asking the PTY for more.

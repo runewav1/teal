@@ -11,7 +11,7 @@
 //! eventual config layer owns it.
 
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use portable_pty::{Child, ChildKiller, MasterPty, native_pty_system};
 
@@ -67,12 +67,11 @@ impl Pty {
 
     /// A handle the IO thread can use to resize the PTY.
     ///
-    /// `MasterPty` is not cloneable, so the master is shared behind a mutex.
-    /// Only resize/query paths take it; reading and writing use handles that
-    /// were cloned before spawning the IO thread.
+    /// A resize can borrow the master, but the IO thread must not keep it
+    /// alive while blocked in a write that closing the PTY would release.
     pub fn resize_handle(&self) -> PtyResize {
         PtyResize {
-            master: Arc::clone(&self.master),
+            master: Arc::downgrade(&self.master),
         }
     }
 
@@ -147,17 +146,18 @@ impl Pty {
 
 /// A `Send` handle for resizing a PTY from another thread.
 ///
-/// Cloning shares the same master. This is what the terminal IO thread uses so
-/// the application thread never blocks on the platform's resize call.
+/// The terminal IO thread can resize the master while its owning PTY is alive.
 #[derive(Clone)]
 pub struct PtyResize {
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    master: Weak<Mutex<Box<dyn MasterPty + Send>>>,
 }
 
 impl PtyResize {
     /// Apply a new size to the child's terminal.
     pub fn apply(&self, size: PtySize) -> anyhow::Result<()> {
         self.master
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the PTY is closed"))?
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .resize(size)?;
@@ -167,6 +167,8 @@ impl PtyResize {
     /// The size currently known to the PTY backend.
     pub fn query(&self) -> anyhow::Result<PtySize> {
         self.master
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the PTY is closed"))?
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_size()
@@ -180,5 +182,29 @@ impl Drop for Pty {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_handle_does_not_keep_pty_open() -> anyhow::Result<()> {
+        #[cfg(windows)]
+        let command = CommandBuilder::new("cmd.exe");
+        #[cfg(unix)]
+        let command = CommandBuilder::new("/bin/sh");
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            ..PtySize::default()
+        };
+        let pty = Pty::spawn(command, size)?;
+        let resize = pty.resize_handle();
+        assert_eq!(resize.query()?.cols, size.cols);
+        drop(pty);
+        assert!(resize.query().is_err());
+        Ok(())
     }
 }
