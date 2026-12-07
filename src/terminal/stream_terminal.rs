@@ -1458,13 +1458,13 @@ impl Handler {
                             self.terminal_mut()
                                 .colors
                                 .selection_background
-                                .override_color = Some(set.color);
+                                .override_color = color::CellColorOverride::Rgb(set.color);
                         }
                         color::Dynamic::HighlightForeground => {
                             self.terminal_mut()
                                 .colors
                                 .selection_foreground
-                                .override_color = Some(set.color);
+                                .override_color = color::CellColorOverride::Rgb(set.color);
                         }
                         _ => {}
                     },
@@ -1483,13 +1483,13 @@ impl Handler {
                             self.terminal_mut()
                                 .colors
                                 .selection_background
-                                .override_color = None;
+                                .override_color = color::CellColorOverride::Default;
                         }
                         color::Dynamic::HighlightForeground => {
                             self.terminal_mut()
                                 .colors
                                 .selection_foreground
-                                .override_color = None;
+                                .override_color = color::CellColorOverride::Default;
                         }
                         _ => {}
                     },
@@ -1521,52 +1521,25 @@ impl Handler {
     }
 
     fn kitty_color_operation(&mut self, request: kitty_color::OSC) {
-        use kitty_color::{Kind, Request, Special};
+        use color::CellColorOverride;
+        use kitty_color::Request;
 
         let mut out = String::new();
         for item in &request.list {
             match *item {
-                Request::Set { key, color } => match key {
-                    Kind::Palette(index) => {
-                        self.terminal_mut().flags.dirty.palette = true;
-                        self.terminal_mut().colors.palette.set(index, color);
-                    }
-                    Kind::Special(special) => match special {
-                        Special::Foreground => self.terminal_mut().colors.foreground.set(color),
-                        Special::Background => self.terminal_mut().colors.background.set(color),
-                        Special::Cursor => self.terminal_mut().colors.cursor.set(color),
-                        _ => {}
-                    },
-                },
-                Request::Reset(key) => match key {
-                    Kind::Palette(index) => {
-                        self.terminal_mut().flags.dirty.palette = true;
-                        self.terminal_mut().colors.palette.reset(index);
-                    }
-                    Kind::Special(special) => match special {
-                        Special::Foreground => self.terminal_mut().colors.foreground.reset(),
-                        Special::Background => self.terminal_mut().colors.background.reset(),
-                        Special::Cursor => self.terminal_mut().colors.cursor.reset(),
-                        _ => {}
-                    },
-                },
+                Request::Set { key, color } => {
+                    self.set_kitty_color(key, CellColorOverride::Rgb(color))
+                }
+                Request::Reset(key) => self.set_kitty_color(key, CellColorOverride::Default),
+                Request::Dynamic(key) => self.set_kitty_color(key, CellColorOverride::Dynamic),
                 Request::Query(key) => {
                     if self.effects.write_pty.is_none() {
                         continue;
                     }
                     let color = self.terminal().color_for_kitty(key);
-                    let Some(color) = color else {
-                        if !key.has_terminal_query_color() {
-                            continue;
-                        }
-                        if out.is_empty() {
-                            out.push_str("\x1b]21");
-                        }
-                        out.push(';');
-                        key.write_string(&mut out);
-                        out.push('=');
+                    if color.is_none() && !key.has_terminal_query_color() {
                         continue;
-                    };
+                    }
 
                     if out.is_empty() {
                         out.push_str("\x1b]21");
@@ -1574,7 +1547,9 @@ impl Handler {
                     out.push(';');
                     key.write_string(&mut out);
                     out.push('=');
-                    let _ = color.encode_rgb8(&mut out);
+                    if let Some(color) = color {
+                        let _ = color.encode_rgb8(&mut out);
+                    }
                 }
             }
         }
@@ -1582,6 +1557,38 @@ impl Handler {
         if !out.is_empty() {
             out.push_str(&String::from_utf8_lossy(request.terminator.as_bytes()));
             self.write_pty(out.as_bytes());
+        }
+    }
+
+    fn set_kitty_color(&mut self, key: kitty_color::Kind, value: color::CellColorOverride) {
+        use kitty_color::{Kind, Special};
+
+        // Keep the existing empty-value behavior for colors without a
+        // separate cell-dependent override.
+        let rgb = match value {
+            color::CellColorOverride::Rgb(color) => Some(color),
+            _ => None,
+        };
+        let terminal = self.terminal_mut();
+        let colors = &mut terminal.colors;
+        match key {
+            Kind::Palette(index) => {
+                terminal.flags.dirty.palette = true;
+                if let Some(color) = rgb {
+                    colors.palette.set(index, color);
+                } else {
+                    colors.palette.reset(index);
+                }
+            }
+            Kind::Special(special) => match special {
+                Special::Foreground => colors.foreground.override_color = rgb,
+                Special::Background => colors.background.override_color = rgb,
+                Special::Cursor => colors.cursor.override_color = rgb,
+                Special::CursorText => colors.cursor_text.override_color = value,
+                Special::SelectionBackground => colors.selection_background.override_color = value,
+                Special::SelectionForeground => colors.selection_foreground.override_color = value,
+                _ => {}
+            },
         }
     }
 
@@ -3586,6 +3593,43 @@ mod tests {
         s.next_slice(b"\x1b]21;foreground=rgb:12/34/56;2=rgb:aa/bb/cc\x1b\\");
         s.next_slice(b"\x1b]21;foreground=?;background=?;2=?\x1b\\");
         expect_write("\x1b]21;foreground=rgb:12/34/56;background=;2=rgb:aa/bb/cc\x1b\\");
+    }
+
+    #[test]
+    fn kitty_cell_colors_distinguish_dynamic_from_reset() {
+        use crate::terminal::color::{RGB, TerminalColor};
+
+        reset();
+        let mut t = terminal(10, 10);
+        t.colors.cursor_text.default = Some(TerminalColor::Rgb(RGB::new(10, 11, 12)));
+        t.colors.selection_background.default = Some(TerminalColor::Rgb(RGB::new(1, 2, 3)));
+        t.colors.selection_foreground.default = Some(TerminalColor::CellBackground);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice_with(
+            b"\x1b]17;#123456\x07\x1b]21;selection_background=?;selection_foreground=?;cursor_text=?\x07",
+            &mut t,
+        );
+        expect_write(
+            "\x1b]21;selection_background=rgb:12/34/56;selection_foreground=;cursor_text=rgb:0a/0b/0c\x07",
+        );
+        take_writes();
+
+        s.next_slice_with(
+            b"\x1b]21;selection_background=;selection_foreground=#aabbcc;cursor_text=;selection_background=?;selection_foreground=?;cursor_text=?\x1b\\\x1b]19;?\x07",
+            &mut t,
+        );
+        expect_write(
+            "\x1b]21;selection_background=;selection_foreground=rgb:aa/bb/cc;cursor_text=\x1b\\\x1b]19;rgb:aaaa/bbbb/cccc\x07",
+        );
+        take_writes();
+
+        s.next_slice_with(
+            b"\x1b]21;selection_background;selection_foreground;cursor_text;selection_background=?;selection_foreground=?;cursor_text=?\x07",
+            &mut t,
+        );
+        expect_write(
+            "\x1b]21;selection_background=rgb:01/02/03;selection_foreground=;cursor_text=rgb:0a/0b/0c\x07",
+        );
     }
 
     #[test]

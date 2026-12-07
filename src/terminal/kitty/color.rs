@@ -28,6 +28,7 @@ pub enum Request {
     Query(Kind),
     Set { key: Kind, color: RGB },
     Reset(Kind),
+    Dynamic(Kind),
 }
 
 /// A special color understood by the Kitty color protocol.
@@ -100,13 +101,18 @@ impl Kind {
     /// Returns true when a terminal has built-in state for this key.
     ///
     /// Unsupported special colors may still be valid Kitty protocol keys, but
-    /// libghostty-vt cannot report them because Terminal does not store them.
+    /// Teal cannot report them because Terminal does not store them.
     pub const fn has_terminal_query_color(self) -> bool {
         match self {
             Self::Palette(_) => true,
             Self::Special(special) => matches!(
                 special,
-                Special::Foreground | Special::Background | Special::Cursor
+                Special::Foreground
+                    | Special::Background
+                    | Special::Cursor
+                    | Special::CursorText
+                    | Special::SelectionForeground
+                    | Special::SelectionBackground
             ),
         }
     }
@@ -155,6 +161,7 @@ mod tests {
 
         assert!(Kind::Palette(42).has_terminal_query_color());
         assert!(Kind::Special(Special::Foreground).has_terminal_query_color());
-        assert!(!Kind::Special(Special::SelectionBackground).has_terminal_query_color());
+        assert!(Kind::Special(Special::SelectionBackground).has_terminal_query_color());
+        assert!(!Kind::Special(Special::VisualBell).has_terminal_query_color());
     }
 }

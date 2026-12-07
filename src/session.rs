@@ -922,6 +922,7 @@ impl Session {
         termio.apply_config(config);
         let terminal = termio.terminal_mut();
         let mut colors = terminal_colors(config);
+        colors.cursor_text.override_color = terminal.colors.cursor_text.override_color;
         colors.selection_background.override_color =
             terminal.colors.selection_background.override_color;
         colors.selection_foreground.override_color =
@@ -1266,6 +1267,7 @@ fn terminal_colors(config: &Config) -> TerminalColors {
     }
     colors.selection_background.default = config.colors.selection_background;
     colors.selection_foreground.default = config.colors.selection_foreground;
+    colors.cursor_text.default = config.colors.cursor_text;
     colors.palette = DynamicPalette::new(config.colors.palette.colors);
     colors
 }

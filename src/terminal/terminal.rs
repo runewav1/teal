@@ -227,8 +227,9 @@ pub struct Colors {
     pub background: color::DynamicRGB,
     pub foreground: color::DynamicRGB,
     pub cursor: color::DynamicRGB,
-    pub selection_background: color::SelectionColor,
-    pub selection_foreground: color::SelectionColor,
+    pub cursor_text: color::DynamicCellColor,
+    pub selection_background: color::DynamicCellColor,
+    pub selection_foreground: color::DynamicCellColor,
     pub palette: color::DynamicPalette,
 }
 
@@ -239,8 +240,9 @@ impl Colors {
             background: color::DynamicRGB::UNSET,
             foreground: color::DynamicRGB::UNSET,
             cursor: color::DynamicRGB::UNSET,
-            selection_background: color::SelectionColor::UNSET,
-            selection_foreground: color::SelectionColor::UNSET,
+            cursor_text: color::DynamicCellColor::UNSET,
+            selection_background: color::DynamicCellColor::UNSET,
+            selection_foreground: color::DynamicCellColor::UNSET,
             palette: color::DynamicPalette::new_builtin(),
         }
     }
@@ -680,6 +682,13 @@ impl Terminal {
                 kitty::color::Special::Foreground => self.colors.foreground.get(),
                 kitty::color::Special::Background => self.colors.background.get(),
                 kitty::color::Special::Cursor => self.colors.cursor.get(),
+                kitty::color::Special::CursorText => self.colors.cursor_text.fixed(),
+                kitty::color::Special::SelectionBackground => {
+                    self.colors.selection_background.fixed()
+                }
+                kitty::color::Special::SelectionForeground => {
+                    self.colors.selection_foreground.fixed()
+                }
                 _ => None,
             },
         }

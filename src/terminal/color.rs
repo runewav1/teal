@@ -860,23 +860,45 @@ impl TerminalColor {
     }
 }
 
-/// A selection color changed by OSC, with a possibly cell-relative default.
+/// A runtime override for a color that can depend on the cell being drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellColorOverride {
+    #[default]
+    Default,
+    Rgb(RGB),
+    Dynamic,
+}
+
+/// A color changed by OSC, with a possibly cell-relative default.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct SelectionColor {
-    pub override_color: Option<RGB>,
+pub struct DynamicCellColor {
+    pub override_color: CellColorOverride,
     pub default: Option<TerminalColor>,
 }
 
-impl SelectionColor {
+impl DynamicCellColor {
     pub const UNSET: Self = Self {
-        override_color: None,
+        override_color: CellColorOverride::Default,
         default: None,
     };
 
-    /// Fixed color to apply to every selected cell, if any.
+    /// The runtime override or a fixed color from configuration.
+    pub fn render_override(self) -> CellColorOverride {
+        match self.override_color {
+            CellColorOverride::Default => self
+                .default
+                .and_then(TerminalColor::to_rgb)
+                .map_or(CellColorOverride::Default, CellColorOverride::Rgb),
+            value => value,
+        }
+    }
+
+    /// Fixed color to report to Kitty. Cell-relative colors have no RGB value.
     pub fn fixed(self) -> Option<RGB> {
-        self.override_color
-            .or_else(|| self.default.and_then(TerminalColor::to_rgb))
+        match self.render_override() {
+            CellColorOverride::Rgb(color) => Some(color),
+            _ => None,
+        }
     }
 
     /// Resolve a query against a default cell; there is no specific cell in OSC.
@@ -886,11 +908,15 @@ impl SelectionColor {
         bg: Option<RGB>,
         fallback: Option<RGB>,
     ) -> Option<RGB> {
-        self.fixed().or(match self.default {
-            Some(TerminalColor::CellForeground) => fg,
-            Some(TerminalColor::CellBackground) => bg,
-            _ => fallback,
-        })
+        match self.render_override() {
+            CellColorOverride::Rgb(color) => Some(color),
+            CellColorOverride::Dynamic => fallback,
+            CellColorOverride::Default => match self.default {
+                Some(TerminalColor::CellForeground) => fg,
+                Some(TerminalColor::CellBackground) => bg,
+                _ => fallback,
+            },
+        }
     }
 }
 

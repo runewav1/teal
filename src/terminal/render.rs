@@ -96,9 +96,10 @@ pub struct RenderColors {
     pub foreground: color::RGB,
     /// The cursor color, if one is configured.
     pub cursor: Option<color::RGB>,
-    /// Fixed selection colors. If unset, the renderer chooses the fallback.
-    pub selection_background: Option<color::RGB>,
-    pub selection_foreground: Option<color::RGB>,
+    /// Runtime colors and fixed configured colors for selections and cursor text.
+    pub selection_background: color::CellColorOverride,
+    pub selection_foreground: color::CellColorOverride,
+    pub cursor_text: color::CellColorOverride,
     /// The current 256-color palette.
     pub palette: color::Palette,
 }
@@ -109,8 +110,9 @@ impl Default for RenderColors {
             background: color::RGB::new(0, 0, 0),
             foreground: color::RGB::new(0xFF, 0xFF, 0xFF),
             cursor: None,
-            selection_background: None,
-            selection_foreground: None,
+            selection_background: color::CellColorOverride::Default,
+            selection_foreground: color::CellColorOverride::Default,
+            cursor_text: color::CellColorOverride::Default,
             palette: color::DEFAULT,
         }
     }
@@ -827,8 +829,9 @@ impl RenderState {
 
         // Colors.
         self.colors.cursor = t.colors.cursor.get();
-        let selection_background = t.colors.selection_background.fixed();
-        let selection_foreground = t.colors.selection_foreground.fixed();
+        self.colors.cursor_text = t.colors.cursor_text.render_override();
+        let selection_background = t.colors.selection_background.render_override();
+        let selection_foreground = t.colors.selection_foreground.render_override();
         let selection_colors_changed = self.colors.selection_background != selection_background
             || self.colors.selection_foreground != selection_foreground;
         self.colors.selection_background = selection_background;

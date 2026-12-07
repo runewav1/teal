@@ -34,8 +34,8 @@ pub(crate) fn parse(parser: &mut Parser, terminator_ch: Option<u8>) -> Option<()
         }
 
         let (k, rest) = match kv.iter().position(|&b| b == b'=') {
-            Some(eq) => (&kv[..eq], &kv[eq + 1..]),
-            None => (kv, &b""[..]),
+            Some(eq) => (&kv[..eq], Some(trim_spaces(&kv[eq + 1..]))),
+            None => (kv, None),
         };
         if k.is_empty() {
             continue;
@@ -43,9 +43,12 @@ pub(crate) fn parse(parser: &mut Parser, terminator_ch: Option<u8>) -> Option<()
         let Some(key) = Kind::parse(k) else {
             continue;
         };
-        let value = trim_spaces(rest);
-        if value.is_empty() {
+        let Some(value) = rest else {
             list.push(Request::Reset(key));
+            continue;
+        };
+        if value.is_empty() {
+            list.push(Request::Dynamic(key));
         } else if value == b"?" {
             list.push(Request::Query(key));
         } else {
@@ -135,7 +138,7 @@ mod tests {
         );
         assert_eq!(
             osc.list[4],
-            Request::Reset(Kind::Special(Special::VisualBell))
+            Request::Dynamic(Kind::Special(Special::VisualBell))
         );
         assert_eq!(
             osc.list[5],

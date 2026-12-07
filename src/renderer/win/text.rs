@@ -59,8 +59,8 @@ use windows::core::{PCSTR, s};
 use std::sync::Arc;
 
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, PAGE_SIZE, ShapedRun};
-use crate::renderer::{ColorConfig, PaneFrame};
-use crate::terminal::color::RGB;
+use crate::renderer::{CellColor, ColorConfig, PaneFrame};
+use crate::terminal::color::{CellColorOverride, RGB};
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
 use crate::terminal::render::{Dirty, RenderCell, RenderState};
@@ -826,10 +826,20 @@ impl TextPipeline {
         let baseline_in_cell = (metrics.cell_height - metrics.cell_baseline) as f32;
         let faint_alpha = unit_alpha(colors.faint_opacity);
         let cols = usize::from(state.cols);
+        let selection_background = cell_color(
+            state.colors.selection_background,
+            colors.selection_background,
+            CellColor::CellForeground,
+        );
+        let selection_foreground = cell_color(
+            state.colors.selection_foreground,
+            colors.selection_foreground,
+            CellColor::CellBackground,
+        );
 
         let cursor = CursorState::new(state, colors, [cell_width, cell_height], focused);
-        // A block cursor changes glyph colors. Refresh both the row it left
-        // and the row it moved onto, even if neither row changed in the grid.
+        // A block cursor changes glyph colors. Refresh both affected rows
+        // when it moves or changes appearance, even if their cells are clean.
         let cursor_rows = if geometry.cursor != cursor {
             [geometry.cursor, cursor]
                 .map(|cursor| cursor.filter(CursorState::is_block).map(|cursor| cursor.y))
@@ -937,27 +947,20 @@ impl TextPipeline {
                     (style_bg, style_fg)
                 };
                 if selected {
-                    bg = state.colors.selection_background.unwrap_or_else(|| {
-                        colors
-                            .selection_background
-                            .map_or(state.colors.foreground, |color| {
-                                color.resolve(style_fg, style_bg, inverse)
-                            })
+                    bg = selection_background.map_or(state.colors.foreground, |color| {
+                        color.resolve(style_fg, style_bg, inverse)
                     });
-                    fg = state.colors.selection_foreground.unwrap_or_else(|| {
-                        colors
-                            .selection_foreground
-                            .map_or(state.colors.background, |color| {
-                                color.resolve(style_fg, style_bg, inverse)
-                            })
+                    fg = selection_foreground.map_or(state.colors.background, |color| {
+                        color.resolve(style_fg, style_bg, inverse)
                     });
                 }
 
-                let cursor_block = cursor
+                let block = cursor
                     .as_ref()
-                    .is_some_and(|cursor| cursor.is_block() && cursor.covers(x_u, y));
-                if cursor_block {
-                    fg = colors.cursor_text.map_or(state.colors.background, |color| {
+                    .filter(|cursor| cursor.is_block() && cursor.covers(x_u, y));
+                let cursor_block = block.is_some();
+                if let Some(block) = block {
+                    fg = block.text_color.map_or(state.colors.background, |color| {
                         color.resolve(style_fg, style_bg, inverse)
                     });
                 }
@@ -1971,6 +1974,18 @@ fn unit_alpha(opacity: f32) -> u8 {
     (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+const fn cell_color(
+    runtime: CellColorOverride,
+    configured: Option<CellColor>,
+    dynamic: CellColor,
+) -> Option<CellColor> {
+    match runtime {
+        CellColorOverride::Default => configured,
+        CellColorOverride::Rgb(rgb) => Some(CellColor::Rgb(rgb)),
+        CellColorOverride::Dynamic => Some(dynamic),
+    }
+}
+
 const fn rgba(color: RGB, alpha: u8) -> [u8; 4] {
     [color.r, color.g, color.b, alpha]
 }
@@ -2383,6 +2398,7 @@ struct CursorState {
     width_cells: u32,
     style: cursor::Style,
     color: [u8; 4],
+    text_color: Option<CellColor>,
     cell_width: f32,
     cell_height: f32,
 }
@@ -2418,12 +2434,23 @@ impl CursorState {
                     color.resolve(fg, bg, style.inverse())
                 })
         });
+        let style = state.cursor.visual_style;
+        let text_color = if style == cursor::Style::Block {
+            cell_color(
+                state.colors.cursor_text,
+                colors.cursor_text,
+                CellColor::CellBackground,
+            )
+        } else {
+            None
+        };
         Some(Self {
             x: u32::from(x),
             y: u32::from(viewport.y),
             width_cells,
-            style: state.cursor.visual_style,
+            style,
             color: rgba(color, unit_alpha(colors.cursor_opacity)),
+            text_color,
             cell_width,
             cell_height,
         })
@@ -2552,18 +2579,49 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
         ..Options::default()
     })
     .unwrap();
+    // SAFETY: the terminal stays alive; the stream rebinds it for each feed.
+    let mut stream = unsafe { terminal.vt_stream() };
+    stream.next_slice_with(b"\x1b[2;2H\x1b[48;2;1;2;3mx", &mut terminal);
     let mut state = RenderState::new();
-    let colors = ColorConfig::default();
-    for (index, (row, col, dirty, rebuilt)) in [
-        (1, 1, Dirty::Full, 3),
-        (1, 3, Dirty::False, 1),
-        (2, 2, Dirty::Partial, 2),
-        (2, 2, Dirty::False, 0),
+    let colors = ColorConfig {
+        cursor_text: Some(CellColor::Rgb(RGB::new(10, 11, 12))),
+        ..Default::default()
+    };
+    for (index, (row, col, dirty, rebuilt, sequence, glyph_color)) in [
+        (1, 1, Dirty::Full, 3, b"".as_slice(), None),
+        (1, 3, Dirty::False, 1, b"", None),
+        (2, 2, Dirty::Partial, 2, b"", None),
+        (2, 2, Dirty::False, 0, b"", None),
+        (
+            2,
+            2,
+            Dirty::False,
+            1,
+            b"\x1b]21;cursor_text=#445566\x07",
+            Some([68, 85, 102, 255]),
+        ),
+        (
+            2,
+            2,
+            Dirty::False,
+            1,
+            b"\x1b]21;cursor_text=\x07",
+            Some([1, 2, 3, 255]),
+        ),
+        (
+            2,
+            2,
+            Dirty::False,
+            1,
+            b"\x1b]21;cursor_text\x07",
+            Some([10, 11, 12, 255]),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         terminal.set_cursor_pos(row, col);
+        stream.next_slice_with(sequence, &mut terminal);
         state.update(&mut terminal);
         assert_eq!(state.dirty, dirty);
         let pane = PaneFrame {
@@ -2602,6 +2660,14 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
             ]
         );
         assert_eq!(build.rows_rebuilt, rebuilt);
+        if let Some(expected) = glyph_color {
+            let (_, _, glyph) = text.panes[0].geometry.rows[1]
+                .items
+                .iter()
+                .find(|(layer, _, _)| *layer == Layer::Text)
+                .unwrap();
+            assert_eq!(glyph.color, expected);
+        }
         state.clean();
     }
 }
@@ -2610,7 +2676,6 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
 #[test]
 fn osc_selection_colors_update_only_the_cached_selected_row() {
     use crate::font::FontStack;
-    use crate::renderer::CellColor;
     use crate::terminal::{
         point::{Coordinate, Point},
         selection::Selection,
@@ -2625,7 +2690,7 @@ fn osc_selection_colors_update_only_the_cached_selected_row() {
     .unwrap();
     // SAFETY: the terminal stays alive; the stream rebinds it for each feed.
     let mut stream = unsafe { terminal.vt_stream() };
-    stream.next_slice_with(b"\x1b[2;1Hx", &mut terminal);
+    stream.next_slice_with(b"\x1b[2;1H\x1b[38;2;7;8;9;48;2;10;11;12;7mx", &mut terminal);
     let screen = terminal.screens.active_mut();
     let pin = screen
         .pages
@@ -2658,6 +2723,11 @@ fn osc_selection_colors_update_only_the_cached_selected_row() {
             b"\x1b]17;#112233\x1b\\\x1b]19;#445566\x1b\\".as_slice(),
             [17, 34, 51, 255],
             [68, 85, 102, 255],
+        ),
+        (
+            b"\x1b]21;selection_background=;selection_foreground=\x07",
+            [10, 11, 12, 255],
+            [7, 8, 9, 255],
         ),
         (
             b"\x1b]117\x1b\\\x1b]119\x1b\\",
