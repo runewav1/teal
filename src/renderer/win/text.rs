@@ -301,11 +301,11 @@ pub(super) struct TextPipeline {
     frame_valid: bool,
     /// Per-pane geometry reuse; `TEAL_RENDER_CACHE=0` rebuilds every frame.
     cache_enabled: bool,
-    /// GPU cell-color bitmap and its SRV (slot reserved after the null SRV).
+    /// GPU cell-color bitmap, in pixel-shader resource state between uploads.
     bg_texture: Option<ID3D12Resource>,
+    /// SRV slot reserved after the null SRV.
     bg_srv_index: u32,
     bg_capacity: (u32, u32),
-    bg_state: D3D12_RESOURCE_STATES,
     /// Per-frame, per-pane staging buffers for the cell-color bitmap.
     ///
     /// Every pane in a frame records its own copy, but the copies execute
@@ -412,7 +412,6 @@ impl TextPipeline {
             bg_texture: None,
             bg_srv_index,
             bg_capacity: (0, 0),
-            bg_state: D3D12_RESOURCE_STATE_COPY_DEST,
             bg_upload: (0..super::FRAME_COUNT).map(|_| Vec::new()).collect(),
             bg_upload_capacity: (0..super::FRAME_COUNT).map(|_| Vec::new()).collect(),
             bg_quad_upload,
@@ -1596,7 +1595,7 @@ impl TextPipeline {
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 None,
                 &mut resource,
             )
@@ -1614,7 +1613,6 @@ impl TextPipeline {
         }
         self.bg_texture = Some(texture);
         self.bg_capacity = (width, height);
-        self.bg_state = D3D12_RESOURCE_STATE_COPY_DEST;
         Ok(())
     }
 
@@ -1668,15 +1666,14 @@ impl TextPipeline {
         }
         unsafe { upload.Unmap(0, None) };
 
-        if self.bg_state != D3D12_RESOURCE_STATE_COPY_DEST {
-            transition_resource(
-                command_list,
-                &texture,
-                self.bg_state,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            );
-            self.bg_state = D3D12_RESOURCE_STATE_COPY_DEST;
-        }
+        // Record both transitions in the same list so that it can be
+        // discarded without changing the texture's state for the next frame.
+        transition_resource(
+            command_list,
+            &texture,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
 
         let mut destination = D3D12_TEXTURE_COPY_LOCATION {
             pResource: ManuallyDrop::new(Some(texture.clone())),
@@ -1712,7 +1709,6 @@ impl TextPipeline {
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         );
-        self.bg_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         Ok(())
     }
 
