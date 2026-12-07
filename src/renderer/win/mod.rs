@@ -143,11 +143,76 @@ struct FrameResources {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     base: ID3D12CommandList,
-    /// Fence value of the last submission using this back buffer.
-    fence: u64,
     /// Atlas uploads referenced by the list during recording and GPU execution.
     atlas_uploads: Vec<ID3D12Resource>,
     images: FrameImages,
+}
+
+/// Tracks only signals confirmed by the queue. A failed signal does not
+/// undo the command-list submission that preceded it.
+#[derive(Default)]
+struct FrameFences {
+    queued: u64,
+    slots: [u64; FRAME_COUNT],
+    unfenced: Option<usize>,
+}
+
+impl FrameFences {
+    fn submitted(&mut self, index: usize) {
+        debug_assert!(self.unfenced.is_none());
+        self.unfenced = Some(index);
+    }
+
+    fn signal_pending(&mut self, signal: impl FnOnce(u64) -> Result<()>) -> Result<()> {
+        let Some(index) = self.unfenced else {
+            return Ok(());
+        };
+        let value = self.queued + 1;
+        if value == u64::MAX {
+            bail!("Direct3D 12 frame fence exhausted");
+        }
+        signal(value)?;
+        self.queued = value;
+        self.slots[index] = value;
+        self.unfenced = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_frame_signal_is_retried_without_publishing_it() {
+    let mut fences = FrameFences::default();
+    fences.submitted(0);
+    fences
+        .signal_pending(|value| {
+            assert_eq!(value, 1);
+            Ok(())
+        })
+        .unwrap();
+
+    fences.submitted(0);
+    for _ in 0..2 {
+        let result = fences.signal_pending(|value| {
+            assert_eq!(value, 2);
+            bail!("injected queue signal failure");
+        });
+        assert!(result.is_err());
+        assert_eq!(fences.queued, 1);
+        assert_eq!(fences.slots, [1, 0, 0]);
+        assert_eq!(fences.unfenced, Some(0));
+    }
+
+    fences
+        .signal_pending(|value| {
+            assert_eq!(value, 2);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fences.queued, 2);
+    assert_eq!(fences.slots, [2, 0, 0]);
+    assert_eq!(fences.unfenced, None);
+    fences.signal_pending(|_| unreachable!()).unwrap();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,7 +244,7 @@ pub struct Renderer {
     /// Alias for the base interface of [`Self::command_list`].
     command_list_base: ID3D12CommandList,
     fence: ID3D12Fence,
-    fence_value: u64,
+    frame_fences: FrameFences,
     fence_event: HANDLE,
     text: TextPipeline,
     images: ImagePipeline,
@@ -367,7 +432,6 @@ impl Renderer {
                 allocator,
                 list,
                 base,
-                fence: 0,
                 atlas_uploads: Vec::new(),
                 images: FrameImages::default(),
             });
@@ -412,7 +476,7 @@ impl Renderer {
             command_list,
             command_list_base,
             fence,
-            fence_value: 0,
+            frame_fences: FrameFences::default(),
             fence_event,
             text,
             images: ImagePipeline::default(),
@@ -1067,13 +1131,14 @@ impl Renderer {
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list_base.clone())]);
         }
+        self.frame_fences.submitted(index);
         self.text.atlas_uploads_submitted();
         self.images.submitted(&self.frames[index].images);
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
         let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
         // Even if Present or DirectComposition fails, the command list was
         // submitted and still owns the allocator and upload resources.
-        self.signal_frame(index)?;
+        self.signal_pending_frame()?;
         present.ok().context("failed to present the swap chain")?;
         if let Some(backdrop) = &self.backdrop {
             backdrop.commit()?;
@@ -1684,7 +1749,8 @@ impl Renderer {
     /// Used before swap-chain resize/recreation, atlas invalidation, and on
     /// drop, where shared resources must not be replaced under a frame.
     fn wait_for_all_frames(&mut self) -> Result<()> {
-        self.wait_fence(self.fence_value)?;
+        self.signal_pending_frame()?;
+        self.wait_fence(self.frame_fences.queued)?;
         for frame in &mut self.frames {
             frame.atlas_uploads.clear();
             frame.images.release_resources();
@@ -1696,46 +1762,66 @@ impl Renderer {
     /// Wait for the frame that used `index` before reusing its allocator,
     /// command list, and instance slot.
     fn wait_for_frame(&mut self, index: usize) -> Result<()> {
-        let fence = self.frames[index].fence;
-        self.wait_fence(fence)?;
+        self.signal_pending_frame()?;
+        self.wait_fence(self.frame_fences.slots[index])?;
         self.frames[index].atlas_uploads.clear();
         self.frames[index].images.release_resources();
         Ok(())
     }
 
-    /// Signal the fence for the frame that was just submitted; do not wait.
-    fn signal_frame(&mut self, index: usize) -> Result<()> {
-        self.fence_value += 1;
-        unsafe {
-            self.queue
-                .Signal(&self.fence, self.fence_value)
-                .context("failed to signal the frame fence")?;
-        }
-        self.frames[index].fence = self.fence_value;
-        Ok(())
+    /// Signal after submission, or retry on the same queue before reusing
+    /// frame resources. A later successful signal still covers that work.
+    fn signal_pending_frame(&mut self) -> Result<()> {
+        self.frame_fences.signal_pending(|value| {
+            unsafe { self.queue.Signal(&self.fence, value) }
+                .context("failed to signal the frame fence")
+        })
     }
 
     fn wait_fence(&mut self, value: u64) -> Result<()> {
         if value == 0 {
             return Ok(());
         }
-        unsafe {
-            if self.fence.GetCompletedValue() < value {
+        loop {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                unsafe { self.device.GetDeviceRemovedReason() }
+                    .context("Direct3D 12 device was removed")?;
+                bail!("Direct3D 12 fence reported a removed device");
+            }
+            if completed >= value {
+                return Ok(());
+            }
+            unsafe {
                 self.fence
                     .SetEventOnCompletion(value, self.fence_event)
                     .context("failed to register the frame fence event")?;
                 if WaitForSingleObject(self.fence_event, INFINITE) != WAIT_OBJECT_0 {
-                    bail!("timed out waiting for the Direct3D 12 queue");
+                    return Err(windows::core::Error::from_thread())
+                        .context("failed to wait for the Direct3D 12 queue");
                 }
             }
         }
-        Ok(())
     }
 }
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        let _ = self.wait_for_all_frames();
+        // On a live device a fence error does not make a submission safe
+        // to release. Retry instead of freeing resources still in GPU use.
+        if let Err(err) = self.wait_for_all_frames()
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        {
+            eprintln!("teal: waiting to release Direct3D 12 resources: {err:#}");
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                if self.wait_for_all_frames().is_ok()
+                    || unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+                {
+                    break;
+                }
+            }
+        }
         unsafe {
             let _ = CloseHandle(self.fence_event);
         }
