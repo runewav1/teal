@@ -1542,11 +1542,33 @@ impl Screen {
 
         let row = rac.row;
         let cells = rac.cell;
+        const BLOCK: usize = 8;
+        // Check a full block before touching it. The fixed-size reduction
+        // lets LLVM vectorize the flag checks. Background-only cells stay on
+        // the scalar path even when their style matches.
+        const CHECK_MASK: u64 =
+            Cell::MASK_CONTENT_TAG | Cell::MASK_WIDE | Cell::MASK_HYPERLINK | Cell::MASK_STYLE_ID;
+        let expected = template_bits & Cell::MASK_STYLE_ID;
+        // SAFETY: `count` is clamped to both the input and the page row.
+        let (cell_blocks, _) =
+            unsafe { std::slice::from_raw_parts_mut(cells, count) }.as_chunks_mut::<BLOCK>();
+        let (input_blocks, _) = cps[..count].as_chunks::<BLOCK>();
         let mut written = 0;
+        for (block, input) in cell_blocks.iter_mut().zip(input_blocks) {
+            let differences = block
+                .iter()
+                .fold(0, |bits, cell| bits | (cell.bits() ^ expected));
+            if differences & CHECK_MASK != 0 {
+                break;
+            }
+            for (cell, &cp) in block.iter_mut().zip(input) {
+                *cell = Cell::from_bits(template_bits | Cell::init(cp.into()).bits());
+            }
+            written += BLOCK;
+        }
 
-        // Common case: simple cells that already hold our style, so no
-        // reference counts move. Blank rows and repeated writes of the same
-        // style stay entirely in this loop.
+        // Finish the tail or the matching prefix of a rejected block,
+        // without moving any style references.
         while written < count {
             // SAFETY: `cells` points at the cursor cell in this page's row and
             // `written < count` is within the columns left in the row.

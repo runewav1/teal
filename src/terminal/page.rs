@@ -171,6 +171,8 @@ impl Cell {
     /// The bit mask covering the `wide` field.
     pub const MASK_WIDE: u64 = WIDE_MASK;
 
+    pub(crate) const MASK_HYPERLINK: u64 = HYPERLINK_BIT;
+
     /// Build a cell containing only the given codepoint.
     pub fn init(cp: u32) -> Self {
         debug_assert!(cp <= 0x1F_FFFF);

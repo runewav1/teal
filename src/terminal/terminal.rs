@@ -4784,19 +4784,19 @@ mod tests_scrolling {
     }
 
     #[test]
-    fn print_slice_ascii_matches_print_slice() {
+    fn print_slice_ascii_matches_scalar_print() {
         // Printable ASCII including DEL, long enough to wrap and scroll.
         let mut bytes = [0u8; 37];
-        let mut cps = [0u32; 37];
-        for (i, (b, cp)) in bytes.iter_mut().zip(cps.iter_mut()).enumerate() {
+        for (i, b) in bytes.iter_mut().enumerate() {
             *b = 0x20 + ((i * 7) % 0x60) as u8;
-            *cp = u32::from(*b);
         }
+        bytes[36] = 0x7F;
 
         // 0: blank rows. 1: a row with content in another style, with a
         // wide character the fill can't overwrite in bulk. 2: the cursor
-        // at the right margin with a pending wrap.
-        for setup in 0..3 {
+        // at the right margin with a pending wrap. 3: a wide character in
+        // the last lane of the first block.
+        for setup in 0..4 {
             let mut a = term(10, 4);
             let mut b = term(10, 4);
             for t in [&mut a, &mut b] {
@@ -4820,11 +4820,18 @@ mod tests_scrolling {
                         }
                         assert!(t.screens.active().cursor.pending_wrap);
                     }
+                    3 => {
+                        t.set_cursor_pos(1, 8);
+                        t.print(0x4E00).unwrap();
+                        t.set_cursor_pos(1, 1);
+                    }
                     _ => unreachable!(),
                 }
             }
 
-            a.print_slice(&cps).unwrap();
+            for &byte in &bytes {
+                a.print(u32::from(byte)).unwrap();
+            }
             b.print_slice_ascii(&bytes).unwrap();
 
             assert_eq!(a.screens.active().cursor.x, b.screens.active().cursor.x);
