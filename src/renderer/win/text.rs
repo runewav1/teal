@@ -1255,14 +1255,15 @@ impl TextPipeline {
 
     /// Record atlas texture creation/uploads for the current frame.
     ///
-    /// The returned resources must stay alive until the frame fence has been
-    /// signaled.
+    /// Keep each recorded upload in the frame slot immediately. The command
+    /// list still references it at `Close` if recording later fails, and on
+    /// submission it remains in use until the frame fence completes.
     pub(super) fn upload_atlases(
         &mut self,
         command_list: &ID3D12GraphicsCommandList,
         cache: &GlyphCache,
-    ) -> Result<Vec<ID3D12Resource>> {
-        let mut keepalive = Vec::new();
+        frame_uploads: &mut Vec<ID3D12Resource>,
+    ) -> Result<()> {
         for i in 0..self.pending_uploads.len() {
             let (kind, page, dirty) = self.pending_uploads[i];
             let page_index = self.ensure_page_texture(kind, page)?;
@@ -1369,10 +1370,10 @@ impl TextPipeline {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             );
-            keepalive.push(upload);
+            frame_uploads.push(upload);
         }
 
-        Ok(keepalive)
+        Ok(())
     }
 
     pub(super) fn atlas_uploads_submitted(&mut self) {

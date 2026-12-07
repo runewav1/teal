@@ -145,8 +145,8 @@ struct FrameResources {
     base: ID3D12CommandList,
     /// Fence value of the last submission using this back buffer.
     fence: u64,
-    /// Upload buffers referenced by that submission.
-    uploads: Vec<ID3D12Resource>,
+    /// Atlas uploads referenced by the list during recording and GPU execution.
+    atlas_uploads: Vec<ID3D12Resource>,
     images: FrameImages,
 }
 
@@ -368,7 +368,7 @@ impl Renderer {
                 list,
                 base,
                 fence: 0,
-                uploads: Vec::new(),
+                atlas_uploads: Vec::new(),
                 images: FrameImages::default(),
             });
         }
@@ -943,7 +943,7 @@ impl Renderer {
         );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        self.frames[index].uploads = recorded?;
+        recorded?;
         closed?;
 
         self.submit_frame(index)
@@ -1013,7 +1013,7 @@ impl Renderer {
         );
         let closed =
             unsafe { self.command_list.Close() }.context("failed to close the command list");
-        self.frames[index].uploads = recorded?;
+        recorded?;
         closed?;
 
         let submit_start = Instant::now();
@@ -1081,8 +1081,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Record one frame into the open command list. The returned upload
-    /// buffers must stay alive until the frame fence has been signaled.
+    /// Record one frame into the open command list.
     fn record(
         &mut self,
         index: usize,
@@ -1091,7 +1090,7 @@ impl Renderer {
         opacity: f32,
         trail_quad: Option<&TrailQuad>,
         image_draws: &ImageDraws,
-    ) -> Result<Vec<ID3D12Resource>> {
+    ) -> Result<()> {
         let frame_images = &mut self.frames[index].images;
         self.images.prepare(
             &self.device,
@@ -1099,9 +1098,11 @@ impl Renderer {
             frame_images,
             std::iter::once(state),
         )?;
-        let atlas_keepalive = self
-            .text
-            .upload_atlases(&self.command_list, &self.glyph_cache)?;
+        self.text.upload_atlases(
+            &self.command_list,
+            &self.glyph_cache,
+            &mut self.frames[index].atlas_uploads,
+        )?;
 
         self.transition(
             &self.back_buffers[index],
@@ -1180,7 +1181,7 @@ impl Renderer {
             D3D12_RESOURCE_STATE_PRESENT,
         );
 
-        Ok(atlas_keepalive)
+        Ok(())
     }
 
     fn record_panes(
@@ -1190,7 +1191,7 @@ impl Renderer {
         panes: &[PaneFrame<'_>],
         tab_bar: Option<&TabBarFrame>,
         params: FrameParams,
-    ) -> Result<Vec<ID3D12Resource>> {
+    ) -> Result<()> {
         let FrameParams {
             clear_rgb,
             opacity,
@@ -1278,9 +1279,11 @@ impl Renderer {
                 .filter(|pane| !pane.rect.intersection(surface).is_empty())
                 .map(|pane| pane.state),
         )?;
-        let atlas_keepalive = self
-            .text
-            .upload_atlases(&self.command_list, &self.glyph_cache)?;
+        self.text.upload_atlases(
+            &self.command_list,
+            &self.glyph_cache,
+            &mut self.frames[index].atlas_uploads,
+        )?;
 
         self.record_render_stats(now, &build, instances_uploaded);
 
@@ -1515,7 +1518,7 @@ impl Renderer {
         );
 
         self.render_stats.draw_ns += draw_start.elapsed().as_nanos() as u64;
-        Ok(atlas_keepalive)
+        Ok(())
     }
 
     /// Accumulate `TEAL_RENDER_DEBUG` counters and print a periodic summary.
@@ -1683,7 +1686,7 @@ impl Renderer {
     fn wait_for_all_frames(&mut self) -> Result<()> {
         self.wait_fence(self.fence_value)?;
         for frame in &mut self.frames {
-            frame.uploads.clear();
+            frame.atlas_uploads.clear();
             frame.images.release_resources();
         }
         self.text.clear_retired();
@@ -1695,7 +1698,7 @@ impl Renderer {
     fn wait_for_frame(&mut self, index: usize) -> Result<()> {
         let fence = self.frames[index].fence;
         self.wait_fence(fence)?;
-        self.frames[index].uploads.clear();
+        self.frames[index].atlas_uploads.clear();
         self.frames[index].images.release_resources();
         Ok(())
     }
