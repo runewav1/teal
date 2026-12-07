@@ -41,7 +41,11 @@ use super::style;
 /// | `hyperlink` | 45 |
 /// | `semantic_content` | 46-47 |
 /// | fractional text sizing (Teal) | 48-59 |
-/// | padding | 60-63 |
+/// | text block scale or continuation flag (Teal) | 60-63 |
+///
+/// A text block anchor uses the three unused codepoint padding bits for its
+/// unscaled width. Its continuation cells reuse the sizing field for offsets
+/// from the anchor, leaving their codepoint and style fields intact.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Cell(u64);
@@ -64,6 +68,9 @@ const PROTECTED_BIT: u64 = 1 << PROTECTED_SHIFT;
 const HYPERLINK_BIT: u64 = 1 << HYPERLINK_SHIFT;
 const SEMANTIC_MASK: u64 = 0b11 << SEMANTIC_SHIFT;
 const FRACTIONAL_SIZE_MASK: u64 = 0xFFF << FRACTIONAL_SIZE_SHIFT;
+const BLOCK_WIDTH_SHIFT: u32 = 23;
+const BLOCK_SCALE_SHIFT: u32 = 60;
+const BLOCK_CONTINUATION: u64 = 1 << 63;
 
 /// The content tag of a cell.
 #[repr(u8)]
@@ -174,6 +181,8 @@ impl Cell {
     /// The bit mask covering the `wide` field.
     pub const MASK_WIDE: u64 = WIDE_MASK;
 
+    pub(super) const MASK_TEXT_BLOCK: u64 = 0xF << BLOCK_SCALE_SHIFT;
+
     pub(crate) const MASK_HYPERLINK: u64 = HYPERLINK_BIT;
 
     /// Build a cell containing only the given codepoint.
@@ -270,9 +279,47 @@ impl Cell {
 
     /// Optional OSC 66 layout on the cell that holds the grapheme.
     pub fn fractional_size(self) -> Option<super::text_sizing::FractionalSize> {
+        if self.0 & BLOCK_CONTINUATION != 0 {
+            return None;
+        }
         super::text_sizing::FractionalSize::from_bits(
             ((self.0 & FRACTIONAL_SIZE_MASK) >> FRACTIONAL_SIZE_SHIFT) as u16,
         )
+    }
+
+    pub const fn is_text_block(self) -> bool {
+        self.0 & Self::MASK_TEXT_BLOCK != 0
+    }
+
+    pub fn text_block(self) -> Option<super::text_sizing::TextBlock> {
+        let scale = ((self.0 >> BLOCK_SCALE_SHIFT) & 7) as u8;
+        if scale == 0 || self.0 & BLOCK_CONTINUATION != 0 {
+            return None;
+        }
+        Some(super::text_sizing::TextBlock {
+            width: ((self.0 >> BLOCK_WIDTH_SHIFT) & 7) as u8,
+            scale,
+            fraction: self.fractional_size(),
+        })
+    }
+
+    pub fn text_block_offset(self) -> Option<(u16, u16)> {
+        (self.0 & BLOCK_CONTINUATION != 0).then(|| {
+            let bits = self.0 >> FRACTIONAL_SIZE_SHIFT;
+            ((bits & 63) as u16, ((bits >> 6) & 7) as u16)
+        })
+    }
+
+    pub(super) fn set_text_block(&mut self, block: super::text_sizing::TextBlock) {
+        self.0 |= (u64::from(block.width) << BLOCK_WIDTH_SHIFT)
+            | (u64::from(block.scale) << BLOCK_SCALE_SHIFT);
+        if let Some(fraction) = block.fraction {
+            self.set_fractional_size(fraction);
+        }
+    }
+
+    pub(super) fn set_text_block_offset(&mut self, x: u16, y: u16) {
+        self.0 |= BLOCK_CONTINUATION | (u64::from(x | (y << 6)) << FRACTIONAL_SIZE_SHIFT);
     }
 
     pub(super) fn set_fractional_size(&mut self, size: super::text_sizing::FractionalSize) {
@@ -338,6 +385,9 @@ impl Cell {
 
     /// Returns true if the cell has no text or styling.
     pub const fn is_empty(self) -> bool {
+        if self.is_text_block() {
+            return false;
+        }
         match self.content_tag() {
             // Textual cells are empty if they have no text and are narrow.
             // The "narrow" requirement is because wide spacers are

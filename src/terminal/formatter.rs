@@ -546,13 +546,17 @@ impl<'a> PageFormatter<'a> {
                 };
 
                 let row_start_x = if start_x > 0 && (self.rectangle || y == start_y) {
-                    match cells[usize::from(start_x)].wide() {
+                    let first = cells[usize::from(start_x)];
+                    match first.wide() {
                         Wide::SpacerTail => start_x - 1,
                         Wide::SpacerHead => {
                             y += 1;
                             continue;
                         }
-                        Wide::Narrow | Wide::Wide => start_x,
+                        Wide::Narrow | Wide::Wide => match first.text_block_offset() {
+                            Some((dx, 0)) => start_x.saturating_sub(dx),
+                            _ => start_x,
+                        },
                     }
                 } else {
                     0
@@ -613,6 +617,10 @@ impl<'a> PageFormatter<'a> {
 
                 // Skip spacers. These happen naturally when wide characters
                 // are printed again on the screen.
+                if matches!(cell.text_block_offset(), Some((_, 0))) {
+                    cell_i += 1;
+                    continue;
+                }
                 match cell.wide() {
                     Wide::Narrow | Wide::Wide => {}
                     Wide::SpacerHead | Wide::SpacerTail => {

@@ -889,7 +889,12 @@ impl TextPipeline {
                 if wide == Wide::SpacerTail {
                     continue;
                 }
-                let fractional_size = cell.raw.fractional_size();
+                let text_block = cell.raw.text_block();
+                let fractional_size = if cell.raw.is_text_block() {
+                    None
+                } else {
+                    cell.raw.fractional_size()
+                };
 
                 let link = !state.link_highlight.is_empty()
                     && state
@@ -898,6 +903,7 @@ impl TextPipeline {
                 let codepoint = cell.raw.codepoint();
                 let plain = plain_row
                     && !link
+                    && !cell.raw.is_text_block()
                     && fractional_size.is_none()
                     && cell.style == Style::DEFAULT
                     && !matches!(
@@ -997,12 +1003,32 @@ impl TextPipeline {
                 };
                 let block_alpha = (block_opacity * 255.0).round() as u16;
 
-                if wide == Wide::SpacerHead || cell.style.invisible() {
+                if wide == Wide::SpacerHead
+                    || cell.style.invisible()
+                    || cell.raw.text_block_offset().is_some()
+                {
                     continue;
                 }
 
                 let cell_origin_x = x_u as f32 * cell_width;
                 let cell_width_px = cell_width * width_cells as f32;
+
+                if let Some(block) = text_block {
+                    if let Some(run) = ligature_run.as_mut() {
+                        run.flush(cache, [cell_width, baseline], &mut items);
+                    }
+                    push_text_block(
+                        cache,
+                        &cell,
+                        block,
+                        [cell_origin_x, row_top],
+                        [cell_width, cell_height],
+                        baseline,
+                        fg,
+                        &mut items,
+                    );
+                    continue;
+                }
 
                 if link || cell.style.underline() != crate::terminal::sgr::Underline::None {
                     let color = cell
@@ -2279,6 +2305,81 @@ fn push_simple_glyph(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_text_block(
+    cache: &mut GlyphCache,
+    cell: &RenderCell<'_>,
+    block: crate::terminal::text_sizing::TextBlock,
+    origin: [f32; 2],
+    cell_size: [f32; 2],
+    baseline: f32,
+    color: [u8; 4],
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    let bold = cell.style.bold();
+    let factor = f32::from(block.scale);
+    let fraction = block.fraction.map_or(1.0, FractionalSize::factor);
+    let base_size = cache.stack().size_px();
+    // Use at most one additional atlas size for each integer scale. The
+    // fraction only changes geometry, so it cannot multiply the cache keys.
+    let raster_scale = if base_size * factor <= crate::font::PAGE_SIZE as f32 / 4.0 {
+        factor
+    } else {
+        1.0
+    };
+    let mut runs = cell_shaped_runs(cache, cell);
+    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        glyph.x_advance *= raster_scale;
+        glyph.x_offset *= raster_scale;
+        glyph.y_offset *= raster_scale;
+    }
+    let advance: f32 = runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| glyph.x_advance)
+        .sum();
+    let start = items.len();
+    position_glyph_runs(
+        |face, id| cache.glyph_at_size(face, id, bold, base_size * raster_scale),
+        &runs,
+        [origin[0], origin[1] + (baseline - origin[1]) * raster_scale],
+        None,
+        color,
+        |kind, instance| items.push((Layer::Text, kind, instance)),
+    );
+
+    let size = [
+        cell_size[0] * f32::from(block.columns()),
+        cell_size[1] * factor,
+    ];
+    let scale = factor * fraction / raster_scale;
+    let glyphs = &mut items[start..];
+    let left = glyphs
+        .iter()
+        .fold(origin[0], |left, (_, _, glyph)| left.min(glyph.position[0]));
+    let right = glyphs
+        .iter()
+        .fold(origin[0] + advance, |right, (_, _, glyph)| {
+            right.max(glyph.position[0] + glyph.size[0])
+        });
+    let scale_x = scale.min(size[0] / (right - left).max(1.0));
+    let mut offset = [0.0, 0.0];
+    if let Some(alignment) = block.fraction {
+        let align = text_alignment(alignment);
+        offset = [
+            (size[0] * (1.0 - fraction)).min((size[0] - (right - left) * scale_x).max(0.0))
+                * align[0],
+            size[1] * (1.0 - fraction) * align[1],
+        ];
+    }
+    transform_glyphs(
+        glyphs,
+        [left, origin[1]],
+        [origin[0] + offset[0], origin[1] + offset[1]],
+        [scale_x, scale],
+    );
+}
+
 /// Scale glyph quads about the top-left of their grid allocation. Grid
 /// backgrounds, selection, and cursor geometry remain at the original size.
 fn scale_cell_glyphs(
@@ -2288,6 +2389,15 @@ fn scale_cell_glyphs(
     size: FractionalSize,
 ) {
     let scale = size.factor();
+    let align = text_alignment(size);
+    let target = [
+        origin[0] + cell[0] * (1.0 - scale) * align[0],
+        origin[1] + cell[1] * (1.0 - scale) * align[1],
+    ];
+    transform_glyphs(items, origin, target, [scale; 2]);
+}
+
+fn text_alignment(size: FractionalSize) -> [f32; 2] {
     let horizontal = match size.halign {
         HAlign::Left => 0.0,
         HAlign::Right => 1.0,
@@ -2298,15 +2408,20 @@ fn scale_cell_glyphs(
         VAlign::Bottom => 1.0,
         VAlign::Center => 0.5,
     };
-    let offset = [
-        cell[0] * (1.0 - scale) * horizontal,
-        cell[1] * (1.0 - scale) * vertical,
-    ];
+    [horizontal, vertical]
+}
+
+fn transform_glyphs(
+    items: &mut [(Layer, BatchKind, Instance)],
+    origin: [f32; 2],
+    target: [f32; 2],
+    scale: [f32; 2],
+) {
     for (_, _, glyph) in items {
         for axis in 0..2 {
             glyph.position[axis] =
-                origin[axis] + offset[axis] + (glyph.position[axis] - origin[axis]) * scale;
-            glyph.size[axis] *= scale;
+                target[axis] + (glyph.position[axis] - origin[axis]) * scale[axis];
+            glyph.size[axis] *= scale[axis];
         }
     }
 }

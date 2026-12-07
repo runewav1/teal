@@ -310,11 +310,21 @@ impl GlyphCache {
     /// `bold` requests synthetic embolden only when `face` is not already the
     /// primary bold face (Ghostty / WT use a real bold weight when available).
     pub fn glyph(&mut self, face: FaceId, glyph_id: u16, bold: bool) -> Option<AtlasRegion> {
+        self.glyph_at_size(face, glyph_id, bold, self.stack.size_px())
+    }
+
+    pub(crate) fn glyph_at_size(
+        &mut self,
+        face: FaceId,
+        glyph_id: u16,
+        bold: bool,
+        size_px: f32,
+    ) -> Option<AtlasRegion> {
         let synthetic = bold && !self.stack.is_bold_face(face);
         let key = GlyphKey {
             face,
             glyph_id,
-            size: PixelSize::from_px(self.stack.size_px()),
+            size: PixelSize::from_px(size_px),
             bold: synthetic,
         };
 

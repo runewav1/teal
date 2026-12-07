@@ -44,9 +44,6 @@ impl Default for OSC {
 
 impl OSC {
     pub(crate) fn fractional_size(&self) -> Option<FractionalSize> {
-        if self.scale != 1 {
-            return None;
-        }
         FractionalSize::new(self.numerator, self.denominator, self.valign, self.halign)
     }
 

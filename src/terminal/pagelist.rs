@@ -4834,8 +4834,15 @@ impl ReflowCursor {
         let src_cells = unsafe { (*src_row).cells().ptr((*src_page).memory) };
         let src_cols = usize::from(unsafe { (*src_page).size.cols });
 
+        // Text block rows use physical columns. Reflow ordinary lines around
+        // them; Screen removes blocks whose rows would split before a shrink.
+        let cells = unsafe { std::slice::from_raw_parts(src_cells, src_cols) };
+        let block_row = cells.iter().any(|cell| cell.is_text_block());
+        if block_row && self.new_rows == 0 && (self.x > 0 || self.pending_wrap) {
+            self.new_rows = 1;
+        }
         let mut cols_len = src_cols;
-        let src_wrap = unsafe { (*src_row).wrap() };
+        let src_wrap = !block_row && unsafe { (*src_row).wrap() };
         if !src_wrap {
             while cols_len > 0 {
                 let cell = unsafe { &*src_cells.add(cols_len - 1) };
@@ -4865,6 +4872,9 @@ impl ReflowCursor {
                 continue;
             }
             row_has_pins = true;
+            if block_row {
+                list.pin_mut(id).x = pin.x.min((dst_cols - 1) as CellCountInt);
+            }
             if Some(id) == cursor_pin {
                 continue;
             }
@@ -4897,7 +4907,7 @@ impl ReflowCursor {
             self.new_rows -= 1;
         }
 
-        let src_continuation = unsafe { (*src_row).wrap_continuation() };
+        let src_continuation = !block_row && unsafe { (*src_row).wrap_continuation() };
         if !src_continuation
             || (!self.pending_wrap
                 && (self.x == 0

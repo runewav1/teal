@@ -1381,6 +1381,120 @@ impl Screen {
             .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
     }
 
+    fn text_block_anchor(&mut self, pin: Pin, cell: Cell) -> Option<(Pin, page::Cell)> {
+        if let Some((dx, dy)) = cell.text_block_offset() {
+            let mut anchor = self.pages.pin_up(pin, usize::from(dy))?;
+            anchor.x = pin.x.checked_sub(dx)?;
+            let base = self.pages.pin_cells(anchor, CellSubset::All)[usize::from(anchor.x)];
+            let block = base.text_block()?;
+            (dx < block.columns() && dy < u16::from(block.scale)).then_some((anchor, base))
+        } else {
+            cell.text_block().map(|_| (pin, cell))
+        }
+    }
+
+    pub(super) fn clear_text_blocks(
+        &mut self,
+        mut pin: Pin,
+        start: usize,
+        end: usize,
+        protected: bool,
+    ) {
+        if !self.pages.pin_cells(pin, CellSubset::All)[start..end]
+            .iter()
+            .any(|cell| cell.is_text_block())
+        {
+            return;
+        }
+        let blank = self.blank_cell();
+        for x in start..end {
+            pin.x = x as CellCountInt;
+            let cell = self.pages.pin_cells(pin, CellSubset::All)[x];
+            if !cell.is_text_block() || (protected && cell.is_protected()) {
+                continue;
+            }
+            let Some((anchor, base)) = self.text_block_anchor(pin, cell) else {
+                // The anchor may have been pruned from the head of history.
+                let page = self.pages.page(pin.node);
+                let row = page.get_row(usize::from(pin.y));
+                // SAFETY: x is inside the pinned row.
+                unsafe { page.clear_cells(row, x, x + 1, blank) };
+                self.pages.pin_mark_dirty(pin);
+                continue;
+            };
+            let block = base.text_block().expect("text block anchor");
+            let left = usize::from(anchor.x);
+            for dy in 0..u16::from(block.scale) {
+                let Some(row_pin) = self.pages.pin_down(anchor, usize::from(dy)) else {
+                    break;
+                };
+                let page = self.pages.page(row_pin.node);
+                let row = page.get_row(usize::from(row_pin.y));
+                let end = (left + usize::from(block.columns())).min(usize::from(page.size.cols));
+                for column in left..end {
+                    let matches = (dy == 0 && column == left)
+                        || page.get_cells_at(usize::from(row_pin.y))[column].text_block_offset()
+                            == Some(((column - left) as u16, dy));
+                    if matches {
+                        // SAFETY: column is inside the pinned row.
+                        unsafe { page.clear_cells(row, column, column + 1, blank) };
+                    }
+                }
+                self.pages.pin_mark_dirty(row_pin);
+            }
+        }
+    }
+
+    /// Right edge of lower block rows that intersect the proposed write.
+    pub(super) fn text_block_skip(&mut self, pin: Pin, width: usize) -> Option<CellCountInt> {
+        let start = usize::from(pin.x);
+        let end = (start + width).min(self.pages.node_cols(pin.node));
+        if !self.pages.pin_cells(pin, CellSubset::All)[start..end]
+            .iter()
+            .any(|cell| cell.text_block_offset().is_some_and(|(_, dy)| dy > 0))
+        {
+            return None;
+        }
+        for x in start..end {
+            let cell = self.pages.pin_cells(pin, CellSubset::All)[x];
+            if let Some((_, dy)) = cell.text_block_offset()
+                && dy > 0
+            {
+                let target = Pin {
+                    x: x as CellCountInt,
+                    ..pin
+                };
+                if let Some((anchor, base)) = self.text_block_anchor(target, cell) {
+                    return Some(
+                        anchor.x + base.text_block().expect("text block anchor").columns(),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// Clear a block spanning a horizontal row-movement boundary. Whole
+    /// blocks on either side can move with their row headers.
+    pub(super) fn split_text_block_rows(&mut self, mut lower: Pin) {
+        let cols = self.pages.node_cols(lower.node);
+        if !self
+            .pages
+            .pin_cells(lower, CellSubset::All)
+            .iter()
+            .any(|cell| cell.text_block_offset().is_some_and(|(_, dy)| dy > 0))
+        {
+            return;
+        }
+        for x in 0..cols {
+            let cell = self.pages.pin_cells(lower, CellSubset::All)[x];
+            if cell.text_block_offset().is_some_and(|(_, dy)| dy > 0) {
+                lower.x = x as CellCountInt;
+                self.clear_text_blocks(lower, x, x + 1, false);
+            }
+        }
+    }
+
     /// Write a cell under the cursor without changing the cursor position.
     ///
     /// This mirrors `Terminal.printCell`: the overwritten cell's wide pair,
@@ -1394,7 +1508,11 @@ impl Screen {
 
         let rac = self.pages.pin_row_and_cell(pin);
         // SAFETY: `rac.cell` belongs to the cursor page.
-        let old_wide = unsafe { (*rac.cell).wide() };
+        let old = unsafe { *rac.cell };
+        if old.is_text_block() {
+            self.clear_text_blocks(pin, x, x + 1, false);
+        }
+        let old_wide = old.wide();
         if old_wide != wide {
             match old_wide {
                 Wide::Narrow | Wide::SpacerHead => {}
@@ -1555,8 +1673,11 @@ impl Screen {
         // Check a full block before touching it. The fixed-size reduction
         // lets LLVM vectorize the flag checks. Background-only cells stay on
         // the scalar path even when their style matches.
-        const CHECK_MASK: u64 =
-            Cell::MASK_CONTENT_TAG | Cell::MASK_WIDE | Cell::MASK_HYPERLINK | Cell::MASK_STYLE_ID;
+        const CHECK_MASK: u64 = Cell::MASK_CONTENT_TAG
+            | Cell::MASK_WIDE
+            | Cell::MASK_HYPERLINK
+            | Cell::MASK_STYLE_ID
+            | Cell::MASK_TEXT_BLOCK;
         let expected = template_bits & Cell::MASK_STYLE_ID;
         // SAFETY: `count` is clamped to both the input and the page row.
         let (cell_blocks, _) =
@@ -1583,6 +1704,7 @@ impl Screen {
             // `written < count` is within the columns left in the row.
             let old = unsafe { *cells.add(written) };
             if old.wide() != Wide::Narrow
+                || old.is_text_block()
                 || old.has_grapheme()
                 || old.is_hyperlink()
                 || old.style_id() != style_id
@@ -1604,7 +1726,11 @@ impl Screen {
             while written < count {
                 // SAFETY: as above.
                 let old = unsafe { *cells.add(written) };
-                if old.wide() != Wide::Narrow || old.has_grapheme() || old.is_hyperlink() {
+                if old.wide() != Wide::Narrow
+                    || old.is_text_block()
+                    || old.has_grapheme()
+                    || old.is_hyperlink()
+                {
                     break;
                 }
 
@@ -1721,8 +1847,11 @@ impl Screen {
             let immediate = self.pages.pin_left_clamp(pin, prev_left);
             let rac = self.pages.pin_row_and_cell(immediate);
             // SAFETY: `rac.cell` belongs to the pin's page.
-            if unsafe { (*rac.cell).wide() } == Wide::SpacerTail {
+            let cell = unsafe { *rac.cell };
+            if cell.wide() == Wide::SpacerTail {
                 prev_left += 1;
+            } else if let Some((dx, 0)) = cell.text_block_offset() {
+                prev_left += dx.min(immediate.x);
             }
 
             let prev_pin = self.pages.pin_left_clamp(pin, prev_left);
@@ -1772,6 +1901,11 @@ impl Screen {
                 // If there is no break, `c` is part of the grapheme in the
                 // previous cell.
                 if !grapheme_break {
+                    if unsafe { (*prev_cell).is_text_block() } {
+                        self.append_grapheme_left(prev_left, c)?;
+                        self.cursor_mark_dirty();
+                        return Ok(());
+                    }
                     match unicode::grapheme_width_effect(previous_codepoint, c) {
                         unicode::GraphemeWidthEffect::Ignore => return Ok(()),
                         unicode::GraphemeWidthEffect::Wide => {
@@ -1941,10 +2075,11 @@ impl Screen {
             };
 
             let page = self.pages.page(prev.node);
-            if page.get_cells_at(usize::from(prev.y))[usize::from(prev.x)].wide()
-                == Wide::SpacerTail
-            {
+            let cell = page.get_cells_at(usize::from(prev.y))[usize::from(prev.x)];
+            if cell.wide() == Wide::SpacerTail {
                 prev = self.pages.pin_left_clamp(pin, left + 1);
+            } else if let Some((dx, 0)) = cell.text_block_offset() {
+                prev.x = prev.x.saturating_sub(dx);
             }
 
             let page = self.pages.page(prev.node);
@@ -1964,6 +2099,14 @@ impl Screen {
             } else {
                 // Match xterm's consumption of a pending wrap.
                 self.cursor.pending_wrap = false;
+            }
+        }
+
+        while let Some(next) = self.text_block_skip(self.cursor_pin(), width) {
+            if usize::from(next) + width <= usize::from(cols) {
+                self.cursor_horizontal_absolute(next);
+            } else {
+                self.print_wrap()?;
             }
         }
 
@@ -2147,6 +2290,11 @@ impl Screen {
                 self.cursor_mark_dirty();
             } else {
                 let old_pin = self.cursor_pin();
+                let top = self
+                    .pages
+                    .pin(Point::Active(Coordinate::default()))
+                    .expect("active top");
+                self.clear_text_blocks(top, 0, usize::from(self.pages.cols), false);
                 self.pages
                     .erase_row(Point::Active(Coordinate::default()))
                     .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)?;
@@ -2196,6 +2344,9 @@ impl Screen {
         assert!(self.cursor.y < self.pages.rows - 1);
 
         let old_pin = self.cursor_pin();
+        if let Some(after) = self.pages.pin_down(old_pin, 1) {
+            self.split_text_block_rows(after);
+        }
         let grown = self
             .pages
             .grow()
@@ -2332,6 +2483,15 @@ impl Screen {
         self.kitty_images.mark_dirty();
 
         let old_pin = self.cursor_pin();
+        let top = self
+            .pages
+            .pin_up(old_pin, limit)
+            .expect("scroll region top");
+        let cols = self.pages.node_cols(top.node);
+        self.clear_text_blocks(top, 0, cols, false);
+        if let Some(after) = self.pages.pin_down(old_pin, 1) {
+            self.split_text_block_rows(after);
+        }
         self.pages
             .erase_row_bounded(
                 Point::Active(Coordinate {
@@ -2457,6 +2617,11 @@ impl Screen {
                 }
 
                 if protected {
+                    let pin = Pin {
+                        y: y as CellCountInt,
+                        ..Pin::new(chunk.node)
+                    };
+                    self.clear_text_blocks(pin, 0, self.pages.node_cols(chunk.node), true);
                     self.clear_unprotected_cells_at(chunk.node, y);
                     let page = self.pages.page(chunk.node);
                     // SAFETY: the row belongs to the chunk's page.
@@ -2467,6 +2632,11 @@ impl Screen {
                     let _ = page;
                 } else {
                     let node_cols = self.pages.node_cols(chunk.node);
+                    let pin = Pin {
+                        y: y as CellCountInt,
+                        ..Pin::new(chunk.node)
+                    };
+                    self.clear_text_blocks(pin, 0, node_cols, false);
                     self.clear_cells_at(chunk.node, y, 0, node_cols);
                     // Reset metadata but keep the blank flag clear_cells set.
                     let blank_after = unsafe { (*row).blank() };
@@ -2636,6 +2806,9 @@ impl Screen {
     /// Row, column, and reflow resizes are handled by
     /// [`PageList::resize`](pagelist::PageList::resize).
     pub fn resize(&mut self, opts: Resize) -> Result<(), ResizeError> {
+        if opts.cols < self.pages.cols || opts.rows < self.pages.rows {
+            self.clear_text_blocks_before_shrink(opts);
+        }
         // Save the page-local cursor references. Their IDs only make sense on
         // the page that interned them, and resizing can replace that page.
         let cursor_style = self.cursor.style;
@@ -2729,6 +2902,41 @@ impl Screen {
         }
 
         Ok(())
+    }
+
+    fn clear_text_blocks_before_shrink(&mut self, opts: Resize) {
+        let top = self.pages.get_top_left(Tag::Screen);
+        let mut rows = self.pages.pin_row_iterator(top, Direction::RightDown, None);
+        let new_cols = usize::from(opts.cols);
+        while let Some(pin) = rows.next(&self.pages) {
+            let width = self.pages.node_cols(pin.node);
+            if !self
+                .pages
+                .pin_cells(pin, CellSubset::All)
+                .iter()
+                .any(|cell| cell.text_block().is_some())
+            {
+                continue;
+            }
+            for x in 0..width {
+                let Some(block) = self.pages.pin_cells(pin, CellSubset::All)[x].text_block() else {
+                    continue;
+                };
+                let splits_row = new_cols < width
+                    && (x + usize::from(block.columns()) > new_cols
+                        || (opts.reflow
+                            && (0..usize::from(block.scale)).any(|dy| {
+                                self.pages.pin_down(pin, dy).is_some_and(|row| {
+                                    self.pages.pin_cells(row, CellSubset::All)[new_cols..]
+                                        .iter()
+                                        .any(|cell| !cell.is_empty())
+                                })
+                            })));
+                if u16::from(block.scale) > opts.rows || splits_row {
+                    self.clear_text_blocks(pin, x, x + 1, false);
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------------

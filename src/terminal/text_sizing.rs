@@ -1,4 +1,19 @@
-//! Layout of fractionally sized text inside its assigned grid cells.
+//! Kitty OSC 66 grid occupancy and glyph sizing.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextBlock {
+    /// Width in unscaled cells.
+    pub width: u8,
+    /// Integer scale and occupied row count.
+    pub scale: u8,
+    pub fraction: Option<FractionalSize>,
+}
+
+impl TextBlock {
+    pub fn columns(self) -> u16 {
+        u16::from(self.width) * u16::from(self.scale)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

@@ -58,7 +58,7 @@ use super::screen_set::{Key, ScreenSet};
 use super::size::CellCountInt;
 use super::style;
 use super::tabstops::Tabstops;
-use super::text_sizing::FractionalSize;
+use super::text_sizing::{FractionalSize, TextBlock};
 use super::unicode;
 use super::xt_checksum;
 
@@ -911,8 +911,7 @@ impl Terminal {
         Ok(())
     }
 
-    /// OSC 66 width overrides and single-row grapheme scaling. Explicit
-    /// multi-grapheme or wider blocks still use ordinary non-atomic cells.
+    /// OSC 66 width overrides and text blocks.
     pub(crate) fn print_text_sizing(
         &mut self,
         value: &osc::parsers::kitty_text_sizing::OSC,
@@ -924,7 +923,7 @@ impl Terminal {
 
         let width = usize::from(value.width);
         let fraction = value.fractional_size();
-        if width == 0 && fraction.is_none() {
+        if value.scale == 1 && width == 0 && fraction.is_none() {
             for ch in text.chars() {
                 self.print(ch as u32)?;
             }
@@ -942,7 +941,16 @@ impl Terminal {
                     for &cp in cluster {
                         self.print(cp)?;
                     }
-                } else if let Some(right_limit) = self.prepare_text_sizing(width)? {
+                } else if value.scale > 1 {
+                    self.print_text_block(
+                        cluster,
+                        TextBlock {
+                            width: grapheme.width,
+                            scale: value.scale,
+                            fraction,
+                        },
+                    )?;
+                } else if let Some(right_limit) = self.prepare_text_sizing(width, 1)? {
                     self.print_text_sizing_cluster(cluster, width, right_limit, fraction)?;
                 }
                 remaining = rest;
@@ -950,10 +958,20 @@ impl Terminal {
             return Ok(());
         }
 
-        let Some(right_limit) = self.prepare_text_sizing(width)? else {
+        let first = unicode::grapheme_width(&cps);
+        if value.scale > 1 || (fraction.is_some() && (first.len != cps.len() || width > 2)) {
+            return self.print_text_block(
+                &cps,
+                TextBlock {
+                    width: value.width,
+                    scale: value.scale,
+                    fraction,
+                },
+            );
+        }
+        let Some(right_limit) = self.prepare_text_sizing(width, 1)? else {
             return Ok(());
         };
-        let first = unicode::grapheme_width(&cps);
         if width <= 2 && first.len == cps.len() && first.width > 0 {
             return self.print_text_sizing_cluster(&cps, width, right_limit, fraction);
         }
@@ -986,44 +1004,134 @@ impl Terminal {
         Ok(())
     }
 
-    /// Reserve a single-row block, wrapping or shifting it into the margins.
+    fn print_text_block(
+        &mut self,
+        cps: &[u32],
+        block: TextBlock,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        let width = usize::from(block.columns());
+        let height = u16::from(block.scale);
+        let Some(right) = self.prepare_text_sizing(width, height)? else {
+            return Ok(());
+        };
+        let screen = self.screens.active_mut();
+        let (x, y) = (screen.cursor.x, screen.cursor.y);
+        let top = screen.cursor_pin();
+        for dy in 0..height {
+            let pin = screen
+                .pages
+                .pin_down(top, usize::from(dy))
+                .expect("reserved block row");
+            screen.clear_text_blocks(pin, usize::from(x), usize::from(x) + width, false);
+        }
+
+        screen.print_cell(cps[0], Wide::Narrow, charsets::Charset::Utf8);
+        if cps.len() > 1 {
+            screen.set_graphemes_left(0, &cps[1..])?;
+        }
+        // Only install occupancy after the fallible text allocation.
+        let anchor = screen.cursor_row_and_cell().cell;
+        // SAFETY: the pointer refers to the live cursor cell.
+        unsafe { (*anchor).set_text_block(block) };
+        for dy in 0..height {
+            for dx in u16::from(dy == 0)..block.columns() {
+                screen.cursor_absolute(x + dx, y + dy);
+                screen.print_cell(0, Wide::Narrow, charsets::Charset::Utf8);
+                let cell = screen.cursor_row_and_cell().cell;
+                // SAFETY: the pointer refers to the live cursor cell just written.
+                unsafe { (*cell).set_text_block_offset(dx, dy) };
+            }
+        }
+
+        let end = x + block.columns();
+        screen.cursor_absolute(end.min(right - 1), y);
+        screen.cursor.pending_wrap = end == right;
+        self.previous_char = cps.last().copied();
+        Ok(())
+    }
+
+    /// Reserve a block, wrapping or shifting it into the margins.
     fn prepare_text_sizing(
         &mut self,
         width: usize,
+        height: CellCountInt,
     ) -> Result<Option<CellCountInt>, pagelist::IncreaseCapacityError> {
-        let cursor = &self.screens.active().cursor;
-        let (x, pending) = (cursor.x, cursor.pending_wrap);
-        let (left, right) = (self.scrolling_region.left, self.scrolling_region.right + 1);
-        let limit = if x >= right { self.cols } else { right };
-        let overflow = usize::from(x) + width > usize::from(limit);
-        let wrap = self.modes.get(Mode::Wraparound) && (overflow || pending);
-        // Reject a block that cannot fit without moving the cursor.
-        let available = if wrap || (left..right).contains(&x) {
-            right - left
-        } else if x < left {
-            limit
-        } else {
-            limit - left
-        };
-        if width > usize::from(available) {
+        if height > self.rows {
             return Ok(None);
         }
-        let right_limit = if wrap {
-            self.print_wrap()?;
-            right
-        } else {
-            self.screens.active_mut().cursor.pending_wrap = false;
-            if overflow {
-                let target = limit - width as CellCountInt;
-                self.screens.active_mut().cursor_horizontal_absolute(target);
+        loop {
+            let cursor = &self.screens.active().cursor;
+            let (x, pending) = (cursor.x, cursor.pending_wrap);
+            let (left, right) = (self.scrolling_region.left, self.scrolling_region.right + 1);
+            let limit = if x >= right { self.cols } else { right };
+            let overflow = usize::from(x) + width > usize::from(limit);
+            let wrap = self.modes.get(Mode::Wraparound) && (overflow || pending);
+            // Reject a block that cannot fit without moving the cursor.
+            let available = if wrap || (left..right).contains(&x) {
+                right - left
+            } else if x < left {
+                limit
+            } else {
+                limit - left
+            };
+            if width > usize::from(available) {
+                return Ok(None);
             }
-            limit
-        };
-        if self.modes.get(Mode::Insert) {
-            self.insert_blanks(width);
-        }
+            let right_limit = if wrap {
+                self.print_wrap()?;
+                right
+            } else {
+                self.screens.active_mut().cursor.pending_wrap = false;
+                if overflow {
+                    let target = limit - width as CellCountInt;
+                    self.screens.active_mut().cursor_horizontal_absolute(target);
+                }
+                limit
+            };
+            let screen = self.screens.active_mut();
+            if let Some(next) = screen.text_block_skip(screen.cursor_pin(), width) {
+                if usize::from(next) + width <= usize::from(right_limit) {
+                    screen.cursor_horizontal_absolute(next);
+                } else if screen.cursor.y == self.rows - 1
+                    && screen.cursor.y > self.scrolling_region.bottom
+                {
+                    return Ok(None);
+                } else {
+                    self.print_wrap()?;
+                }
+                continue;
+            }
 
-        Ok(Some(right_limit))
+            let y = screen.cursor.y;
+            let in_region = self.cursor_in_scrolling_region();
+            let top = if in_region {
+                self.scrolling_region.top
+            } else {
+                0
+            };
+            let bottom = if in_region {
+                self.scrolling_region.bottom
+            } else {
+                self.rows - 1
+            };
+            if height > bottom - top + 1 {
+                return Ok(None);
+            }
+            let last_start = bottom + 1 - height;
+            if y > last_start {
+                if !in_region {
+                    return Ok(None);
+                }
+                self.scroll_up(usize::from(y - last_start))?;
+                let screen = self.screens.active_mut();
+                screen.cursor_absolute(screen.cursor.x, last_start);
+                continue;
+            }
+            if self.modes.get(Mode::Insert) {
+                self.insert_blanks(width);
+            }
+            return Ok(Some(right_limit));
+        }
     }
 
     /// Write already-segmented UTF-8 text using the width chosen by OSC 66.
@@ -1035,6 +1143,10 @@ impl Terminal {
         fraction: Option<FractionalSize>,
     ) -> Result<(), pagelist::IncreaseCapacityError> {
         let wide = if width == 2 { Wide::Wide } else { Wide::Narrow };
+        let screen = self.screens.active_mut();
+        let pin = screen.cursor_pin();
+        let x = usize::from(pin.x);
+        screen.clear_text_blocks(pin, x, x + width, false);
         self.print_cell_wide(cps[0], wide);
         if cps[0] == kitty::graphics::PLACEHOLDER {
             self.mark_cursor_kitty_placeholder();
@@ -1232,6 +1344,22 @@ impl Terminal {
 
         if insert && usize::from(self.screens.active().cursor.x) + width < usize::from(self.cols) {
             self.insert_blanks(width);
+        }
+
+        while let Some(next) = {
+            let screen = self.screens.active_mut();
+            screen.text_block_skip(screen.cursor_pin(), width)
+        } {
+            if usize::from(next) + width <= usize::from(right_limit) {
+                self.screens.active_mut().cursor_horizontal_absolute(next);
+            } else if self.screens.active().cursor.y == self.rows - 1
+                && self.screens.active().cursor.y > self.scrolling_region.bottom
+            {
+                return Ok(());
+            } else {
+                self.print_wrap()?;
+                right_limit = self.scrolling_region.right + 1;
+            }
         }
 
         self.clear_wide_at_cursor();
@@ -2153,6 +2281,7 @@ impl Terminal {
             self.scrolling_region.left > 0 || self.scrolling_region.right < self.cols - 1;
         let rem = usize::from(self.scrolling_region.bottom - start_y + 1);
         let adjusted = count.min(rem);
+        self.prepare_text_block_row_move(left, right, rem, rem - adjusted..rem);
 
         let mut dest = self.screens.active().cursor_pin();
         dest.x = 0;
@@ -2210,6 +2339,7 @@ impl Terminal {
             self.scrolling_region.left > 0 || self.scrolling_region.right < self.cols - 1;
         let rem = usize::from(self.scrolling_region.bottom - start_y + 1);
         let adjusted = count.min(rem);
+        self.prepare_text_block_row_move(left, right, rem, 0..adjusted);
 
         let mut dest = self.screens.active().cursor_pin();
         dest.x = 0;
@@ -2243,6 +2373,34 @@ impl Terminal {
             .active_mut()
             .cursor_absolute(self.scrolling_region.left, start_y);
         self.screens.active_mut().cursor.pending_wrap = false;
+    }
+
+    fn prepare_text_block_row_move(
+        &mut self,
+        left: usize,
+        right: usize,
+        rows: usize,
+        discarded: std::ops::Range<usize>,
+    ) {
+        let screen = self.screens.active_mut();
+        let top = screen.cursor_pin();
+        let affected = if left == 0 && right == usize::from(self.cols) {
+            screen.split_text_block_rows(top);
+            if let Some(after) = screen.pages.pin_down(top, rows) {
+                screen.split_text_block_rows(after);
+            }
+            discarded
+        } else {
+            // A partial-width move can also split blocks along its sides.
+            0..rows
+        };
+        for dy in affected {
+            let pin = screen
+                .pages
+                .pin_down(top, dy)
+                .expect("row in scroll region");
+            screen.clear_text_blocks(pin, left, right, false);
+        }
     }
 
     fn move_row(&mut self, src: Pin, dst: Pin, left: usize, right: usize, left_right: bool) {
@@ -2318,6 +2476,9 @@ impl Terminal {
             return;
         }
 
+        self.screens
+            .active_mut()
+            .clear_text_blocks(pin, start, end, protected);
         let blank = self.screens.active().blank_cell();
         let page = self.screens.active_mut().pages.page(pin.node);
         let row = page.get_row(usize::from(pin.y));
@@ -2370,6 +2531,12 @@ impl Terminal {
 
         let pin = self.screens.active().cursor_pin();
         let x = usize::from(pin.x);
+        self.screens.active_mut().clear_text_blocks(
+            pin,
+            x,
+            usize::from(self.scrolling_region.right) + 1,
+            false,
+        );
         let blank = self.screens.active().blank_cell();
         let page = self.screens.active_mut().pages.page(pin.node);
         let row = page.get_row(usize::from(pin.y));
@@ -2433,6 +2600,9 @@ impl Terminal {
         let x = usize::from(pin.x);
         let rem = usize::from(self.scrolling_region.right) - x + 1;
         let count = count_req.min(rem);
+        self.screens
+            .active_mut()
+            .clear_text_blocks(pin, x, x + rem, false);
         let blank = self.screens.active().blank_cell();
 
         {
@@ -6913,18 +7083,65 @@ mod tests_text_sizing {
     }
 
     #[test]
-    fn scale_parameters_are_ignored_so_width_only_is_not_advertised() {
+    fn text_sizing_scale_probe_advances_on_the_original_row() {
         let mut t = term(10, 3);
-        feed(&mut t, b"\x1b]66;s=2; \x07");
-        // The scale probe moves by the space's natural width, not s.
-        assert_eq!(1, t.screens.active().cursor.x);
+        feed(&mut t, b"\x1b]66;w=2; \x07\x1b]66;s=2; \x07");
+        assert_eq!(
+            (4, 0),
+            (t.screens.active().cursor.x, t.screens.active().cursor.y)
+        );
+        assert_eq!(Some((1, 1)), cell(&mut t, 3, 1).text_block_offset());
+    }
 
+    #[test]
+    fn scaled_explicit_width_keeps_glow_chunk_and_erases_as_one_block() {
         let mut t = term(10, 3);
-        feed(&mut t, b"\x1b]66;s=2:w=2;ab\x07");
-        // Width still works when a client also sends scale keys.
-        assert_eq!(2, t.screens.active().cursor.x);
-        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
-        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+        feed(&mut t, b"\x1b]66;s=2:n=3:d=4:w=3;Smal\x1b\\");
+        assert_eq!(6, t.screens.active().cursor.x);
+        let anchor = cell(&mut t, 0, 0);
+        assert_eq!(anchor.codepoint(), u32::from('S'));
+        assert!(anchor.has_grapheme());
+        assert_eq!(anchor.fractional_size().map(|f| f.factor()), Some(0.75));
+        assert_eq!(cell(&mut t, 5, 1).text_block_offset(), Some((5, 1)));
+        let mut render = RenderState::new();
+        render.update(&mut t);
+        assert_eq!(
+            render.row_data[0].cell(0).unwrap().grapheme,
+            &[109, 97, 108]
+        );
+
+        feed(&mut t, b"\x1b[2;2HX");
+        assert_eq!(u32::from('X'), cell(&mut t, 6, 1).codepoint());
+        feed(&mut t, b"\x1b[2;2H\x1b[X");
+        assert!(cell(&mut t, 0, 0).is_empty());
+        assert!(cell(&mut t, 5, 1).is_empty());
+        assert_eq!(u32::from('X'), cell(&mut t, 6, 1).codepoint());
+        t.screens.active().assert_integrity();
+    }
+
+    #[test]
+    fn integer_sizing_wraps_scrolls_and_preserves_block_rows_on_resize() {
+        let mut t = term(8, 4);
+        feed(&mut t, b"\x1b[3;8H\x1b]66;s=3;A\x07");
+        assert_eq!(
+            (3, 1),
+            (t.screens.active().cursor.x, t.screens.active().cursor.y)
+        );
+        assert_eq!(cell(&mut t, 2, 3).text_block_offset(), Some((2, 2)));
+
+        t.resize(Resize {
+            cols: 10,
+            rows: 4,
+            cell_size_px: None,
+        })
+        .unwrap();
+        let y = t.screens.active().cursor.y;
+        assert_eq!(cell(&mut t, 0, y).codepoint(), u32::from('A'));
+        assert_eq!(cell(&mut t, 2, y + 2).text_block_offset(), Some((2, 2)));
+        feed(&mut t, format!("\x1b[{};2HZ", y + 1).as_bytes());
+        assert!(cell(&mut t, 0, y).is_empty());
+        assert!(cell(&mut t, 2, y + 2).is_empty());
+        t.screens.active().assert_integrity();
     }
 
     #[test]
