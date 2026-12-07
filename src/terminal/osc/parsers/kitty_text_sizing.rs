@@ -11,24 +11,10 @@
 
 use crate::terminal::osc::encoding::is_safe_utf8;
 use crate::terminal::osc::{Command, Parser, State, parse_uint};
+use crate::terminal::text_sizing::FractionalSize;
+pub use crate::terminal::text_sizing::{HAlign, VAlign};
 
 pub const MAX_PAYLOAD_LENGTH: usize = 4096;
-
-/// Vertical alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VAlign {
-    Top,
-    Bottom,
-    Center,
-}
-
-/// Horizontal alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HAlign {
-    Left,
-    Right,
-    Center,
-}
 
 /// The parsed OSC 66 payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +43,13 @@ impl Default for OSC {
 }
 
 impl OSC {
+    pub(crate) fn fractional_size(&self) -> Option<FractionalSize> {
+        if self.scale != 1 {
+            return None;
+        }
+        FractionalSize::new(self.numerator, self.denominator, self.valign, self.halign)
+    }
+
     fn update(&mut self, key: u8, value: &[u8]) -> Result<(), ()> {
         // All values are numeric.
         let v = parse_uint(value, 10).ok_or(())?;

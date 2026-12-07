@@ -65,6 +65,7 @@ use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
 use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
+use crate::terminal::text_sizing::{FractionalSize, HAlign, VAlign};
 
 use super::shader::blob_message;
 
@@ -888,6 +889,7 @@ impl TextPipeline {
                 if wide == Wide::SpacerTail {
                     continue;
                 }
+                let fractional_size = cell.raw.fractional_size();
 
                 let link = !state.link_highlight.is_empty()
                     && state
@@ -896,6 +898,7 @@ impl TextPipeline {
                 let codepoint = cell.raw.codepoint();
                 let plain = plain_row
                     && !link
+                    && fractional_size.is_none()
                     && cell.style == Style::DEFAULT
                     && !matches!(
                         cell.raw.content_tag(),
@@ -1029,6 +1032,12 @@ impl TextPipeline {
                     ));
                 }
 
+                if fractional_size.is_some()
+                    && let Some(run) = ligature_run.as_mut()
+                {
+                    run.flush(cache, [cell_width, baseline], &mut items);
+                }
+                let glyph_start = items.len();
                 let codepoint = cell.raw.codepoint();
                 let builtin = (0x2500..=0x259F).contains(&codepoint)
                     && cell.grapheme.is_empty()
@@ -1099,7 +1108,11 @@ impl TextPipeline {
                     } else {
                         push_terminal_glyphs(
                             cache,
-                            ligature_run.as_mut(),
+                            if fractional_size.is_none() {
+                                ligature_run.as_mut()
+                            } else {
+                                None
+                            },
                             &cell,
                             x,
                             [cell_width, baseline],
@@ -1111,6 +1124,14 @@ impl TextPipeline {
                             &mut items,
                         );
                     }
+                }
+                if let Some(fraction) = fractional_size {
+                    scale_cell_glyphs(
+                        &mut items[glyph_start..],
+                        [cell_origin_x, row_top],
+                        [cell_width_px, cell_height],
+                        fraction,
+                    );
                 }
 
                 if cell.style.strikethrough() {
@@ -2258,6 +2279,38 @@ fn push_simple_glyph(
     ));
 }
 
+/// Scale glyph quads about the top-left of their grid allocation. Grid
+/// backgrounds, selection, and cursor geometry remain at the original size.
+fn scale_cell_glyphs(
+    items: &mut [(Layer, BatchKind, Instance)],
+    origin: [f32; 2],
+    cell: [f32; 2],
+    size: FractionalSize,
+) {
+    let scale = size.factor();
+    let horizontal = match size.halign {
+        HAlign::Left => 0.0,
+        HAlign::Right => 1.0,
+        HAlign::Center => 0.5,
+    };
+    let vertical = match size.valign {
+        VAlign::Top => 0.0,
+        VAlign::Bottom => 1.0,
+        VAlign::Center => 0.5,
+    };
+    let offset = [
+        cell[0] * (1.0 - scale) * horizontal,
+        cell[1] * (1.0 - scale) * vertical,
+    ];
+    for (_, _, glyph) in items {
+        for axis in 0..2 {
+            glyph.position[axis] =
+                origin[axis] + offset[axis] + (glyph.position[axis] - origin[axis]) * scale;
+            glyph.size[axis] *= scale;
+        }
+    }
+}
+
 /// Position a shaped terminal run whose cluster indices are cell offsets.
 fn position_cell_run(
     cache: &mut GlyphCache,
@@ -2670,6 +2723,57 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
         }
         state.clean();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn osc_text_sizing_scales_and_aligns_glyphs_without_resizing_cells() {
+    use crate::font::FontStack;
+    use crate::terminal::terminal::{Options, Terminal};
+
+    let mut terminal = Terminal::init(Options {
+        cols: 10,
+        rows: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    // SAFETY: the terminal stays alive; the stream rebinds it for each feed.
+    let mut stream = unsafe { terminal.vt_stream() };
+    stream.next_slice_with(b"\x1b[41mA\x1b]66;n=1:d=2:h=1:v=2;A\x07A", &mut terminal);
+    let mut state = RenderState::new();
+    state.update(&mut terminal);
+    let mut cache = GlyphCache::new(FontStack::load(None, 16.0).unwrap());
+    cache.set_terminal_shaping(true, &[]);
+    let (geometry, _) = TextPipeline::build_pane_geometry(
+        &mut cache,
+        &state,
+        &ColorConfig::default(),
+        false,
+        &mut Vec::new(),
+        1.0,
+        false,
+    )
+    .unwrap();
+
+    let [w, h] = geometry.cell_size;
+    let [(_, _, before), (_, _, scaled), (_, _, after)] = geometry.rows[0].items[..] else {
+        panic!("expected three text glyphs");
+    };
+    assert_eq!(scaled.size, before.size.map(|size| size * 0.5));
+    assert_eq!(
+        scaled.position,
+        [
+            w * 1.5 + before.position[0] * 0.5,
+            h * 0.25 + before.position[1] * 0.5
+        ]
+    );
+    assert_eq!(after.size, before.size);
+    assert_eq!(
+        after.position,
+        [w * 2.0 + before.position[0], before.position[1]]
+    );
+    assert_eq!(geometry.bg_cells[..3], [geometry.bg_cells[0]; 3]);
+    assert_ne!(geometry.bg_cells[0], [0; 4]);
 }
 
 #[cfg(test)]

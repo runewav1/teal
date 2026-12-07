@@ -40,7 +40,8 @@ use super::style;
 /// | `protected` | 44 |
 /// | `hyperlink` | 45 |
 /// | `semantic_content` | 46-47 |
-/// | padding | 48-63 |
+/// | fractional text sizing (Teal) | 48-59 |
+/// | padding | 60-63 |
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Cell(u64);
@@ -52,6 +53,7 @@ const WIDE_SHIFT: u32 = 42;
 const PROTECTED_SHIFT: u32 = 44;
 const HYPERLINK_SHIFT: u32 = 45;
 const SEMANTIC_SHIFT: u32 = 46;
+const FRACTIONAL_SIZE_SHIFT: u32 = 48;
 
 const TAG_MASK: u64 = 0b11 << CONTENT_TAG_SHIFT;
 const CONTENT_CODEPOINT_MASK: u64 = 0x1F_FFFF << CONTENT_SHIFT;
@@ -61,6 +63,7 @@ const WIDE_MASK: u64 = 0b11 << WIDE_SHIFT;
 const PROTECTED_BIT: u64 = 1 << PROTECTED_SHIFT;
 const HYPERLINK_BIT: u64 = 1 << HYPERLINK_SHIFT;
 const SEMANTIC_MASK: u64 = 0b11 << SEMANTIC_SHIFT;
+const FRACTIONAL_SIZE_MASK: u64 = 0xFFF << FRACTIONAL_SIZE_SHIFT;
 
 /// The content tag of a cell.
 #[repr(u8)]
@@ -263,6 +266,18 @@ impl Cell {
 
     pub const fn set_wide(&mut self, wide: Wide) {
         self.0 = (self.0 & !WIDE_MASK) | ((wide as u64) << WIDE_SHIFT);
+    }
+
+    /// Optional OSC 66 layout on the cell that holds the grapheme.
+    pub fn fractional_size(self) -> Option<super::text_sizing::FractionalSize> {
+        super::text_sizing::FractionalSize::from_bits(
+            ((self.0 & FRACTIONAL_SIZE_MASK) >> FRACTIONAL_SIZE_SHIFT) as u16,
+        )
+    }
+
+    pub(super) fn set_fractional_size(&mut self, size: super::text_sizing::FractionalSize) {
+        self.0 =
+            (self.0 & !FRACTIONAL_SIZE_MASK) | (u64::from(size.bits()) << FRACTIONAL_SIZE_SHIFT);
     }
 
     pub const fn is_protected(self) -> bool {

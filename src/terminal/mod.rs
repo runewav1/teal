@@ -58,6 +58,7 @@ pub mod tabstops;
 #[allow(clippy::module_inception)]
 pub mod terminal;
 pub mod terminfo;
+pub mod text_sizing;
 pub mod tmux;
 pub mod unicode;
 pub mod utf8_decoder;

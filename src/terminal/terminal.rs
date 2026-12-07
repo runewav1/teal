@@ -58,6 +58,7 @@ use super::screen_set::{Key, ScreenSet};
 use super::size::CellCountInt;
 use super::style;
 use super::tabstops::Tabstops;
+use super::text_sizing::FractionalSize;
 use super::unicode;
 use super::xt_checksum;
 
@@ -910,8 +911,8 @@ impl Terminal {
         Ok(())
     }
 
-    /// OSC 66 width overrides. Longer blocks use ordinary non-atomic cells;
-    /// scale and alignment are not implemented.
+    /// OSC 66 width overrides and single-row grapheme scaling. Explicit
+    /// multi-grapheme or wider blocks still use ordinary non-atomic cells.
     pub(crate) fn print_text_sizing(
         &mut self,
         value: &osc::parsers::kitty_text_sizing::OSC,
@@ -921,9 +922,9 @@ impl Terminal {
         }
         let text = std::str::from_utf8(&value.text).expect("OSC 66 parser validates UTF-8");
 
-        // Width zero is the natural-width form. Scale is ignored either way.
         let width = usize::from(value.width);
-        if width == 0 {
+        let fraction = value.fractional_size();
+        if width == 0 && fraction.is_none() {
             for ch in text.chars() {
                 self.print(ch as u32)?;
             }
@@ -931,41 +932,30 @@ impl Terminal {
         }
 
         let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
-        let cursor = &self.screens.active().cursor;
-        let (x, pending) = (cursor.x, cursor.pending_wrap);
-        let (left, right) = (self.scrolling_region.left, self.scrolling_region.right + 1);
-        let limit = if x >= right { self.cols } else { right };
-        let overflow = usize::from(x) + width > usize::from(limit);
-        let wrap = self.modes.get(Mode::Wraparound) && (overflow || pending);
-        // Reject a block that cannot fit without moving the cursor.
-        let available = if wrap || (left..right).contains(&x) {
-            right - left
-        } else if x < left {
-            limit
-        } else {
-            limit - left
-        };
-        if width > usize::from(available) {
+        if width == 0 {
+            let mut remaining = cps.as_slice();
+            while !remaining.is_empty() {
+                let grapheme = unicode::grapheme_width(remaining);
+                let (cluster, rest) = remaining.split_at(grapheme.len);
+                let width = usize::from(grapheme.width);
+                if width == 0 {
+                    for &cp in cluster {
+                        self.print(cp)?;
+                    }
+                } else if let Some(right_limit) = self.prepare_text_sizing(width)? {
+                    self.print_text_sizing_cluster(cluster, width, right_limit, fraction)?;
+                }
+                remaining = rest;
+            }
             return Ok(());
         }
-        let right_limit = if wrap {
-            self.print_wrap()?;
-            right
-        } else {
-            self.screens.active_mut().cursor.pending_wrap = false;
-            if overflow {
-                let target = limit - width as CellCountInt;
-                self.screens.active_mut().cursor_horizontal_absolute(target);
-            }
-            limit
-        };
-        if self.modes.get(Mode::Insert) {
-            self.insert_blanks(width);
-        }
 
+        let Some(right_limit) = self.prepare_text_sizing(width)? else {
+            return Ok(());
+        };
         let first = unicode::grapheme_width(&cps);
         if width <= 2 && first.len == cps.len() && first.width > 0 {
-            return self.print_text_sizing_cluster(&cps, width, right_limit);
+            return self.print_text_sizing_cluster(&cps, width, right_limit, fraction);
         }
 
         let mut used = 0usize;
@@ -982,6 +972,7 @@ impl Terminal {
                     &remaining[..grapheme.len],
                     cluster_width,
                     right_limit,
+                    None,
                 )?;
                 used += cluster_width;
             }
@@ -989,11 +980,50 @@ impl Terminal {
         }
 
         while used < width {
-            self.print_text_sizing_cluster(&[0], 1, right_limit)?;
+            self.print_text_sizing_cluster(&[0], 1, right_limit, None)?;
             used += 1;
         }
-
         Ok(())
+    }
+
+    /// Reserve a single-row block, wrapping or shifting it into the margins.
+    fn prepare_text_sizing(
+        &mut self,
+        width: usize,
+    ) -> Result<Option<CellCountInt>, pagelist::IncreaseCapacityError> {
+        let cursor = &self.screens.active().cursor;
+        let (x, pending) = (cursor.x, cursor.pending_wrap);
+        let (left, right) = (self.scrolling_region.left, self.scrolling_region.right + 1);
+        let limit = if x >= right { self.cols } else { right };
+        let overflow = usize::from(x) + width > usize::from(limit);
+        let wrap = self.modes.get(Mode::Wraparound) && (overflow || pending);
+        // Reject a block that cannot fit without moving the cursor.
+        let available = if wrap || (left..right).contains(&x) {
+            right - left
+        } else if x < left {
+            limit
+        } else {
+            limit - left
+        };
+        if width > usize::from(available) {
+            return Ok(None);
+        }
+        let right_limit = if wrap {
+            self.print_wrap()?;
+            right
+        } else {
+            self.screens.active_mut().cursor.pending_wrap = false;
+            if overflow {
+                let target = limit - width as CellCountInt;
+                self.screens.active_mut().cursor_horizontal_absolute(target);
+            }
+            limit
+        };
+        if self.modes.get(Mode::Insert) {
+            self.insert_blanks(width);
+        }
+
+        Ok(Some(right_limit))
     }
 
     /// Write already-segmented UTF-8 text using the width chosen by OSC 66.
@@ -1002,6 +1032,7 @@ impl Terminal {
         cps: &[u32],
         width: usize,
         right_limit: CellCountInt,
+        fraction: Option<FractionalSize>,
     ) -> Result<(), pagelist::IncreaseCapacityError> {
         let wide = if width == 2 { Wide::Wide } else { Wide::Narrow };
         self.print_cell_wide(cps[0], wide);
@@ -1009,6 +1040,11 @@ impl Terminal {
             self.mark_cursor_kitty_placeholder();
         }
         let screen = self.screens.active_mut();
+        if let Some(size) = fraction {
+            let cell = screen.cursor_row_and_cell().cell;
+            // SAFETY: the live cursor cell was just written and is still on this row.
+            unsafe { (*cell).set_fractional_size(size) };
+        }
         if width == 2 {
             screen.cursor_right(1);
             screen.print_cell(0, Wide::SpacerTail, charsets::Charset::Utf8);
@@ -6668,6 +6704,63 @@ mod tests_text_sizing {
         let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
         // SAFETY: the pin was resolved from the active page.
         unsafe { *rac.row }
+    }
+
+    #[test]
+    fn fractional_sizing_preserves_natural_width_and_clears_on_overwrite() {
+        let mut t = term(6, 3);
+        feed(&mut t, "\x1b]66;n=1:d=2;A界e\u{301}\x07Z".as_bytes());
+
+        assert_eq!(t.screens.active().cursor.x, 5);
+        let size = cell(&mut t, 0, 0).fractional_size().unwrap();
+        assert_eq!(size.factor(), 0.5);
+        assert_eq!(cell(&mut t, 1, 0).wide(), Wide::Wide);
+        assert_eq!(cell(&mut t, 1, 0).fractional_size(), Some(size));
+        assert_eq!(cell(&mut t, 2, 0).wide(), Wide::SpacerTail);
+        assert_eq!(cell(&mut t, 2, 0).fractional_size(), None);
+        assert!(cell(&mut t, 3, 0).has_grapheme());
+        assert_eq!(cell(&mut t, 3, 0).fractional_size(), Some(size));
+        assert_eq!(cell(&mut t, 4, 0).fractional_size(), None);
+
+        feed(&mut t, b"\x1b[HBC");
+        assert_eq!(cell(&mut t, 0, 0).fractional_size(), None);
+        assert_eq!(cell(&mut t, 1, 0).fractional_size(), None);
+        assert!(cell(&mut t, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn fractional_sizing_keeps_explicit_width_and_requires_a_proper_fraction() {
+        let mut t = term(6, 3);
+        feed(
+            &mut t,
+            b"\x1b]66;n=2:d=3:w=2:h=1:v=2;A\x07\x1b]66;n=3:d=2;B\x07",
+        );
+        assert_eq!(t.screens.active().cursor.x, 3);
+        let size = cell(&mut t, 0, 0).fractional_size().unwrap();
+        assert_eq!(size.factor(), 2.0 / 3.0);
+        assert_eq!(size.halign, super::super::text_sizing::HAlign::Right);
+        assert_eq!(size.valign, super::super::text_sizing::VAlign::Center);
+        assert_eq!(cell(&mut t, 1, 0).wide(), Wide::SpacerTail);
+        assert_eq!(cell(&mut t, 2, 0).codepoint(), u32::from('B'));
+        assert_eq!(cell(&mut t, 2, 0).fractional_size(), None);
+    }
+
+    #[test]
+    fn fractional_sizing_follows_a_wide_pair_through_reflow() {
+        let mut t = term(6, 3);
+        feed(&mut t, b"ab\x1b]66;n=1:d=2:w=2;C\x07");
+        let size = cell(&mut t, 2, 0).fractional_size().unwrap();
+        t.resize(Resize {
+            cols: 2,
+            rows: 4,
+            cell_size_px: None,
+        })
+        .unwrap();
+
+        t.screens.active().assert_integrity();
+        assert_eq!(cell(&mut t, 0, 1).codepoint(), u32::from('C'));
+        assert_eq!(cell(&mut t, 0, 1).fractional_size(), Some(size));
+        assert_eq!(cell(&mut t, 1, 1).wide(), Wide::SpacerTail);
     }
 
     #[test]
