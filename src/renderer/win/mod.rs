@@ -1389,7 +1389,7 @@ impl Renderer {
                 [clip.x as f32, clip.y as f32]
             };
             self.text.set_scissor(clip.intersection(pane.rect));
-            self.text.set_draw_transform(origin, placement.scale);
+            self.text.set_draw_transform(origin, pane.font_scale);
             let focused_trail = if pane.focused
                 && !pane.moving
                 && pane.font_origin.is_none()
@@ -1428,7 +1428,7 @@ impl Renderer {
                 surface,
                 self.text.scissor(),
                 origin,
-                placement.scale,
+                pane.font_scale,
                 draw.cell_size,
             );
             let draw_images = |layer| {

@@ -362,11 +362,8 @@ impl GridFit {
 
     /// Position the committed grid, or a scaled preview of it. Clip the preview
     /// to the padded viewport until the PTY can commit the new grid.
-    pub(crate) fn place(self, grid: (u16, u16), requested_scale: f32) -> GridPlacement {
+    pub(crate) fn place(self, grid: (u16, u16), scale: f32) -> GridPlacement {
         let (available_width, available_height) = self.padding.available(self.rect);
-        let width = u32::from(grid.0).saturating_mul(self.cell.0);
-        let height = u32::from(grid.1).saturating_mul(self.cell.1);
-        let scale = requested_scale;
         let scaled = |px| {
             if scale == 1.0 {
                 px
@@ -374,21 +371,24 @@ impl GridFit {
                 (px as f32 * scale).ceil() as u32
             }
         };
-        let (width, height) = (scaled(width), scaled(height));
+        let balanced = self.balance != PaddingBalance::False;
+        let (clip_width, clip_height) = if balanced {
+            let width = scaled(u32::from(grid.0).saturating_mul(self.cell.0));
+            let height = scaled(u32::from(grid.1).saturating_mul(self.cell.1));
+            (width.min(available_width), height.min(available_height))
+        } else {
+            (available_width, available_height)
+        };
         let mut padding = self.padding;
-        let mut clip_width = available_width;
-        let mut clip_height = available_height;
-        if self.balance != PaddingBalance::False {
+        if balanced {
             // Ghostty first fits with the explicit padding, then centers
             // within the pane. Preserve both edges on odd pixel counts.
             if available_width > 0 {
-                clip_width = width.min(available_width);
                 let remaining = self.rect.width - clip_width;
                 padding.left = remaining / 2;
                 padding.right = remaining - padding.left;
             }
             if available_height > 0 {
-                clip_height = height.min(available_height);
                 let remaining = self.rect.height - clip_height;
                 padding.top = remaining / 2;
                 if self.balance == PaddingBalance::True {
@@ -404,6 +404,7 @@ impl GridFit {
             }
         }
         GridPlacement {
+            #[cfg(any(windows, test))]
             clip: SurfaceRect {
                 x: self
                     .rect
@@ -417,16 +418,15 @@ impl GridFit {
                 height: clip_height,
             },
             padding,
-            scale,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct GridPlacement {
+    #[cfg(any(windows, test))]
     pub(crate) clip: SurfaceRect,
     pub(crate) padding: Insets,
-    pub(crate) scale: f32,
 }
 
 #[cfg(test)]
@@ -481,7 +481,6 @@ fn zoom_fit_keeps_padding_and_balances_only_after_sizing_the_grid() {
     };
     assert_eq!(smaller.grid_size(), (12, 4));
     let preview = smaller.place(smaller.grid_size(), 1.5);
-    assert_eq!(preview.scale, 1.5);
     assert_eq!(preview.padding, fit.padding);
     assert_eq!(
         preview.clip,

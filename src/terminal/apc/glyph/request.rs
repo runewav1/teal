@@ -710,25 +710,16 @@ fn base64_decoded_size(src: &[u8]) -> Option<usize> {
 }
 
 /// Decode standard base64 with padding into exactly `size` bytes.
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_base64(src: &[u8], size: usize) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(size);
-    for chunk in src.chunks_exact(4) {
-        let a = base64_value(chunk[0])?;
-        let b = base64_value(chunk[1])?;
-
-        let c_padding = chunk[2] == b'=';
-        let d_padding = chunk[3] == b'=';
-        let c = if c_padding {
-            0
-        } else {
-            base64_value(chunk[2])?
-        };
-        let d = if d_padding {
-            0
-        } else {
-            base64_value(chunk[3])?
-        };
+    let (chunks, _) = src.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        let a = base64_value(a)?;
+        let b = base64_value(b)?;
+        let c_padding = c == b'=';
+        let d_padding = d == b'=';
+        let c = if c_padding { 0 } else { base64_value(c)? };
+        let d = if d_padding { 0 } else { base64_value(d)? };
 
         // Reject non-zero trailing bits, matching the strict standard decoder.
         if c_padding && b & 0x0f != 0 {

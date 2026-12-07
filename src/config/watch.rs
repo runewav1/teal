@@ -78,6 +78,22 @@ impl ConfigWatch {
     }
 }
 
+fn affects_config(event: &Event, targets: &[PathBuf]) -> bool {
+    event.need_rescan()
+        || (!matches!(event.kind, EventKind::Access(_))
+            && event.paths.iter().any(|changed| {
+                targets.iter().any(|target| {
+                    target.ancestors().any(|part| {
+                        if cfg!(windows) {
+                            part.as_os_str().eq_ignore_ascii_case(changed.as_os_str())
+                        } else {
+                            part == changed
+                        }
+                    })
+                })
+            }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,20 +118,4 @@ mod tests {
         let unrelated = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(temporary);
         assert!(!affects_config(&unrelated, &targets));
     }
-}
-
-fn affects_config(event: &Event, targets: &[PathBuf]) -> bool {
-    event.need_rescan()
-        || (!matches!(event.kind, EventKind::Access(_))
-            && event.paths.iter().any(|changed| {
-                targets.iter().any(|target| {
-                    target.ancestors().any(|part| {
-                        if cfg!(windows) {
-                            part.as_os_str().eq_ignore_ascii_case(changed.as_os_str())
-                        } else {
-                            part == changed
-                        }
-                    })
-                })
-            }))
 }

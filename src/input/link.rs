@@ -81,14 +81,14 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate) -> Option<Link> {
             found = Some((url, true));
             break;
         }
-        if let Some(range) = path_in_gap(&line.string, gap_start..url.start, &under_pointer) {
+        if let Some(range) = path_in_gap(&line.string, gap_start..url.start, under_pointer) {
             found = Some((range, false));
             break;
         }
         gap_start = url.end;
     }
     let (range, is_uri) = found.or_else(|| {
-        path_in_gap(&line.string, gap_start..line.string.len(), &under_pointer)
+        path_in_gap(&line.string, gap_start..line.string.len(), under_pointer)
             .map(|range| (range, false))
     })?;
     let text = &line.string[range.clone()];

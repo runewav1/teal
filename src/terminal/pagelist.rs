@@ -476,6 +476,7 @@ pub struct MemoryPool {
     /// A node never moves once allocated, so raw page pointers held across page
     /// allocation remain valid, just as they do with Ghostty's heap-allocated
     /// intrusive nodes.
+    #[allow(clippy::vec_box, reason = "node addresses must survive vector growth")]
     nodes: Vec<Box<[Option<Node>; NODES_PER_CHUNK]>>,
     /// The number of node slots ever allocated.
     next_node: usize,
@@ -3704,7 +3705,7 @@ impl PageList {
             return cap;
         }
 
-        let field = match adjustment {
+        let projected = match adjustment {
             IncreaseCapacity::Styles => {
                 let used = usage.styles.used as u64;
                 let density = used * u64::from(cap.rows) / page_rows as u64;
@@ -3719,10 +3720,7 @@ impl PageList {
                 }
                 let mut result = cap;
                 result.styles = projected as u16;
-                if Page::layout(result).total_size > size::MAX_PAGE_SIZE as usize {
-                    return cap;
-                }
-                return result;
+                result
             }
             IncreaseCapacity::GraphemeBytes => {
                 let used = usage.grapheme_bytes.used as u64;
@@ -3737,10 +3735,7 @@ impl PageList {
                 }
                 let mut result = cap;
                 result.grapheme_bytes = projected as u32;
-                if Page::layout(result).total_size > size::MAX_PAGE_SIZE as usize {
-                    return cap;
-                }
-                return result;
+                result
             }
             IncreaseCapacity::StringBytes => {
                 let used = usage.string_bytes.used as u64;
@@ -3755,10 +3750,7 @@ impl PageList {
                 }
                 let mut result = cap;
                 result.string_bytes = projected as u32;
-                if Page::layout(result).total_size > size::MAX_PAGE_SIZE as usize {
-                    return cap;
-                }
-                return result;
+                result
             }
             IncreaseCapacity::HyperlinkBytes => {
                 let used = Page::hyperlink_bytes_for_count(usage.hyperlink_set.used) as u64;
@@ -3773,10 +3765,7 @@ impl PageList {
                 }
                 let mut result = cap;
                 result.hyperlink_bytes = projected as u16;
-                if Page::layout(result).total_size > size::MAX_PAGE_SIZE as usize {
-                    return cap;
-                }
-                return result;
+                result
             }
             IncreaseCapacity::HyperlinkCells => {
                 let used = usage.hyperlink_map.used as u64;
@@ -3791,16 +3780,13 @@ impl PageList {
                 }
                 let mut result = cap;
                 result.hyperlink_cells = projected as u16;
-                if Page::layout(result).total_size > size::MAX_PAGE_SIZE as usize {
-                    return cap;
-                }
-                return result;
+                result
             }
         };
-        #[allow(unreachable_code)]
-        {
-            let _ = field;
+        if Page::layout(projected).total_size > size::MAX_PAGE_SIZE as usize {
             cap
+        } else {
+            projected
         }
     }
 
