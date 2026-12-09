@@ -1,11 +1,11 @@
 //! Linux renderer backend.
 //!
-//! Increment 1 is a smoke milestone: create a native Vulkan surface for the
-//! winit window and present a solid background frame. Font metrics still come
-//! from the shared font stack so PTY sizing and pane fitting behave like the
-//! Windows backend, but no glyphs, images, cursor paint, or effects are drawn
-//! yet.
+//! Increment 2 renders real terminal text on top of the Vulkan surface: cell
+//! backgrounds, glyphs from the shared font atlas, decorations, and the cursor.
+//! Images, the cursor trail, rounded-corner compositing/floating blur, and pane
+//! swap animation remain for increment 3.
 
+mod text;
 mod vulkan;
 
 use std::time::{Duration, Instant};
@@ -25,6 +25,25 @@ use vulkan::Vulkan;
 /// Matches the Windows backend's fallback cadence until the monitor's refresh
 /// rate is supplied through [`Renderer::set_frame_interval`].
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// One pane's resolved layout for the Vulkan recorder.
+pub(super) struct PanePlan {
+    /// Index into [`text::TextFrame::panes`], in submission order.
+    pub(super) pane_index: usize,
+    pub(super) pane_rect: SurfaceRect,
+    /// Scissor for cell backgrounds and text.
+    pub(super) clip: SurfaceRect,
+    /// Grid origin after scroll offset, in surface pixels.
+    pub(super) origin: [f32; 2],
+    pub(super) font_scale: f32,
+    /// Opacity passed to the cell-background replace shader.
+    pub(super) cell_opacity: f32,
+    /// Premultiplied pane tint clear, when the pane differs from the window.
+    pub(super) tint: Option<([u8; 3], f32)>,
+    /// Unfocused-split dim overlay.
+    pub(super) dim: Option<[u8; 4]>,
+    pub(super) padding: Option<text::BackgroundPadding>,
+}
 
 pub struct Renderer {
     vk: Vulkan,
@@ -164,6 +183,7 @@ impl Renderer {
 
         if family_changed || hinting_changed {
             self.glyph_cache = load_glyph_cache(&config, self.scale_factor)?;
+            self.vk.invalidate_atlases()?;
         } else if size_changed {
             self.glyph_cache
                 .select_size(font_px)
@@ -219,7 +239,8 @@ impl Renderer {
         Ok((metrics.cell_width.max(1), metrics.cell_height.max(1)))
     }
 
-    /// Increment 1 has no glyph atlas to reclaim before a pane zoom.
+    /// The glyph atlas is rebuilt from scratch only on a font family or
+    /// hinting change, so a pane zoom has nothing to reclaim yet.
     pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
         Ok(())
     }
@@ -234,6 +255,40 @@ impl Renderer {
             padding: self.padding,
             balance: self.config.padding_balance,
             cell,
+        }
+    }
+
+    /// The grid clip rectangle. `GridPlacement::clip` is only compiled on
+    /// Windows today, so reproduce the same math here for the Vulkan scissor.
+    fn placed_clip(
+        &self,
+        fit: GridFit,
+        padding: Insets,
+        grid: (u16, u16),
+        scale: f32,
+    ) -> SurfaceRect {
+        let (available_width, available_height) = fit.padding.available(fit.rect);
+        let scaled = |px: u32| {
+            if scale == 1.0 {
+                px
+            } else {
+                (px as f32 * scale).ceil() as u32
+            }
+        };
+        let (clip_width, clip_height) =
+            if fit.balance != crate::config::window::PaddingBalance::False {
+                (
+                    scaled(u32::from(grid.0).saturating_mul(fit.cell.0)).min(available_width),
+                    scaled(u32::from(grid.1).saturating_mul(fit.cell.1)).min(available_height),
+                )
+            } else {
+                (available_width, available_height)
+            };
+        SurfaceRect {
+            x: fit.rect.x.saturating_add(padding.left.min(fit.rect.width)),
+            y: fit.rect.y.saturating_add(padding.top.min(fit.rect.height)),
+            width: clip_width,
+            height: clip_height,
         }
     }
 
@@ -266,35 +321,189 @@ impl Renderer {
 
     /// Render a frame using the terminal background color.
     pub fn render(&mut self, state: &RenderState) -> Result<()> {
+        let rect = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: self.width.max(1),
+            height: self.height.max(1),
+        };
+        let pane = PaneFrame {
+            id: 0,
+            viewport_generation: 0,
+            state,
+            generation: 0,
+            rect,
+            layout_size: [rect.width, rect.height],
+            z_index: 0,
+            floating: false,
+            float_mix: 0.0,
+            floating_opacity: None,
+            backdrop_blur: 0.0,
+            moving: false,
+            opacity: 1.0,
+            font_size: None,
+            font_scale: 1.0,
+            font_origin: None,
+            scroll_offset: 0,
+            focused: true,
+        };
         let [r, g, b] = [
             state.colors.background.r,
             state.colors.background.g,
             state.colors.background.b,
         ];
-        self.present_clear([r, g, b])
+        self.render_panes(std::slice::from_ref(&pane), None, [r, g, b])
     }
 
     /// Render a frame using the terminal background color.
+    ///
+    /// Increment 2 rebuilds all geometry every frame, so `generation` is
+    /// accepted for API parity but does not skip work yet.
     pub fn render_frame(&mut self, state: &RenderState, _generation: u64) -> Result<()> {
         self.render(state)
     }
 
     /// Render panes and an optional tab bar into one frame.
-    ///
-    /// Increment 1 clears the whole surface with `clear_rgb`; panes and the tab
-    /// bar are accepted for API parity but not drawn yet.
     pub fn render_panes(
         &mut self,
-        _panes: &[PaneFrame<'_>],
-        _tab_bar: Option<&TabBarFrame>,
+        panes: &[PaneFrame<'_>],
+        tab_bar: Option<&TabBarFrame>,
         clear_rgb: [u8; 3],
     ) -> Result<()> {
-        self.present_clear(clear_rgb)
-    }
-
-    fn present_clear(&mut self, rgb: [u8; 3]) -> Result<()> {
         let opacity = self.frame_opacity();
-        self.vk.render_clear(rgb, opacity)?;
+        let frame = text::build_frame(
+            &mut self.glyph_cache,
+            panes,
+            &self.config.colors,
+            self.config.font_size,
+            self.scale_factor,
+            opacity,
+            self.config.background_opacity_cells,
+        )?;
+        self.glyph_cache
+            .select_size(super::raster_font_px(
+                self.config.font_size,
+                self.scale_factor,
+            ))
+            .context("failed to restore the base font size after building panes")?;
+
+        let surface = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: self.width.max(1),
+            height: self.height.max(1),
+        };
+        let window_tint = self.options.tint.unwrap_or(clear_rgb);
+        let mut order: Vec<(u64, usize)> = panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| (pane.z_index, index))
+            .collect();
+        order.sort_by_key(|(z, _)| *z);
+
+        let mut plans = Vec::with_capacity(panes.len());
+        for (_, index) in order {
+            let pane = &panes[index];
+            if pane.opacity <= 0.0
+                || pane.rect.width == 0
+                || pane.rect.height == 0
+                || pane.rect.x >= surface.width
+                || pane.rect.y >= surface.height
+            {
+                continue;
+            }
+            let draw = &frame.panes[index];
+            let cell = (
+                draw.cell_size[0].max(1.0) as u32,
+                draw.cell_size[1].max(1.0) as u32,
+            );
+            let fit = self.grid_fit(
+                SurfaceRect {
+                    width: pane.layout_size[0],
+                    height: pane.layout_size[1],
+                    ..pane.rect
+                },
+                cell,
+            );
+            let placement = fit.place((pane.state.cols, pane.state.rows), pane.font_scale);
+            let mut clip = self.placed_clip(
+                fit,
+                placement.padding,
+                (pane.state.cols, pane.state.rows),
+                pane.font_scale,
+            );
+            let grid_origin = if let Some([x, y]) = pane.font_origin {
+                let x = pane.rect.x as f32 + x;
+                let y = pane.rect.y as f32 + y;
+                clip.width = clip
+                    .x
+                    .saturating_add(clip.width)
+                    .saturating_sub(x.floor() as u32);
+                clip.height = clip
+                    .y
+                    .saturating_add(clip.height)
+                    .saturating_sub(y.floor() as u32);
+                clip.x = x.floor() as u32;
+                clip.y = y.floor() as u32;
+                [x, y]
+            } else {
+                [clip.x as f32, clip.y as f32]
+            };
+            if pane.state.overscan.below != 0 {
+                let grid_height =
+                    (f32::from(pane.state.rows) * draw.cell_size[1] * pane.font_scale).ceil();
+                clip.height = clip.height.min(grid_height as u32);
+            }
+            let scroll_offset = pane.scroll_offset as f32 * pane.font_scale;
+            let origin = [grid_origin[0], grid_origin[1] - scroll_offset];
+            let clip = clip.intersection(pane.rect);
+
+            let pane_opacity = pane.background_opacity(opacity);
+            let bg = pane.state.colors.background;
+            let pane_bg = [bg.r, bg.g, bg.b];
+            let pane_tint = self.options.tint.unwrap_or(pane_bg);
+            let tint = (pane.floating
+                || pane.moving
+                || pane_tint != window_tint
+                || pane.is_composited(opacity))
+            .then_some((pane_tint, pane_opacity));
+            let cell_opacity = if self.config.background_opacity_cells {
+                pane_opacity
+            } else {
+                1.0
+            };
+            let padding = padding_extension(
+                self.config.padding_color,
+                pane.state,
+                pane.rect,
+                clip,
+                pane.scroll_offset,
+                cell.1,
+            );
+            plans.push(PanePlan {
+                pane_index: index,
+                pane_rect: pane.rect,
+                clip,
+                origin,
+                font_scale: pane.font_scale,
+                cell_opacity,
+                tint,
+                dim: self
+                    .config
+                    .splits
+                    .overlay(pane.focused, panes.len(), pane_bg),
+                padding,
+            });
+        }
+
+        self.vk.render_panes(
+            &frame,
+            &self.glyph_cache,
+            &plans,
+            tab_bar,
+            window_tint,
+            opacity,
+        )?;
         self.last_frame_at = Some(Instant::now());
         Ok(())
     }
@@ -346,6 +555,28 @@ impl Renderer {
     pub fn next_frame_deadline(&self) -> Option<Instant> {
         None
     }
+}
+
+fn padding_extension(
+    mode: crate::config::window::PaddingColor,
+    state: &RenderState,
+    rect: SurfaceRect,
+    grid_clip: SurfaceRect,
+    scroll_offset: u32,
+    cell_height: u32,
+) -> Option<text::BackgroundPadding> {
+    if grid_clip.width == 0 || grid_clip.height == 0 {
+        return None;
+    }
+    let [extend_top, extend_bottom] =
+        super::padding::extended_rows_at_offset(mode, state, scroll_offset, cell_height)?;
+    Some(text::BackgroundPadding {
+        rect,
+        extend_top,
+        extend_bottom,
+        viewport_rows: state.rows,
+        scroll_offset,
+    })
 }
 
 fn load_glyph_cache(config: &RendererConfig, scale_factor: f32) -> Result<GlyphCache> {
