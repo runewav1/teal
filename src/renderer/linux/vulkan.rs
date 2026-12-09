@@ -1,9 +1,10 @@
 //! Native Vulkan backend for the Linux renderer.
 //!
-//! Increment 1 cleared every presented image. Increment 2 adds the text
+//! Increment 1 cleared every presented image. Increment 2 added the text
 //! pipeline: one render pass with a load-clear, instanced glyph/solid/cell
 //! background draws, cached atlas textures, uploaded dirty atlas pages, and a
-//! permanent frame-dump debug aid (`TEAL_FRAME_DUMP`).
+//! permanent frame-dump debug aid (`TEAL_FRAME_DUMP`). Increment 3 adds Kitty
+//! image textures/draws and the cursor-trail pipeline.
 //!
 //! Synchronization follows the usual Vulkan swapchain rules:
 //!
@@ -14,31 +15,41 @@
 //!   an older submission that used it is still in flight. The frame fence is
 //!   still the one recycled by the next frame in that slot.
 //!
-//! Atlas and cell-background uploads are submitted on the queue and waited
-//! before the frame command buffer when anything changed. Steady-state frames
-//! with no dirty atlas pages and no cell backgrounds submit no uploads.
+//! Atlas, cell-background, and terminal-image uploads are submitted on the
+//! queue and waited before the frame command buffer when anything changed.
+//! Replacing a terminal image's resident set waits the device idle so no older
+//! frame can sample a destroyed texture or descriptor set, mirroring the
+//! cell-bg growth discipline. Steady-state frames with no dirty uploads submit
+//! no uploads.
 //!
 //! Set `TEAL_VULKAN_DEBUG=1` to print the selected device, format, extent, and
 //! composite alpha at startup. Set `TEAL_FRAME_DUMP=<path>` to write the first
 //! frame containing glyph text as a binary PPM (P6) for verification; an empty
 //! pre-prompt frame is skipped so the dump has content.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::io::Write as _;
 use std::mem::size_of;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ash::khr;
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 use super::PanePlan;
+use super::image::ImageDraws;
 use super::text::{BatchKind, Instance, Layer, TextFrame};
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, PAGE_SIZE};
+use crate::renderer::SurfaceRect;
 use crate::renderer::TabBarFrame;
+use crate::renderer::cursor_trail::TrailQuad;
+use crate::terminal::kitty::graphics_command::Format;
+use crate::terminal::kitty::graphics_pixel::rgba_from_format;
+use crate::terminal::render::{ImageLayer, ImagePixels};
 
 /// Frames the CPU may record ahead of the GPU.
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -54,6 +65,10 @@ const FORMAT_PREFERENCES: [vk::Format; 4] = [
 
 const VERTEX_SHADER: &[u8] = include_bytes!("shaders/text.vert.spv");
 const FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/text.frag.spv");
+const IMAGE_VERTEX_SHADER: &[u8] = include_bytes!("shaders/image.vert.spv");
+const IMAGE_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/image.frag.spv");
+const TRAIL_VERTEX_SHADER: &[u8] = include_bytes!("shaders/trail.vert.spv");
+const TRAIL_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/trail.frag.spv");
 
 /// Mirrors the GLSL push-constant block. Keep the field order in sync with
 /// `src/renderer/linux/shaders/text.{vert,frag}`.
@@ -72,6 +87,34 @@ struct PushConstants {
     use_linear: u32,
     srgb_target: u32,
     cell_origin_y: u32,
+}
+
+/// Push constants for one terminal image quad. Keep in sync with
+/// `src/renderer/linux/shaders/image.{vert,frag}`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ImagePushConstants {
+    dst_rect: [f32; 4],
+    src_rect: [f32; 4],
+    position_scale: [f32; 2],
+    texel_size: [f32; 2],
+    alpha: f32,
+    srgb_target: u32,
+}
+
+/// Push constants for the cursor trail. Keep in sync with
+/// `src/renderer/linux/shaders/trail.{vert,frag}`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrailPushConstants {
+    corners01: [f32; 4],
+    corners23: [f32; 4],
+    cursor_rect: [f32; 4],
+    color: [f32; 4],
+    position_scale: [f32; 2],
+    padding: [f32; 2],
+    srgb_target: u32,
+    _pad: u32,
 }
 
 /// One GPU texture with its cached descriptor set.
@@ -150,6 +193,16 @@ struct CellTexture {
     capacity: (u32, u32),
 }
 
+/// One decoded terminal image texture, keyed by the content generation.
+struct ImageTexture {
+    generation: u64,
+    width: u32,
+    height: u32,
+    texture: Texture,
+    /// Whether the pixels reached the queue and the layout is sampleable.
+    uploaded: bool,
+}
+
 /// One pane's cell-color bitmap packed into a horizontal band of the shared
 /// cell texture.
 #[derive(Clone, Copy)]
@@ -214,6 +267,10 @@ pub(crate) struct Vulkan {
     glyph_pipeline: vk::Pipeline,
     solid_pipeline: vk::Pipeline,
     opaque_pipeline: vk::Pipeline,
+    image_pipeline: vk::Pipeline,
+    trail_pipeline: vk::Pipeline,
+    /// The trail pipeline has no descriptor sets, so it uses its own layout.
+    trail_pipeline_layout: vk::PipelineLayout,
 
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -223,6 +280,7 @@ pub(crate) struct Vulkan {
     dummy_texture: Option<Texture>,
     atlas_textures: Vec<AtlasTexture>,
     cell_texture: Option<CellTexture>,
+    image_textures: Vec<ImageTexture>,
 
     /// Whether the first-frame PPM dump has been attempted.
     frame_dumped: bool,
@@ -406,6 +464,9 @@ impl Vulkan {
             glyph_pipeline: vk::Pipeline::null(),
             solid_pipeline: vk::Pipeline::null(),
             opaque_pipeline: vk::Pipeline::null(),
+            image_pipeline: vk::Pipeline::null(),
+            trail_pipeline: vk::Pipeline::null(),
+            trail_pipeline_layout: vk::PipelineLayout::null(),
             descriptor_set_layout,
             descriptor_pool,
             nearest_sampler,
@@ -413,6 +474,7 @@ impl Vulkan {
             dummy_texture: None,
             atlas_textures: Vec::new(),
             cell_texture: None,
+            image_textures: Vec::new(),
             frame_dumped: false,
         };
         vk.create_dummy_texture()?;
@@ -453,6 +515,10 @@ impl Vulkan {
         frame: &TextFrame,
         cache: &GlyphCache,
         plans: &[PanePlan],
+        image_draws: &[ImageDraws],
+        pane_trails: &[Option<TrailQuad>],
+        hopping_trail: Option<&TrailQuad>,
+        image_sources: &HashMap<u64, &ImagePixels>,
         tab_bar: Option<&TabBarFrame>,
         clear_rgb: [u8; 3],
         opacity: f32,
@@ -516,8 +582,9 @@ impl Vulkan {
 
         // Pack each pane's cell-color bitmap into a band of the shared texture.
         let bands = self.cell_bands(frame);
+        self.prepare_image_textures(image_sources)?;
         self.ensure_cell_texture(&bands)?;
-        self.upload_textures(cache, frame, &bands)?;
+        self.upload_textures(cache, frame, &bands, image_sources)?;
 
         let (bg_base, bg_instances) = self.build_bg_instances(frame, &bands);
         self.upload_instances(slot, frame, &bg_instances)?;
@@ -530,6 +597,9 @@ impl Vulkan {
             image_index,
             frame,
             plans,
+            image_draws,
+            pane_trails,
+            hopping_trail,
             tab_bar,
             clear_rgb,
             opacity,
@@ -659,6 +729,53 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Match the resident image textures to this frame's decoded generations.
+    ///
+    /// A different set means an older frame may still sample a texture that is
+    /// about to be destroyed, so wait the device idle exactly like the cell-bg
+    /// growth path. Pixels are uploaded later by [`Self::upload_textures`].
+    fn prepare_image_textures(&mut self, sources: &HashMap<u64, &ImagePixels>) -> Result<()> {
+        let current = self.image_textures.len() == sources.len()
+            && self.image_textures.iter().all(|texture| {
+                texture.uploaded
+                    && sources.get(&texture.generation).is_some_and(|pixels| {
+                        pixels.width == texture.width && pixels.height == texture.height
+                    })
+            });
+        if current {
+            return Ok(());
+        }
+        if self.image_textures.is_empty() && sources.is_empty() {
+            return Ok(());
+        }
+
+        // SAFETY: device idle makes every in-flight frame complete before the
+        // old textures and their descriptor sets are destroyed.
+        unsafe { self.device.device_wait_idle() }
+            .map_err(|err| anyhow!("failed to wait for the Vulkan device: {err:?}"))?;
+        self.image_textures.clear();
+
+        for (&generation, pixels) in sources {
+            if pixels.width == 0 || pixels.height == 0 {
+                continue;
+            }
+            let texture = self.create_texture(
+                pixels.width,
+                pixels.height,
+                vk::Format::R8G8B8A8_SRGB,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            self.image_textures.push(ImageTexture {
+                generation,
+                width: pixels.width,
+                height: pixels.height,
+                texture,
+                uploaded: false,
+            });
+        }
+        Ok(())
+    }
+
     fn build_bg_instances(&self, frame: &TextFrame, bands: &[CellBand]) -> (u32, Vec<Instance>) {
         let Some(cell) = &self.cell_texture else {
             return (frame.instances.len() as u32, Vec::new());
@@ -749,6 +866,9 @@ impl Vulkan {
         image_index: usize,
         frame: &TextFrame,
         plans: &[PanePlan],
+        image_draws: &[ImageDraws],
+        pane_trails: &[Option<TrailQuad>],
+        hopping_trail: Option<&TrailQuad>,
         tab_bar: Option<&TabBarFrame>,
         clear_rgb: [u8; 3],
         opacity: f32,
@@ -835,10 +955,9 @@ impl Vulkan {
         // The DX12 backend clears the tab bar and pane rectangles with
         // ClearRenderTargetView. vkCmdClearAttachments is the direct analogue
         // and keeps the same premultiplied clear semantics.
-        // TODO(increment 3): images (below/above text), cursor trail, rounded
-        // mask/compositing, floating blur, and pane-swap animation are not
-        // recorded yet. The text layers above mirror the DX12 order so those
-        // hooks can be inserted without moving the existing draws.
+        // Rounded mask/compositing, floating blur, and pane-swap animation are
+        // still increment 4. The image and trail hooks below mirror the DX12
+        // layer order.
         if let Some(bar) = tab_bar {
             self.clear_rect(command_buffer, bar.rect, bar.inactive, opacity);
             if let Some(active) = bar.tabs.get(bar.active) {
@@ -846,9 +965,14 @@ impl Vulkan {
             }
         }
 
-        for plan in plans {
+        for (plan_index, plan) in plans.iter().enumerate() {
             if let Some((rgb, tint_opacity)) = plan.tint {
                 self.clear_rect(command_buffer, plan.pane_rect, rgb, tint_opacity);
+            }
+
+            // BelowBackground images sit under the cell backgrounds.
+            if let Some(draws) = image_draws.get(plan_index) {
+                self.draw_images(command_buffer, draws, ImageLayer::BelowBackground);
             }
 
             let draw = &frame.panes[plan.pane_index];
@@ -912,9 +1036,21 @@ impl Vulkan {
             }
 
             self.set_scissor(command_buffer, plan.clip);
+            // BelowText images sit above cell backgrounds and below glyphs.
+            if let Some(draws) = image_draws.get(plan_index) {
+                self.draw_images(command_buffer, draws, ImageLayer::BelowText);
+            }
             self.draw_batches(command_buffer, frame, plan, Layer::Background)?;
+            // The trail goes over cell backgrounds and under glyphs and the
+            // live cursor (its shader masks the cursor rectangle).
+            if let Some(quad) = pane_trails.get(plan_index).and_then(Option::as_ref) {
+                self.draw_trail(command_buffer, quad, plan.clip);
+            }
             self.draw_batches(command_buffer, frame, plan, Layer::Text)?;
             self.draw_batches(command_buffer, frame, plan, Layer::Overlay)?;
+            if let Some(draws) = image_draws.get(plan_index) {
+                self.draw_images(command_buffer, draws, ImageLayer::AboveText);
+            }
 
             if let Some(color) = plan.dim {
                 self.set_scissor(command_buffer, plan.pane_rect);
@@ -938,6 +1074,18 @@ impl Vulkan {
                     self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
                 }
             }
+        }
+
+        // A terminal-hopping trail crosses pane boundaries, so it is drawn on
+        // top of every pane, like the DX12 max-z layer.
+        if let Some(quad) = hopping_trail {
+            let surface = SurfaceRect {
+                x: 0,
+                y: 0,
+                width: self.extent.width,
+                height: self.extent.height,
+            };
+            self.draw_trail(command_buffer, quad, surface);
         }
 
         // SAFETY: the render pass was begun above and no second subpass is
@@ -1082,6 +1230,117 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Draw one pane's image quads for a layer. The image pipeline owns its
+    /// viewport/scissor state, mirroring `ImageDraws::draw` on DX12.
+    fn draw_images(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        draws: &ImageDraws,
+        layer: ImageLayer,
+    ) {
+        let mut scissor_set = false;
+        for quad in draws.quads.iter().filter(|quad| quad.layer == layer) {
+            let Some(texture) = self
+                .image_textures
+                .iter()
+                .find(|texture| texture.generation == quad.generation && texture.uploaded)
+            else {
+                continue;
+            };
+            if !scissor_set {
+                self.set_scissor(command_buffer, draws.clip);
+                scissor_set = true;
+            }
+            let push = ImagePushConstants {
+                dst_rect: quad.dst,
+                src_rect: quad.src,
+                position_scale: self.position_scale(),
+                texel_size: quad.texel,
+                alpha: quad.alpha,
+                srgb_target: self.srgb_target(),
+            };
+            // SAFETY: the image pipeline uses the shared pipeline layout, the
+            // descriptor set points at this texture, and the push constant
+            // block fits the layout's range.
+            unsafe {
+                self.device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.image_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    &[texture.texture.set],
+                    &[],
+                );
+                let bytes = std::slice::from_raw_parts(
+                    &push as *const ImagePushConstants as *const u8,
+                    size_of::<ImagePushConstants>(),
+                );
+                self.device.cmd_push_constants(
+                    command_buffer,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytes,
+                );
+                self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
+            }
+        }
+    }
+
+    /// Draw one cursor-trail quad. The trail pipeline has no descriptors.
+    fn draw_trail(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        quad: &TrailQuad,
+        scissor: SurfaceRect,
+    ) {
+        let opacity = quad.opacity.clamp(0.0, 1.0);
+        let [c0, c1, c2, c3] = quad.corners;
+        let push = TrailPushConstants {
+            corners01: [c0[0], c0[1], c1[0], c1[1]],
+            corners23: [c2[0], c2[1], c3[0], c3[1]],
+            cursor_rect: quad.cursor_rect,
+            color: [
+                quad.color[0] * opacity,
+                quad.color[1] * opacity,
+                quad.color[2] * opacity,
+                opacity,
+            ],
+            position_scale: self.position_scale(),
+            padding: [0.0, 0.0],
+            srgb_target: self.srgb_target(),
+            _pad: 0,
+        };
+        self.set_scissor(command_buffer, scissor);
+        // SAFETY: the trail pipeline was created with `trail_pipeline_layout`,
+        // which declares this push-constant range, and it needs no descriptor
+        // set.
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.trail_pipeline,
+            );
+            let bytes = std::slice::from_raw_parts(
+                &push as *const TrailPushConstants as *const u8,
+                size_of::<TrailPushConstants>(),
+            );
+            self.device.cmd_push_constants(
+                command_buffer,
+                self.trail_pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytes,
+            );
+            self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
+        }
+    }
+
     fn bind_pipeline(
         &self,
         command_buffer: vk::CommandBuffer,
@@ -1197,9 +1456,20 @@ impl Vulkan {
             self.extent,
         )?;
         self.pipeline_layout = create_pipeline_layout(&self.device, self.descriptor_set_layout)?;
+        self.trail_pipeline_layout = create_trail_pipeline_layout(&self.device)?;
         self.glyph_pipeline = self.create_graphics_pipeline(true)?;
         self.solid_pipeline = self.create_graphics_pipeline(true)?;
         self.opaque_pipeline = self.create_graphics_pipeline(false)?;
+        self.image_pipeline = self.create_quad_pipeline(
+            IMAGE_VERTEX_SHADER,
+            IMAGE_FRAGMENT_SHADER,
+            self.pipeline_layout,
+        )?;
+        self.trail_pipeline = self.create_quad_pipeline(
+            TRAIL_VERTEX_SHADER,
+            TRAIL_FRAGMENT_SHADER,
+            self.trail_pipeline_layout,
+        )?;
         Ok(())
     }
 
@@ -1307,6 +1577,95 @@ impl Vulkan {
         }
         pipelines
             .map_err(|(_, err)| anyhow!("failed to create the Vulkan text pipeline: {err:?}"))
+            .map(|pipelines| pipelines[0])
+    }
+
+    /// Create a full-surface quad pipeline from a vertex/fragment pair. Used by
+    /// the image and cursor-trail passes, which generate six vertices and carry
+    /// everything else in push constants.
+    fn create_quad_pipeline(
+        &self,
+        vertex_bytes: &[u8],
+        fragment_bytes: &[u8],
+        layout: vk::PipelineLayout,
+    ) -> Result<vk::Pipeline> {
+        // SAFETY: the embedded SPIR-V was produced from the checked-in GLSL by
+        // glslang and validated with spirv-val.
+        let vertex_code = load_spirv(vertex_bytes)?;
+        let fragment_code = load_spirv(fragment_bytes)?;
+        let vertex_module = create_shader_module(&self.device, &vertex_code)?;
+        let fragment_module = match create_shader_module(&self.device, &fragment_code) {
+            Ok(module) => module,
+            Err(err) => {
+                // SAFETY: the vertex module is no longer used after this error.
+                unsafe { self.device.destroy_shader_module(vertex_module, None) };
+                return Err(err);
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex_module)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment_module)
+                .name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // Both passes output premultiplied color, matching DX12's
+        // ONE / INV_SRC_ALPHA blend.
+        let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(std::slice::from_ref(&blend_attachment));
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(self.render_pass)
+            .subpass(0);
+        // SAFETY: all create-info pointers borrow locals that outlive this
+        // call and the render pass/layout belong to this device.
+        let pipelines = unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+        };
+        // SAFETY: the shader modules are no longer needed once the pipeline is
+        // created (or creation failed).
+        unsafe {
+            self.device.destroy_shader_module(vertex_module, None);
+            self.device.destroy_shader_module(fragment_module, None);
+        }
+        pipelines
+            .map_err(|(_, err)| anyhow!("failed to create a Vulkan quad pipeline: {err:?}"))
             .map(|pipelines| pipelines[0])
     }
 
@@ -1617,6 +1976,7 @@ impl Vulkan {
         cache: &GlyphCache,
         frame: &TextFrame,
         bands: &[CellBand],
+        image_sources: &HashMap<u64, &ImagePixels>,
     ) -> Result<()> {
         let mut jobs: Vec<AtlasUploadJob> = Vec::new();
         for &(kind, page, dirty) in &frame.pending_uploads {
@@ -1666,6 +2026,7 @@ impl Vulkan {
         }
 
         let needs_cell_upload = !bands.is_empty();
+        let needs_image_upload = self.image_textures.iter().any(|image| !image.uploaded);
         let needs_atlas_upload = jobs.iter().any(|job| {
             job.dirty.is_some()
                 || self
@@ -1674,7 +2035,7 @@ impl Vulkan {
                     .find(|entry| entry.kind == job.kind && entry.page == job.page)
                     .is_some_and(|entry| entry.texture.layout == vk::ImageLayout::UNDEFINED)
         });
-        if !needs_cell_upload && !needs_atlas_upload {
+        if !needs_cell_upload && !needs_image_upload && !needs_atlas_upload {
             return Ok(());
         }
 
@@ -1894,6 +2255,110 @@ impl Vulkan {
             staging_buffers.push(staging);
         }
 
+        for index in 0..self.image_textures.len() {
+            if self.image_textures[index].uploaded {
+                continue;
+            }
+            let generation = self.image_textures[index].generation;
+            let Some(pixels) = image_sources.get(&generation) else {
+                continue;
+            };
+            let channels = match pixels.format {
+                Format::Rgba => 4,
+                Format::Rgb => 3,
+                Format::GrayAlpha => 2,
+                Format::Gray => 1,
+                Format::Png => bail!("expected decoded terminal image pixels"),
+            };
+            ensure!(
+                pixels.width != 0
+                    && pixels.height != 0
+                    && pixels.data.len()
+                        == pixels.width as usize * pixels.height as usize * channels,
+                "invalid terminal image dimensions or pixel length",
+            );
+            let rgba: Cow<'_, [u8]> = if pixels.format == Format::Rgba {
+                Cow::Borrowed(&pixels.data)
+            } else {
+                Cow::Owned(rgba_from_format(pixels.format, &pixels.data))
+            };
+            let mut data = Vec::with_capacity(rgba.len());
+            // Filter already-premultiplied pixels so transparent texels do not
+            // introduce color fringes in resized images. This mirrors DX12.
+            for &[red, green, blue, alpha] in rgba.as_chunks::<4>().0 {
+                let premultiply =
+                    |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+                data.extend_from_slice(&[
+                    premultiply(red),
+                    premultiply(green),
+                    premultiply(blue),
+                    alpha,
+                ]);
+            }
+            let staging =
+                self.create_host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            // SAFETY: the staging buffer is host visible and large enough.
+            let ptr = unsafe {
+                self.device
+                    .map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
+            }
+            .map_err(|err| anyhow!("failed to map an image staging buffer: {err:?}"))?;
+            // SAFETY: the destination was mapped above and has `data.len()`
+            // bytes; the mapping is released immediately after the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+                self.device.unmap_memory(staging.memory);
+            }
+
+            let image = self.image_textures[index].texture.image;
+            let old_layout = self.image_textures[index].texture.layout;
+            let (src_stage, src_access) = if old_layout == vk::ImageLayout::UNDEFINED {
+                (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::SHADER_READ,
+                )
+            };
+            transition_image(
+                &self.device,
+                self.upload_command_buffer,
+                image,
+                old_layout,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                src_access,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            copy_buffer_to_image_region(
+                &self.device,
+                self.upload_command_buffer,
+                staging.buffer,
+                0,
+                image,
+                0,
+                0,
+                pixels.width,
+                pixels.height,
+            );
+            transition_image(
+                &self.device,
+                self.upload_command_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            );
+            staging_buffers.push(staging);
+        }
+
         // SAFETY: all recorded operations target valid objects owned by this
         // renderer.
         unsafe { self.device.end_command_buffer(self.upload_command_buffer) }
@@ -1915,6 +2380,12 @@ impl Vulkan {
         }
         if let Some(cell) = &mut self.cell_texture {
             cell.texture.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        // Only cache the new image textures after the queue has consumed their
+        // copies, mirroring DX12's post-submit residency update.
+        for texture in &mut self.image_textures {
+            texture.texture.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            texture.uploaded = true;
         }
         drop(staging_buffers);
         Ok(())
@@ -2043,10 +2514,16 @@ impl Vulkan {
                 self.glyph_pipeline,
                 self.solid_pipeline,
                 self.opaque_pipeline,
+                self.image_pipeline,
+                self.trail_pipeline,
             ] {
                 if pipeline != vk::Pipeline::null() {
                     self.device.destroy_pipeline(pipeline, None);
                 }
+            }
+            if self.trail_pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.trail_pipeline_layout, None);
             }
             if self.pipeline_layout != vk::PipelineLayout::null() {
                 self.device
@@ -2060,6 +2537,9 @@ impl Vulkan {
         self.glyph_pipeline = vk::Pipeline::null();
         self.solid_pipeline = vk::Pipeline::null();
         self.opaque_pipeline = vk::Pipeline::null();
+        self.image_pipeline = vk::Pipeline::null();
+        self.trail_pipeline = vk::Pipeline::null();
+        self.trail_pipeline_layout = vk::PipelineLayout::null();
         self.pipeline_layout = vk::PipelineLayout::null();
         self.render_pass = vk::RenderPass::null();
     }
@@ -2095,6 +2575,7 @@ impl Drop for Vulkan {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.cell_texture = None;
+            self.image_textures.clear();
             self.atlas_textures.clear();
             self.dummy_texture = None;
             for slot in &mut self.slots {
@@ -2433,10 +2914,10 @@ fn create_descriptor_set_layout(device: &ash::Device) -> Result<vk::DescriptorSe
 fn create_descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
     let sizes = [vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .descriptor_count(256)];
+        .descriptor_count(2048)];
     let info = vk::DescriptorPoolCreateInfo::default()
         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-        .max_sets(128)
+        .max_sets(1024)
         .pool_sizes(&sizes);
     // SAFETY: the create info borrows locals that outlive this call.
     unsafe { device.create_descriptor_pool(&info, None) }
@@ -2479,6 +2960,18 @@ fn create_pipeline_layout(
     // SAFETY: the create info borrows locals that outlive this call.
     unsafe { device.create_pipeline_layout(&info, None) }
         .map_err(|err| anyhow!("failed to create the Vulkan pipeline layout: {err:?}"))
+}
+
+fn create_trail_pipeline_layout(device: &ash::Device) -> Result<vk::PipelineLayout> {
+    let range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(size_of::<TrailPushConstants>() as u32);
+    let info =
+        vk::PipelineLayoutCreateInfo::default().push_constant_ranges(std::slice::from_ref(&range));
+    // SAFETY: the create info borrows locals that outlive this call.
+    unsafe { device.create_pipeline_layout(&info, None) }
+        .map_err(|err| anyhow!("failed to create the Vulkan trail pipeline layout: {err:?}"))
 }
 
 fn create_shader_module(device: &ash::Device, code: &[u32]) -> Result<vk::ShaderModule> {

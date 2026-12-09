@@ -60,11 +60,21 @@ pub(super) struct Batch {
     pub count: u32,
 }
 
+/// The cursor as drawn in the last frame, for effects that track it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DrawnCursor {
+    /// `[left, top, right, bottom]` in pixels, relative to the grid origin.
+    pub rect: [f32; 4],
+    pub color: [u8; 3],
+}
+
 /// Batches and cell-color bitmap for one pane in the assembled frame.
 #[derive(Debug, Clone)]
 pub(super) struct PaneDraw {
     /// Batch range within [`TextFrame::batches`].
     pub batch_range: Range<usize>,
+    /// The pane's cursor, if visible.
+    pub cursor: Option<DrawnCursor>,
     /// Index into [`TextFrame::frame_bgs`], when the pane has explicit fills.
     pub bg_index: Option<usize>,
     pub bg_cols: u16,
@@ -117,6 +127,7 @@ struct PaneGeometry {
     cols: u16,
     row_count: u16,
     cell_size: [f32; 2],
+    cursor: Option<DrawnCursor>,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
 }
@@ -189,6 +200,7 @@ fn build_pane_geometry(
             metrics.cell_width.max(1) as f32,
             metrics.cell_height.max(1) as f32,
         ],
+        cursor: None,
         instances: Vec::new(),
         batches: Vec::new(),
     };
@@ -534,6 +546,7 @@ fn fill_pane_geometry(
     let mut cursor_items = Vec::new();
     if let Some(cursor) = cursor {
         cursor.push_items(&mut cursor_items);
+        geometry.cursor = Some(cursor.drawn());
     }
     assemble_pane_geometry(geometry, &cursor_items);
 
@@ -560,6 +573,7 @@ fn append_geometry(frame: &mut TextFrame, geometry: PaneGeometry) {
     }
     frame.panes.push(PaneDraw {
         batch_range: batch_start..frame.batches.len(),
+        cursor: geometry.cursor,
         bg_index,
         bg_cols: geometry.cols,
         bg_rows: geometry.row_count,
@@ -1105,6 +1119,26 @@ impl CursorState {
 
     const fn covers(&self, x: u32, y: u32) -> bool {
         y == self.y && x >= self.x && x < self.x + self.width_cells
+    }
+
+    /// The bounding rectangle of what [`Self::push_items`] draws.
+    fn drawn(self) -> DrawnCursor {
+        let x = self.x as f32 * self.cell_width;
+        let y = self.y as f32 * self.cell_height;
+        let width = self.cell_width * self.width_cells as f32;
+        let height = self.cell_height;
+        let rect = match self.style {
+            cursor::Style::Block | cursor::Style::BlockHollow => [x, y, x + width, y + height],
+            cursor::Style::Bar => [x, y, x + BAR_WIDTH.min(width), y + height],
+            cursor::Style::Underline => {
+                let thickness = UNDERLINE_THICKNESS.min(height);
+                [x, y + height - thickness, x + width, y + height]
+            }
+        };
+        DrawnCursor {
+            rect,
+            color: [self.color[0], self.color[1], self.color[2]],
+        }
     }
 
     fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {

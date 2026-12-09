@@ -1,30 +1,43 @@
 //! Linux renderer backend.
 //!
-//! Increment 2 renders real terminal text on top of the Vulkan surface: cell
-//! backgrounds, glyphs from the shared font atlas, decorations, and the cursor.
-//! Images, the cursor trail, rounded-corner compositing/floating blur, and pane
-//! swap animation remain for increment 3.
+//! Renders real terminal text on top of the Vulkan surface: cell backgrounds,
+//! glyphs from the shared font atlas, decorations, the cursor, Kitty images,
+//! and the cursor trail. Offscreen compositing (rounded corners, floating-pane
+//! isolation/blur, backdrop blur) and pane-swap animation remain for increment
+//! 4.
 
+mod image;
 mod text;
 mod vulkan;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use winit::window::Window;
 
 use crate::font::{FontStack, GlyphCache};
+use crate::renderer::cursor_trail::{CursorTrail, TrailFrame, TrailQuad, Wakeup};
 use crate::renderer::{
     BackdropOptions, CursorTrailOptions, GridFit, Insets, PaneFrame, RendererConfig, SurfaceRect,
     TabBarFrame,
 };
-use crate::terminal::render::RenderState;
+use crate::terminal::render::{ImagePixels, RenderState};
 
 use vulkan::Vulkan;
 
 /// Matches the Windows backend's fallback cadence until the monitor's refresh
 /// rate is supplied through [`Renderer::set_frame_interval`].
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// The focused pane whose cursor the trail follows, mirroring the DX12 reset
+/// and terminal-hopping conditions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrailView {
+    pane_id: u64,
+    rect: SurfaceRect,
+    viewport_generation: u64,
+}
 
 /// One pane's resolved layout for the Vulkan recorder.
 pub(super) struct PanePlan {
@@ -54,7 +67,9 @@ pub struct Renderer {
     /// Grid metrics for the configured font.
     default_cell: (u32, u32),
     glyph_cache: GlyphCache,
-    cursor_trail: CursorTrailOptions,
+    cursor_trail: CursorTrail,
+    trail_view: Option<TrailView>,
+    hopping_trail: bool,
     options: BackdropOptions,
     last_frame_at: Option<Instant>,
     frame_interval: Duration,
@@ -63,13 +78,13 @@ pub struct Renderer {
 }
 
 pub(crate) fn os_reduced_motion() -> bool {
-    // TODO(increment 2+): read the desktop's reduced-motion preference.
+    // TODO(increment 4+): read the desktop's reduced-motion preference.
     false
 }
 
 impl Renderer {
-    // Pane swap animation needs real pane drawing, so it stays unavailable
-    // until the text pipeline lands.
+    // Pane swap animation depends on the increment-4 offscreen compositing /
+    // isolation pass, so it stays unavailable on the Linux backend.
     pub(crate) const SUPPORTS_PANE_SWAP: bool = false;
 
     pub fn new(window: &Window) -> Result<Self> {
@@ -114,9 +129,13 @@ impl Renderer {
         let vk = Vulkan::new(window, translucent)?;
 
         let size = window.inner_size();
+        let mut cursor_trail = CursorTrail::new(config.cursor_trail.with_env_overrides());
+        cursor_trail.set_reduced_motion(os_reduced_motion());
         let renderer = Self {
             vk,
-            cursor_trail: config.cursor_trail.with_env_overrides().normalized(),
+            cursor_trail,
+            trail_view: None,
+            hopping_trail: false,
             config,
             padding,
             scale_factor,
@@ -394,6 +413,36 @@ impl Renderer {
             height: self.height.max(1),
         };
         let window_tint = self.options.tint.unwrap_or(clear_rgb);
+        let now = Instant::now();
+        let image_sources: HashMap<u64, &ImagePixels> = panes
+            .iter()
+            .filter(|pane| !pane.rect.intersection(surface).is_empty())
+            .flat_map(|pane| pane.state.image_pixels())
+            .map(|(generation, pixels)| (*generation, pixels))
+            .collect();
+
+        let trail_pane = panes
+            .iter()
+            .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none());
+        let trail_view = trail_pane.map(|pane| TrailView {
+            pane_id: pane.id,
+            rect: pane.rect,
+            viewport_generation: pane.viewport_generation,
+        });
+        let hop = self.cursor_trail.options().enabled()
+            && self.cursor_trail.options().terminal_hopping
+            && self
+                .trail_view
+                .zip(trail_view)
+                .is_some_and(|(from, to)| from.pane_id != to.pane_id);
+        if hop {
+            self.cursor_trail.set_reduced_motion(os_reduced_motion());
+            self.hopping_trail = self.cursor_trail.is_enabled();
+        } else if trail_view != self.trail_view {
+            self.reset_cursor_trail();
+        }
+        self.trail_view = trail_view;
+
         let mut order: Vec<(u64, usize)> = panes
             .iter()
             .enumerate()
@@ -402,6 +451,9 @@ impl Renderer {
         order.sort_by_key(|(z, _)| *z);
 
         let mut plans = Vec::with_capacity(panes.len());
+        let mut image_plans = Vec::with_capacity(panes.len());
+        let mut pane_trails = Vec::with_capacity(panes.len());
+        let mut hopping_quad: Option<TrailQuad> = None;
         for (_, index) in order {
             let pane = &panes[index];
             if pane.opacity <= 0.0
@@ -458,6 +510,51 @@ impl Renderer {
             let origin = [grid_origin[0], grid_origin[1] - scroll_offset];
             let clip = clip.intersection(pane.rect);
 
+            image_plans.push(image::ImageDraws::new(
+                pane.state,
+                surface,
+                clip,
+                grid_origin,
+                pane.font_scale,
+                draw.cell_size,
+                scroll_offset,
+            ));
+
+            let trail_quad = if pane.focused
+                && !pane.moving
+                && pane.font_origin.is_none()
+                && pane.scroll_offset == 0
+                && self.cursor_trail.is_enabled()
+            {
+                let foreground = pane.state.colors.foreground;
+                let trail_frame = TrailFrame {
+                    surface: [surface.width as f32, surface.height as f32],
+                    cell: draw.cell_size,
+                    cursor: draw.cursor.map(|cursor| offset_cursor(cursor.rect, origin)),
+                    cursor_color: draw
+                        .cursor
+                        .map_or([foreground.r, foreground.g, foreground.b], |cursor| {
+                            cursor.color
+                        }),
+                    positioned_by_client: pane.state.cursor.positioned_by_client,
+                };
+                let quad = if hop {
+                    self.cursor_trail.retarget_terminal(&trail_frame, now)
+                } else {
+                    self.cursor_trail.update(&trail_frame, now)
+                };
+                if self.hopping_trail {
+                    hopping_quad = quad;
+                    self.hopping_trail = self.cursor_trail.next_wakeup(now).is_some();
+                    None
+                } else {
+                    quad
+                }
+            } else {
+                None
+            };
+            pane_trails.push(trail_quad);
+
             let pane_opacity = pane.background_opacity(opacity);
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
@@ -500,11 +597,15 @@ impl Renderer {
             &frame,
             &self.glyph_cache,
             &plans,
+            &image_plans,
+            &pane_trails,
+            hopping_quad.as_ref(),
+            &image_sources,
             tab_bar,
             window_tint,
             opacity,
         )?;
-        self.last_frame_at = Some(Instant::now());
+        self.last_frame_at = Some(now);
         Ok(())
     }
 
@@ -518,16 +619,23 @@ impl Renderer {
 
     /// The current cursor trail configuration.
     pub const fn cursor_trail(&self) -> &CursorTrailOptions {
-        &self.cursor_trail
+        self.cursor_trail.options()
     }
 
-    /// Replace the cursor trail configuration. The trail is not drawn yet.
+    /// Replace the cursor trail configuration.
     pub fn set_cursor_trail(&mut self, options: CursorTrailOptions) {
-        self.cursor_trail = options.with_env_overrides().normalized();
+        if self.hopping_trail && !options.terminal_hopping {
+            self.reset_cursor_trail();
+        }
+        self.cursor_trail.set_options(options.with_env_overrides());
+        self.cursor_trail.set_reduced_motion(os_reduced_motion());
     }
 
-    /// Drop any in-flight cursor trail. There is no trail state yet.
-    pub const fn reset_cursor_trail(&mut self) {}
+    /// Drop any in-flight cursor trail.
+    pub const fn reset_cursor_trail(&mut self) {
+        self.hopping_trail = false;
+        self.cursor_trail.reset();
+    }
 
     /// Set the animation frame interval, normally from the display refresh
     /// rate.
@@ -550,11 +658,21 @@ impl Renderer {
             .map_or_else(Instant::now, |last| last + self.frame_interval)
     }
 
-    /// When the host should redraw for an animation. No animated content is
-    /// drawn in increment 1, so there is never an animation deadline.
+    /// When the host should redraw for an animation. A past deadline is due.
     pub fn next_frame_deadline(&self) -> Option<Instant> {
-        None
+        let now = Instant::now();
+        match self.cursor_trail.next_wakeup(now)? {
+            Wakeup::Frame => Some(
+                self.last_frame_at
+                    .map_or(now, |last| last + self.frame_interval),
+            ),
+            Wakeup::At(at) => Some(at),
+        }
     }
+}
+
+fn offset_cursor([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 4] {
+    [left + x, top + y, right + x, bottom + y]
 }
 
 fn padding_extension(
