@@ -1,7 +1,8 @@
 //! Shared renderer contracts and target-selected backend.
 //!
 //! Shared frame descriptions and rendering math have no graphics API dependency.
-//! Windows uses Direct3D 12; other targets currently use the placeholder backend.
+//! Windows uses Direct3D 12; Linux uses a native Vulkan surface; other targets
+//! currently use the placeholder backend.
 
 use crate::config::Config;
 use crate::config::window::{PaddingBalance, PaddingColor};
@@ -752,10 +753,15 @@ impl RendererConfig {
 #[cfg(windows)]
 mod win;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod unsupported;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use linux as backend;
+#[cfg(not(any(windows, target_os = "linux")))]
 use unsupported as backend;
 #[cfg(windows)]
 use win as backend;

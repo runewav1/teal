@@ -381,8 +381,10 @@ struct LinkPress {
 struct App {
     pane_spawner: pane_spawn::PaneSpawner,
     config_generation: u64,
-    window: Option<Arc<Window>>,
+    // Fields drop in declaration order. The renderer owns a native graphics
+    // surface for the window, so it must be released before the window itself.
     renderer: Option<Renderer>,
+    window: Option<Arc<Window>>,
     workspace: Option<Workspace>,
     /// Last computed pane layout for hit-testing and mouse encoding.
     layout: Option<ContentLayout>,
@@ -3308,6 +3310,14 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];
+                // On Wayland the first presented buffer is what makes the
+                // window visible, and frame callbacks are driven by the
+                // compositor. Tell winit immediately before the renderer
+                // submits its present so the frame is accounted for.
+                #[cfg(target_os = "linux")]
+                if let Some(window) = self.window.as_ref() {
+                    window.pre_present_notify();
+                }
                 if let Err(err) = renderer.render_panes(&panes, None, clear_rgb) {
                     eprintln!("teal: render failed: {err:#}");
                     return;
