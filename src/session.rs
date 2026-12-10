@@ -126,7 +126,10 @@ impl Session {
             cell_width,
             cell_height,
             proxy,
-            TerminalOptions::default(),
+            TerminalOptions {
+                kitty_image_loading_limits: kitty_image_loading_limits(),
+                ..Default::default()
+            },
             builder,
             None,
         )
@@ -1282,8 +1285,41 @@ fn terminal_options(config: &Config) -> TerminalOptions {
         max_scrollback_lines: scrollback_limit(config.terminal.scrollback_limit_lines),
         kitty_image_storage_limit: usize::try_from(config.terminal.image_storage_limit)
             .unwrap_or(usize::MAX),
+        kitty_image_loading_limits: kitty_image_loading_limits(),
         default_xt_checksum: xt_checksum_flags(config.terminal.vt_xt_checksum_extension),
         ..Default::default()
+    }
+}
+
+/// Kitty graphics media allowed for a real host session.
+///
+/// `TerminalOptions::default` stays direct-only because tests and tools rely on
+/// that. Real sessions must also accept the filesystem transfers used by
+/// `kitty icat` and most image tools: `t=f` (file), `t=t` (temporary file), and
+/// `t=s` (shared memory). Shared memory is queried unix-only and errors
+/// gracefully elsewhere, while the file and temporary-file readers are
+/// cross-platform.
+fn kitty_image_loading_limits() -> crate::terminal::kitty::graphics_image::Limits {
+    crate::terminal::kitty::graphics_image::Limits::all_with_temp_dir(path_bytes(
+        &std::env::temp_dir(),
+    ))
+}
+
+/// Convert a path to the byte form used by Kitty image transfer commands.
+///
+/// Unix paths are arbitrary bytes; Windows paths are UTF-16 and are passed as
+/// their lossy UTF-8 bytes, matching how the image loader validates temporary
+/// file paths.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().as_bytes().to_vec()
     }
 }
 

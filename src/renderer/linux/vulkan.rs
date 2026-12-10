@@ -23,13 +23,16 @@
 //! no uploads.
 //!
 //! Set `TEAL_VULKAN_DEBUG=1` to print the selected device, format, extent, and
-//! composite alpha at startup. Set `TEAL_FRAME_DUMP=<path>` to write the first
-//! frame containing glyph text as a binary PPM (P6) for verification; an empty
-//! pre-prompt frame is skipped so the dump has content.
+//! composite alpha at startup, plus image layer counts when placements change.
+//! Set `TEAL_VULKAN_VALIDATION=1` to enable `VK_LAYER_KHRONOS_validation` and
+//! its debug-utils messenger when available; messages are printed to stderr.
+//! Set `TEAL_FRAME_DUMP=<path>` to write the first frame containing glyph text
+//! as a binary PPM (P6) for verification; an empty pre-prompt frame is skipped
+//! so the dump has content.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char, c_void};
 use std::io::Write as _;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -115,6 +118,45 @@ struct TrailPushConstants {
     padding: [f32; 2],
     srgb_target: u32,
     _pad: u32,
+}
+
+/// Debug-utils messenger kept alive while validation is enabled.
+struct Validation {
+    debug_utils: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+}
+
+/// Print validation-layer messages when `TEAL_VULKAN_VALIDATION` is set.
+///
+/// Warnings and errors are forwarded to stderr; informational and verbose
+/// messages are ignored.
+unsafe extern "system" fn vulkan_debug_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user_data: *mut c_void,
+) -> vk::Bool32 {
+    let level = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        "error"
+    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+        "warning"
+    } else {
+        return vk::FALSE;
+    };
+    // SAFETY: Vulkan passes a valid callback-data pointer for the duration of
+    // the callback.
+    let Some(data) = (unsafe { data.as_ref() }) else {
+        return vk::FALSE;
+    };
+    let message = if data.p_message.is_null() {
+        Cow::Borrowed("(no message)")
+    } else {
+        // SAFETY: `p_message` is a NUL-terminated string for the duration of
+        // the callback.
+        unsafe { CStr::from_ptr(data.p_message) }.to_string_lossy()
+    };
+    eprintln!("teal: Vulkan validation {level}: {message}");
+    vk::FALSE
 }
 
 /// One GPU texture with its cached descriptor set.
@@ -284,6 +326,10 @@ pub(crate) struct Vulkan {
 
     /// Whether the first-frame PPM dump has been attempted.
     frame_dumped: bool,
+    /// Validation debug messenger, present only when requested at startup.
+    validation: Option<Validation>,
+    /// Layer counts printed by the last `TEAL_VULKAN_DEBUG` image log.
+    last_image_layers: Option<(usize, usize, usize)>,
 }
 
 impl Vulkan {
@@ -305,7 +351,43 @@ impl Vulkan {
             ash_window::enumerate_required_extensions(display_handle).map_err(|err| {
                 anyhow!("the windowing system has no Vulkan surface extension: {err:?}")
             })?;
-        let extension_ptrs = extensions.to_vec();
+        let mut extension_ptrs = extensions.to_vec();
+        let mut layer_names: Vec<*const c_char> = Vec::new();
+        let mut debug_utils_enabled = false;
+        if std::env::var_os("TEAL_VULKAN_VALIDATION").is_some() {
+            // SAFETY: enumerating instance layer properties only reads loader
+            // state; the returned properties borrow nothing from the caller.
+            let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+            let validation_available = layers.iter().any(|layer| {
+                // SAFETY: the Vulkan loader reports NUL-terminated layer names.
+                unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) }.to_bytes()
+                    == b"VK_LAYER_KHRONOS_validation"
+            });
+            if validation_available {
+                layer_names.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
+            } else {
+                eprintln!(
+                    "teal: TEAL_VULKAN_VALIDATION is set but VK_LAYER_KHRONOS_validation is not \
+                     available; continuing without validation"
+                );
+            }
+
+            // Debug utils is an instance extension, so it must be enabled at
+            // instance creation before a messenger can be installed.
+            // SAFETY: enumerating instance extension properties only reads
+            // loader state.
+            let available =
+                unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+            debug_utils_enabled = available.iter().any(|extension| {
+                // SAFETY: the Vulkan loader reports NUL-terminated extension
+                // names.
+                unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_bytes()
+                    == ash::ext::debug_utils::NAME.to_bytes()
+            });
+            if debug_utils_enabled {
+                extension_ptrs.push(ash::ext::debug_utils::NAME.as_ptr());
+            }
+        }
 
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"teal")
@@ -314,12 +396,49 @@ impl Vulkan {
             .api_version(vk::API_VERSION_1_0);
         let instance_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
+            .enabled_layer_names(&layer_names)
             .enabled_extension_names(&extension_ptrs);
         // SAFETY: `instance_info` only borrows locals that outlive this call;
         // `extension_ptrs` contains valid NUL-terminated extension names from
-        // ash-window.
+        // ash-window (and debug utils when enabled), and `layer_names` contains
+        // the loader-reported validation layer name when it was requested.
         let instance = unsafe { entry.create_instance(&instance_info, None) }
             .map_err(|err| anyhow!("failed to create the Vulkan instance: {err:?}"))?;
+
+        let validation = if debug_utils_enabled {
+            // SAFETY: the debug-utils extension was enabled on the instance
+            // above, so the dispatch table can be loaded.
+            let debug_utils = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let create_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(vulkan_debug_callback));
+            // SAFETY: the create info is valid for the enabled extension and
+            // the callback has the signature required by
+            // `PFN_vkDebugUtilsMessengerCallbackEXT`.
+            match unsafe { debug_utils.create_debug_utils_messenger(&create_info, None) } {
+                Ok(messenger) => Some(Validation {
+                    debug_utils,
+                    messenger,
+                }),
+                Err(err) => {
+                    eprintln!(
+                        "teal: failed to install the Vulkan debug messenger ({err:?}); \
+                         continuing without validation messages"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // SAFETY: the instance was created with the surface extensions for
         // this display handle, and the window/display handles are valid for
@@ -331,8 +450,16 @@ impl Vulkan {
             Ok(surface) => surface,
             Err(err) => {
                 // SAFETY: no surface exists yet and the instance is not used
-                // after this failure path.
-                unsafe { instance.destroy_instance(None) };
+                // after this failure path. The debug messenger is destroyed
+                // before the instance that owns it.
+                unsafe {
+                    if let Some(validation) = &validation {
+                        validation
+                            .debug_utils
+                            .destroy_debug_utils_messenger(validation.messenger, None);
+                    }
+                    instance.destroy_instance(None);
+                }
                 return Err(anyhow!(
                     "failed to create the Vulkan window surface: {err:?}"
                 ));
@@ -476,6 +603,8 @@ impl Vulkan {
             cell_texture: None,
             image_textures: Vec::new(),
             frame_dumped: false,
+            validation,
+            last_image_layers: None,
         };
         vk.create_dummy_texture()?;
         vk.create_render_targets()?;
@@ -585,6 +714,7 @@ impl Vulkan {
         self.prepare_image_textures(image_sources)?;
         self.ensure_cell_texture(&bands)?;
         self.upload_textures(cache, frame, &bands, image_sources)?;
+        self.log_image_layers(image_draws);
 
         let (bg_base, bg_instances) = self.build_bg_instances(frame, &bands);
         self.upload_instances(slot, frame, &bg_instances)?;
@@ -800,6 +930,44 @@ impl Vulkan {
             });
         }
         (frame.instances.len() as u32, instances)
+    }
+
+    /// Print the drawn image-quad count per layer when `TEAL_VULKAN_DEBUG` is
+    /// set. Only changes are printed so steady frames stay quiet.
+    fn log_image_layers(&mut self, image_draws: &[ImageDraws]) {
+        if std::env::var_os("TEAL_VULKAN_DEBUG").is_none() {
+            return;
+        }
+        let (mut below_background, mut below_text, mut above_text) = (0usize, 0usize, 0usize);
+        for draws in image_draws {
+            for quad in &draws.quads {
+                // Only quads with an uploaded texture are actually drawn.
+                let ready = self
+                    .image_textures
+                    .iter()
+                    .any(|texture| texture.generation == quad.generation && texture.uploaded);
+                if !ready {
+                    continue;
+                }
+                match quad.layer {
+                    ImageLayer::BelowBackground => below_background += 1,
+                    ImageLayer::BelowText => below_text += 1,
+                    ImageLayer::AboveText => above_text += 1,
+                }
+            }
+        }
+        let counts = (below_background, below_text, above_text);
+        if self.last_image_layers == Some(counts)
+            || (counts == (0, 0, 0) && self.last_image_layers.is_none())
+        {
+            return;
+        }
+        self.last_image_layers = Some(counts);
+        eprintln!(
+            "teal: image layers below_background={below_background} below_text={below_text} \
+             above_text={above_text} total={}",
+            below_background + below_text + above_text
+        );
     }
 
     fn create_dump_buffer(&self, frame: &TextFrame) -> Result<Option<OwnedBuffer>> {
@@ -2600,6 +2768,11 @@ impl Drop for Vulkan {
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device.destroy_device(None);
             self.surface_fn.destroy_surface(self.surface, None);
+            if let Some(validation) = &self.validation {
+                validation
+                    .debug_utils
+                    .destroy_debug_utils_messenger(validation.messenger, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
