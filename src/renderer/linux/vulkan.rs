@@ -1,11 +1,5 @@
 //! Native Vulkan backend for the Linux renderer.
 //!
-//! Increment 1 cleared every presented image. Increment 2 added the text
-//! pipeline: one render pass with a load-clear, instanced glyph/solid/cell
-//! background draws, cached atlas textures, uploaded dirty atlas pages, and a
-//! permanent frame-dump debug aid (`TEAL_FRAME_DUMP`). Increment 3 adds Kitty
-//! image textures/draws and the cursor-trail pipeline.
-//!
 //! Synchronization follows the usual Vulkan swapchain rules:
 //!
 //! - one acquire semaphore per frame in flight,
@@ -28,7 +22,8 @@
 //! its debug-utils messenger when available; messages are printed to stderr.
 //! Set `TEAL_FRAME_DUMP=<path>` to write the first frame containing glyph text
 //! as a binary PPM (P6) for verification; an empty pre-prompt frame is skipped
-//! so the dump has content.
+//! so the dump has content. Set `TEAL_LINUX_FORCE_COMPOSITE=1` to plan every
+//! pane through the isolated-layer path for headless frame-dump checks.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -44,12 +39,14 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 use super::PanePlan;
+use super::composite::{BlurKernel, BlurPasses, blur_scale};
 use super::image::ImageDraws;
 use super::text::{BatchKind, Instance, Layer, TextFrame};
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, PAGE_SIZE};
 use crate::renderer::SurfaceRect;
 use crate::renderer::TabBarFrame;
 use crate::renderer::cursor_trail::TrailQuad;
+use crate::renderer::effects::RoundedMask;
 use crate::terminal::kitty::graphics_command::Format;
 use crate::terminal::kitty::graphics_pixel::rgba_from_format;
 use crate::terminal::render::{ImageLayer, ImagePixels};
@@ -72,6 +69,10 @@ const IMAGE_VERTEX_SHADER: &[u8] = include_bytes!("shaders/image.vert.spv");
 const IMAGE_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/image.frag.spv");
 const TRAIL_VERTEX_SHADER: &[u8] = include_bytes!("shaders/trail.vert.spv");
 const TRAIL_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/trail.frag.spv");
+const BLUR_VERTEX_SHADER: &[u8] = include_bytes!("shaders/blur.vert.spv");
+const BLUR_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/blur.frag.spv");
+const COMPOSITE_VERTEX_SHADER: &[u8] = include_bytes!("shaders/composite.vert.spv");
+const COMPOSITE_FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/composite.frag.spv");
 
 /// Mirrors the GLSL push-constant block. Keep the field order in sync with
 /// `src/renderer/linux/shaders/text.{vert,frag}`.
@@ -118,6 +119,41 @@ struct TrailPushConstants {
     padding: [f32; 2],
     srgb_target: u32,
     _pad: u32,
+}
+
+/// Push constants for one backdrop-blur pass. Keep in sync with
+/// `src/renderer/linux/shaders/blur.{vert,frag}`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BlurPushConstants {
+    rect: [f32; 4],
+    position_scale: [f32; 2],
+    inverse_source_size: [f32; 2],
+    last_center: [f32; 2],
+    axis: [f32; 2],
+    source_scale: f32,
+    center_weight: f32,
+    pair_count: f32,
+    _pad: u32,
+    pairs: [[f32; 4]; 4],
+}
+
+/// Push constants for one pane composite. Keep in sync with
+/// `src/renderer/linux/shaders/composite.{vert,frag}`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CompositePushConstants {
+    rect: [f32; 4],
+    radii: [f32; 4],
+    position_scale: [f32; 2],
+    strength: f32,
+    inverse_blur_scale: f32,
+    has_layer: u32,
+    opacity: f32,
+    blur_last_center: [f32; 2],
+    layer_dim: [f32; 4],
+    srgb_target: u32,
+    _pad: [u32; 3],
 }
 
 /// Debug-utils messenger kept alive while validation is enabled.
@@ -262,6 +298,45 @@ struct AtlasUploadJob {
     dirty: Option<DirtyRegion>,
 }
 
+/// Offscreen surfaces shared by every composited pane in a frame.
+struct Compositor {
+    device: ash::Device,
+    pool: vk::DescriptorPool,
+    below: Texture,
+    filtered: [Texture; 2],
+    /// Holds the layer view alive; draws sample it through the descriptor set.
+    _layer: Texture,
+    layer_pass: vk::RenderPass,
+    blur_pass: vk::RenderPass,
+    layer_framebuffer: vk::Framebuffer,
+    blur_framebuffers: [vk::Framebuffer; 2],
+    composite_set: vk::DescriptorSet,
+    /// Allocated surface size; a later smaller window keeps these textures.
+    surface: vk::Extent2D,
+    filtered_extent: vk::Extent2D,
+    /// Largest filtered texture allocated (smaller scale means more pixels).
+    filtered_scale: u32,
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        // SAFETY: the renderer waits the device idle before replacing or
+        // dropping the compositor, so no submission uses these objects.
+        unsafe {
+            self.device
+                .destroy_framebuffer(self.layer_framebuffer, None);
+            for framebuffer in self.blur_framebuffers {
+                self.device.destroy_framebuffer(framebuffer, None);
+            }
+            self.device.destroy_render_pass(self.layer_pass, None);
+            self.device.destroy_render_pass(self.blur_pass, None);
+            self.device
+                .free_descriptor_sets(self.pool, &[self.composite_set])
+                .ok();
+        }
+    }
+}
+
 pub(crate) struct Vulkan {
     /// Kept alive for the lifetime of the instance/device: ash's dispatch
     /// tables point into the loader library owned by `Entry`.
@@ -306,17 +381,27 @@ pub(crate) struct Vulkan {
     needs_recreate: bool,
 
     render_pass: vk::RenderPass,
+    load_render_pass: vk::RenderPass,
     pipeline_layout: vk::PipelineLayout,
     glyph_pipeline: vk::Pipeline,
     solid_pipeline: vk::Pipeline,
     opaque_pipeline: vk::Pipeline,
     image_pipeline: vk::Pipeline,
     trail_pipeline: vk::Pipeline,
+    blur_pipeline: vk::Pipeline,
+    composite_pipeline: vk::Pipeline,
+    /// Same shaders as `composite_pipeline`, with premultiplied blending for
+    /// the layer-only fast path.
+    composite_layer_pipeline: vk::Pipeline,
     /// The trail pipeline has no descriptor sets, so it uses its own layout.
     trail_pipeline_layout: vk::PipelineLayout,
+    blur_pipeline_layout: vk::PipelineLayout,
+    composite_pipeline_layout: vk::PipelineLayout,
 
     descriptor_set_layout: vk::DescriptorSetLayout,
+    composite_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
+    compositor: Option<Compositor>,
     nearest_sampler: vk::Sampler,
     linear_sampler: vk::Sampler,
     /// Bound for solid-only draws, which still declare the atlas bindings.
@@ -545,9 +630,20 @@ impl Vulkan {
         }
 
         let descriptor_set_layout = create_descriptor_set_layout(&device)?;
+        let composite_set_layout = create_composite_set_layout(&device)?;
         let descriptor_pool = create_descriptor_pool(&device)?;
         let nearest_sampler = create_sampler(&device, true)?;
         let linear_sampler = create_sampler(&device, false)?;
+        let blur_pipeline_layout = create_pipeline_layout(
+            &device,
+            descriptor_set_layout,
+            size_of::<BlurPushConstants>() as u32,
+        )?;
+        let composite_pipeline_layout = create_pipeline_layout(
+            &device,
+            composite_set_layout,
+            size_of::<CompositePushConstants>() as u32,
+        )?;
         let upload_fence = create_fence(&device, false)?;
         let slots = (0..FRAMES_IN_FLIGHT)
             .map(|_| SlotResources {
@@ -588,15 +684,23 @@ impl Vulkan {
             requested_height,
             needs_recreate: false,
             render_pass: vk::RenderPass::null(),
+            load_render_pass: vk::RenderPass::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             glyph_pipeline: vk::Pipeline::null(),
             solid_pipeline: vk::Pipeline::null(),
             opaque_pipeline: vk::Pipeline::null(),
             image_pipeline: vk::Pipeline::null(),
             trail_pipeline: vk::Pipeline::null(),
+            blur_pipeline: vk::Pipeline::null(),
+            composite_pipeline: vk::Pipeline::null(),
+            composite_layer_pipeline: vk::Pipeline::null(),
             trail_pipeline_layout: vk::PipelineLayout::null(),
+            blur_pipeline_layout,
+            composite_pipeline_layout,
             descriptor_set_layout,
+            composite_set_layout,
             descriptor_pool,
+            compositor: None,
             nearest_sampler,
             linear_sampler,
             dummy_texture: None,
@@ -747,6 +851,15 @@ impl Vulkan {
 
         let (bg_base, bg_instances) = self.build_bg_instances(frame, &bands);
         self.upload_instances(slot, frame, &bg_instances)?;
+
+        let needs_isolation = plans.iter().any(|plan| plan.composite.is_some());
+        let blur_scale = plans
+            .iter()
+            .filter_map(|plan| plan.composite.as_ref())
+            .filter(|composite| composite.blur.enabled())
+            .map(|composite| blur_scale(composite.blur.radius()))
+            .min();
+        self.prepare_compositor(needs_isolation, blur_scale)?;
 
         let dump = self.create_dump_buffer(frame)?;
         let command_buffer = self.command_buffers[slot];
@@ -1097,48 +1210,15 @@ impl Vulkan {
             self.composite_alpha
                 .contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
         );
-        let clear_values = [vk::ClearValue {
-            color: vk::ClearColorValue { float32: clear },
-        }];
-        let render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: self.extent,
-        };
-        let render_pass_info = vk::RenderPassBeginInfo::default()
-            .render_pass(self.render_pass)
-            .framebuffer(self.framebuffers[image_index])
-            .render_area(render_area)
-            .clear_values(&clear_values);
-        // SAFETY: the framebuffer matches the render pass and image index and
-        // the render area is the swapchain extent.
-        unsafe {
-            self.device.cmd_begin_render_pass(
-                command_buffer,
-                &render_pass_info,
-                vk::SubpassContents::INLINE,
-            )
-        };
-
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        // SAFETY: dynamic viewport/scissor state is declared by all pipelines.
-        unsafe {
-            self.device.cmd_set_viewport(command_buffer, 0, &[viewport]);
-        }
-        let full_scissor = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: self.extent,
-        };
-        unsafe {
-            self.device
-                .cmd_set_scissor(command_buffer, 0, &[full_scissor]);
-        }
+        self.begin_render_pass(
+            command_buffer,
+            self.render_pass,
+            self.framebuffers[image_index],
+            self.extent,
+            Some(clear),
+        );
+        self.set_viewport(command_buffer, self.extent);
+        self.set_full_scissor(command_buffer);
 
         if let Some(instances) = &self.slots[slot].instances {
             // SAFETY: the slot fence was waited before this frame was
@@ -1151,10 +1231,8 @@ impl Vulkan {
 
         // The DX12 backend clears the tab bar and pane rectangles with
         // ClearRenderTargetView. vkCmdClearAttachments is the direct analogue
-        // and keeps the same premultiplied clear semantics.
-        // Rounded mask/compositing, floating blur, and pane-swap animation are
-        // still increment 4. The image and trail hooks below mirror the DX12
-        // layer order.
+        // and keeps the same premultiplied clear semantics. The image and trail
+        // hooks mirror the DX12 layer order.
         if let Some(bar) = tab_bar {
             self.clear_rect(command_buffer, bar.rect, bar.inactive, opacity);
             if let Some(active) = bar.tabs.get(bar.active) {
@@ -1163,91 +1241,36 @@ impl Vulkan {
         }
 
         for (plan_index, plan) in plans.iter().enumerate() {
+            if plan.composite.is_some() {
+                self.draw_composited_pane(
+                    command_buffer,
+                    image_index,
+                    frame,
+                    plan,
+                    plan_index,
+                    image_draws,
+                    pane_trails,
+                    bands,
+                    bg_base,
+                    clear_rgb,
+                    opacity,
+                )?;
+                continue;
+            }
+
             if let Some((rgb, tint_opacity)) = plan.tint {
                 self.clear_rect(command_buffer, plan.pane_rect, rgb, tint_opacity);
             }
-
-            // BelowBackground images sit under the cell backgrounds.
-            if let Some(draws) = image_draws.get(plan_index) {
-                self.draw_images(command_buffer, draws, ImageLayer::BelowBackground);
-            }
-
-            let draw = &frame.panes[plan.pane_index];
-            let band = bands.iter().position(|band| band.pane == plan.pane_index);
-            if let Some(band_index) = band
-                && let Some(cell) = &self.cell_texture
-            {
-                let cell_set = cell.texture.set;
-                if let Some(padding) = plan.padding {
-                    // Mode 5: full-scissor padding extension. The shader
-                    // samples the edge cell from the cell texture band.
-                    self.set_scissor(command_buffer, padding.rect);
-                    let push = PushConstants {
-                        position_scale: self.position_scale(),
-                        atlas_mode: 5,
-                        overlay_rgba: plan.cell_opacity.to_bits(),
-                        draw_origin: plan.origin,
-                        draw_scale: plan.font_scale,
-                        padding_extend: u32::from(padding.extend_top)
-                            | (u32::from(padding.extend_bottom) << 1),
-                        cell_size: draw.cell_size,
-                        grid_size: [bands[band_index].cols, u32::from(padding.viewport_rows)],
-                        scroll_offset: padding.scroll_offset,
-                        use_linear: 0,
-                        srgb_target: self.srgb_target(),
-                        cell_origin_y: bands[band_index].y,
-                    };
-                    self.bind_pipeline(command_buffer, self.opaque_pipeline, cell_set, &push);
-                    // SAFETY: the opaque pipeline reads the bound instance
-                    // buffer; the shader ignores this instance for mode 5.
-                    unsafe {
-                        self.device
-                            .cmd_draw(command_buffer, 6, 1, 0, bg_base + band_index as u32);
-                    }
-                } else {
-                    // Mode 4: grid-aligned quad. The instance itself carries
-                    // the band's UV rectangle.
-                    self.set_scissor(command_buffer, plan.clip);
-                    let push = PushConstants {
-                        position_scale: self.position_scale(),
-                        atlas_mode: 4,
-                        overlay_rgba: plan.cell_opacity.to_bits(),
-                        draw_origin: plan.origin,
-                        draw_scale: plan.font_scale,
-                        padding_extend: 0,
-                        cell_size: [0.0, 0.0],
-                        grid_size: [0, 0],
-                        scroll_offset: 0,
-                        use_linear: 0,
-                        srgb_target: self.srgb_target(),
-                        cell_origin_y: bands[band_index].y,
-                    };
-                    self.bind_pipeline(command_buffer, self.opaque_pipeline, cell_set, &push);
-                    // SAFETY: the instance buffer contains one bg instance per
-                    // band at `bg_base + band_index`.
-                    unsafe {
-                        self.device
-                            .cmd_draw(command_buffer, 6, 1, 0, bg_base + band_index as u32);
-                    }
-                }
-            }
-
-            self.set_scissor(command_buffer, plan.clip);
-            // BelowText images sit above cell backgrounds and below glyphs.
-            if let Some(draws) = image_draws.get(plan_index) {
-                self.draw_images(command_buffer, draws, ImageLayer::BelowText);
-            }
-            self.draw_batches(command_buffer, frame, plan, Layer::Background)?;
-            // The trail goes over cell backgrounds and under glyphs and the
-            // live cursor (its shader masks the cursor rectangle).
-            if let Some(quad) = pane_trails.get(plan_index).and_then(Option::as_ref) {
-                self.draw_trail(command_buffer, quad, plan.clip);
-            }
-            self.draw_batches(command_buffer, frame, plan, Layer::Text)?;
-            self.draw_batches(command_buffer, frame, plan, Layer::Overlay)?;
-            if let Some(draws) = image_draws.get(plan_index) {
-                self.draw_images(command_buffer, draws, ImageLayer::AboveText);
-            }
+            self.record_pane_content(
+                command_buffer,
+                frame,
+                plan,
+                plan_index,
+                image_draws,
+                pane_trails,
+                bands,
+                bg_base,
+            )?;
 
             if let Some(color) = plan.dim {
                 self.set_scissor(command_buffer, plan.pane_rect);
@@ -1370,6 +1393,633 @@ impl Vulkan {
         unsafe { self.device.end_command_buffer(command_buffer) }
             .map_err(|err| anyhow!("failed to end the Vulkan command buffer: {err:?}"))?;
         Ok(())
+    }
+
+    fn begin_render_pass(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        extent: vk::Extent2D,
+        clear: Option<[f32; 4]>,
+    ) {
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        };
+        let clear_values = clear.map(|color| {
+            [vk::ClearValue {
+                color: vk::ClearColorValue { float32: color },
+            }]
+        });
+        let mut info = vk::RenderPassBeginInfo::default()
+            .render_pass(render_pass)
+            .framebuffer(framebuffer)
+            .render_area(render_area);
+        if let Some(values) = &clear_values {
+            info = info.clear_values(values);
+        }
+        // SAFETY: the framebuffer matches the render pass, the render area is
+        // inside both, and the clear values match the attachment count.
+        unsafe {
+            self.device
+                .cmd_begin_render_pass(command_buffer, &info, vk::SubpassContents::INLINE)
+        };
+    }
+
+    fn set_viewport(&self, command_buffer: vk::CommandBuffer, extent: vk::Extent2D) {
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        // SAFETY: dynamic viewport state is declared by every bound pipeline.
+        unsafe {
+            self.device.cmd_set_viewport(command_buffer, 0, &[viewport]);
+        }
+    }
+
+    fn set_full_scissor(&self, command_buffer: vk::CommandBuffer) {
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: self.extent,
+        };
+        // SAFETY: dynamic scissor state is declared by every bound pipeline.
+        unsafe {
+            self.device.cmd_set_scissor(command_buffer, 0, &[scissor]);
+        }
+    }
+
+    /// Record the normal contents of one pane, excluding its tint clear and
+    /// direct-only dim overlay. Shared by the surface and layer paths.
+    #[allow(clippy::too_many_arguments)]
+    fn record_pane_content(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        frame: &TextFrame,
+        plan: &PanePlan,
+        plan_index: usize,
+        image_draws: &[ImageDraws],
+        pane_trails: &[Option<TrailQuad>],
+        bands: &[CellBand],
+        bg_base: u32,
+    ) -> Result<()> {
+        // BelowBackground images sit under the cell backgrounds.
+        if let Some(draws) = image_draws.get(plan_index) {
+            self.draw_images(command_buffer, draws, ImageLayer::BelowBackground);
+        }
+
+        let draw = &frame.panes[plan.pane_index];
+        let band = bands.iter().position(|band| band.pane == plan.pane_index);
+        if let Some(band_index) = band
+            && let Some(cell) = &self.cell_texture
+        {
+            let cell_set = cell.texture.set;
+            if let Some(padding) = plan.padding {
+                // Mode 5: full-scissor padding extension. The shader samples
+                // the edge cell from the cell texture band.
+                self.set_scissor(command_buffer, padding.rect);
+                let push = PushConstants {
+                    position_scale: self.position_scale(),
+                    atlas_mode: 5,
+                    overlay_rgba: plan.cell_opacity.to_bits(),
+                    draw_origin: plan.origin,
+                    draw_scale: plan.font_scale,
+                    padding_extend: u32::from(padding.extend_top)
+                        | (u32::from(padding.extend_bottom) << 1),
+                    cell_size: draw.cell_size,
+                    grid_size: [bands[band_index].cols, u32::from(padding.viewport_rows)],
+                    scroll_offset: padding.scroll_offset,
+                    use_linear: 0,
+                    srgb_target: self.srgb_target(),
+                    cell_origin_y: bands[band_index].y,
+                };
+                self.bind_pipeline(command_buffer, self.opaque_pipeline, cell_set, &push);
+                // SAFETY: the opaque pipeline reads the bound instance buffer;
+                // the shader ignores this instance for mode 5.
+                unsafe {
+                    self.device
+                        .cmd_draw(command_buffer, 6, 1, 0, bg_base + band_index as u32);
+                }
+            } else {
+                // Mode 4: grid-aligned quad. The instance itself carries the
+                // band's UV rectangle.
+                self.set_scissor(command_buffer, plan.clip);
+                let push = PushConstants {
+                    position_scale: self.position_scale(),
+                    atlas_mode: 4,
+                    overlay_rgba: plan.cell_opacity.to_bits(),
+                    draw_origin: plan.origin,
+                    draw_scale: plan.font_scale,
+                    padding_extend: 0,
+                    cell_size: [0.0, 0.0],
+                    grid_size: [0, 0],
+                    scroll_offset: 0,
+                    use_linear: 0,
+                    srgb_target: self.srgb_target(),
+                    cell_origin_y: bands[band_index].y,
+                };
+                self.bind_pipeline(command_buffer, self.opaque_pipeline, cell_set, &push);
+                // SAFETY: the instance buffer contains one bg instance per band
+                // at `bg_base + band_index`.
+                unsafe {
+                    self.device
+                        .cmd_draw(command_buffer, 6, 1, 0, bg_base + band_index as u32);
+                }
+            }
+        }
+
+        self.set_scissor(command_buffer, plan.clip);
+        // BelowText images sit above cell backgrounds and below glyphs.
+        if let Some(draws) = image_draws.get(plan_index) {
+            self.draw_images(command_buffer, draws, ImageLayer::BelowText);
+        }
+        self.draw_batches(command_buffer, frame, plan, Layer::Background)?;
+        // The trail goes over cell backgrounds and under glyphs and the live
+        // cursor (its shader masks the cursor rectangle).
+        if let Some(quad) = pane_trails.get(plan_index).and_then(Option::as_ref) {
+            self.draw_trail(command_buffer, quad, plan.clip);
+        }
+        self.draw_batches(command_buffer, frame, plan, Layer::Text)?;
+        self.draw_batches(command_buffer, frame, plan, Layer::Overlay)?;
+        if let Some(draws) = image_draws.get(plan_index) {
+            self.draw_images(command_buffer, draws, ImageLayer::AboveText);
+        }
+        Ok(())
+    }
+
+    /// Draw one composited pane: save the backdrop, optionally blur it, render
+    /// the pane into the isolated layer, then composite it back.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_composited_pane(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        image_index: usize,
+        frame: &TextFrame,
+        plan: &PanePlan,
+        plan_index: usize,
+        image_draws: &[ImageDraws],
+        pane_trails: &[Option<TrailQuad>],
+        bands: &[CellBand],
+        bg_base: u32,
+        clear_rgb: [u8; 3],
+        opacity: f32,
+    ) -> Result<()> {
+        let composite = plan.composite.as_ref().expect("composited pane plan");
+        let compositor = self.compositor.as_ref().expect("compositor was prepared");
+        let surface = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: self.extent.width,
+            height: self.extent.height,
+        };
+        let mask = RoundedMask {
+            rect: plan.pane_rect,
+            offset: [0.0; 2],
+            radii: composite.radii,
+            clip: None,
+        };
+        let visible = mask.visible_in(surface);
+
+        // SAFETY: the frame's initial render pass was begun before the loop.
+        unsafe { self.device.cmd_end_render_pass(command_buffer) };
+
+        let passes = composite
+            .blur
+            .enabled()
+            .then(|| BlurPasses::new(visible, surface, composite.blur.radius()));
+        if let Some(passes) = &passes {
+            self.copy_backdrop(command_buffer, image_index, compositor);
+            self.filter_backdrop(command_buffer, compositor, passes);
+        } else {
+            transition_image(
+                &self.device,
+                command_buffer,
+                self.swapchain_images[image_index],
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            );
+            // The layer-only descriptor set still names these bindings even
+            // though the shader returns before sampling them.
+            for texture in [&compositor.below, &compositor.filtered[0]] {
+                transition_image(
+                    &self.device,
+                    command_buffer,
+                    texture.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
+        }
+
+        let (tint_rgb, tint_opacity) = plan.tint.unwrap_or((clear_rgb, opacity));
+        let layer_clear = clear_color(self.surface_format.format, tint_rgb, tint_opacity, true);
+        // Make the previous frame's shader read visible before clearing/writing.
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor._layer.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        );
+        self.begin_render_pass(
+            command_buffer,
+            compositor.layer_pass,
+            compositor.layer_framebuffer,
+            self.extent,
+            Some(layer_clear),
+        );
+        self.set_viewport(command_buffer, self.extent);
+        self.set_full_scissor(command_buffer);
+        self.record_pane_content(
+            command_buffer,
+            frame,
+            plan,
+            plan_index,
+            image_draws,
+            pane_trails,
+            bands,
+            bg_base,
+        )?;
+        // SAFETY: the layer render pass was begun above.
+        unsafe { self.device.cmd_end_render_pass(command_buffer) };
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor._layer.image,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        );
+
+        // The continuation pass preserves the already drawn backdrop.
+        self.begin_render_pass(
+            command_buffer,
+            self.load_render_pass,
+            self.framebuffers[image_index],
+            self.extent,
+            None,
+        );
+        self.set_viewport(command_buffer, self.extent);
+        self.set_full_scissor(command_buffer);
+        self.draw_composite(command_buffer, compositor, plan, passes.as_ref(), visible);
+        Ok(())
+    }
+
+    /// Copy the current swapchain image into the compositor's saved backdrop.
+    fn copy_backdrop(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        image_index: usize,
+        compositor: &Compositor,
+    ) {
+        let image = self.swapchain_images[image_index];
+        transition_image(
+            &self.device,
+            command_buffer,
+            image,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor.below.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
+        let region = vk::ImageCopy::default()
+            .src_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .dst_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .extent(vk::Extent3D {
+                width: self.extent.width,
+                height: self.extent.height,
+                depth: 1,
+            });
+        // SAFETY: both images are 2D color targets covering the copy extent and
+        // are in the layouts named here.
+        unsafe {
+            self.device.cmd_copy_image(
+                command_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                compositor.below.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor.below.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        );
+        transition_image(
+            &self.device,
+            command_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        );
+    }
+
+    /// Run the downsample and two separable gaussian passes.
+    fn filter_backdrop(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        compositor: &Compositor,
+        passes: &BlurPasses,
+    ) {
+        let target_size = compositor.filtered_extent;
+        let surface = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: self.extent.width,
+            height: self.extent.height,
+        };
+        if passes.scale != 1 {
+            self.record_blur_pass(
+                command_buffer,
+                compositor,
+                0,
+                compositor.below.set,
+                passes.input,
+                self.extent,
+                surface,
+                [0.0, 0.0],
+                passes.scale as f32,
+                &passes.kernel,
+            );
+        }
+        let (source, source_size) = if passes.scale == 1 {
+            (compositor.below.set, self.extent)
+        } else {
+            (compositor.filtered[0].set, target_size)
+        };
+        self.record_blur_pass(
+            command_buffer,
+            compositor,
+            1,
+            source,
+            passes.horizontal,
+            source_size,
+            passes.bounds,
+            [1.0, 0.0],
+            0.0,
+            &passes.kernel,
+        );
+        // The vertical pass always lands in filtered[0], the sampled binding.
+        self.record_blur_pass(
+            command_buffer,
+            compositor,
+            0,
+            compositor.filtered[1].set,
+            passes.output,
+            target_size,
+            passes.bounds,
+            [0.0, 1.0],
+            0.0,
+            &passes.kernel,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_blur_pass(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        compositor: &Compositor,
+        target: usize,
+        source: vk::DescriptorSet,
+        rect: SurfaceRect,
+        source_size: vk::Extent2D,
+        last_center: SurfaceRect,
+        axis: [f32; 2],
+        source_scale: f32,
+        kernel: &BlurKernel,
+    ) {
+        let size = compositor.filtered_extent;
+        // Order the previous shader read before this target is overwritten.
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor.filtered[target].image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        );
+        self.begin_render_pass(
+            command_buffer,
+            compositor.blur_pass,
+            compositor.blur_framebuffers[target],
+            size,
+            None,
+        );
+        self.set_viewport(command_buffer, size);
+        self.set_scissor_to(command_buffer, rect, size);
+        let push = BlurPushConstants {
+            rect: [
+                rect.x as f32,
+                rect.y as f32,
+                rect.width as f32,
+                rect.height as f32,
+            ],
+            position_scale: [2.0 / size.width as f32, 2.0 / size.height as f32],
+            inverse_source_size: [
+                1.0 / source_size.width as f32,
+                1.0 / source_size.height as f32,
+            ],
+            last_center: [
+                last_center.width as f32 - 0.5,
+                last_center.height as f32 - 0.5,
+            ],
+            axis,
+            source_scale,
+            center_weight: kernel.center,
+            pair_count: kernel.count as f32,
+            _pad: 0,
+            pairs: std::array::from_fn(|index| {
+                let start = index * 4;
+                std::array::from_fn(|offset| kernel.pairs[start + offset])
+            }),
+        };
+        // SAFETY: the blur pipeline uses the blur layout, descriptor set, and
+        // push-constant block created for it.
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.blur_pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.blur_pipeline_layout,
+                0,
+                &[source],
+                &[],
+            );
+            let bytes = std::slice::from_raw_parts(
+                &push as *const BlurPushConstants as *const u8,
+                size_of::<BlurPushConstants>(),
+            );
+            self.device.cmd_push_constants(
+                command_buffer,
+                self.blur_pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytes,
+            );
+            self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
+            self.device.cmd_end_render_pass(command_buffer);
+        }
+        // Publish this pass before the next one samples it.
+        transition_image(
+            &self.device,
+            command_buffer,
+            compositor.filtered[target].image,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        );
+    }
+
+    fn draw_composite(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        compositor: &Compositor,
+        plan: &PanePlan,
+        passes: Option<&BlurPasses>,
+        visible: SurfaceRect,
+    ) {
+        let composite = plan.composite.as_ref().expect("composited pane plan");
+        let pipeline = if passes.is_some() {
+            self.composite_pipeline
+        } else {
+            self.composite_layer_pipeline
+        };
+        let (strength, inverse_blur_scale, blur_last_center) =
+            passes.map_or((0.0, 0.0, [0.0; 2]), |passes| {
+                (
+                    composite.blur.strength(),
+                    1.0 / passes.scale as f32,
+                    [
+                        passes.bounds.width as f32 - 0.5,
+                        passes.bounds.height as f32 - 0.5,
+                    ],
+                )
+            });
+        let layer_dim = composite.layer_dim.map_or([0.0; 4], |[r, g, b, alpha]| {
+            let alpha = f32::from(alpha) / 255.0;
+            [
+                f32::from(r) / 255.0 * alpha,
+                f32::from(g) / 255.0 * alpha,
+                f32::from(b) / 255.0 * alpha,
+                alpha,
+            ]
+        });
+        let push = CompositePushConstants {
+            rect: [
+                plan.pane_rect.x as f32,
+                plan.pane_rect.y as f32,
+                plan.pane_rect.width as f32,
+                plan.pane_rect.height as f32,
+            ],
+            radii: composite.radii,
+            position_scale: self.position_scale(),
+            strength,
+            inverse_blur_scale,
+            has_layer: 1,
+            opacity: composite.opacity,
+            blur_last_center,
+            layer_dim,
+            srgb_target: self.srgb_target(),
+            _pad: [0; 3],
+        };
+        self.set_scissor(command_buffer, visible);
+        // SAFETY: the composite pipelines use the composite layout, set, and
+        // push-constant block created for them.
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.composite_pipeline_layout,
+                0,
+                &[compositor.composite_set],
+                &[],
+            );
+            let bytes = std::slice::from_raw_parts(
+                &push as *const CompositePushConstants as *const u8,
+                size_of::<CompositePushConstants>(),
+            );
+            self.device.cmd_push_constants(
+                command_buffer,
+                self.composite_pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytes,
+            );
+            self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
+        }
     }
 
     fn draw_batches(
@@ -1576,10 +2226,19 @@ impl Vulkan {
     }
 
     fn set_scissor(&self, command_buffer: vk::CommandBuffer, rect: crate::renderer::SurfaceRect) {
-        let x0 = rect.x.min(self.extent.width);
-        let y0 = rect.y.min(self.extent.height);
-        let x1 = rect.x.saturating_add(rect.width).min(self.extent.width);
-        let y1 = rect.y.saturating_add(rect.height).min(self.extent.height);
+        self.set_scissor_to(command_buffer, rect, self.extent);
+    }
+
+    fn set_scissor_to(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        rect: crate::renderer::SurfaceRect,
+        extent: vk::Extent2D,
+    ) {
+        let x0 = rect.x.min(extent.width);
+        let y0 = rect.y.min(extent.height);
+        let x1 = rect.x.saturating_add(rect.width).min(extent.width);
+        let y1 = rect.y.saturating_add(rect.height).min(extent.height);
         let scissor = vk::Rect2D {
             offset: vk::Offset2D {
                 x: x0 as i32,
@@ -1646,31 +2305,60 @@ impl Vulkan {
 
     fn create_render_targets(&mut self) -> Result<()> {
         self.render_pass = create_render_pass(&self.device, self.surface_format.format)?;
+        self.load_render_pass = create_load_render_pass(&self.device, self.surface_format.format)?;
         self.framebuffers = create_framebuffers(
             &self.device,
             self.render_pass,
             &self.image_views,
             self.extent,
         )?;
-        self.pipeline_layout = create_pipeline_layout(&self.device, self.descriptor_set_layout)?;
+        self.pipeline_layout = create_pipeline_layout(
+            &self.device,
+            self.descriptor_set_layout,
+            size_of::<PushConstants>() as u32,
+        )?;
         self.trail_pipeline_layout = create_trail_pipeline_layout(&self.device)?;
-        self.glyph_pipeline = self.create_graphics_pipeline(true)?;
-        self.solid_pipeline = self.create_graphics_pipeline(true)?;
-        self.opaque_pipeline = self.create_graphics_pipeline(false)?;
+        self.glyph_pipeline = self.create_graphics_pipeline(self.render_pass, true)?;
+        self.solid_pipeline = self.create_graphics_pipeline(self.render_pass, true)?;
+        self.opaque_pipeline = self.create_graphics_pipeline(self.render_pass, false)?;
         self.image_pipeline = self.create_quad_pipeline(
             IMAGE_VERTEX_SHADER,
             IMAGE_FRAGMENT_SHADER,
             self.pipeline_layout,
+            true,
         )?;
         self.trail_pipeline = self.create_quad_pipeline(
             TRAIL_VERTEX_SHADER,
             TRAIL_FRAGMENT_SHADER,
             self.trail_pipeline_layout,
+            true,
+        )?;
+        self.blur_pipeline = self.create_quad_pipeline(
+            BLUR_VERTEX_SHADER,
+            BLUR_FRAGMENT_SHADER,
+            self.blur_pipeline_layout,
+            false,
+        )?;
+        self.composite_pipeline = self.create_quad_pipeline(
+            COMPOSITE_VERTEX_SHADER,
+            COMPOSITE_FRAGMENT_SHADER,
+            self.composite_pipeline_layout,
+            false,
+        )?;
+        self.composite_layer_pipeline = self.create_quad_pipeline(
+            COMPOSITE_VERTEX_SHADER,
+            COMPOSITE_FRAGMENT_SHADER,
+            self.composite_pipeline_layout,
+            true,
         )?;
         Ok(())
     }
 
-    fn create_graphics_pipeline(&self, blend_enabled: bool) -> Result<vk::Pipeline> {
+    fn create_graphics_pipeline(
+        &self,
+        render_pass: vk::RenderPass,
+        blend_enabled: bool,
+    ) -> Result<vk::Pipeline> {
         // SAFETY: the embedded SPIR-V was produced from the checked-in GLSL by
         // glslang and validated with spirv-val.
         let vertex_code = load_spirv(VERTEX_SHADER)?;
@@ -1758,7 +2446,7 @@ impl Vulkan {
             .color_blend_state(&color_blend)
             .dynamic_state(&dynamic)
             .layout(self.pipeline_layout)
-            .render_pass(self.render_pass)
+            .render_pass(render_pass)
             .subpass(0);
         // SAFETY: all create-info pointers borrow locals that outlive this
         // call and the render pass/layout belong to this device.
@@ -1785,6 +2473,7 @@ impl Vulkan {
         vertex_bytes: &[u8],
         fragment_bytes: &[u8],
         layout: vk::PipelineLayout,
+        blend_enabled: bool,
     ) -> Result<vk::Pipeline> {
         // SAFETY: the embedded SPIR-V was produced from the checked-in GLSL by
         // glslang and validated with spirv-val.
@@ -1825,7 +2514,7 @@ impl Vulkan {
         // Both passes output premultiplied color, matching DX12's
         // ONE / INV_SRC_ALPHA blend.
         let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
+            .blend_enable(blend_enabled)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -1962,6 +2651,140 @@ impl Vulkan {
             set,
             layout: vk::ImageLayout::UNDEFINED,
         })
+    }
+
+    fn prepare_compositor(&mut self, needed: bool, blur_scale: Option<u32>) -> Result<()> {
+        if !needed {
+            return Ok(());
+        }
+        let extent = self.extent;
+        let scale = blur_scale.unwrap_or(4);
+        if let Some(compositor) = &self.compositor
+            && compositor.surface.width >= extent.width
+            && compositor.surface.height >= extent.height
+            && compositor.filtered_scale <= scale
+        {
+            return Ok(());
+        }
+        // SAFETY: no in-flight submission may still use the old compositor
+        // textures and framebuffers when they are replaced.
+        unsafe { self.device.device_wait_idle() }
+            .map_err(|err| anyhow!("failed to wait for the Vulkan device: {err:?}"))?;
+        self.compositor = None;
+        self.compositor = Some(self.create_compositor(extent, scale)?);
+        Ok(())
+    }
+
+    fn create_compositor(&self, extent: vk::Extent2D, scale: u32) -> Result<Compositor> {
+        let format = self.surface_format.format;
+        let filtered_extent = vk::Extent2D {
+            width: extent.width.div_ceil(scale).max(1),
+            height: extent.height.div_ceil(scale).max(1),
+        };
+        let below = self.create_texture(
+            extent.width,
+            extent.height,
+            format,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let render_target = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let filtered = [
+            self.create_texture(
+                filtered_extent.width,
+                filtered_extent.height,
+                format,
+                render_target,
+            )?,
+            self.create_texture(
+                filtered_extent.width,
+                filtered_extent.height,
+                format,
+                render_target,
+            )?,
+        ];
+        let layer = self.create_texture(extent.width, extent.height, format, render_target)?;
+        let layer_pass = create_compositor_render_pass(
+            &self.device,
+            format,
+            vk::AttachmentLoadOp::CLEAR,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        let blur_pass = create_compositor_render_pass(
+            &self.device,
+            format,
+            vk::AttachmentLoadOp::DONT_CARE,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        let layer_framebuffer =
+            create_framebuffers(&self.device, layer_pass, &[layer.view], extent)?
+                .pop()
+                .context("missing layer framebuffer")?;
+        let blur_framebuffers: [vk::Framebuffer; 2] = create_framebuffers(
+            &self.device,
+            blur_pass,
+            &[filtered[0].view, filtered[1].view],
+            filtered_extent,
+        )?
+        .try_into()
+        .map_err(|_| anyhow!("missing blur framebuffers"))?;
+        let composite_set = self.allocate_composite_set()?;
+        self.write_composite_set(composite_set, &below, &layer, &filtered[0]);
+        Ok(Compositor {
+            device: self.device.clone(),
+            pool: self.descriptor_pool,
+            below,
+            filtered,
+            _layer: layer,
+            layer_pass,
+            blur_pass,
+            layer_framebuffer,
+            blur_framebuffers,
+            composite_set,
+            surface: extent,
+            filtered_extent,
+            filtered_scale: scale,
+        })
+    }
+
+    fn allocate_composite_set(&self) -> Result<vk::DescriptorSet> {
+        let layouts = [self.composite_set_layout];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&layouts);
+        // SAFETY: the pool has capacity and the layout comes from this device.
+        let sets = unsafe { self.device.allocate_descriptor_sets(&info) }
+            .map_err(|err| anyhow!("failed to allocate a compositor descriptor set: {err:?}"))?;
+        Ok(sets[0])
+    }
+
+    fn write_composite_set(
+        &self,
+        set: vk::DescriptorSet,
+        below: &Texture,
+        layer: &Texture,
+        filtered: &Texture,
+    ) {
+        let image_info = |view| {
+            vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(view)
+                .sampler(self.linear_sampler)
+        };
+        let images = [
+            image_info(below.view),
+            image_info(layer.view),
+            image_info(filtered.view),
+        ];
+        let writes: [vk::WriteDescriptorSet; 3] = std::array::from_fn(|index| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(index as u32)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(&images[index]))
+        });
+        // SAFETY: the set was allocated with these three bindings and the image
+        // infos outlive this call.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
     fn allocate_descriptor_set(&self, view: vk::ImageView) -> Result<vk::DescriptorSet> {
@@ -2659,6 +3482,7 @@ impl Vulkan {
         // destruction.
         unsafe { self.device.device_wait_idle() }
             .map_err(|err| anyhow!("failed to wait for the Vulkan device: {err:?}"))?;
+        self.compositor = None;
         self.destroy_render_targets();
         self.destroy_swapchain_resources();
 
@@ -2713,6 +3537,9 @@ impl Vulkan {
                 self.opaque_pipeline,
                 self.image_pipeline,
                 self.trail_pipeline,
+                self.blur_pipeline,
+                self.composite_pipeline,
+                self.composite_layer_pipeline,
             ] {
                 if pipeline != vk::Pipeline::null() {
                     self.device.destroy_pipeline(pipeline, None);
@@ -2729,6 +3556,9 @@ impl Vulkan {
             if self.render_pass != vk::RenderPass::null() {
                 self.device.destroy_render_pass(self.render_pass, None);
             }
+            if self.load_render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.load_render_pass, None);
+            }
         }
         self.framebuffers.clear();
         self.glyph_pipeline = vk::Pipeline::null();
@@ -2736,9 +3566,13 @@ impl Vulkan {
         self.opaque_pipeline = vk::Pipeline::null();
         self.image_pipeline = vk::Pipeline::null();
         self.trail_pipeline = vk::Pipeline::null();
+        self.blur_pipeline = vk::Pipeline::null();
+        self.composite_pipeline = vk::Pipeline::null();
+        self.composite_layer_pipeline = vk::Pipeline::null();
         self.trail_pipeline_layout = vk::PipelineLayout::null();
         self.pipeline_layout = vk::PipelineLayout::null();
         self.render_pass = vk::RenderPass::null();
+        self.load_render_pass = vk::RenderPass::null();
     }
 
     fn destroy_swapchain_resources(&mut self) {
@@ -2771,6 +3605,7 @@ impl Drop for Vulkan {
         // dropped last by field order after this function returns.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.compositor = None;
             self.cell_texture = None;
             self.image_textures.clear();
             self.atlas_textures.clear();
@@ -2795,6 +3630,12 @@ impl Drop for Vulkan {
                 .destroy_descriptor_pool(self.descriptor_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.composite_set_layout, None);
+            self.device
+                .destroy_pipeline_layout(self.blur_pipeline_layout, None);
+            self.device
+                .destroy_pipeline_layout(self.composite_pipeline_layout, None);
             self.device.destroy_device(None);
             self.surface_fn.destroy_surface(self.surface, None);
             if let Some(validation) = &self.validation {
@@ -3061,6 +3902,83 @@ fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::Re
         .map_err(|err| anyhow!("failed to create the Vulkan render pass: {err:?}"))
 }
 
+fn create_load_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass> {
+    let attachment = vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::LOAD)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
+    let color_reference = vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let color_attachments = [color_reference];
+    let subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_attachments);
+    let dependency = vk::SubpassDependency::default()
+        .src_subpass(vk::SUBPASS_EXTERNAL)
+        .dst_subpass(0)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+    let attachments = [attachment];
+    let subpasses = [subpass];
+    let dependencies = [dependency];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpasses)
+        .dependencies(&dependencies);
+    // SAFETY: the create info borrows locals that outlive this call.
+    unsafe { device.create_render_pass(&info, None) }
+        .map_err(|err| anyhow!("failed to create the load render pass: {err:?}"))
+}
+
+fn create_compositor_render_pass(
+    device: &ash::Device,
+    format: vk::Format,
+    load_op: vk::AttachmentLoadOp,
+    final_layout: vk::ImageLayout,
+) -> Result<vk::RenderPass> {
+    let attachment = vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(load_op)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .final_layout(final_layout);
+    let color_reference = vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let color_attachments = [color_reference];
+    let subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_attachments);
+    let dependency = vk::SubpassDependency::default()
+        .src_subpass(vk::SUBPASS_EXTERNAL)
+        .dst_subpass(0)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+    let attachments = [attachment];
+    let subpasses = [subpass];
+    let dependencies = [dependency];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpasses)
+        .dependencies(&dependencies);
+    // SAFETY: the create info borrows locals that outlive this call.
+    unsafe { device.create_render_pass(&info, None) }
+        .map_err(|err| anyhow!("failed to create the compositor render pass: {err:?}"))
+}
+
 fn create_framebuffers(
     device: &ash::Device,
     render_pass: vk::RenderPass,
@@ -3113,6 +4031,20 @@ fn create_descriptor_set_layout(device: &ash::Device) -> Result<vk::DescriptorSe
         .map_err(|err| anyhow!("failed to create the Vulkan descriptor layout: {err:?}"))
 }
 
+fn create_composite_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout> {
+    let bindings: [vk::DescriptorSetLayoutBinding; 3] = std::array::from_fn(|index| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(index as u32)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+    });
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: the create info borrows locals that outlive this call.
+    unsafe { device.create_descriptor_set_layout(&info, None) }
+        .map_err(|err| anyhow!("failed to create the composite descriptor layout: {err:?}"))
+}
+
 fn create_descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
     let sizes = [vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -3150,12 +4082,13 @@ fn create_sampler(device: &ash::Device, nearest: bool) -> Result<vk::Sampler> {
 fn create_pipeline_layout(
     device: &ash::Device,
     set_layout: vk::DescriptorSetLayout,
+    push_size: u32,
 ) -> Result<vk::PipelineLayout> {
     let set_layouts = [set_layout];
     let range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
-        .size(size_of::<PushConstants>() as u32);
+        .size(push_size);
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(std::slice::from_ref(&range));

@@ -2,10 +2,10 @@
 //!
 //! Renders real terminal text on top of the Vulkan surface: cell backgrounds,
 //! glyphs from the shared font atlas, decorations, the cursor, Kitty images,
-//! and the cursor trail. Offscreen compositing (rounded corners, floating-pane
-//! isolation/blur, backdrop blur) and pane-swap animation remain for increment
-//! 4.
+//! the cursor trail, and offscreen floating-pane isolation with rounded corners
+//! and backdrop blur. Pane-swap animation remains disabled.
 
+mod composite;
 mod image;
 mod text;
 mod vulkan;
@@ -19,8 +19,8 @@ use winit::window::Window;
 use crate::font::{FontStack, GlyphCache};
 use crate::renderer::cursor_trail::{CursorTrail, TrailFrame, TrailQuad, Wakeup};
 use crate::renderer::{
-    BackdropOptions, CursorTrailOptions, GridFit, Insets, PaneFrame, RendererConfig, SurfaceRect,
-    TabBarFrame,
+    BackdropBlur, BackdropOptions, CursorTrailOptions, GridFit, Insets, PaneFrame, RendererConfig,
+    SurfaceRect, TabBarFrame,
 };
 use crate::terminal::render::{ImagePixels, RenderState};
 
@@ -53,9 +53,22 @@ pub(super) struct PanePlan {
     pub(super) cell_opacity: f32,
     /// Premultiplied pane tint clear, when the pane differs from the window.
     pub(super) tint: Option<([u8; 3], f32)>,
-    /// Unfocused-split dim overlay.
+    /// Unfocused-split dim overlay for a directly drawn pane.
     pub(super) dim: Option<[u8; 4]>,
+    /// Isolated layer compositing for this pane.
+    pub(super) composite: Option<PaneComposite>,
     pub(super) padding: Option<text::BackgroundPadding>,
+}
+
+/// Isolated layer settings for one pane.
+pub(super) struct PaneComposite {
+    pub(super) blur: BackdropBlur,
+    /// Corner radii for the rounded mask, in physical pixels.
+    pub(super) radii: [f32; 4],
+    /// Presentation opacity multiplied into the isolated content.
+    pub(super) opacity: f32,
+    /// Unfocused-split dim overlay applied while compositing.
+    pub(super) layer_dim: Option<[u8; 4]>,
 }
 
 pub struct Renderer {
@@ -460,6 +473,9 @@ impl Renderer {
         let mut image_plans = Vec::with_capacity(panes.len());
         let mut pane_trails = Vec::with_capacity(panes.len());
         let mut hopping_quad: Option<TrailQuad> = None;
+        // Headless frame-dump verification needs the isolation path without
+        // driving a floating pane through the input system.
+        let force_composite = std::env::var_os("TEAL_LINUX_FORCE_COMPOSITE").is_some();
         for (_, index) in order {
             let pane = &panes[index];
             if pane.opacity <= 0.0
@@ -565,11 +581,9 @@ impl Renderer {
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
             let pane_tint = self.options.tint.unwrap_or(pane_bg);
-            let tint = (pane.floating
-                || pane.moving
-                || pane_tint != window_tint
-                || pane.is_composited(opacity))
-            .then_some((pane_tint, pane_opacity));
+            let composited = force_composite || pane.is_composited(opacity);
+            let tint = (pane.floating || pane.moving || pane_tint != window_tint || composited)
+                .then_some((pane_tint, pane_opacity));
             let cell_opacity = if self.config.background_opacity_cells {
                 pane_opacity
             } else {
@@ -583,6 +597,22 @@ impl Renderer {
                 pane.scroll_offset,
                 cell.1,
             );
+            let dim = self
+                .config
+                .splits
+                .overlay(pane.focused, panes.len(), pane_bg);
+            let composite = composited.then(|| PaneComposite {
+                // The forced path borrows the configured floating blur so a
+                // headless dump exercises the blur passes too.
+                blur: if force_composite {
+                    BackdropBlur::with_strength(pane.backdrop_blur, pane.opacity)
+                } else {
+                    pane.blur(opacity)
+                },
+                radii: pane_radii(pane, force_composite, self.scale_factor),
+                opacity: pane.opacity,
+                layer_dim: dim,
+            });
             plans.push(PanePlan {
                 pane_index: index,
                 pane_rect: pane.rect,
@@ -591,10 +621,9 @@ impl Renderer {
                 font_scale: pane.font_scale,
                 cell_opacity,
                 tint,
-                dim: self
-                    .config
-                    .splits
-                    .overlay(pane.focused, panes.len(), pane_bg),
+                // Composited panes dim the isolated layer instead.
+                dim: if composited { None } else { dim },
+                composite,
                 padding,
             });
         }
@@ -679,6 +708,19 @@ impl Renderer {
 
 fn offset_cursor([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 4] {
     [left + x, top + y, right + x, bottom + y]
+}
+
+fn pane_radii(pane: &PaneFrame<'_>, force: bool, scale: f32) -> [f32; 4] {
+    // Floating panes round in as they separate; the forced test path rounds
+    // the full-surface pane so a frame dump shows the mask.
+    let amount = if force {
+        1.0
+    } else if pane.floating {
+        pane.float_mix
+    } else {
+        0.0
+    };
+    [8.0 * scale * amount; 4]
 }
 
 fn padding_extension(

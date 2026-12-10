@@ -156,7 +156,6 @@ impl PaneFrame<'_> {
                     || BackdropBlur::new(self.backdrop_blur).enabled()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn blur(&self, window_opacity: f32) -> BackdropBlur {
         if self.float_mix > 0.0 && self.background_opacity(window_opacity) < 1.0 {
             BackdropBlur::with_strength(self.backdrop_blur, self.opacity * self.float_mix)
