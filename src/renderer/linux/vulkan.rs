@@ -295,8 +295,9 @@ pub(crate) struct Vulkan {
     surface_format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
     composite_alpha: vk::CompositeAlphaFlagsKHR,
-    /// Preferred at creation time from the initial backdrop options. Changing
-    /// this at runtime would require recreating the swapchain.
+    /// Whether the swapchain uses a translucent composite alpha. The value is
+    /// baked into the swapchain, so changing it goes through
+    /// [`Self::set_translucent`] and recreates the swapchain.
     translucent: bool,
     requested_width: u32,
     requested_height: u32,
@@ -625,6 +626,34 @@ impl Vulkan {
         self.requested_width = width;
         self.requested_height = height;
         self.recreate_swapchain()
+    }
+
+    /// Switch the swapchain between a translucent and an opaque composite
+    /// alpha.
+    ///
+    /// The composite alpha is fixed when a swapchain is created, so a change
+    /// goes through [`Self::recreate_swapchain`] (which waits the device idle
+    /// before releasing the old surface). Returns `Ok(())` without touching
+    /// Vulkan when the requested choice already matches.
+    pub(crate) fn set_translucent(&mut self, translucent: bool) -> Result<()> {
+        if self.translucent == translucent {
+            return Ok(());
+        }
+        self.translucent = translucent;
+        self.recreate_swapchain()?;
+        // Keep the startup debug line honest: report the composite alpha the
+        // recreated swapchain actually selected (the requested PRE_MULTIPLIED
+        // may fall back to OPAQUE on compositors that do not support it).
+        if std::env::var_os("TEAL_VULKAN_DEBUG").is_some() {
+            eprintln!(
+                "teal: Vulkan swapchain recreated format {} extent {}x{} composite {:#x}",
+                self.surface_format.format.as_raw(),
+                self.extent.width,
+                self.extent.height,
+                self.composite_alpha.as_raw(),
+            );
+        }
+        Ok(())
     }
 
     /// Drop atlas textures after the glyph cache's CPU atlas was replaced.

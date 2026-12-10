@@ -76,6 +76,16 @@ fn selection_click_interval() -> u32 {
     500
 }
 
+/// Whether the compositor should blur behind the window right now.
+///
+/// The blur request is independent from the terminal clear opacity: it is only
+/// meaningful while the backdrop is enabled, and it is dropped while the
+/// window is unfocused unless the configuration keeps it (`background-blur-unfocused`).
+#[cfg(target_os = "linux")]
+fn backdrop_blur_wanted(options: BackdropOptions, focused: bool) -> bool {
+    options.enabled && (focused || options.keep_unfocused)
+}
+
 fn pane_pointer_point(position: PhysicalPosition<f64>) -> Option<(u32, u32)> {
     let valid = |axis: f64| (0.0..=f64::from(u32::MAX)).contains(&axis);
     (valid(position.x) && valid(position.y)).then_some((position.x as u32, position.y as u32))
@@ -591,7 +601,15 @@ impl App {
                 eprintln!("teal: config reload rejected: {error:#}");
                 return;
             }
-            renderer.update_backdrop_material(BackdropOptions::from_config(&next));
+            let backdrop = BackdropOptions::from_config(&next);
+            renderer.update_backdrop_material(backdrop);
+            // Re-evaluate the compositor blur request from the new options and
+            // the window's current focus. Blur is enabled per-frame, so this
+            // also covers toggling `background-blur` at runtime.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = &self.window {
+                window.set_blur(backdrop_blur_wanted(backdrop, self.focused));
+            }
         }
         self.clear_link_hover();
         self.config = next;
@@ -2463,11 +2481,27 @@ impl App {
                 .with_no_redirection_bitmap(backdrop.enabled)
                 .with_undecorated_shadow(client_side)
         };
+        // X11 needs an ARGB visual for the swapchain's alpha to reach the
+        // compositor, and `with_transparent` is the only way to request one
+        // (the hint cannot be changed after creation). On Wayland it is a
+        // harmless hint. Keep the opaque default when the backdrop is off so
+        // we do not pay for a translucent visual needlessly.
+        #[cfg(target_os = "linux")]
+        let attributes = attributes.with_transparent(backdrop.enabled);
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .context("failed to create the window")?,
         );
+        // Ask the compositor for backdrop blur through winit's legacy KDE path
+        // (`org_kde_kwin_blur_manager`), which KWin and Hyprland implement.
+        // X11 and GNOME ignore it, which is expected for this increment; the
+        // translucent X11 surface still works through the ARGB visual above.
+        // The app starts with `self.focused = true` (the same startup
+        // assumption used by the cursor and trail), so focus does not change
+        // the initial request.
+        #[cfg(target_os = "linux")]
+        window.set_blur(backdrop_blur_wanted(backdrop, self.focused));
         // Re-assert the frame after creation: winit can apply an initial
         // undecorated style before the window is shown, and a later
         // maximize/show would otherwise restore the native caption.
@@ -2779,6 +2813,15 @@ impl ApplicationHandler<SessionEvent> for App {
                 if changed {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.reset_cursor_trail();
+                    }
+                    // Drop or restore the compositor blur with focus, unless
+                    // `background-blur-unfocused` keeps it active.
+                    #[cfg(target_os = "linux")]
+                    if let Some(window) = &self.window {
+                        window.set_blur(backdrop_blur_wanted(
+                            BackdropOptions::from_config(&self.config),
+                            self.focused,
+                        ));
                     }
                     if let Some(window) = &self.window {
                         window.request_redraw();

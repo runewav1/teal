@@ -122,9 +122,9 @@ impl Renderer {
         let startup = start(default_cell, padding)?;
 
         let options = options.normalized();
-        // Composite alpha is fixed when the swapchain is created. Prefer a
-        // translucent surface only when the initial configuration asks for
-        // one; runtime toggles keep this choice for now (see `set_backdrop`).
+        // Prefer a translucent surface when the startup configuration asks for
+        // one. [`Self::set_backdrop`] recreates the swapchain if a later
+        // configuration changes this choice.
         let translucent = options.enabled && options.opacity < 1.0;
         let vk = Vulkan::new(window, translucent)?;
 
@@ -323,13 +323,19 @@ impl Renderer {
 
     /// Replace the window backdrop configuration.
     ///
-    /// Increment 1 stores the options and applies their opacity to the clear
-    /// alpha. The swapchain's composite alpha is chosen once at creation, so
-    /// enabling translucency after startup will not change the compositor
-    /// surface; recreating the swapchain for that transition is a follow-up.
+    /// The swapchain's composite alpha is chosen at creation and baked into
+    /// the surface, so a change in translucency recreates the swapchain (and
+    /// its render targets). The options are stored even if that recreation
+    /// fails, because the next frame retries the pending swapchain recreate.
+    /// [`Self::update_backdrop_material`] remains the startup-style helper
+    /// that never changes `enabled`.
     pub fn set_backdrop(&mut self, options: BackdropOptions) -> Result<()> {
-        self.options = options.normalized();
-        Ok(())
+        let options = options.normalized();
+        let translucent = options.enabled && options.opacity < 1.0;
+        // Store the options before propagating a recreate failure: the next
+        // frame retries the pending swapchain recreation with this choice.
+        self.options = options;
+        self.vk.set_translucent(translucent)
     }
 
     /// Update material properties while keeping the startup window style.
