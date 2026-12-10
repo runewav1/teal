@@ -1867,6 +1867,7 @@ dependencies = [
  "ash-window",
  "fontdb",
  "getrandom",
+ "libc",
  "notify",
  "png",
  "portable-pty",

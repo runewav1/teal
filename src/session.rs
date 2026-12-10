@@ -367,9 +367,11 @@ impl Session {
                 .spawn(move || read_pty(reader, reader_termio, wake, reader_proxy))
                 .context("failed to start the PTY reader thread")?;
 
-            // ConPTY keeps output open after the child exits, so also watch
-            // the process directly.
-            #[cfg(windows)]
+            // A PTY EOF is not a reliable exit signal: ConPTY keeps output
+            // open after the child exits, and on Unix a background grandchild
+            // that inherited the slave keeps the master from reaching EOF. So
+            // also watch the process directly.
+            #[cfg(any(windows, unix))]
             if let Some(pid) = pty.process_id() {
                 std::thread::Builder::new()
                     .name("teal-child-watch".into())
@@ -1523,6 +1525,9 @@ fn cursor_blink(config: &Config) -> Option<bool> {
 }
 
 /// Block until process `pid` exits, then report [`SessionEvent::Closed`].
+///
+/// ConPTY keeps its output pipe open after the child exits, so the PTY reader
+/// cannot signal the exit.
 #[cfg(windows)]
 fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -1541,6 +1546,64 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
     if waited == WAIT_OBJECT_0 {
         let _ = proxy.send_event(SessionEvent::Closed);
     }
+}
+
+/// Block until process `pid` exits, then report [`SessionEvent::Closed`].
+///
+/// On Unix the PTY master reaches EOF only once every slave descriptor is
+/// closed. A background grandchild that inherited the slave (a shell plugin,
+/// a daemon, `sleep &`, an editor server) keeps it open, so the reader never
+/// sees EOF even though the shell itself has exited. Watch the direct child
+/// instead, without reaping it, and let the reader remain a second source of
+/// [`SessionEvent::Closed`] for clean exits.
+#[cfg(unix)]
+fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is a valid, zeroed `siginfo_t` owned by this thread,
+        // and `pid` is a plain process id. `WEXITED` asks for termination
+        // (waitid requires one state selector), and without `WNOHANG` the call
+        // blocks in the kernel until the child exits, so the watcher costs no
+        // CPU or wakeups while the shell runs. `WNOWAIT` leaves the child
+        // waitable: the session remains its only reaper, so its `try_wait`
+        // still observes the exit status.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            debug_assert_eq!(siginfo_pid(&info), pid);
+            let _ = proxy.send_event(SessionEvent::Closed);
+            return;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => {
+                // The child was already reaped elsewhere, for example by the
+                // pane exit check after a reader EOF. Its exit is still
+                // known, and the window tolerates a duplicate `Closed`.
+                let _ = proxy.send_event(SessionEvent::Closed);
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// The process id reported by a `SIGCHLD` `siginfo_t`, or zero when unset.
+#[cfg(unix)]
+fn siginfo_pid(info: &libc::siginfo_t) -> u32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: `waitid` fills the `SIGCHLD` variant of the union, which is the
+    // variant this accessor reads.
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let pid = info.si_pid;
+    u32::try_from(pid).unwrap_or_default()
 }
 
 fn read_pty(
