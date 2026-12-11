@@ -90,6 +90,9 @@ pub struct Session {
     scroll_offset: f64,
     /// When the child process was spawned.
     spawned_at: Instant,
+    /// Working directory given to the child at spawn, before the shell reports
+    /// one. Used as [`Self::cwd`]'s fallback while a new pane has no report.
+    spawn_cwd: Option<PathBuf>,
     image_frame_at: Option<Instant>,
     /// Effect events collected from the handler by the host drain.
     events: Vec<HostEvent>,
@@ -318,6 +321,7 @@ impl Session {
             .first()
             .cloned()
             .unwrap_or_else(|| builder.get_shell().into());
+        let spawn_cwd = builder.get_cwd().map(PathBuf::from);
         let mut pty = Pty::spawn(
             builder,
             PtySize {
@@ -404,6 +408,7 @@ impl Session {
             viewport_scrolled: false,
             scroll_offset: 0.0,
             spawned_at: Instant::now(),
+            spawn_cwd,
             image_frame_at: None,
             events: Vec::new(),
             snapshot_pending: false,
@@ -498,11 +503,14 @@ impl Session {
 
     /// The shell working directory from OSC 7 / OSC 9;9 / iTerm CurrentDir.
     ///
-    /// Returns `None` until the shell reports a path, or when the payload
-    /// cannot be decoded. Used for `*-inherit-working-directory` on new
-    /// splits, tabs, and windows.
+    /// Falls back to the directory the child was spawned in until the shell
+    /// reports one. This keeps rapid splits in their parent's directory.
+    /// Returns `None` when neither is known. Used for
+    /// `*-inherit-working-directory` on new splits, tabs, and windows.
     pub fn cwd(&self) -> Option<PathBuf> {
-        self.with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?))
+        let reported = self
+            .with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?));
+        resolve_cwd(reported, self.spawn_cwd.as_deref())
     }
 
     /// Capture accumulated PTY output and advance due image animations for
@@ -1495,6 +1503,11 @@ fn working_directory(dir: Option<&WorkingDirectory>) -> Option<PathBuf> {
     }
 }
 
+/// Prefer the shell's reported directory over the spawn directory.
+fn resolve_cwd(reported: Option<PathBuf>, spawn_cwd: Option<&Path>) -> Option<PathBuf> {
+    reported.or_else(|| spawn_cwd.map(Path::to_path_buf))
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
@@ -1727,5 +1740,33 @@ mod tests {
             Some(WorkingDirectory::Path(dir.to_string_lossy().into_owned()));
         let builder = launch_command(&config, None, None);
         assert_eq!(builder.get_cwd().map(PathBuf::from), Some(dir));
+    }
+
+    #[test]
+    fn cwd_falls_back_to_spawn_directory_before_a_report() {
+        let mut config = Config::default();
+        config.app.working_directory = Some(WorkingDirectory::Home);
+        let override_dir = std::env::temp_dir();
+        let builder = launch_command(&config, None, Some(override_dir.as_path()));
+        let spawn_cwd = builder.get_cwd().map(PathBuf::from);
+        assert_eq!(resolve_cwd(None, spawn_cwd.as_deref()), Some(override_dir));
+    }
+
+    #[test]
+    fn reported_cwd_wins_over_spawn_directory() {
+        let reported = std::env::temp_dir().join("teal-reported");
+        let spawn_cwd = std::env::temp_dir();
+        assert_eq!(
+            resolve_cwd(Some(reported.clone()), Some(spawn_cwd.as_path())),
+            Some(reported)
+        );
+    }
+
+    #[test]
+    fn cwd_is_none_without_override_config_or_report() {
+        let config = Config::default();
+        let builder = launch_command(&config, None, None);
+        assert_eq!(builder.get_cwd(), None);
+        assert_eq!(resolve_cwd(None, builder.get_cwd().map(Path::new)), None);
     }
 }
