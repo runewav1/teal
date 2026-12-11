@@ -98,6 +98,7 @@ pub(crate) fn canonical_key(key: &str) -> &str {
         "pane-swap-duration" => "pane:swap-duration",
         "floating-pane-opacity" => "pane:float-opacity",
         "floating-pane-blur" => "pane:float-blur",
+        "floating-pane-corner-radius" => "pane:float-corner-radius",
         "unfocused-split-opacity" => "pane:unfocused-opacity",
         "unfocused-split-fill" => "pane:unfocused-fill",
         "split-divider-color" => "pane:divider-color",
@@ -124,6 +125,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
          cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
          cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n\
          floating-pane-opacity = 0.5\npane:float-opacity = 0.3\n\
+         floating-pane-corner-radius = 12\n\
          split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n",
         None,
     );
@@ -147,8 +149,10 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.cursor.trail.color, Some([255, 0, 128]));
     assert!(config.cursor.trail.terminal_hopping);
     assert_eq!(config.background.floating_pane_opacity, Some(0.3));
+    assert_eq!(config.background.floating_pane_corner_radius, 12.0);
     let formatted = formatter::format(&config);
     assert!(formatted.contains("pane:float-opacity = 0.3"));
+    assert!(formatted.contains("pane:float-corner-radius = 12"));
     assert!(formatted.contains("zoom:step = 0.25"));
     assert!(formatted.contains("cursor-trail:stationary = 3ms"));
     assert!(!formatted.contains("floating-pane-opacity"));
@@ -1328,6 +1332,14 @@ impl Config {
             "pane:float-blur" => {
                 self.background.floating_pane_blur =
                     or_default(value, 0, value::parse_u32)?.min(32);
+            }
+            "pane:float-corner-radius" => {
+                let radius = or_default(value, 8.0, value::parse_f64)?;
+                self.background.floating_pane_corner_radius = if radius.is_finite() {
+                    radius.max(0.0)
+                } else {
+                    0.0
+                };
             }
             "background-blur" => {
                 self.background_blur = if value == Some("") {

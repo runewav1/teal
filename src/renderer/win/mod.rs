@@ -1560,7 +1560,10 @@ impl Renderer {
                     back_buffer,
                     rtv,
                     CompositeEffect {
-                        mask: RoundedMask::rectangle(pane.rect),
+                        mask: RoundedMask {
+                            radii: [pane.corner_radius * pane.float_mix; 4],
+                            ..RoundedMask::rectangle(pane.rect)
+                        },
                         blur,
                         layer_dim: Some(dim),
                         layer_opacity: pane.opacity,

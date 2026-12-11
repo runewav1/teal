@@ -90,6 +90,8 @@ pub struct BackgroundConfig {
     pub floating_pane_opacity: Option<f64>,
     /// `pane:float-blur`, in logical pixels; zero disables in-window blur.
     pub floating_pane_blur: u32,
+    /// `pane:float-corner-radius`, in logical pixels.
+    pub floating_pane_corner_radius: f64,
     /// `pane:unfocused-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
     /// `pane:unfocused-fill`.
@@ -111,6 +113,7 @@ impl Default for BackgroundConfig {
             opacity_cells: false,
             floating_pane_opacity: None,
             floating_pane_blur: 0,
+            floating_pane_corner_radius: 8.0,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
             split_divider_color: None,

@@ -2802,6 +2802,7 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
             floating: false,
             floating_opacity: None,
             backdrop_blur: 0.0,
+            corner_radius: 0.0,
             moving: false,
             opacity: 1.0,
             float_mix: 0.0,

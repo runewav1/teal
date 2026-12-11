@@ -551,6 +551,12 @@ fn write_all(config: &Config) -> String {
     .ok();
     writeln!(
         out,
+        "pane:float-corner-radius = {}",
+        config.background.floating_pane_corner_radius
+    )
+    .ok();
+    writeln!(
+        out,
         "pane:animation-speed = {}",
         config.window.pane_animation_speed
     )

@@ -121,6 +121,8 @@ pub struct PaneFrame<'a> {
     pub floating_opacity: Option<f32>,
     /// Blur radius for the layers underneath this floating pane, in physical pixels.
     pub backdrop_blur: f32,
+    /// Corner radius of the floating pane mask, in physical pixels.
+    pub corner_radius: f32,
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
     /// Opacity of the complete pane during presentation, independent of its material.

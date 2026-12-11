@@ -377,6 +377,7 @@ impl Renderer {
             float_mix: 0.0,
             floating_opacity: None,
             backdrop_blur: 0.0,
+            corner_radius: 0.0,
             moving: false,
             opacity: 1.0,
             font_size: None,
@@ -609,7 +610,7 @@ impl Renderer {
                 } else {
                     pane.blur(opacity)
                 },
-                radii: pane_radii(pane, force_composite, self.scale_factor),
+                radii: pane_radii(pane, force_composite),
                 opacity: pane.opacity,
                 layer_dim: dim,
             });
@@ -710,17 +711,11 @@ fn offset_cursor([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32
     [left + x, top + y, right + x, bottom + y]
 }
 
-fn pane_radii(pane: &PaneFrame<'_>, force: bool, scale: f32) -> [f32; 4] {
+fn pane_radii(pane: &PaneFrame<'_>, force: bool) -> [f32; 4] {
     // Floating panes round in as they separate; the forced test path rounds
-    // the full-surface pane so a frame dump shows the mask.
-    let amount = if force {
-        1.0
-    } else if pane.floating {
-        pane.float_mix
-    } else {
-        0.0
-    };
-    [8.0 * scale * amount; 4]
+    // the full-surface pane so a frame dump shows the configured radius.
+    let amount = if force { 1.0 } else { pane.float_mix };
+    [pane.corner_radius * amount; 4]
 }
 
 fn padding_extension(
