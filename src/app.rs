@@ -655,6 +655,28 @@ impl App {
         }
     }
 
+    /// Whether every visible pane is holding its frame for synchronized output.
+    fn all_panes_held(&self) -> bool {
+        let (Some(workspace), Some(layout)) = (self.workspace.as_ref(), self.layout.as_ref())
+        else {
+            return false;
+        };
+        let mut visible = 0;
+        for pane in &layout.panes {
+            if pane.rect.width == 0 || pane.rect.height == 0 {
+                continue;
+            }
+            let Some(session) = workspace.session(pane.id) else {
+                continue;
+            };
+            if !session.render_held() {
+                return false;
+            }
+            visible += 1;
+        }
+        visible > 0
+    }
+
     /// Whether mouse events go to the program, Ghostty's
     /// `Surface.isMouseReporting` plus the shift override: holding shift
     /// keeps the mouse for the terminal unless `mouse-shift-capture` (or the
@@ -3203,8 +3225,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let (Some(window), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut())
-                else {
+                let Some(window) = self.window.as_ref() else {
                     return;
                 };
                 let size = window.inner_size();
@@ -3214,6 +3235,16 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.content_redraw = false;
                     return;
                 }
+                // A hold has no complete frame. Presenting the last snapshot
+                // would spend a refresh slot and advance the pacing clock, so
+                // defer until the release wakeup requests the redraw.
+                if self.all_panes_held() {
+                    self.content_redraw = false;
+                    return;
+                }
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return;
+                };
                 let scale = window.scale_factor() as f32;
                 let dpi_changed = match renderer.set_scale_factor(scale) {
                     Ok(changed) => changed,
