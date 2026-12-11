@@ -348,7 +348,7 @@ impl Default for MouseConfig {
 
 impl MouseConfig {
     pub(crate) const fn pixel_scroll_enabled(&self) -> bool {
-        cfg!(windows) && self.pixel_scroll
+        self.pixel_scroll
     }
 }
 
@@ -2378,6 +2378,14 @@ mod tests {
         config.load_str("window-padding-balance =\n", None);
         assert_eq!(config.window.padding_balance, PaddingBalance::Equal);
         assert!(config.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn pixel_scroll_enabled_follows_the_config_value() {
+        let mut config = Config::default();
+        assert!(!config.mouse.pixel_scroll_enabled());
+        config.load_str("scrollback:pixel-scroll = true\n", None);
+        assert!(config.mouse.pixel_scroll_enabled());
     }
 
     #[test]
