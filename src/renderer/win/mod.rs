@@ -52,10 +52,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGIOutput, IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGIOutput,
+    IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1148,13 +1149,24 @@ impl Renderer {
         self.text.atlas_uploads_submitted();
         self.images.submitted(&self.frames[index].images);
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
-        let present = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+        // Never block the UI thread on vsync: a stalled present clumps wheel
+        // input into bursts during render floods. Timer pacing and the fence
+        // waits bound the presentation queue, so a full queue drops this frame.
+        let present = unsafe { swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
         // Even if Present or DirectComposition fails, the command list was
         // submitted and still owns the allocator and upload resources.
         self.signal_pending_frame()?;
-        present.ok().context("failed to present the swap chain")?;
-        if let Some(backdrop) = &self.backdrop {
-            backdrop.commit()?;
+        match present {
+            present if present.is_ok() => {
+                if let Some(backdrop) = &self.backdrop {
+                    backdrop.commit()?;
+                }
+            }
+            // Queue full (the DO_NOT_WAIT "would block" case): the frame was
+            // not shown, but it did execute, so the buffer is in PRESENT and the
+            // fence signalled above still covers its reuse.
+            DXGI_ERROR_WAS_STILL_DRAWING => {}
+            error => return error.ok().context("failed to present the swap chain"),
         }
         Ok(())
     }
