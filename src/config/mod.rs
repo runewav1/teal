@@ -1334,7 +1334,7 @@ impl Config {
                     or_default(value, 0, value::parse_u32)?.min(32);
             }
             "pane:float-corner-radius" => {
-                let radius = or_default(value, 8.0, value::parse_f64)?;
+                let radius = or_default(value, 0.0, value::parse_f64)?;
                 self.background.floating_pane_corner_radius = if radius.is_finite() {
                     radius.max(0.0)
                 } else {
