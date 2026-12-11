@@ -126,7 +126,10 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
          cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n\
          floating-pane-opacity = 0.5\npane:float-opacity = 0.3\n\
          floating-pane-corner-radius = 12\n\
-         split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n",
+         split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n\
+         window-inherit-working-directory = false\n\
+         tab-inherit-working-directory = false\n\
+         split-inherit-working-directory = false\n",
         None,
     );
     assert!(
@@ -143,6 +146,9 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.window.pane_zoom_duration.as_millis(), 0);
     assert!(!config.mouse.scroll_to_zoom);
     assert_eq!(config.mouse.scroll_zoom_step, 0.25);
+    assert!(!config.window.inherit_working_directory);
+    assert!(!config.window.tab_inherit_working_directory);
+    assert!(!config.window.split_inherit_working_directory);
     assert_eq!(config.cursor.trail.stationary.as_millis(), 3);
     assert_eq!(config.cursor.trail.decay, (0.4, 0.4));
     assert_eq!(config.cursor.trail.start_threshold, (1, 3));
@@ -155,6 +161,9 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert!(formatted.contains("pane:float-corner-radius = 12"));
     assert!(formatted.contains("zoom:step = 0.25"));
     assert!(formatted.contains("cursor-trail:stationary = 3ms"));
+    assert!(formatted.contains("window-inherit-working-directory = false"));
+    assert!(formatted.contains("tab-inherit-working-directory = false"));
+    assert!(formatted.contains("split-inherit-working-directory = false"));
     assert!(!formatted.contains("floating-pane-opacity"));
     let mut copy = Config::default();
     copy.load_str(&formatted, None);

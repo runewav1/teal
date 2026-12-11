@@ -1743,6 +1743,21 @@ mod tests {
     }
 
     #[test]
+    fn configured_working_directory_home_and_inherit_fallbacks() {
+        let mut config = Config::default();
+        config.app.working_directory = Some(WorkingDirectory::Home);
+        let builder = launch_command(&config, None, None);
+        assert_eq!(builder.get_cwd().map(PathBuf::from), home_dir());
+
+        config.app.working_directory = Some(WorkingDirectory::Inherit);
+        let builder = launch_command(&config, None, None);
+        assert_eq!(
+            builder.get_cwd().map(PathBuf::from),
+            std::env::current_dir().ok()
+        );
+    }
+
+    #[test]
     fn cwd_falls_back_to_spawn_directory_before_a_report() {
         let mut config = Config::default();
         config.app.working_directory = Some(WorkingDirectory::Home);
