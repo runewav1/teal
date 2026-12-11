@@ -12,7 +12,6 @@ use super::{
 
 /// Parse `font-feature` entries, which may hold several comma-separated
 /// features. Entries the shaper does not understand are ignored.
-#[cfg(windows)]
 fn parse_terminal_features(features: &[String]) -> Vec<rustybuzz::Feature> {
     features
         .iter()
@@ -59,22 +58,17 @@ pub struct GlyphCache {
     /// the shaping size changes or the atlas is reset.
     ascii_region: [[Option<SimpleGlyph>; 128]; 2],
     ascii_region_px: f32,
-    #[cfg(windows)]
     terminal_ligatures: bool,
-    #[cfg(windows)]
     terminal_features: Vec<rustybuzz::Feature>,
     /// One reusable ASCII shape plan per face. Plans are costly to build and
     /// depend only on the face and the terminal features.
-    #[cfg(windows)]
     ascii_plans: std::collections::HashMap<FaceId, rustybuzz::ShapePlan>,
     /// Recently shaped ASCII runs, keyed by their text. Terminal output often
     /// repeats whole words or lines; a hit skips face parsing and shaping.
-    #[cfg(windows)]
     shaped_ascii: std::collections::HashMap<Box<str>, (bool, std::sync::Arc<[ShapedRun]>)>,
 }
 
 /// Maximum shaped ASCII runs retained per surface.
-#[cfg(windows)]
 const SHAPED_ASCII_CACHE_LIMIT: usize = 2048;
 
 impl GlyphCache {
@@ -91,13 +85,9 @@ impl GlyphCache {
             simple_ascii: [[None; 128]; 2],
             ascii_region: [[None; 128]; 2],
             ascii_region_px: 0.0,
-            #[cfg(windows)]
             terminal_ligatures: false,
-            #[cfg(windows)]
             terminal_features: Vec::new(),
-            #[cfg(windows)]
             ascii_plans: std::collections::HashMap::new(),
-            #[cfg(windows)]
             shaped_ascii: std::collections::HashMap::new(),
         }
     }
@@ -153,7 +143,6 @@ impl GlyphCache {
         self.stack.shape_style(text, bold)
     }
 
-    #[cfg(windows)]
     pub(crate) fn set_terminal_shaping(&mut self, ligatures: bool, features: &[String]) {
         self.terminal_ligatures = ligatures;
         self.terminal_features = parse_terminal_features(features);
@@ -161,17 +150,14 @@ impl GlyphCache {
         self.shaped_ascii.clear();
     }
 
-    #[cfg(windows)]
     pub(crate) const fn terminal_ligatures(&self) -> bool {
         self.terminal_ligatures
     }
 
-    #[cfg(windows)]
     pub(crate) const fn has_terminal_features(&self) -> bool {
         !self.terminal_features.is_empty()
     }
 
-    #[cfg(windows)]
     pub(crate) fn shape_terminal(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
         super::shape::shape_text(&mut self.stack, text, bold, &self.terminal_features)
     }
@@ -179,7 +165,6 @@ impl GlyphCache {
     /// Shape a run of printable ASCII, reusing a previous result for the same
     /// text. Returns `None` when the chosen face does not cover every
     /// character, so the caller can use per-cluster fallback shaping instead.
-    #[cfg(windows)]
     pub(crate) fn shape_ascii_cached(
         &mut self,
         text: &str,
@@ -204,7 +189,6 @@ impl GlyphCache {
     ///
     /// Returns `None` when the chosen face does not cover every character, so
     /// the caller can use per-cluster fallback shaping instead.
-    #[cfg(windows)]
     fn shape_ascii_run(&mut self, text: &str, bold: bool) -> Option<ShapedRun> {
         let face = self.stack.face_for_cluster_style(text, bold);
         let data = self.stack.face(face);
@@ -359,7 +343,6 @@ impl GlyphCache {
         if (size_px - self.ascii_region_px).abs() > f32::EPSILON {
             self.ascii_region = [[None; 128]; 2];
             self.ascii_region_px = size_px;
-            #[cfg(windows)]
             self.shaped_ascii.clear();
         }
         self.stack.set_size(size_px)
@@ -372,7 +355,6 @@ impl GlyphCache {
         self.simple_ascii = [[None; 128]; 2];
         self.ascii_region = [[None; 128]; 2];
         self.ascii_region_px = 0.0;
-        #[cfg(windows)]
         self.shaped_ascii.clear();
     }
 
@@ -384,7 +366,7 @@ impl GlyphCache {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 mod tests {
     use super::parse_terminal_features;
 

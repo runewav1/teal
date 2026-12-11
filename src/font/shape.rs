@@ -119,7 +119,6 @@ fn shape_run(
 ///
 /// Building a plan is much slower than shaping with one, so the cache builds
 /// this once per face and reuses it for every row.
-#[cfg(windows)]
 pub(super) fn ascii_plan(face: &RustybuzzFace<'_>, features: &[Feature]) -> rustybuzz::ShapePlan {
     rustybuzz::ShapePlan::new(
         face,
@@ -131,7 +130,6 @@ pub(super) fn ascii_plan(face: &RustybuzzFace<'_>, features: &[Feature]) -> rust
 }
 
 /// Shape printable ASCII with a cached plan.
-#[cfg(windows)]
 pub(super) fn shape_ascii(
     size_px: f32,
     face_id: FaceId,

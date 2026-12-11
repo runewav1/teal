@@ -225,6 +225,13 @@ impl Renderer {
             let metrics = self.glyph_cache.metrics();
             self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         }
+        if family_changed
+            || config.font_ligatures != self.config.font_ligatures
+            || config.font_features != self.config.font_features
+        {
+            self.glyph_cache
+                .set_terminal_shaping(config.font_ligatures, &config.font_features);
+        }
 
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail);
@@ -744,5 +751,7 @@ fn load_glyph_cache(config: &RendererConfig, scale_factor: f32) -> Result<GlyphC
     let font_px = super::raster_font_px(config.font_size, scale_factor);
     let stack = FontStack::load(config.font_family.as_deref(), font_px)
         .context("failed to load a terminal font")?;
-    Ok(GlyphCache::with_hinting(stack, config.font_hinting))
+    let mut cache = GlyphCache::with_hinting(stack, config.font_hinting);
+    cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
+    Ok(cache)
 }

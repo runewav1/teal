@@ -249,6 +249,7 @@ fn fill_pane_geometry(
 
     let cursor = CursorState::new(state, colors, [cell_width, cell_height], focused);
 
+    let mut ligature_run = cache.terminal_ligatures().then(CellGlyphRun::default);
     for (y, row) in state
         .row_data
         .iter()
@@ -308,6 +309,7 @@ fn fill_pane_geometry(
             if plain {
                 push_terminal_glyphs(
                     cache,
+                    ligature_run.as_mut(),
                     &cell,
                     x,
                     [cell_width, baseline],
@@ -405,6 +407,9 @@ fn fill_pane_geometry(
             let cell_width_px = cell_width * width_cells as f32;
 
             if let Some(block) = text_block {
+                if let Some(run) = ligature_run.as_mut() {
+                    run.flush(cache, [cell_width, baseline], &mut items);
+                }
                 push_text_block(
                     cache,
                     &cell,
@@ -446,6 +451,11 @@ fn fill_pane_geometry(
                 ));
             }
 
+            if fractional_size.is_some()
+                && let Some(run) = ligature_run.as_mut()
+            {
+                run.flush(cache, [cell_width, baseline], &mut items);
+            }
             let glyph_start = items.len();
             let codepoint = cell.raw.codepoint();
             let builtin = (0x2500..=0x259F).contains(&codepoint)
@@ -493,6 +503,11 @@ fn fill_pane_geometry(
                 // cell-mask cache is available on Linux.
                 push_terminal_glyphs(
                     cache,
+                    if fractional_size.is_none() {
+                        ligature_run.as_mut()
+                    } else {
+                        None
+                    },
                     &cell,
                     x,
                     [cell_width, baseline],
@@ -527,6 +542,9 @@ fn fill_pane_geometry(
                     ),
                 ));
             }
+        }
+        if let Some(run) = &mut ligature_run {
+            run.flush(cache, [cell_width, baseline], &mut items);
         }
 
         geometry.bg_row_count =
@@ -708,14 +726,87 @@ struct CellGlyphPaint {
     cursor_block: bool,
 }
 
+#[derive(Default)]
+struct CellGlyphRun {
+    text: String,
+    start: usize,
+    style: Style,
+    paint: CellGlyphPaint,
+}
+
+impl CellGlyphRun {
+    fn flush(
+        &mut self,
+        cache: &mut GlyphCache,
+        [cell_width, baseline]: [f32; 2],
+        items: &mut Vec<(Layer, BatchKind, Instance)>,
+    ) {
+        if self.text.is_empty() {
+            return;
+        }
+        let bold = self.style.bold();
+        if self.text.len() == 1
+            && !cache.has_terminal_features()
+            && let Some(glyph) =
+                cache.simple_glyph_region(char::from(self.text.as_bytes()[0]), bold)
+        {
+            push_simple_glyph(
+                glyph,
+                self.start as f32 * cell_width,
+                baseline,
+                self.paint.fg,
+                items,
+            );
+            self.text.clear();
+            return;
+        }
+        let anchor = [self.start as f32 * cell_width, baseline];
+        // Printable ASCII is the common case. Cached runs skip face parsing
+        // and shaping for text that has already been drawn.
+        if let Some(runs) = cache.shape_ascii_cached(&self.text, bold) {
+            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+        } else {
+            let runs = cache.shape_terminal(&self.text, bold);
+            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+        }
+        self.text.clear();
+    }
+}
+
 fn push_terminal_glyphs(
     cache: &mut GlyphCache,
+    run: Option<&mut CellGlyphRun>,
     cell: &RenderCell<'_>,
     x: usize,
     [cell_width, baseline]: [f32; 2],
     paint: CellGlyphPaint,
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
+    if let Some(run) = run {
+        // One byte per cell keeps HarfBuzz's cluster indices directly mapped
+        // to grid columns. Wide cells and graphemes keep their cell shaper.
+        let codepoint = cell.raw.codepoint();
+        if (0x21..=0x7e).contains(&codepoint)
+            && cell.raw.wide() == Wide::Narrow
+            && cell.grapheme.is_empty()
+        {
+            if !run.text.is_empty()
+                && (x != run.start + run.text.len()
+                    || run.style != cell.style
+                    || run.paint != paint)
+            {
+                run.flush(cache, [cell_width, baseline], items);
+            }
+            if run.text.is_empty() {
+                run.start = x;
+                run.style = cell.style;
+                run.paint = paint;
+            }
+            run.text.push(char::from(codepoint as u8));
+            return;
+        }
+        run.flush(cache, [cell_width, baseline], items);
+    }
     push_cell_glyphs(
         cache,
         cell,
@@ -755,6 +846,7 @@ fn push_cell_glyphs(
 
     // Fast path: one codepoint and no combining marks.
     if !fit
+        && !cache.has_terminal_features()
         && cell.grapheme.is_empty()
         && let Some(ch) = char::from_u32(cell.raw.codepoint())
         && ch != '\0'
@@ -938,6 +1030,25 @@ fn transform_glyphs(
     }
 }
 
+fn position_cell_run(
+    cache: &mut GlyphCache,
+    runs: &[ShapedRun],
+    bold: bool,
+    anchor: [f32; 2],
+    cell_width: f32,
+    color: [u8; 4],
+    items: &mut Vec<(Layer, BatchKind, Instance)>,
+) {
+    position_glyph_runs(
+        |face, id| cache.glyph(face, id, bold),
+        runs,
+        anchor,
+        Some(cell_width),
+        color,
+        |kind, instance| items.push((Layer::Text, kind, instance)),
+    );
+}
+
 fn position_glyph_runs<'a>(
     mut glyph_region: impl FnMut(crate::font::FaceId, u16) -> Option<crate::font::AtlasRegion>,
     runs: impl IntoIterator<Item = &'a ShapedRun>,
@@ -988,26 +1099,29 @@ fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) -> Vec<Shaped
         if ch == '\0' || ch == ' ' {
             return Vec::new();
         }
-        if let Some(run) = cache.shape_simple_style(ch, bold) {
+        if !cache.has_terminal_features()
+            && let Some(run) = cache.shape_simple_style(ch, bold)
+        {
             return vec![run];
         }
         let mut tmp = [0u8; 4];
         let text = ch.encode_utf8(&mut tmp);
-        return cache.shape_style(text, bold);
+        return cache.shape_terminal(text, bold);
     }
 
     let text = cell_text(cell);
     if text.is_empty() || text == " " {
         return Vec::new();
     }
-    if bold
+    if !cache.has_terminal_features()
+        && bold
         && text.chars().count() == 1
         && let Some(ch) = text.chars().next()
         && let Some(run) = cache.shape_simple_style(ch, true)
     {
         return vec![run];
     }
-    cache.shape_style(&text, bold)
+    cache.shape_terminal(&text, bold)
 }
 
 fn cell_text(cell: &RenderCell<'_>) -> String {
