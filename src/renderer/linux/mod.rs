@@ -232,6 +232,12 @@ impl Renderer {
             self.glyph_cache
                 .set_terminal_shaping(config.font_ligatures, &config.font_features);
         }
+        // Turning ligatures on at runtime re-runs the loader's diagnostic
+        // (without reloading or substituting the font) so a ligature-less
+        // primary face is reported here too, not only at startup.
+        if config.font_ligatures != self.config.font_ligatures && config.font_ligatures {
+            self.glyph_cache.stack().warn_if_missing_ligatures();
+        }
 
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail);
@@ -749,8 +755,14 @@ fn padding_extension(
 
 fn load_glyph_cache(config: &RendererConfig, scale_factor: f32) -> Result<GlyphCache> {
     let font_px = super::raster_font_px(config.font_size, scale_factor);
-    let stack = FontStack::load(config.font_family.as_deref(), font_px)
-        .context("failed to load a terminal font")?;
+    // Load with ligature validation: resolution itself is unchanged, but a
+    // ligature-less primary face is reported when ligatures are enabled.
+    let stack = FontStack::load_with_ligatures(
+        config.font_family.as_deref(),
+        font_px,
+        config.font_ligatures,
+    )
+    .context("failed to load a terminal font")?;
     let mut cache = GlyphCache::with_hinting(stack, config.font_hinting);
     cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
     Ok(cache)

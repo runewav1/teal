@@ -26,15 +26,26 @@ pub use raster::{GlyphContent, GlyphKey, PixelSize, RasterizedGlyph, Rasterizer}
 pub use shape::{ShapedGlyph, ShapedRun};
 
 /// Families tried in order when the user has not configured a font.
+///
+/// The `* Nerd Font Mono` entries are the family names `fontdb` reports for
+/// the Nerd Font patched builds that are common on Linux; without them an
+/// exact-name query for e.g. "Fira Code" misses an installed
+/// "FiraCode Nerd Font Mono" and resolution falls through to a ligature-less
+/// generic monospace.
 const DEFAULT_PRIMARY_FAMILIES: &[&str] = &[
     "Cascadia Mono",
+    "CaskaydiaMono Nerd Font Mono",
     "Cascadia Code",
+    "CaskaydiaCove Nerd Font Mono",
     "Consolas",
     "Courier New",
     "JetBrains Mono",
+    "JetBrainsMono Nerd Font Mono",
     "Fira Code",
+    "FiraCode Nerd Font Mono",
     "Source Code Pro",
     "Hack",
+    "Hack Nerd Font Mono",
     "DejaVu Sans Mono",
     "Liberation Mono",
     "Noto Sans Mono",
@@ -155,6 +166,26 @@ impl FontStack {
     /// `family` overrides the default monospace search. `size_px` is the
     /// requested pixel size; metrics are computed from it immediately.
     pub fn load(family: Option<&str>, size_px: f32) -> Result<Self> {
+        Self::load_with_ligatures(family, size_px, false)
+    }
+
+    /// Load system fonts and choose a primary face for the given ligature
+    /// setting.
+    ///
+    /// Resolution is exactly [`Self::load`]'s: the configured family always
+    /// wins, even when it has no programming ligatures or is not monospace;
+    /// choosing a different font is the user's decision, not the loader's.
+    /// The only difference is validation: when `ligatures` is enabled and
+    /// the resolved primary face cannot form any ligature (probed by
+    /// shaping; see [`face_has_ligatures`]), a one-line `teal:` diagnostic
+    /// is printed so the mismatch is visible instead of ligatures silently
+    /// not appearing. When `ligatures` is off, nothing is printed: a font
+    /// without ligatures is unremarkable if they were never requested.
+    pub fn load_with_ligatures(
+        family: Option<&str>,
+        size_px: f32,
+        ligatures: bool,
+    ) -> Result<Self> {
         let size_px = size_px.max(1.0);
         let mut db = Database::new();
         db.load_system_fonts();
@@ -208,7 +239,23 @@ impl FontStack {
             stack.fallbacks.push(Fallback { id, emoji: false });
         }
 
+        if ligatures {
+            stack.warn_if_missing_ligatures();
+        }
         Ok(stack)
+    }
+
+    /// Print a one-line diagnostic when the primary face has no programming
+    /// ligatures for the shaper to reach.
+    ///
+    /// Callers only invoke this when ligatures are actually enabled; it
+    /// never changes the chosen face.
+    pub(crate) fn warn_if_missing_ligatures(&self) {
+        let primary = self.primary_face();
+        if face_has_ligatures(&primary.data, primary.index) {
+            return;
+        }
+        eprintln!("teal: warning: primary font does not support ligatures");
     }
 
     /// All loaded faces, primary first.
@@ -431,6 +478,12 @@ impl FontStack {
 }
 
 fn resolve_primary(db: &Database, family: Option<&str>) -> Result<fontdb::ID> {
+    // An explicitly configured family always wins when it exists, whatever
+    // its ligature support or monospace flag: those are user choices, and
+    // other terminals likewise honor an explicit proportional/ligature-less
+    // font (deriving cell metrics from it) rather than substituting another
+    // family. The monospace query below is only the last resort when no
+    // configured or default family matched at all.
     let mut candidates = Vec::new();
     if let Some(family) = family {
         candidates.push(family);
@@ -447,14 +500,66 @@ fn resolve_primary(db: &Database, family: Option<&str>) -> Result<fontdb::ID> {
         .context("no monospace font is available")
 }
 
+/// Whether the face `id` in `db` substitutes any probe sequence with glyphs
+/// other than the cmap glyphs -- i.e. whether it has programming ligatures
+/// a terminal shaper can reach with default features (`calt`/`liga`).
+#[cfg(test)]
+fn db_face_has_ligatures(db: &Database, id: fontdb::ID) -> bool {
+    let Some(info) = db.face(id) else {
+        return false;
+    };
+    let index = info.index;
+    db.with_face_data(id, |data, _| face_has_ligatures(data, index))
+        .unwrap_or(false)
+}
+
+fn face_has_ligatures(data: &[u8], index: u32) -> bool {
+    let Some(face) = rustybuzz::Face::from_slice(data, index) else {
+        return false;
+    };
+    for probe in ["->", "==", "!=", "=>"] {
+        let mut cmap = Vec::with_capacity(probe.len());
+        let mut covered = true;
+        for ch in probe.chars() {
+            match face.glyph_index(ch) {
+                Some(glyph) => cmap.push(u32::from(glyph.0)),
+                None => {
+                    covered = false;
+                    break;
+                }
+            }
+        }
+        if !covered {
+            continue;
+        }
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(probe);
+        buffer.guess_segment_properties();
+        let shaped = rustybuzz::shape(&face, &[], buffer);
+        let infos = shaped.glyph_infos();
+        if infos.len() != cmap.len()
+            || infos
+                .iter()
+                .map(|info| info.glyph_id)
+                .ne(cmap.iter().copied())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Find a bold weight for the same family as the primary face.
 fn resolve_bold(db: &Database, primary: fontdb::ID, family: Option<&str>) -> Option<fontdb::ID> {
-    let family_name = family.map(str::to_owned).or_else(|| {
-        db.face(primary)?
-            .families
-            .first()
-            .map(|(name, _)| name.clone())
-    })?;
+    // The resolved primary face's family wins over the requested name: the
+    // requested family may not exist at all (resolution fell back to a
+    // default), in which case its bold must still come from the family that
+    // was actually resolved, not from querying a missing name.
+    let family_name = db
+        .face(primary)
+        .and_then(|face| face.families.first())
+        .map(|(name, _)| name.clone())
+        .or_else(|| family.map(str::to_owned))?;
     let bold = db.query(&Query {
         families: &[Family::Name(family_name.as_str())],
         weight: Weight::BOLD,
@@ -544,4 +649,64 @@ fn face_glyph_id_bytes(data: &[u8], index: u32, ch: char) -> Option<u16> {
         .ok()
         .and_then(|font| font.glyph_index(ch))
         .map(|gid| gid.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A system-font database, mirroring [`FontStack::load_with_ligatures`].
+    fn system_db() -> Database {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        db
+    }
+
+    #[test]
+    fn configured_ligature_less_family_is_respected_and_detected() {
+        let db = system_db();
+        let mono = query_family(&db, "CaskaydiaMono Nerd Font Mono");
+        let cove = query_family(&db, "CaskaydiaCove Nerd Font Mono");
+        let (Some(mono_id), Some(cove_id)) = (mono, cove) else {
+            // The probe premise needs both Nerd Font variants installed.
+            return;
+        };
+        // The premise of the original bug report: the Mono build really is
+        // the ligature-less sibling, and the Cove build really ligates.
+        assert!(!db_face_has_ligatures(&db, mono_id));
+        assert!(db_face_has_ligatures(&db, cove_id));
+
+        // Validation is diagnostic only: enabling ligatures must not
+        // substitute another family for the configured one. Choosing the
+        // Cove build is the user's configuration decision.
+        let stack =
+            FontStack::load_with_ligatures(Some("CaskaydiaMono Nerd Font Mono"), 16.0, true)
+                .unwrap();
+        assert!(
+            stack
+                .primary_face()
+                .family
+                .eq_ignore_ascii_case("CaskaydiaMono Nerd Font Mono"),
+            "the configured family must be respected, got {:?}",
+            stack.primary_face().family,
+        );
+        if let Some(bold) = stack.bold_face() {
+            assert!(
+                stack.face(bold).family.contains("Mono"),
+                "bold must come from the configured family, got {:?}",
+                stack.face(bold).family,
+            );
+        }
+    }
+
+    #[test]
+    fn ligature_setting_does_not_change_resolution() {
+        let plain = FontStack::load(None, 16.0).unwrap();
+        let ligated = FontStack::load_with_ligatures(None, 16.0, true).unwrap();
+        assert_eq!(
+            plain.primary_face().family,
+            ligated.primary_face().family,
+            "enabling ligatures must not change which font resolves",
+        );
+    }
 }
