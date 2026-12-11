@@ -2281,6 +2281,16 @@ impl Terminal {
             self.scrolling_region.left > 0 || self.scrolling_region.right < self.cols - 1;
         let rem = usize::from(self.scrolling_region.bottom - start_y + 1);
         let adjusted = count.min(rem);
+        if !left_right {
+            let cursor = self.screens.active().cursor_pin();
+            let last = self
+                .screens
+                .active()
+                .pages
+                .pin_down(cursor, rem - 1)
+                .expect("region bottom is in the page list");
+            self.invalidate_full_width_row_range(cursor.node, last.node);
+        }
         self.prepare_text_block_row_move(left, right, rem, rem - adjusted..rem);
 
         let mut dest = self.screens.active().cursor_pin();
@@ -2302,7 +2312,7 @@ impl Terminal {
                     .pages
                     .pin_up(dest, adjusted)
                     .expect("source row is in the scrolling region");
-                self.move_row(src, dest, left, right, left_right);
+                self.move_row(src, &mut dest, left, right, left_right);
             } else {
                 self.clear_row_at(dest, left, right, !left_right);
             }
@@ -2316,6 +2326,35 @@ impl Terminal {
                     .pages
                     .pin_up(dest, 1)
                     .expect("previous row is in the page list");
+            }
+        }
+
+        // A wrap can only break where a row's neighbor changed.
+        if !left_right {
+            let top = self.screens.active().cursor_pin();
+            let above = self.screens.active().pages.pin_up(top, 1);
+            let first_moved = if adjusted < rem {
+                self.screens.active().pages.pin_down(top, adjusted)
+            } else {
+                None
+            };
+            let bottom = self
+                .screens
+                .active()
+                .pages
+                .pin_down(top, rem - 1)
+                .expect("region bottom is in the page list");
+            let below = self.screens.active().pages.pin_down(top, rem);
+
+            if let Some(pin) = above {
+                self.row_clear_wrap(pin);
+            }
+            if let Some(pin) = first_moved {
+                self.row_clear_wrap_continuation(pin);
+            }
+            self.row_clear_wrap(bottom);
+            if let Some(pin) = below {
+                self.row_clear_wrap_continuation(pin);
             }
         }
 
@@ -2339,6 +2378,16 @@ impl Terminal {
             self.scrolling_region.left > 0 || self.scrolling_region.right < self.cols - 1;
         let rem = usize::from(self.scrolling_region.bottom - start_y + 1);
         let adjusted = count.min(rem);
+        if !left_right {
+            let cursor = self.screens.active().cursor_pin();
+            let last = self
+                .screens
+                .active()
+                .pages
+                .pin_down(cursor, rem - 1)
+                .expect("region bottom is in the page list");
+            self.invalidate_full_width_row_range(cursor.node, last.node);
+        }
         self.prepare_text_block_row_move(left, right, rem, 0..adjusted);
 
         let mut dest = self.screens.active().cursor_pin();
@@ -2352,7 +2401,7 @@ impl Terminal {
                     .pages
                     .pin_down(dest, adjusted)
                     .expect("source row is in the scrolling region");
-                self.move_row(src, dest, left, right, left_right);
+                self.move_row(src, &mut dest, left, right, left_right);
             } else {
                 self.clear_row_at(dest, left, right, !left_right);
             }
@@ -2369,10 +2418,99 @@ impl Terminal {
             }
         }
 
+        // A wrap can only break where a row's neighbor changed.
+        if !left_right {
+            let top = self.screens.active().cursor_pin();
+            let above = self.screens.active().pages.pin_up(top, 1);
+            let last_moved = if adjusted < rem {
+                self.screens
+                    .active()
+                    .pages
+                    .pin_down(top, rem - adjusted - 1)
+            } else {
+                None
+            };
+            let below = self.screens.active().pages.pin_down(top, rem);
+
+            if let Some(pin) = above {
+                self.row_clear_wrap(pin);
+            }
+            self.row_clear_wrap_continuation(top);
+            if let Some(pin) = last_moved {
+                self.row_clear_wrap(pin);
+            }
+            if let Some(pin) = below {
+                self.row_clear_wrap_continuation(pin);
+            }
+        }
+
         self.screens
             .active_mut()
             .cursor_absolute(self.scrolling_region.left, start_y);
         self.screens.active_mut().cursor.pending_wrap = false;
+    }
+
+    /// Renew every live page generation touched by a full-width row move.
+    fn invalidate_full_width_row_range(&mut self, first: pagelist::NodeId, last: pagelist::NodeId) {
+        let mut node = first;
+        loop {
+            self.screens.active_mut().pages.invalidate_node_layout(node);
+            if node == last {
+                break;
+            }
+            match self.screens.active().pages.next_node(node) {
+                Some(next) => node = next,
+                None => break,
+            }
+        }
+    }
+
+    /// The row no longer soft-wraps into the row below it.
+    fn row_clear_wrap(&mut self, pin: Pin) {
+        let row = self
+            .screens
+            .active_mut()
+            .pages
+            .page(pin.node)
+            .get_row(usize::from(pin.y));
+        // SAFETY: `row` belongs to the page at `pin.node`.
+        if !unsafe { (*row).wrap() } {
+            return;
+        }
+        // SAFETY: same row.
+        unsafe {
+            (*row).set_wrap(false);
+            (*row).set_dirty(true);
+        }
+
+        // A spacer head only exists where a wide character wrapped.
+        let cells = self
+            .screens
+            .active_mut()
+            .pages
+            .pin_cells(pin, pagelist::CellSubset::All);
+        let end = cells.last_mut().expect("pages have columns");
+        if end.wide() == Wide::SpacerHead {
+            end.set_wide(Wide::Narrow);
+        }
+    }
+
+    /// The row no longer continues a soft wrap from the row above it.
+    fn row_clear_wrap_continuation(&mut self, pin: Pin) {
+        let row = self
+            .screens
+            .active_mut()
+            .pages
+            .page(pin.node)
+            .get_row(usize::from(pin.y));
+        // SAFETY: `row` belongs to the page at `pin.node`.
+        unsafe {
+            if !(*row).wrap_continuation() {
+                return;
+            }
+            (*row).set_wrap_continuation(false);
+            (*row).set_dirty(true);
+        }
     }
 
     fn prepare_text_block_row_move(
@@ -2403,50 +2541,93 @@ impl Terminal {
         }
     }
 
-    fn move_row(&mut self, src: Pin, dst: Pin, left: usize, right: usize, left_right: bool) {
+    fn move_row(&mut self, src: Pin, dst: &mut Pin, left: usize, right: usize, left_right: bool) {
         let src_y = usize::from(src.y);
         let dst_y = usize::from(dst.y);
         if src.node == dst.node {
             let page = self.screens.active_mut().pages.page(dst.node);
             let count = usize::from(page.size.rows);
             if src_y == dst_y {
-                if !left_right {
-                    let row = &mut page.rows_mut_at(src_y, 1)[0];
-                    row.set_wrap(false);
-                    row.set_wrap_continuation(false);
-                }
                 return;
             }
-            let [src_row, dst_row] = page
-                .rows_mut_at(0, count)
-                .get_disjoint_mut([src_y, dst_y])
-                .expect("source and destination rows are in bounds");
             if !left_right {
-                src_row.set_wrap(false);
-                src_row.set_wrap_continuation(false);
-                dst_row.set_wrap(false);
-                dst_row.set_wrap_continuation(false);
+                let [src_row, dst_row] = page
+                    .rows_mut_at(0, count)
+                    .get_disjoint_mut([src_y, dst_y])
+                    .expect("source and destination rows are in bounds");
+                std::mem::swap(dst_row, src_row);
+                dst_row.set_dirty(true);
+            } else {
+                // Partial-width margins only move the cells inside the margins;
+                // the rest of the destination row keeps its own contents.
+                let (src_row, dst_row) = {
+                    let [src_row, dst_row] = page
+                        .rows_mut_at(0, count)
+                        .get_disjoint_mut([src_y, dst_y])
+                        .expect("source and destination rows are in bounds");
+                    (src_row as *mut _, dst_row as *mut _)
+                };
+                // SAFETY: both rows belong to this page and the margin is in bounds.
+                unsafe { page.move_cells(src_row, left, dst_row, left, right - left) };
+                // SAFETY: `dst_row` still points at a row of this page.
+                unsafe { (*dst_row).set_dirty(true) };
             }
-            std::mem::swap(dst_row, src_row);
-            dst_row.set_dirty(true);
             return;
         }
 
         // Moving between pages needs a managed clone so style IDs, hyperlinks,
         // and graphemes are re-interned on the destination page.
-        let (src_page, dst_page) = self
+        self.clone_partial_row_grow_capacity(dst, src, left, right);
+        let dst_row = &mut self
             .screens
             .active_mut()
             .pages
-            .pages_mut(src.node, dst.node);
-        if !left_right {
-            let src_row = &mut src_page.rows_mut_at(src_y, 1)[0];
-            src_row.set_wrap(false);
-            src_row.set_wrap_continuation(false);
-        }
-        let _ = dst_page.clone_partial_row_from(src_page, dst_y, src_y, left, right);
-        let dst_row = &mut dst_page.rows_mut_at(dst_y, 1)[0];
+            .page(dst.node)
+            .rows_mut_at(dst_y, 1)[0];
         dst_row.set_dirty(true);
+    }
+
+    /// Clone a partial row, growing the destination page as needed.
+    ///
+    /// On exhausted growth the destination keeps whatever fit, matching
+    /// Ghostty's best-effort behavior.
+    fn clone_partial_row_grow_capacity(
+        &mut self,
+        dst: &mut Pin,
+        src: Pin,
+        left: usize,
+        right: usize,
+    ) {
+        loop {
+            let copy = {
+                let (src_page, dst_page) = self
+                    .screens
+                    .active_mut()
+                    .pages
+                    .pages_mut(src.node, dst.node);
+                dst_page.clone_partial_row_from(
+                    src_page,
+                    usize::from(dst.y),
+                    usize::from(src.y),
+                    left,
+                    right,
+                )
+            };
+            match copy {
+                Ok(()) => return,
+                Err(err) => {
+                    let adjustment = pagelist::IncreaseCapacity::for_clone_error(err);
+                    match self
+                        .screens
+                        .active_mut()
+                        .increase_capacity(dst.node, adjustment)
+                    {
+                        Ok(node) => dst.node = node,
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
     }
 
     fn clear_row_at(&mut self, pin: Pin, left: usize, right: usize, reset_meta: bool) {
@@ -4619,6 +4800,199 @@ mod tests_scrolling {
             assert!(dirty(&mut t, 0, y));
         }
         assert_eq!("top\n\n\n\nA   E", t.plain_string());
+    }
+
+    /// Fill every row with its own digit so partial-row moves are visible.
+    fn fill_row_digits(t: &mut Terminal, rows: usize, cols: usize) {
+        for y in 0..rows {
+            t.set_cursor_pos(y + 1, 1);
+            t.print_string(&vec![b'0' + y as u8; cols]).unwrap();
+        }
+    }
+
+    fn set_row_wrap(t: &mut Terminal, y: CellCountInt, wrap: bool, continuation: bool) {
+        let pin = t
+            .screens
+            .active()
+            .pages
+            .pin(Point::Active(Coordinate {
+                x: 0,
+                y: u32::from(y),
+            }))
+            .unwrap();
+        let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
+        // SAFETY: the row belongs to this page.
+        unsafe {
+            (*rac.row).set_wrap(wrap);
+            (*rac.row).set_wrap_continuation(continuation);
+        }
+    }
+
+    fn row_wrap(t: &mut Terminal, y: CellCountInt) -> (bool, bool) {
+        let pin = t
+            .screens
+            .active()
+            .pages
+            .pin(Point::Active(Coordinate {
+                x: 0,
+                y: u32::from(y),
+            }))
+            .unwrap();
+        let rac = t.screens.active_mut().pages.pin_row_and_cell(pin);
+        // SAFETY: the row belongs to this page.
+        unsafe { ((*rac.row).wrap(), (*rac.row).wrap_continuation()) }
+    }
+
+    /// Run `op` on a six-row screen with a mid-screen region and assert that
+    /// rows outside the region are untouched and region rows moved as expected.
+    fn check_mid_region_scroll<F>(left_right: bool, expected: &str, op: F)
+    where
+        F: Fn(&mut Terminal),
+    {
+        let cols = if left_right { 8 } else { 6 };
+        let mut t = term(cols, 6);
+        fill_row_digits(&mut t, 6, usize::from(cols));
+        t.set_top_and_bottom_margin(3, 5);
+        if left_right {
+            t.modes.set(Mode::EnableLeftAndRightMargin, true);
+            t.set_left_and_right_margin(2, 4);
+            t.set_cursor_pos(3, 2);
+        } else {
+            t.set_cursor_pos(3, 1);
+        }
+        t.clear_dirty();
+
+        let outside = [0, 1, 5];
+        let before: Vec<_> = outside
+            .iter()
+            .map(|&y| row_snapshot(&mut t, Point::Active(Coordinate { x: 0, y })))
+            .collect();
+
+        op(&mut t);
+
+        for (i, &y) in outside.iter().enumerate() {
+            assert_eq!(
+                before[i],
+                row_snapshot(&mut t, Point::Active(Coordinate { x: 0, y })),
+                "row {y} outside the region changed (left_right={left_right})"
+            );
+        }
+        assert_eq!(expected, t.plain_string(), "left_right={left_right}");
+    }
+
+    #[test]
+    fn insert_lines_mid_screen_region() {
+        check_mid_region_scroll(false, "000000\n111111\n\n222222\n333333\n555555", |t| {
+            t.insert_lines(1)
+        });
+    }
+
+    #[test]
+    fn insert_lines_mid_screen_region_left_right() {
+        check_mid_region_scroll(
+            true,
+            "00000000\n11111111\n2   2222\n32223333\n43334444\n55555555",
+            |t| t.insert_lines(1),
+        );
+    }
+
+    #[test]
+    fn delete_lines_mid_screen_region() {
+        check_mid_region_scroll(false, "000000\n111111\n333333\n444444\n\n555555", |t| {
+            t.delete_lines(1)
+        });
+    }
+
+    #[test]
+    fn delete_lines_mid_screen_region_left_right() {
+        check_mid_region_scroll(
+            true,
+            "00000000\n11111111\n23332222\n34443333\n4   4444\n55555555",
+            |t| t.delete_lines(1),
+        );
+    }
+
+    #[test]
+    fn scroll_up_mid_screen_region() {
+        check_mid_region_scroll(false, "000000\n111111\n333333\n444444\n\n555555", |t| {
+            t.scroll_up(1).unwrap()
+        });
+    }
+
+    #[test]
+    fn scroll_up_mid_screen_region_left_right() {
+        check_mid_region_scroll(
+            true,
+            "00000000\n11111111\n23332222\n34443333\n4   4444\n55555555",
+            |t| t.scroll_up(1).unwrap(),
+        );
+    }
+
+    #[test]
+    fn index_at_region_bottom_mid_screen_region() {
+        check_mid_region_scroll(false, "000000\n111111\n333333\n444444\n\n555555", |t| {
+            t.set_cursor_pos(5, 1);
+            t.index().unwrap();
+        });
+    }
+
+    #[test]
+    fn index_at_region_bottom_mid_screen_region_left_right() {
+        check_mid_region_scroll(
+            true,
+            "00000000\n11111111\n23332222\n34443333\n4   4444\n55555555",
+            |t| {
+                t.set_cursor_pos(5, 2);
+                t.index().unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn insert_delete_lines_renew_page_generation() {
+        let mut t = term(6, 6);
+        fill_row_digits(&mut t, 6, 6);
+        t.set_top_and_bottom_margin(3, 5);
+        t.set_cursor_pos(3, 1);
+
+        let node = t.screens.active().cursor_pin().node;
+        let serial = t.screens.active().pages.node(node).serial;
+        t.insert_lines(1);
+        assert!(!t.screens.active().pages.node_is_valid(node, serial));
+
+        let serial = t.screens.active().pages.node(node).serial;
+        t.delete_lines(1);
+        assert!(!t.screens.active().pages.node_is_valid(node, serial));
+    }
+
+    #[test]
+    fn insert_lines_keeps_moved_wraps_and_clears_boundaries() {
+        let mut t = term(6, 6);
+        fill_row_digits(&mut t, 6, 6);
+        t.set_top_and_bottom_margin(3, 5);
+        t.set_cursor_pos(3, 1);
+        set_row_wrap(&mut t, 1, true, false);
+        set_row_wrap(&mut t, 2, true, false);
+        set_row_wrap(&mut t, 5, false, true);
+        t.insert_lines(1);
+        assert!(!row_wrap(&mut t, 1).0);
+        assert!(row_wrap(&mut t, 3).0);
+        assert!(!row_wrap(&mut t, 5).1);
+    }
+
+    #[test]
+    fn delete_lines_keeps_moved_wraps_and_clears_boundaries() {
+        let mut t = term(6, 6);
+        fill_row_digits(&mut t, 6, 6);
+        t.set_top_and_bottom_margin(3, 5);
+        t.set_cursor_pos(3, 1);
+        set_row_wrap(&mut t, 1, true, false);
+        set_row_wrap(&mut t, 3, true, false);
+        set_row_wrap(&mut t, 5, false, true);
+        t.delete_lines(1);
+        assert!(!row_wrap(&mut t, 1).0);
+        assert!(row_wrap(&mut t, 2).0);
+        assert!(!row_wrap(&mut t, 5).1);
     }
 
     #[test]

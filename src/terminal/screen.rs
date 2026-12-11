@@ -2421,8 +2421,12 @@ impl Screen {
                 rows.rotate_right(1);
             }
 
+            // Mark dirty before the copy: if the copy splits the page, the
+            // split passes the flag on to the new page.
+            self.pages.page(current).dirty = true;
+
             let src_row = self.pages.node_rows(prev) - 1;
-            current = self.clone_partial_row_grow_capacity(
+            let _ = self.clone_partial_row_grow_capacity(
                 current,
                 0,
                 prev,
@@ -2430,8 +2434,6 @@ impl Screen {
                 0,
                 usize::from(self.pages.cols),
             );
-
-            self.pages.page(current).dirty = true;
 
             current = prev;
             current_is_fresh = false;
