@@ -30,6 +30,12 @@ use vulkan::Vulkan;
 /// rate is supplied through [`Renderer::set_frame_interval`].
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// Soft cap on atlas pages before a pane zoom reclaims cached glyphs.
+///
+/// Vulkan has no descriptor-heap limit like DX12, so this mirrors the DX12
+/// three-quarter threshold rather than a hard backend requirement.
+const ATLAS_PAGE_SOFT_LIMIT: usize = 48;
+
 /// The focused pane whose cursor the trail follows, mirroring the DX12 reset
 /// and terminal-hopping conditions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +86,7 @@ pub struct Renderer {
     /// Grid metrics for the configured font.
     default_cell: (u32, u32),
     glyph_cache: GlyphCache,
+    text_cache: text::PaneCache,
     cursor_trail: CursorTrail,
     trail_view: Option<TrailView>,
     hopping_trail: bool,
@@ -154,6 +161,7 @@ impl Renderer {
             scale_factor,
             default_cell,
             glyph_cache,
+            text_cache: text::PaneCache::new(),
             options,
             last_frame_at: None,
             frame_interval: DEFAULT_FRAME_INTERVAL,
@@ -195,12 +203,14 @@ impl Renderer {
             self.config.font_size
         };
         let px = super::raster_font_px(size, self.scale_factor);
+        self.prepare_pane_font_change()?;
         self.glyph_cache
             .select_size(px)
             .context("failed to change the font size")?;
         let metrics = self.glyph_cache.metrics();
         self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         self.config.font_size = size;
+        self.text_cache.invalidate_geometry();
         Ok(())
     }
 
@@ -217,6 +227,7 @@ impl Renderer {
             self.glyph_cache = load_glyph_cache(&config, self.scale_factor)?;
             self.vk.invalidate_atlases()?;
         } else if size_changed {
+            self.prepare_pane_font_change()?;
             self.glyph_cache
                 .select_size(font_px)
                 .context("failed to apply the configured font size")?;
@@ -242,6 +253,9 @@ impl Renderer {
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail);
         self.config = config;
+        // Padding and colors change every pane's instances, and a font change
+        // replaces the atlas, so no cached geometry survives.
+        self.text_cache.invalidate_geometry();
         Ok(())
     }
 
@@ -250,6 +264,7 @@ impl Renderer {
         if scale == self.scale_factor {
             return Ok(false);
         }
+        self.prepare_pane_font_change()?;
         self.glyph_cache
             .select_size(super::raster_font_px(self.config.font_size, scale))
             .context("failed to resize the terminal font for the new scale factor")?;
@@ -257,6 +272,7 @@ impl Renderer {
         self.default_cell = (metrics.cell_width.max(1), metrics.cell_height.max(1));
         self.scale_factor = scale;
         self.padding = self.config.padding.scaled(scale);
+        self.text_cache.invalidate_geometry();
         self.reset_cursor_trail();
         Ok(true)
     }
@@ -284,9 +300,16 @@ impl Renderer {
         Ok((metrics.cell_width.max(1), metrics.cell_height.max(1)))
     }
 
-    /// The glyph atlas is rebuilt from scratch only on a font family or
-    /// hinting change, so a pane zoom has nothing to reclaim yet.
+    /// Reclaim old raster sizes before another pane zoom adds atlas pressure.
     pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
+        let atlas = self.glyph_cache.atlas();
+        let pages = atlas.alpha().pages().len() + atlas.color().pages().len();
+        if pages >= ATLAS_PAGE_SOFT_LIMIT {
+            // The last submitted frame may still sample these textures.
+            self.vk.invalidate_atlases()?;
+            self.glyph_cache.clear_glyphs();
+            self.text_cache.invalidate_geometry();
+        }
         Ok(())
     }
 
@@ -371,7 +394,21 @@ impl Renderer {
     }
 
     /// Render a frame using the terminal background color.
+    ///
+    /// This whole-frame helper bypasses the cache so callers never observe
+    /// stale geometry.
     pub fn render(&mut self, state: &RenderState) -> Result<()> {
+        self.text_cache.invalidate_geometry();
+        self.render_single(state, 0)
+    }
+
+    /// Render a frame using the terminal background color, reusing cached
+    /// geometry while `generation` matches the last build.
+    pub fn render_frame(&mut self, state: &RenderState, generation: u64) -> Result<()> {
+        self.render_single(state, generation)
+    }
+
+    fn render_single(&mut self, state: &RenderState, generation: u64) -> Result<()> {
         let rect = SurfaceRect {
             x: 0,
             y: 0,
@@ -382,7 +419,7 @@ impl Renderer {
             id: 0,
             viewport_generation: 0,
             state,
-            generation: 0,
+            generation,
             rect,
             layout_size: [rect.width, rect.height],
             z_index: 0,
@@ -407,15 +444,11 @@ impl Renderer {
         self.render_panes(std::slice::from_ref(&pane), None, [r, g, b])
     }
 
-    /// Render a frame using the terminal background color.
-    ///
-    /// Increment 2 rebuilds all geometry every frame, so `generation` is
-    /// accepted for API parity but does not skip work yet.
-    pub fn render_frame(&mut self, state: &RenderState, _generation: u64) -> Result<()> {
-        self.render(state)
-    }
-
     /// Render panes and an optional tab bar into one frame.
+    ///
+    /// Per-pane geometry is cached, so a frame where no pane's generation or
+    /// key changed reuses the previous instance stream, and a pane whose rows
+    /// changed only partially rebuilds those rows.
     pub fn render_panes(
         &mut self,
         panes: &[PaneFrame<'_>],
@@ -423,7 +456,8 @@ impl Renderer {
         clear_rgb: [u8; 3],
     ) -> Result<()> {
         let opacity = self.frame_opacity();
-        let frame = text::build_frame(
+        text::build_frame(
+            &mut self.text_cache,
             &mut self.glyph_cache,
             panes,
             &self.config.colors,
@@ -476,6 +510,7 @@ impl Renderer {
         }
         self.trail_view = trail_view;
 
+        let frame = &self.text_cache.frame;
         let mut order: Vec<(u64, usize)> = panes
             .iter()
             .enumerate()
@@ -643,7 +678,7 @@ impl Renderer {
         }
 
         self.vk.render_panes(
-            &frame,
+            frame,
             &self.glyph_cache,
             &plans,
             &image_plans,

@@ -6,11 +6,11 @@
 //! backend uploads. All GPU state (descriptors, pipelines, staging buffers)
 //! lives in [`super::vulkan`].
 //!
-//! Increment 2 deliberately rebuilds every pane on every frame. The API is
-//! shaped like the DX12 `build_frame`/`build_pane_geometry` split so a
-//! per-pane cache can be layered on later without changing the draw stream.
+//! Geometry is cached per pane and keyed like the DX12 backend, so steady
+//! frames skip the cell walk and partial updates rebuild only dirty rows.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -19,7 +19,7 @@ use crate::renderer::{CellColor, ColorConfig, PaneFrame, SurfaceRect};
 use crate::terminal::color::{CellColorOverride, RGB};
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
-use crate::terminal::render::{RenderCell, RenderState};
+use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
 use crate::terminal::text_sizing::{FractionalSize, HAlign, VAlign};
 
@@ -102,9 +102,14 @@ pub(super) struct TextFrame {
     /// One entry per pane, in submission order.
     pub panes: Vec<PaneDraw>,
     /// Cell-color bitmaps; each is `cols * rows` tightly packed RGBA.
-    pub frame_bgs: Vec<Vec<[u8; 4]>>,
+    pub frame_bgs: Vec<Arc<Vec<[u8; 4]>>>,
     /// Atlas regions that changed while building this frame.
     pub pending_uploads: Vec<(AtlasKind, u32, DirtyRegion)>,
+    /// Identity of the assembled instances; changes whenever they are rebuilt.
+    ///
+    /// The Vulkan backend keeps one buffer per frame slot and skips the
+    /// instance upload while the slot already holds this identity.
+    pub identity: u64,
 }
 
 impl TextFrame {
@@ -115,21 +120,120 @@ impl TextFrame {
             panes: Vec::new(),
             frame_bgs: Vec::new(),
             pending_uploads: Vec::new(),
+            identity: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.batches.clear();
+        self.panes.clear();
+        self.frame_bgs.clear();
+    }
+}
+
+/// Everything a pane's cached geometry depends on besides content generation.
+///
+/// Content changes are tracked with [`CachedPane::generation`] and
+/// [`RenderState::dirty`] so partial updates can rebuild only dirty rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaneKey {
+    id: u64,
+    focused: bool,
+    font_px_bits: u32,
+    opacity_bits: u32,
+}
+
+impl PaneKey {
+    const fn new(pane: &PaneFrame<'_>, font_px: f32, opacity: f32) -> Self {
+        Self {
+            id: pane.id,
+            focused: pane.focused,
+            font_px_bits: font_px.to_bits(),
+            opacity_bits: opacity.to_bits(),
         }
     }
 }
 
 /// One pane's instances and batches, with batch starts relative to the pane.
+///
+/// Pane-local batch starts let a frame copy an unchanged pane into a new
+/// position without rewriting its batches.
 struct PaneGeometry {
     rows: Vec<RowGeometry>,
-    bg_cells: Vec<[u8; 4]>,
+    bg_cells: Arc<Vec<[u8; 4]>>,
     bg_row_count: u16,
     cols: u16,
     row_count: u16,
     cell_size: [f32; 2],
-    cursor: Option<DrawnCursor>,
+    cursor: Option<CursorState>,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
+}
+
+impl PaneGeometry {
+    fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            bg_cells: Arc::default(),
+            bg_row_count: 0,
+            cols: 0,
+            row_count: 0,
+            cell_size: [1.0, 1.0],
+            cursor: None,
+            instances: Vec::new(),
+            batches: Vec::new(),
+        }
+    }
+}
+
+struct CachedPane {
+    key: PaneKey,
+    generation: u64,
+    geometry: PaneGeometry,
+}
+
+/// Per-pane geometry cache and the last assembled frame.
+pub(super) struct PaneCache {
+    /// Last assembled frame; reused when the keys and generations match.
+    pub(super) frame: TextFrame,
+    panes: Vec<CachedPane>,
+    /// Keys of the last assembled frame, in draw order.
+    frame_keys: Vec<PaneKey>,
+    /// Generations matching [`Self::frame_keys`].
+    frame_generations: Vec<u64>,
+    /// Whether the retained frame matches `frame_keys`.
+    frame_valid: bool,
+    /// Per-pane geometry reuse; `TEAL_RENDER_CACHE=0` rebuilds every frame.
+    cache_enabled: bool,
+}
+
+impl PaneCache {
+    pub(super) fn new() -> Self {
+        // Development override: compare against an uncached frame.
+        let cache_enabled = std::env::var_os("TEAL_RENDER_CACHE").is_none_or(|value| {
+            !matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
+        Self {
+            frame: TextFrame::new(),
+            panes: Vec::new(),
+            frame_keys: Vec::new(),
+            frame_generations: Vec::new(),
+            frame_valid: false,
+            cache_enabled,
+        }
+    }
+
+    /// Drop every cached pane after font, DPI, padding, or color changes.
+    pub(super) fn invalidate_geometry(&mut self) {
+        self.panes.clear();
+        self.frame_keys.clear();
+        self.frame_generations.clear();
+        self.frame_valid = false;
+    }
 }
 
 /// One viewport row's instances before they are merged into pane batches.
@@ -145,9 +249,13 @@ struct BatchBuilder {
     instances: Vec<Instance>,
 }
 
-/// Build every pane into one frame. Rebuilds all geometry.
+/// Assemble one frame into the cache's retained [`TextFrame`].
+///
+/// Unchanged keys and generations reuse the previous assembly, unchanged
+/// panes reuse cached geometry, and partial dirt rebuilds only dirty rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_frame(
+    pane_cache: &mut PaneCache,
     cache: &mut GlyphCache,
     panes: &[PaneFrame<'_>],
     colors: &ColorConfig,
@@ -155,13 +263,101 @@ pub(super) fn build_frame(
     dpi: f32,
     surface_opacity: f32,
     background_opacity_cells: bool,
-) -> Result<TextFrame> {
-    let mut frame = TextFrame::new();
+) -> Result<()> {
+    let key = |pane: &PaneFrame<'_>| {
+        PaneKey::new(
+            pane,
+            crate::renderer::raster_font_px(pane.font_size.unwrap_or(base_font_size), dpi),
+            pane.background_opacity(surface_opacity),
+        )
+    };
+    let PaneCache {
+        frame,
+        panes: cached_panes,
+        frame_keys,
+        frame_generations,
+        frame_valid,
+        cache_enabled,
+    } = pane_cache;
+    let cache_enabled = *cache_enabled;
+
+    // The previous frame consumed its atlas damage; start this build clean.
+    frame.pending_uploads.clear();
+
+    if cache_enabled
+        && *frame_valid
+        && panes.iter().map(key).eq(frame_keys.iter().copied())
+        && panes
+            .iter()
+            .map(|pane| pane.generation)
+            .eq(frame_generations.iter().copied())
+    {
+        return Ok(());
+    }
+
+    // Rebuild a fresh assembled frame.
+    frame.clear();
+    *frame_valid = false;
+    frame_keys.clear();
+    frame_generations.clear();
+
     for pane in panes {
-        let font_px =
-            crate::renderer::raster_font_px(pane.font_size.unwrap_or(base_font_size), dpi);
+        let key = key(pane);
         let pane_opacity = pane.background_opacity(surface_opacity);
-        cache.select_size(font_px)?;
+        frame_keys.push(key);
+        frame_generations.push(pane.generation);
+        let cached = if cache_enabled {
+            cached_panes.iter().position(|entry| entry.key.id == key.id)
+        } else {
+            None
+        };
+
+        if cache_enabled
+            && let Some(index) = cached
+            && cached_panes[index].key == key
+        {
+            let same_generation = cached_panes[index].generation == pane.generation;
+            let dirty = pane.state.dirty;
+            // Cursor movement can leave every cell clean while changing the
+            // cached cursor and the glyph colors it covers.
+            if same_generation
+                || (dirty == Dirty::False
+                    && cached_panes[index].geometry.cursor
+                        == CursorState::new(
+                            pane.state,
+                            colors,
+                            cached_panes[index].geometry.cell_size,
+                            pane.focused,
+                        ))
+            {
+                cached_panes[index].generation = pane.generation;
+                let draw = append_cached(frame, &cached_panes[index].geometry);
+                frame.panes.push(draw);
+                continue;
+            }
+            if dirty != Dirty::Full {
+                cache.select_size(f32::from_bits(key.font_px_bits))?;
+                let mut geometry =
+                    std::mem::replace(&mut cached_panes[index].geometry, PaneGeometry::empty());
+                patch_pane_geometry(
+                    cache,
+                    pane.state,
+                    colors,
+                    pane.focused,
+                    &mut geometry,
+                    &mut frame.pending_uploads,
+                    pane_opacity,
+                    background_opacity_cells,
+                )?;
+                cached_panes[index].geometry = geometry;
+                cached_panes[index].generation = pane.generation;
+                let draw = append_cached(frame, &cached_panes[index].geometry);
+                frame.panes.push(draw);
+                continue;
+            }
+        }
+
+        cache.select_size(f32::from_bits(key.font_px_bits))?;
         let geometry = build_pane_geometry(
             cache,
             pane.state,
@@ -171,9 +367,38 @@ pub(super) fn build_frame(
             pane_opacity,
             background_opacity_cells,
         )?;
-        append_geometry(&mut frame, geometry);
+        let draw = if cache_enabled {
+            let index = match cached {
+                Some(index) => {
+                    cached_panes[index] = CachedPane {
+                        key,
+                        generation: pane.generation,
+                        geometry,
+                    };
+                    index
+                }
+                None => {
+                    cached_panes.push(CachedPane {
+                        key,
+                        generation: pane.generation,
+                        geometry,
+                    });
+                    cached_panes.len() - 1
+                }
+            };
+            append_cached(frame, &cached_panes[index].geometry)
+        } else {
+            append_geometry(frame, geometry)
+        };
+        frame.panes.push(draw);
     }
-    Ok(frame)
+
+    // Drop panes that are no longer visible so the cache stays bounded.
+    cached_panes.retain(|entry| frame_keys.iter().any(|key| key.id == entry.key.id));
+
+    *frame_valid = true;
+    frame.identity += 1;
+    Ok(())
 }
 
 /// Build one pane's instances and batches.
@@ -192,7 +417,7 @@ fn build_pane_geometry(
     let metrics = *cache.metrics();
     let mut geometry = PaneGeometry {
         rows: (0..row_count).map(|_| RowGeometry::default()).collect(),
-        bg_cells: Vec::new(),
+        bg_cells: Arc::default(),
         bg_row_count: 0,
         cols,
         row_count,
@@ -211,13 +436,54 @@ fn build_pane_geometry(
         focused,
         &mut geometry,
         pending_uploads,
+        true,
         surface_opacity,
         background_opacity_cells,
     )?;
     Ok(geometry)
 }
 
-/// Walk every viewport row into `geometry`.
+/// Rebuild only dirty rows inside an existing pane geometry.
+#[allow(clippy::too_many_arguments)]
+fn patch_pane_geometry(
+    cache: &mut GlyphCache,
+    state: &RenderState,
+    colors: &ColorConfig,
+    focused: bool,
+    geometry: &mut PaneGeometry,
+    pending_uploads: &mut Vec<(AtlasKind, u32, DirtyRegion)>,
+    surface_opacity: f32,
+    background_opacity_cells: bool,
+) -> Result<()> {
+    let cols = state.cols;
+    let row_count = state.rows.saturating_add(state.overscan.below);
+    if geometry.cols != cols || geometry.row_count != row_count {
+        *geometry = build_pane_geometry(
+            cache,
+            state,
+            colors,
+            focused,
+            pending_uploads,
+            surface_opacity,
+            background_opacity_cells,
+        )?;
+        return Ok(());
+    }
+    fill_pane_geometry(
+        cache,
+        state,
+        colors,
+        focused,
+        geometry,
+        pending_uploads,
+        false,
+        surface_opacity,
+        background_opacity_cells,
+    )
+}
+
+/// Walk viewport rows into `geometry`. When `all_rows` is false, only dirty
+/// rows are rebuilt.
 #[allow(clippy::too_many_arguments)]
 fn fill_pane_geometry(
     cache: &mut GlyphCache,
@@ -226,6 +492,7 @@ fn fill_pane_geometry(
     focused: bool,
     geometry: &mut PaneGeometry,
     pending_uploads: &mut Vec<(AtlasKind, u32, DirtyRegion)>,
+    all_rows: bool,
     surface_opacity: f32,
     background_opacity_cells: bool,
 ) -> Result<()> {
@@ -248,7 +515,16 @@ fn fill_pane_geometry(
     );
 
     let cursor = CursorState::new(state, colors, [cell_width, cell_height], focused);
+    // A block cursor changes glyph colors. Refresh both affected rows when it
+    // moves or changes appearance, even if their cells are clean.
+    let cursor_rows = if geometry.cursor != cursor {
+        [geometry.cursor, cursor]
+            .map(|cursor| cursor.filter(CursorState::is_block).map(|cursor| cursor.y))
+    } else {
+        [None; 2]
+    };
 
+    let bg_cells = Arc::make_mut(&mut geometry.bg_cells);
     let mut ligature_run = cache.terminal_ligatures().then(CellGlyphRun::default);
     for (y, row) in state
         .row_data
@@ -258,6 +534,9 @@ fn fill_pane_geometry(
         .enumerate()
     {
         let y = y as u32;
+        if !all_rows && !row.dirty && !cursor_rows.contains(&Some(y)) {
+            continue;
+        }
         let row_top = y as f32 * cell_height;
         let baseline = row_top + baseline_in_cell;
         // One glyph instance per cell is the common case; reserve that plus a
@@ -266,7 +545,7 @@ fn fill_pane_geometry(
         let row_start = y as usize * cols;
         let had_background = geometry.rows[y as usize].has_background;
         if had_background {
-            geometry.bg_cells[row_start..][..cols].fill([0; 4]);
+            bg_cells[row_start..][..cols].fill([0; 4]);
         }
         let mut has_background = false;
         let cursor_block_row = cursor
@@ -369,15 +648,13 @@ fn fill_pane_geometry(
             let fg = rgba(fg, alpha);
             let cell_bg = cell_background(bg, explicit_bg.is_some(), selected || inverse);
             if cell_bg != [0; 4] {
-                if geometry.bg_cells.is_empty() {
-                    geometry
-                        .bg_cells
-                        .resize(cols * usize::from(geometry.row_count), [0; 4]);
+                if bg_cells.is_empty() {
+                    bg_cells.resize(cols * usize::from(geometry.row_count), [0; 4]);
                 }
                 has_background = true;
-                geometry.bg_cells[row_start + x] = cell_bg;
+                bg_cells[row_start + x] = cell_bg;
                 if width_cells == 2 && x + 1 < cols {
-                    geometry.bg_cells[row_start + x + 1] = cell_bg;
+                    bg_cells[row_start + x + 1] = cell_bg;
                 }
             }
 
@@ -589,15 +866,15 @@ fn fill_pane_geometry(
 
     // Default cells keep the pane clear. Release the bitmap once the last
     // explicit fill or highlight is gone.
-    if geometry.bg_row_count == 0 && !geometry.bg_cells.is_empty() {
-        geometry.bg_cells.clear();
+    if geometry.bg_row_count == 0 && !bg_cells.is_empty() {
+        bg_cells.clear();
     }
 
     let mut cursor_items = Vec::new();
     if let Some(cursor) = cursor {
         cursor.push_items(&mut cursor_items);
-        geometry.cursor = Some(cursor.drawn());
     }
+    geometry.cursor = cursor;
     assemble_pane_geometry(geometry, &cursor_items);
 
     collect_atlas_damage(pending_uploads, cache);
@@ -605,8 +882,34 @@ fn fill_pane_geometry(
     Ok(())
 }
 
+/// Append a cached pane's geometry to the frame.
+fn append_cached(frame: &mut TextFrame, geometry: &PaneGeometry) -> PaneDraw {
+    let bg_index = (!geometry.bg_cells.is_empty()).then(|| {
+        let index = frame.frame_bgs.len();
+        frame.frame_bgs.push(geometry.bg_cells.clone());
+        index
+    });
+    let base = frame.instances.len() as u32;
+    let batch_start = frame.batches.len();
+    frame.instances.extend_from_slice(&geometry.instances);
+    for batch in &geometry.batches {
+        frame.batches.push(Batch {
+            start: batch.start + base,
+            ..*batch
+        });
+    }
+    PaneDraw {
+        batch_range: batch_start..frame.batches.len(),
+        cursor: geometry.cursor.map(CursorState::drawn),
+        bg_index,
+        bg_cols: geometry.cols,
+        bg_rows: geometry.row_count,
+        cell_size: geometry.cell_size,
+    }
+}
+
 /// Append a freshly built pane to the frame.
-fn append_geometry(frame: &mut TextFrame, geometry: PaneGeometry) {
+fn append_geometry(frame: &mut TextFrame, geometry: PaneGeometry) -> PaneDraw {
     let bg_index = (!geometry.bg_cells.is_empty()).then(|| {
         let index = frame.frame_bgs.len();
         frame.frame_bgs.push(geometry.bg_cells);
@@ -621,14 +924,14 @@ fn append_geometry(frame: &mut TextFrame, geometry: PaneGeometry) {
             ..*batch
         });
     }
-    frame.panes.push(PaneDraw {
+    PaneDraw {
         batch_range: batch_start..frame.batches.len(),
-        cursor: geometry.cursor,
+        cursor: geometry.cursor.map(CursorState::drawn),
         bg_index,
         bg_cols: geometry.cols,
         bg_rows: geometry.row_count,
         cell_size: geometry.cell_size,
-    });
+    }
 }
 
 fn collect_atlas_damage(pending: &mut Vec<(AtlasKind, u32, DirtyRegion)>, cache: &mut GlyphCache) {
@@ -1379,6 +1682,90 @@ mod tests {
             .filter(|(layer, _, _)| *layer == Layer::Text)
             .map(|(_, _, inst)| *inst)
             .collect()
+    }
+
+    fn state_for(text: &str) -> RenderState {
+        let mut terminal = Terminal::init(Options {
+            cols: 20,
+            rows: 2,
+            ..Options::default()
+        })
+        .unwrap();
+        let mut stream = unsafe { terminal.vt_stream() };
+        stream.next_slice_with(text.as_bytes(), &mut terminal);
+        let mut state = RenderState::new();
+        state.update(&mut terminal);
+        state
+    }
+
+    #[test]
+    fn patched_pane_matches_full_rebuild() {
+        let mut cache = GlyphCache::new(FontStack::load_with_ligatures(None, 16.0, false).unwrap());
+        let colors = ColorConfig::default();
+        let first = state_for("aaa\r\nbbb");
+        let mut second = state_for("AAA\r\nbbb");
+        // Only the first viewport row changed; the cache must reuse row 1.
+        second.dirty = Dirty::Partial;
+        let start = second.viewport_start();
+        for (index, row) in second.row_data[start..].iter_mut().enumerate() {
+            row.dirty = index == 0;
+        }
+
+        let mut begin = Vec::new();
+        let mut geometry =
+            build_pane_geometry(&mut cache, &first, &colors, false, &mut begin, 1.0, false)
+                .unwrap();
+        patch_pane_geometry(
+            &mut cache,
+            &second,
+            &colors,
+            false,
+            &mut geometry,
+            &mut begin,
+            1.0,
+            false,
+        )
+        .unwrap();
+        let full = build_pane_geometry(
+            &mut cache,
+            &second,
+            &colors,
+            false,
+            &mut Vec::new(),
+            1.0,
+            false,
+        )
+        .unwrap();
+
+        let key = |geometry: &PaneGeometry| {
+            let instances: Vec<_> = geometry
+                .instances
+                .iter()
+                .map(|instance| {
+                    (
+                        instance.position,
+                        instance.size,
+                        instance.uv,
+                        instance.color,
+                    )
+                })
+                .collect();
+            let batches: Vec<_> = geometry
+                .batches
+                .iter()
+                .map(|batch| (batch.layer, batch.kind, batch.start, batch.count))
+                .collect();
+            (
+                instances,
+                batches,
+                geometry.bg_cells.as_slice().to_vec(),
+                geometry.bg_row_count,
+                geometry.cols,
+                geometry.row_count,
+                geometry.cell_size,
+            )
+        };
+        assert_eq!(key(&geometry), key(&full));
     }
 
     /// First candidate family installed on this machine whose shaping of

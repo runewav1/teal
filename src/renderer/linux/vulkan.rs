@@ -261,6 +261,8 @@ struct SlotResources {
     /// One instance buffer per frame slot, sized to the largest frame seen.
     instances: Option<OwnedBuffer>,
     instance_capacity: usize,
+    /// Identity of the assembled frame already copied into `instances`.
+    instance_identity: Option<u64>,
     /// Staging buffers referenced by the slot's last submitted frame.
     staging: Vec<OwnedBuffer>,
 }
@@ -649,6 +651,7 @@ impl Vulkan {
             .map(|_| SlotResources {
                 instances: None,
                 instance_capacity: 0,
+                instance_identity: None,
                 staging: Vec::new(),
             })
             .collect();
@@ -3417,6 +3420,11 @@ impl Vulkan {
         frame: &TextFrame,
         bg_instances: &[Instance],
     ) -> Result<()> {
+        // The slot fence was waited for this frame, so a slot that already
+        // holds this identity needs no rewrite.
+        if self.slots[slot].instance_identity == Some(frame.identity) {
+            return Ok(());
+        }
         let total = frame.instances.len() + bg_instances.len();
         let bytes = total * size_of::<Instance>();
         if self.slots[slot].instances.is_none() || self.slots[slot].instance_capacity < bytes {
@@ -3425,8 +3433,14 @@ impl Vulkan {
                 self.create_host_buffer(capacity as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
             self.slots[slot].instances = Some(buffer);
             self.slots[slot].instance_capacity = capacity;
+            // A reallocation retires the old contents for every slot, matching
+            // the DX12 shared-buffer growth rule.
+            for slot in &mut self.slots {
+                slot.instance_identity = None;
+            }
         }
         if total == 0 {
+            self.slots[slot].instance_identity = Some(frame.identity);
             return Ok(());
         }
         let buffer = self.slots[slot]
@@ -3455,6 +3469,7 @@ impl Vulkan {
             );
             self.device.unmap_memory(buffer.memory);
         }
+        self.slots[slot].instance_identity = Some(frame.identity);
         Ok(())
     }
 
