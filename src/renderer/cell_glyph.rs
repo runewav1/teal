@@ -473,7 +473,7 @@ fn stroke_bounds([width, height]: [u32; 2], thickness: u32) -> [u32; 4] {
 
 /// Antialiased light arc, using the same pixel-snapped strokes as `─` and `│`.
 /// The mask is in cell coordinates, independent of the font baseline.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn rounded_corner(
     codepoint: u32,
     [width, height]: [u32; 2],
@@ -542,7 +542,7 @@ pub(crate) fn rounded_corner(
 }
 
 /// Antialiased diagonal strokes, clipped to the cell like Windows Terminal.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn diagonal(
     codepoint: u32,
     [width, height]: [u32; 2],

@@ -368,7 +368,7 @@ impl Atlas {
 pub struct AtlasSet {
     alpha: Atlas,
     color: Atlas,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     cell_masks: HashMap<(u32, [u32; 2], u32), AtlasRegion>,
 }
 
@@ -378,7 +378,7 @@ impl AtlasSet {
         Self {
             alpha: Atlas::new(AtlasKind::Alpha),
             color: Atlas::new(AtlasKind::Color),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             cell_masks: HashMap::new(),
         }
     }
@@ -406,7 +406,7 @@ impl AtlasSet {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn cell_mask(
         &mut self,
         codepoint: u32,

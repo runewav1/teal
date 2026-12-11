@@ -498,26 +498,58 @@ fn fill_pane_geometry(
                     },
                 );
             if !builtin {
-                // Rounded corners use a dedicated mask in the Windows
-                // backend. The font glyph is a fine fallback until the shared
-                // cell-mask cache is available on Linux.
-                push_terminal_glyphs(
-                    cache,
-                    if fractional_size.is_none() {
-                        ligature_run.as_mut()
-                    } else {
-                        None
-                    },
-                    &cell,
-                    x,
-                    [cell_width, baseline],
-                    CellGlyphPaint {
-                        fg,
-                        selected,
-                        cursor_block,
-                    },
-                    &mut items,
-                );
+                let cell_size = [cell_width_px as u32, metrics.cell_height];
+                if (0x256D..=0x2573).contains(&codepoint)
+                    && cell.grapheme.is_empty()
+                    && let Some(region) =
+                        cache.cell_mask(codepoint, cell_size, metrics.box_thickness, || {
+                            if codepoint <= 0x2570 {
+                                crate::renderer::cell_glyph::rounded_corner(
+                                    codepoint,
+                                    cell_size,
+                                    metrics.box_thickness,
+                                )
+                            } else {
+                                crate::renderer::cell_glyph::diagonal(
+                                    codepoint,
+                                    cell_size,
+                                    metrics.box_thickness,
+                                )
+                            }
+                        })
+                {
+                    items.push((
+                        Layer::Text,
+                        BatchKind::Atlas {
+                            kind: region.kind,
+                            page: region.page,
+                        },
+                        Instance {
+                            position: [cell_origin_x, row_top],
+                            size: [cell_width_px, cell_height],
+                            uv: region.uv(),
+                            color: fg,
+                        },
+                    ));
+                } else {
+                    push_terminal_glyphs(
+                        cache,
+                        if fractional_size.is_none() {
+                            ligature_run.as_mut()
+                        } else {
+                            None
+                        },
+                        &cell,
+                        x,
+                        [cell_width, baseline],
+                        CellGlyphPaint {
+                            fg,
+                            selected,
+                            cursor_block,
+                        },
+                        &mut items,
+                    );
+                }
             }
             if let Some(fraction) = fractional_size {
                 scale_cell_glyphs(

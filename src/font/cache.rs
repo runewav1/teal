@@ -122,7 +122,7 @@ impl GlyphCache {
         &self.atlas
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn cell_mask(
         &mut self,
         codepoint: u32,
