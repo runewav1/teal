@@ -3,22 +3,20 @@
 //! Turns raw wheel and touchpad deltas into whole-line scroll steps and
 //! continues a precise (touchpad) gesture with momentum after release.
 //!
-//! The momentum model is a port of xterm.js's touch inertia
-//! (`Gesture._inertia` in `src/browser/scrollable/touch.ts`): the release
-//! velocity is measured over the last four samples, and every animation frame
-//! applies a constant friction of [`FRICTION`] px/ms² to the speed of each axis
-//! independently until it reaches zero. A new scroll event cancels any glide in
-//! progress, like a new `touchstart` does in xterm.js.
+//! The momentum model follows Kitty's momentum scroller
+//! (`glfw/momentum-scroll.c`): each axis coasts at a signed speed that decays
+//! exponentially with [`GLIDE_TAU_MS`], integrated exactly per tick so the
+//! frame rate does not change the distance. The release speed is a
+//! recency-weighted average over the last 150 ms, with Kitty's 1.0→2.0 linear
+//! weights. A new scroll event cancels any glide in progress.
 //!
-//! # Divergence from xterm.js
+//! # Divergence from Kitty
 //!
-//! - **Release detection.** Browsers report `touchend`; winit has no gesture
-//!   end on Windows (wheel events are always `TouchPhase::Moved`). A gesture is
-//!   considered released once no precise event has arrived for
+//! - **Release detection.** Kitty has an explicit stopped event; winit has no
+//!   gesture end on Windows (wheel events are always `TouchPhase::Moved`). A
+//!   gesture is considered released once no precise event has arrived for
 //!   [`RELEASE_GAP`]. The glide starts at the inferred release, so the first
 //!   tick does not jump ahead by the quiet period.
-//! - **Frame independence.** Integrate constant friction over each tick
-//!   instead of applying the end-of-frame speed to the whole interval.
 //! - **Precise versus discrete input.** Only precise deltas (pixel deltas, or
 //!   fractional line deltas from a precision touchpad) feed momentum. Discrete
 //!   wheel notches scroll [`DISCRETE_LINES`] lines each with no momentum,
@@ -30,10 +28,20 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Constant friction applied to the glide speed, in px/ms².
+/// Exponential decay time constant for the glide speed, in ms.
 ///
-/// This is xterm.js `Gesture._scrollFriction`.
-pub const FRICTION: f64 = -0.005;
+/// Kitty's `momentum-scroll.c` applies 0.96 friction per 8 ms tick:
+/// τ = 8 / −ln(0.96) ≈ 196 ms. (GTK4's `DECELERATION_FRICTION = 4/s`
+/// corresponds to 250 ms; this follows Kitty, the benchmark target.)
+pub const GLIDE_TAU_MS: f64 = 196.0;
+
+/// Upper bound on release speed, in px/ms. Bounds runaway bursts; with
+/// [`GLIDE_TAU_MS`] a full glide is at most ≈784 px.
+pub const MAX_GLIDE_SPEED: f64 = 4.0;
+
+/// Speed below which a glide is treated as stopped. At [`GLIDE_TAU_MS`] this
+/// leaves at most ≈4 px unspent, which is invisible.
+const GLIDE_STOP_SPEED: f64 = 0.02;
 
 /// Quiet period after the last precise delta that counts as the fingers
 /// lifting off the touchpad.
@@ -47,11 +55,10 @@ pub const FRAME: Duration = Duration::from_millis(8);
 /// `mouse-scroll-multiplier = discrete:3`.
 pub const DISCRETE_LINES: f64 = 3.0;
 
-/// Rolling samples kept for the release velocity. xterm.js keeps four
-/// positions per touch.
-const SAMPLES: usize = 4;
-/// Bound the inferred speed when several wheel messages arrive in a burst.
-const MAX_GLIDE_MS: f64 = 750.0;
+/// Samples older than this do not describe the release speed.
+const VELOCITY_WINDOW: Duration = Duration::from_millis(150);
+/// Safety cap; the velocity window normally holds far fewer samples.
+const MAX_SAMPLES: usize = 32;
 
 /// The unit of a raw scroll delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,41 +109,23 @@ struct Sample {
     y: f64,
 }
 
-/// One axis of an active glide: speed in px/ms and direction.
-#[derive(Debug, Clone, Copy)]
-struct Axis {
-    speed: f64,
-    dir: f64,
-}
-
-impl Axis {
-    fn from_travel(travel: f64, ms: f64) -> Self {
-        Self {
-            speed: finite(travel.abs() / ms).min(MAX_GLIDE_MS * -FRICTION),
-            dir: if travel > 0.0 { 1.0 } else { -1.0 },
-        }
-    }
-
-    /// Integrate the distance until this tick or until the axis stops.
-    fn advance(&mut self, dt: f64) -> f64 {
-        let stop = self.speed / -FRICTION;
-        let next = if dt >= stop {
-            0.0
-        } else {
-            FRICTION.mul_add(dt, self.speed)
-        };
-        let dt = dt.min(stop);
-        let distance = self.dir * f64::mul_add(next, 0.5, self.speed * 0.5) * dt;
-        self.speed = next;
-        finite(distance)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Glide {
     at: Instant,
-    x: Axis,
-    y: Axis,
+    /// Signed speed per axis, in px/ms.
+    vx: f64,
+    vy: f64,
+}
+
+/// Advance a signed speed by `dt` ms and return the exact distance travelled.
+fn advance(speed: &mut f64, dt: f64) -> f64 {
+    let decay = (-dt / GLIDE_TAU_MS).exp();
+    let distance = *speed * GLIDE_TAU_MS * (1.0 - decay);
+    *speed *= decay;
+    if (*speed).abs() < GLIDE_STOP_SPEED {
+        *speed = 0.0;
+    }
+    finite(distance)
 }
 
 /// Scroll state for one surface.
@@ -164,7 +153,7 @@ impl Scroller {
             discrete_multiplier: DISCRETE_LINES,
             remainder: [0.0; 2],
             report_remainder: [0.0; 2],
-            samples: VecDeque::with_capacity(SAMPLES),
+            samples: VecDeque::with_capacity(MAX_SAMPLES),
             glide: None,
         }
     }
@@ -311,7 +300,8 @@ impl Scroller {
             {
                 self.samples.clear();
             }
-            if self.samples.len() == SAMPLES {
+            self.trim_samples(now);
+            if self.samples.len() == MAX_SAMPLES {
                 self.samples.pop_front();
             }
             self.samples.push_back(Sample { at: now, x, y });
@@ -339,9 +329,9 @@ impl Scroller {
 
         let dt = now.saturating_duration_since(glide.at).as_secs_f64() * 1000.0;
         glide.at = now;
-        let x = glide.x.advance(dt);
-        let y = glide.y.advance(dt);
-        if glide.x.speed <= 0.0 && glide.y.speed <= 0.0 {
+        let x = advance(&mut glide.vx, dt);
+        let y = advance(&mut glide.vy, dt);
+        if glide.vx == 0.0 && glide.vy == 0.0 {
             self.glide = None;
         }
 
@@ -358,35 +348,68 @@ impl Scroller {
 
     /// Start a glide once the precise gesture has gone quiet.
     fn start_glide(&mut self, now: Instant) {
-        let (Some(first), Some(last)) = (self.samples.front(), self.samples.back()) else {
+        let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
             return;
         };
-        if now.saturating_duration_since(last.at) < RELEASE_GAP {
+        if now.saturating_duration_since(last_at) < RELEASE_GAP {
             return;
         }
 
-        // Velocity over the rolling window, as xterm.js measures from the
-        // first to the last rolling position. The first sample's own delta
-        // happened before the window starts.
-        let ms = last.at.saturating_duration_since(first.at).as_secs_f64() * 1000.0;
-        let (travel_x, travel_y) = self
-            .samples
-            .iter()
-            .skip(1)
-            .fold((0.0, 0.0), |(x, y), s| (x + s.x, y + s.y));
-        let start = last.at + RELEASE_GAP;
+        let [vx, vy] = self.release_velocity();
         self.samples.clear();
-        if ms <= 0.0 {
+        if vx == 0.0 && vy == 0.0 {
             return;
         }
+        self.glide = Some(Glide {
+            at: last_at + RELEASE_GAP,
+            vx,
+            vy,
+        });
+    }
 
-        let glide = Glide {
-            at: start,
-            x: Axis::from_travel(travel_x, ms),
-            y: Axis::from_travel(travel_y, ms),
+    /// Recency-weighted release speed per axis, in px/ms.
+    ///
+    /// Sample `i`'s delta belongs to the interval ending at its timestamp, so
+    /// the first sample has none. Weights run 1.0 to 2.0 over the window,
+    /// matching Kitty's `set_velocity_from_samples`.
+    fn release_velocity(&mut self) -> [f64; 2] {
+        let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
+            return [0.0; 2];
         };
-        if glide.x.speed > 0.0 || glide.y.speed > 0.0 {
-            self.glide = Some(glide);
+        self.trim_samples(last_at);
+        let n = self.samples.len();
+        if n < 3 {
+            return [0.0; 2];
+        }
+
+        let intervals = n - 1;
+        let (mut dx, mut dy, mut weight, mut used) = (0.0, 0.0, 0.0, 0);
+        for i in 1..n {
+            let prev = self.samples[i - 1];
+            let cur = self.samples[i];
+            let dt = cur.at.saturating_duration_since(prev.at).as_secs_f64() * 1000.0;
+            if dt <= 0.0 {
+                continue;
+            }
+            let w = 1.0 + (i - 1) as f64 / (intervals - 1) as f64;
+            dx += w * cur.x;
+            dy += w * cur.y;
+            weight += w * dt;
+            used += 1;
+        }
+        if used < 2 || weight <= 0.0 {
+            return [0.0; 2];
+        }
+        [dx / weight, dy / weight].map(clamp_speed)
+    }
+
+    fn trim_samples(&mut self, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|sample| now.saturating_duration_since(sample.at) > VELOCITY_WINDOW)
+        {
+            self.samples.pop_front();
         }
     }
 
@@ -418,6 +441,10 @@ const fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+fn clamp_speed(speed: f64) -> f64 {
+    finite(speed).clamp(-MAX_GLIDE_SPEED, MAX_GLIDE_SPEED)
+}
+
 /// Anchor a fractional viewport at the row containing its top edge, with
 /// the remainder always pointing toward newer output.
 pub(crate) fn split_pixels(pixels: f64, row_px: u32) -> (isize, f64) {
@@ -438,4 +465,117 @@ fn pixel_scroll_keeps_its_position_when_crossing_or_reversing_a_row() {
     assert_eq!(split_pixels(15.0 - 2.0, 16), (0, 13.0));
     assert_eq!(split_pixels(-33.0, 16), (-3, 15.0));
     assert_eq!(split_pixels(3.25, 16), (0, 3.25));
+}
+
+#[test]
+fn glide_distance_matches_release_velocity_times_tau() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    // Three equal 10 ms intervals at 1 px/ms; weighting preserves the speed.
+    for step in 0..3 {
+        let at = start + Duration::from_millis(step * 10);
+        scroller.scroll_pixels(gesture(10.0), [1.0; 2], at);
+    }
+    let release = scroller.next_wakeup().unwrap();
+    assert_eq!(scroller.tick_pixels(release), [0.0; 2]);
+    assert!(scroller.is_gliding());
+
+    let mut total = 0.0;
+    let mut now = release;
+    while scroller.is_gliding() {
+        now += FRAME;
+        total += scroller.tick_pixels(now)[1];
+    }
+    let expected = GLIDE_TAU_MS; // v = 1 px/ms, so distance = v * tau.
+    assert!(
+        (total - expected).abs() < expected * 0.04,
+        "glide travelled {total} px, expected about {expected} px"
+    );
+    assert_eq!(scroller.next_wakeup(), None);
+}
+
+#[test]
+fn accelerating_flick_uses_the_final_interval_velocity() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    for (step, y) in [5.0, 8.5, 10.0].into_iter().enumerate() {
+        let at = start + Duration::from_millis(step as u64 * 10);
+        scroller.scroll_pixels(gesture(y), [1.0; 2], at);
+    }
+    let release = scroller.next_wakeup().unwrap();
+    scroller.tick_pixels(release);
+
+    // The final interval runs at 1 px/ms. A uniform window average would be
+    // 0.925 px/ms, the old lagging estimate; the 1.0->2.0 weighting gives
+    // 0.95 px/ms, within 5% of the release speed.
+    let final_interval = 10.0 / 10.0;
+    let speed = scroller.glide.unwrap().vy;
+    assert!(
+        (speed - final_interval).abs() < final_interval * 0.06,
+        "release speed {speed} px/ms, final interval {final_interval} px/ms"
+    );
+}
+
+#[test]
+fn glide_terminates_and_clears_the_wakeup() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    for step in 0..3 {
+        let at = start + Duration::from_millis(step * 10);
+        scroller.scroll_pixels(gesture(10.0), [1.0; 2], at);
+    }
+    let mut now = scroller.next_wakeup().unwrap();
+    scroller.tick_pixels(now);
+    assert!(scroller.is_gliding());
+
+    for _ in 0..200 {
+        now += FRAME;
+        scroller.tick_pixels(now);
+        if !scroller.is_gliding() {
+            break;
+        }
+    }
+    assert!(!scroller.is_gliding());
+    assert_eq!(scroller.next_wakeup(), None);
+    assert_eq!(scroller.tick_pixels(now + FRAME), [0.0; 2]);
+}
+
+#[test]
+fn a_short_or_zero_span_gesture_does_not_glide() {
+    let now = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let release = now + RELEASE_GAP;
+
+    let mut single = Scroller::new(true);
+    single.scroll_pixels(gesture(10.0), [1.0; 2], now);
+    assert_eq!(single.tick_pixels(release), [0.0; 2]);
+    assert!(!single.is_gliding());
+    assert_eq!(single.next_wakeup(), None);
+
+    let mut stationary = Scroller::new(true);
+    for _ in 0..3 {
+        stationary.scroll_pixels(gesture(10.0), [1.0; 2], now);
+    }
+    assert_eq!(stationary.tick_pixels(release), [0.0; 2]);
+    assert!(!stationary.is_gliding());
+    assert_eq!(stationary.next_wakeup(), None);
 }
