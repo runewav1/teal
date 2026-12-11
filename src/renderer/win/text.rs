@@ -1107,15 +1107,23 @@ impl TextPipeline {
                     );
                 if !builtin {
                     let cell_size = [cell_width_px as u32, metrics.cell_height];
-                    if (0x256D..=0x2570).contains(&codepoint)
+                    if (0x256D..=0x2573).contains(&codepoint)
                         && cell.grapheme.is_empty()
                         && let Some(region) =
                             cache.cell_mask(codepoint, cell_size, metrics.box_thickness, || {
-                                crate::renderer::cell_glyph::rounded_corner(
-                                    codepoint,
-                                    cell_size,
-                                    metrics.box_thickness,
-                                )
+                                if codepoint <= 0x2570 {
+                                    crate::renderer::cell_glyph::rounded_corner(
+                                        codepoint,
+                                        cell_size,
+                                        metrics.box_thickness,
+                                    )
+                                } else {
+                                    crate::renderer::cell_glyph::diagonal(
+                                        codepoint,
+                                        cell_size,
+                                        metrics.box_thickness,
+                                    )
+                                }
                             })
                     {
                         items.push((
