@@ -6,9 +6,13 @@
 //! The momentum model follows Kitty's momentum scroller
 //! (`glfw/momentum-scroll.c`): each axis coasts at a signed speed that decays
 //! exponentially with [`GLIDE_TAU_MS`], integrated exactly per tick so the
-//! frame rate does not change the distance. The release speed is a
-//! recency-weighted average over the last 150 ms, with Kitty's 1.0→2.0 linear
-//! weights. A new scroll event cancels any glide in progress.
+//! frame rate does not change the distance. The release speed mirrors Kitty's
+//! `set_velocity_from_samples`: a 1.0→2.0 recency-weighted average of each
+//! event's pixel delta over the last 150 ms, giving pixels per 8 ms momentum
+//! tick, converted to px/ms via `MOMENTUM_TICK_MS`. Averaging per event
+//! rather than per px/ms makes the initial speed depend on the event interval:
+//! at 60 Hz a 16.7 ms interval is boosted ~2x versus the same physical px/ms,
+//! matching Kitty. A new scroll event cancels any glide in progress.
 //!
 //! # Divergence from Kitty
 //!
@@ -30,18 +34,25 @@ use std::time::{Duration, Instant};
 
 /// Exponential decay time constant for the glide speed, in ms.
 ///
-/// Kitty's `momentum-scroll.c` applies 0.96 friction per 8 ms tick:
-/// τ = 8 / −ln(0.96) ≈ 196 ms. (GTK4's `DECELERATION_FRICTION = 4/s`
+/// Kitty's `momentum-scroll.c` applies 0.96 friction per `MOMENTUM_TICK_MS`
+/// tick: τ = 8 / −ln(0.96) ≈ 196 ms. (GTK4's `DECELERATION_FRICTION = 4/s`
 /// corresponds to 250 ms; this follows Kitty, the benchmark target.)
 pub const GLIDE_TAU_MS: f64 = 196.0;
 
-/// Upper bound on release speed, in px/ms. Bounds runaway bursts; with
-/// [`GLIDE_TAU_MS`] a full glide is at most ≈784 px.
-pub const MAX_GLIDE_SPEED: f64 = 4.0;
+/// Upper bound on initial speed, in px/ms (6.0 px/ms = 48 px per 8 ms tick).
+/// Bounds runaway bursts; Kitty allows 100 unscaled px/tick, so ours remains a
+/// conservative hard stop.
+pub const MAX_GLIDE_SPEED: f64 = 6.0;
 
-/// Speed below which a glide is treated as stopped. At [`GLIDE_TAU_MS`] this
-/// leaves at most ≈4 px unspent, which is invisible.
-const GLIDE_STOP_SPEED: f64 = 0.02;
+/// Speed below which a glide is treated as stopped, in px/ms. Kitty stops
+/// below `min_velocity = 0.5` unscaled px/tick ≈ 0.0625·scale px/ms; 0.05 is
+/// the closest physical equivalent. At [`GLIDE_TAU_MS`] this leaves ≤≈10 px.
+const GLIDE_STOP_SPEED: f64 = 0.05;
+
+/// Kitty's momentum timer interval, in ms: `momentum-scroll.c` defaults
+/// (friction 0.96, timer 8 ms in `set_velocity_from_samples`). Release speed
+/// is measured per event but emitted per tick, so this converts to px/ms.
+const MOMENTUM_TICK_MS: f64 = 8.0;
 
 /// Quiet period after the last precise delta that counts as the fingers
 /// lifting off the touchpad.
@@ -367,40 +378,41 @@ impl Scroller {
         });
     }
 
-    /// Recency-weighted release speed per axis, in px/ms.
+    /// Kitty's recency-weighted release speed per axis, in px/ms.
     ///
-    /// Sample `i`'s delta belongs to the interval ending at its timestamp, so
-    /// the first sample has none. Weights run 1.0 to 2.0 over the window,
-    /// matching Kitty's `set_velocity_from_samples`.
+    /// `set_velocity_from_samples` averages the sample deltas with 1.0→2.0
+    /// weights over the window (first sample included) to get px per momentum
+    /// tick; dividing by `MOMENTUM_TICK_MS` yields px/ms. A single sample or
+    /// a zero time span has no velocity and therefore no glide.
     fn release_velocity(&mut self) -> [f64; 2] {
         let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
             return [0.0; 2];
         };
         self.trim_samples(last_at);
-        let n = self.samples.len();
-        if n < 3 {
+        if self.samples.len() < 2 {
             return [0.0; 2];
         }
 
-        let intervals = n - 1;
-        let (mut dx, mut dy, mut weight, mut used) = (0.0, 0.0, 0.0, 0);
-        for i in 1..n {
-            let prev = self.samples[i - 1];
-            let cur = self.samples[i];
-            let dt = cur.at.saturating_duration_since(prev.at).as_secs_f64() * 1000.0;
-            if dt <= 0.0 {
-                continue;
-            }
-            let w = 1.0 + (i - 1) as f64 / (intervals - 1) as f64;
-            dx += w * cur.x;
-            dy += w * cur.y;
-            weight += w * dt;
-            used += 1;
-        }
-        if used < 2 || weight <= 0.0 {
+        let Some(first_at) = self.samples.front().map(|sample| sample.at) else {
+            return [0.0; 2];
+        };
+        let span = last_at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
+        if span <= 0.0 {
             return [0.0; 2];
         }
-        [dx / weight, dy / weight].map(clamp_speed)
+
+        let (mut dx, mut dy, mut weight) = (0.0, 0.0, 0.0);
+        for sample in &self.samples {
+            let age = sample.at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
+            let w = 1.0 + age / span;
+            dx += w * sample.x;
+            dy += w * sample.y;
+            weight += w;
+        }
+        if weight <= 0.0 {
+            return [0.0; 2];
+        }
+        [dx / weight, dy / weight].map(|px_per_tick| clamp_speed(px_per_tick / MOMENTUM_TICK_MS))
     }
 
     fn trim_samples(&mut self, now: Instant) {
@@ -476,10 +488,11 @@ fn glide_distance_matches_release_velocity_times_tau() {
         unit: Unit::Pixels,
     };
     let mut scroller = Scroller::new(true);
-    // Three equal 10 ms intervals at 1 px/ms; weighting preserves the speed.
+    // Three equal 20 px deltas at 10 ms spacing. Kitty's weighted average is
+    // 20 px per 8 ms tick, so v0 = 20 / 8 = 2.5 px/ms.
     for step in 0..3 {
         let at = start + Duration::from_millis(step * 10);
-        scroller.scroll_pixels(gesture(10.0), [1.0; 2], at);
+        scroller.scroll_pixels(gesture(20.0), [1.0; 2], at);
     }
     let release = scroller.next_wakeup().unwrap();
     assert_eq!(scroller.tick_pixels(release), [0.0; 2]);
@@ -491,7 +504,7 @@ fn glide_distance_matches_release_velocity_times_tau() {
         now += FRAME;
         total += scroller.tick_pixels(now)[1];
     }
-    let expected = GLIDE_TAU_MS; // v = 1 px/ms, so distance = v * tau.
+    let expected = 2.5 * GLIDE_TAU_MS; // v0 = 2.5 px/ms, so v0 * tau.
     assert!(
         (total - expected).abs() < expected * 0.04,
         "glide travelled {total} px, expected about {expected} px"
@@ -500,7 +513,7 @@ fn glide_distance_matches_release_velocity_times_tau() {
 }
 
 #[test]
-fn accelerating_flick_uses_the_final_interval_velocity() {
+fn accelerating_flick_uses_the_weighted_average_delta() {
     let start = Instant::now();
     let gesture = |y| Delta {
         x: 0.0,
@@ -515,14 +528,15 @@ fn accelerating_flick_uses_the_final_interval_velocity() {
     let release = scroller.next_wakeup().unwrap();
     scroller.tick_pixels(release);
 
-    // The final interval runs at 1 px/ms. A uniform window average would be
-    // 0.925 px/ms, the old lagging estimate; the 1.0->2.0 weighting gives
-    // 0.95 px/ms, within 5% of the release speed.
-    let final_interval = 10.0 / 10.0;
+    // Kitty's 1.0->2.0 weights over three samples at 0/10/20 ms:
+    // v_tick = (1*5 + 1.5*8.5 + 2*10) / (1 + 1.5 + 2) ~= 8.389 px/tick,
+    // so v0 = 8.389 / 8 ~= 1.049 px/ms.
+    let tick = (5.0 + 1.5 * 8.5 + 2.0 * 10.0) / (1.0 + 1.5 + 2.0);
+    let expected = tick / MOMENTUM_TICK_MS;
     let speed = scroller.glide.unwrap().vy;
     assert!(
-        (speed - final_interval).abs() < final_interval * 0.06,
-        "release speed {speed} px/ms, final interval {final_interval} px/ms"
+        (speed - expected).abs() < expected * 0.01,
+        "release speed {speed} px/ms, expected {expected} px/ms"
     );
 }
 

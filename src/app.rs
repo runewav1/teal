@@ -3446,13 +3446,15 @@ fn scroll_inertia_starts_at_release_and_integrates_across_delayed_frames() {
     let release = scroller.next_wakeup().unwrap();
     assert!(scroller.tick(cell, release).is_zero());
     assert!(scroller.is_gliding());
-    // Release speed is 20 px / 10 ms = 2 px/ms. Exponential decay with
-    // tau = 196 ms travels 2 * 196 * (1 - exp(-500/196)) ~= 361 px in the
-    // first 500 ms, i.e. 36 lines at 10 px per line.
+    // Release speed is 20 px per 8 ms tick = 2.5 px/ms. Exponential decay
+    // with tau = 196 ms travels 2.5 * 196 * (1 - exp(-500/196)) ~= 452 px in
+    // the first 500 ms, i.e. 45 lines at 10 px per line.
     assert_eq!(
         scroller.tick(cell, release + Duration::from_millis(500)).y,
-        36
+        45
     );
+    // The tail adds ~38 px; with the 1.8 px remainder from the first tick it
+    // totals ~40 px, i.e. 3 more lines, then the glide stops.
     assert_eq!(
         scroller.tick(cell, release + Duration::from_millis(2000)).y,
         3
