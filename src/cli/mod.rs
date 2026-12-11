@@ -76,8 +76,6 @@ pub enum Action {
     ShowFace,
     /// List or view crash reports.
     CrashReport,
-    /// Boo!
-    Boo,
     /// Use IPC to open a new window.
     NewWindow,
     /// Use IPC to open a new tab.
@@ -105,7 +103,6 @@ impl Action {
         Self::ValidateConfig,
         Self::ShowFace,
         Self::CrashReport,
-        Self::Boo,
         Self::NewWindow,
         Self::NewTab,
         Self::ToggleQuickTerminal,
@@ -130,7 +127,6 @@ impl Action {
             Self::ValidateConfig => "validate-config",
             Self::ShowFace => "show-face",
             Self::CrashReport => "crash-report",
-            Self::Boo => "boo",
             Self::NewWindow => "new-window",
             Self::NewTab => "new-tab",
             Self::ToggleQuickTerminal => "toggle-quick-terminal",
@@ -177,7 +173,6 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         | Action::SshCache
         | Action::ShowFace
         | Action::CrashReport
-        | Action::Boo
         | Action::NewWindow
         | Action::ToggleQuickTerminal => not_implemented(action),
     }

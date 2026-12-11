@@ -225,12 +225,6 @@ Usage: teal +crash-report [options]
 
 Not implemented yet. Teal has no crash reporter."
         }
-        Action::Boo => {
-            "\
-Usage: teal +boo
-
-Not implemented yet."
-        }
         Action::NewWindow => {
             "\
 Usage: teal +new-window
