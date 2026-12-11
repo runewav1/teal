@@ -1310,3 +1310,92 @@ impl CursorState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::FontStack;
+    use crate::terminal::terminal::{Options, Terminal};
+
+    fn geometry_for(family: &str, ligatures: bool, text: &str) -> Vec<Instance> {
+        let mut terminal = Terminal::init(Options {
+            cols: 20,
+            rows: 2,
+            ..Options::default()
+        })
+        .unwrap();
+        let mut stream = unsafe { terminal.vt_stream() };
+        stream.next_slice_with(text.as_bytes(), &mut terminal);
+        let mut state = RenderState::new();
+        state.update(&mut terminal);
+        let mut cache =
+            GlyphCache::new(FontStack::load_with_ligatures(Some(family), 16.0, ligatures).unwrap());
+        cache.set_terminal_shaping(ligatures, &[]);
+        let geometry = build_pane_geometry(
+            &mut cache,
+            &state,
+            &ColorConfig::default(),
+            false,
+            &mut Vec::new(),
+            1.0,
+            false,
+        )
+        .unwrap();
+        geometry.rows[0]
+            .items
+            .iter()
+            .filter(|(layer, _, _)| *layer == Layer::Text)
+            .map(|(_, _, inst)| *inst)
+            .collect()
+    }
+
+    /// First candidate family installed on this machine whose shaping of
+    /// "->" differs from its cmap glyphs, if any.
+    fn ligating_family() -> Option<&'static str> {
+        [
+            "CaskaydiaCove Nerd Font Mono",
+            "Cascadia Code",
+            "FiraCode Nerd Font Mono",
+            "JetBrains Mono",
+            "Fira Code",
+        ]
+        .into_iter()
+        .find(|family| {
+            let Ok(mut stack) = FontStack::load(Some(family), 16.0) else {
+                return false;
+            };
+            let primary = stack.primary_face().id;
+            let (Some(minus), Some(gt)) =
+                (stack.glyph_id(primary, '-'), stack.glyph_id(primary, '>'))
+            else {
+                return false;
+            };
+            let runs = stack.shape("->");
+            let glyphs: Vec<u16> = runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.glyph_id))
+                .collect();
+            glyphs != [minus, gt]
+        })
+    }
+
+    #[test]
+    fn linux_pane_shapes_ligatures_across_cells() {
+        let Some(family) = ligating_family() else {
+            return;
+        };
+        let key = |instances: &[Instance]| {
+            instances
+                .iter()
+                .map(|instance| (instance.position, instance.size, instance.uv))
+                .collect::<Vec<_>>()
+        };
+        let without = geometry_for(family, false, "a->b x==y");
+        let with = geometry_for(family, true, "a->b x==y");
+        assert_ne!(
+            key(&with),
+            key(&without),
+            "{family} has ligatures, so enabling them on Linux must change the shaped glyphs",
+        );
+    }
+}

@@ -345,8 +345,12 @@ impl Renderer {
     ) -> Result<(Self, T)> {
         let scale_factor = window.scale_factor() as f32;
         let font_px = super::raster_font_px(config.font_size, scale_factor);
-        let font_stack = FontStack::load(config.font_family.as_deref(), font_px)
-            .context("failed to load a terminal font")?;
+        let font_stack = FontStack::load_with_ligatures(
+            config.font_family.as_deref(),
+            font_px,
+            config.font_ligatures,
+        )
+        .context("failed to load a terminal font")?;
         let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
         glyph_cache.set_terminal_shaping(config.font_ligatures, &config.font_features);
         let metrics = glyph_cache.metrics();
@@ -681,8 +685,12 @@ impl Renderer {
                 > f32::EPSILON;
         let hinting_changed = config.font_hinting != self.config.font_hinting;
         if family_changed {
-            let stack = FontStack::load(config.font_family.as_deref(), font_px)
-                .context("failed to reload the terminal font")?;
+            let stack = FontStack::load_with_ligatures(
+                config.font_family.as_deref(),
+                font_px,
+                config.font_ligatures,
+            )
+            .context("failed to reload the terminal font")?;
             self.wait_for_all_frames()?;
             self.glyph_cache = GlyphCache::with_hinting(stack, config.font_hinting);
             self.text.invalidate_atlas_geometry();
@@ -710,6 +718,11 @@ impl Renderer {
         {
             self.glyph_cache
                 .set_terminal_shaping(config.font_ligatures, &config.font_features);
+        }
+        // Turning ligatures on at runtime re-runs the loader's diagnostic
+        // (without reloading or substituting the font), mirroring Linux.
+        if config.font_ligatures != self.config.font_ligatures && config.font_ligatures {
+            self.glyph_cache.stack().warn_if_missing_ligatures();
         }
         self.padding = config.padding.scaled(self.scale_factor);
         self.set_cursor_trail(config.cursor_trail.with_env_overrides());
