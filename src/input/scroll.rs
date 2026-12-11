@@ -12,15 +12,20 @@
 //! tick, converted to px/ms via `MOMENTUM_TICK_MS`. Averaging per event
 //! rather than per px/ms makes the initial speed depend on the event interval:
 //! at 60 Hz a 16.7 ms interval is boosted ~2x versus the same physical px/ms,
-//! matching Kitty. A new scroll event cancels any glide in progress.
+//! matching Kitty. A new scroll event cancels any glide in progress, but a
+//! precise gesture retains the interrupted glide's decayed velocity and the
+//! next release accumulates onto it, also as in Kitty.
 //!
 //! # Divergence from Kitty
 //!
-//! - **Release detection.** Kitty has an explicit stopped event; winit has no
-//!   gesture end on Windows (wheel events are always `TouchPhase::Moved`). A
-//!   gesture is considered released once no precise event has arrived for
-//!   [`RELEASE_GAP`]. The glide starts at the inferred release, so the first
-//!   tick does not jump ahead by the quiet period.
+//! - **Release detection.** Where the platform reports a stop (Wayland
+//!   `axis_stop`, surfaced by winit as `TouchPhase::Ended`), the host calls
+//!   [`Scroller::release`] in that same event and the glide starts then,
+//!   like Kitty. Where it does not (X11; Windows wheel phases are always
+//!   `Moved` and never reach this code), a gesture is considered released
+//!   once no precise event has arrived for [`RELEASE_GAP`]. The inferred
+//!   glide starts at the inferred release, so the first tick does not jump
+//!   ahead by the quiet period.
 //! - **Precise versus discrete input.** Only precise deltas (pixel deltas, or
 //!   fractional line deltas from a precision touchpad) feed momentum. Discrete
 //!   wheel notches scroll [`DISCRETE_LINES`] lines each with no momentum,
@@ -39,10 +44,11 @@ use std::time::{Duration, Instant};
 /// corresponds to 250 ms; this follows Kitty, the benchmark target.)
 pub const GLIDE_TAU_MS: f64 = 196.0;
 
-/// Upper bound on initial speed, in px/ms (6.0 px/ms = 48 px per 8 ms tick).
-/// Bounds runaway bursts; Kitty allows 100 unscaled px/tick, so ours remains a
-/// conservative hard stop.
-pub const MAX_GLIDE_SPEED: f64 = 6.0;
+/// Upper bound on initial speed, in px/ms. Matches Kitty's `max_velocity`
+/// of 100 unscaled px per 8 ms momentum tick (100 / 8 = 12.5 px/ms); a lower
+/// cap measurably weakens hard flicks versus Kitty at frame-coalesced
+/// cadences, where a single event can carry 50+ px.
+pub const MAX_GLIDE_SPEED: f64 = 12.5;
 
 /// Speed below which a glide is treated as stopped, in px/ms. Kitty stops
 /// below `min_velocity = 0.5` unscaled px/tick ≈ 0.0625·scale px/ms; 0.05 is
@@ -153,6 +159,12 @@ pub struct Scroller {
     report_remainder: [f64; 2],
     samples: VecDeque<Sample>,
     glide: Option<Glide>,
+    /// Velocity retained from a glide interrupted by a new precise gesture,
+    /// in px/ms. Kitty's `add_velocity` accumulates the next release speed
+    /// onto the retained velocity instead of starting from zero, so
+    /// repeated flicks build on each other; clearing it on `cancel`
+    /// mirrors Kitty's reset paths.
+    carry_velocity: [f64; 2],
 }
 
 impl Scroller {
@@ -166,6 +178,7 @@ impl Scroller {
             report_remainder: [0.0; 2],
             samples: VecDeque::with_capacity(MAX_SAMPLES),
             glide: None,
+            carry_velocity: [0.0; 2],
         }
     }
 
@@ -190,6 +203,11 @@ impl Scroller {
         self.glide.is_some()
     }
 
+    /// Current glide velocity in px/ms, if gliding (debug diagnostics).
+    pub fn glide_velocity(&self) -> Option<[f64; 2]> {
+        self.glide.map(|glide| [glide.vx, glide.vy])
+    }
+
     /// Enable/disable synthetic inertia for the current scroll destination.
     pub fn set_inertia(&mut self, enabled: bool) {
         if enabled != self.inertia {
@@ -202,6 +220,7 @@ impl Scroller {
     /// moved by something other than scrolling.
     pub fn cancel(&mut self) {
         self.glide = None;
+        self.carry_velocity = [0.0; 2];
         self.samples.clear();
         self.remainder = [0.0; 2];
         self.report_remainder = [0.0; 2];
@@ -233,6 +252,7 @@ impl Scroller {
     /// same stream; the magnitude of a packet doesn't identify its device.
     pub fn native_wheel(&mut self, delta: Delta, rows_per_notch: f64, row_px: f64) -> Steps {
         self.glide = None;
+        self.carry_velocity = [0.0; 2];
         self.samples.clear();
         if rows_per_notch == 0.0 {
             self.remainder[1] = 0.0;
@@ -262,6 +282,7 @@ impl Scroller {
         row_px: f64,
     ) -> f64 {
         self.glide = None;
+        self.carry_velocity = [0.0; 2];
         self.samples.clear();
         finite(self.native_wheel_distance(delta, rows_per_notch) * finite(row_px).max(1.0))
     }
@@ -301,7 +322,20 @@ impl Scroller {
             return [0.0; 2];
         }
         // Any new input takes over from the glide, like a new touchstart.
-        self.glide = None;
+        // A precise gesture interrupting a glide retains its decayed
+        // velocity as carry-over for the next release (Kitty's
+        // `add_velocity` accumulates onto the retained velocity); other
+        // input drops it.
+        if precise && self.inertia {
+            if let Some(glide) = self.glide.take() {
+                let dt = now.saturating_duration_since(glide.at).as_secs_f64() * 1000.0;
+                let decay = (-dt / GLIDE_TAU_MS).exp();
+                self.carry_velocity = [finite(glide.vx * decay), finite(glide.vy * decay)];
+            }
+        } else {
+            self.glide = None;
+            self.carry_velocity = [0.0; 2];
+        }
 
         if precise && self.inertia {
             if self
@@ -357,6 +391,29 @@ impl Scroller {
         self.samples.back().map(|last| last.at + RELEASE_GAP)
     }
 
+    /// Mark the precise gesture released at `now` and start gliding from
+    /// the samples collected so far, without waiting for [`RELEASE_GAP`].
+    ///
+    /// The host calls this when the platform reports the gesture stopped
+    /// (Wayland `axis_stop`, `TouchPhase::Ended` in winit), mirroring
+    /// Kitty: momentum begins in the stop event itself, and the first tick
+    /// at `now` already covers the first tick interval. A no-op without
+    /// inertia, samples, or when a glide is already running.
+    pub fn release(&mut self, now: Instant) {
+        if !self.inertia || self.glide.is_some() || self.samples.is_empty() {
+            return;
+        }
+        let [vx, vy] = self.release_velocity(now);
+        self.samples.clear();
+        if vx == 0.0 && vy == 0.0 {
+            return;
+        }
+        // Backdate by one frame so the tick at `now` emits the first
+        // interval instead of a zero-distance step.
+        let at = now.checked_sub(FRAME).unwrap_or(now);
+        self.glide = Some(Glide { at, vx, vy });
+    }
+
     /// Start a glide once the precise gesture has gone quiet.
     fn start_glide(&mut self, now: Instant) {
         let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
@@ -366,7 +423,7 @@ impl Scroller {
             return;
         }
 
-        let [vx, vy] = self.release_velocity();
+        let [vx, vy] = self.release_velocity(last_at);
         self.samples.clear();
         if vx == 0.0 && vy == 0.0 {
             return;
@@ -378,41 +435,68 @@ impl Scroller {
         });
     }
 
-    /// Kitty's recency-weighted release speed per axis, in px/ms.
+    /// Kitty's release speed per axis, in px/ms, from the samples in the
+    /// velocity window ending at `at`.
     ///
     /// `set_velocity_from_samples` averages the sample deltas with 1.0→2.0
-    /// weights over the window (first sample included) to get px per momentum
-    /// tick; dividing by `MOMENTUM_TICK_MS` yields px/ms. A single sample or
-    /// a zero time span has no velocity and therefore no glide.
-    fn release_velocity(&mut self) -> [f64; 2] {
-        let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
+    /// weights over the window (first sample included) to get px per
+    /// momentum tick; dividing by `MOMENTUM_TICK_MS` yields px/ms. A lone
+    /// sample contributes its own delta, as in Kitty. Neither form glides
+    /// unless the gesture displaced more than 10 px on an axis and lasted
+    /// more than 2 ms (Kitty's `is_suitable_for_momentum`).
+    fn release_velocity(&mut self, at: Instant) -> [f64; 2] {
+        // Consume any carry-over from an interrupted glide now, whether or
+        // not this gesture ends up suitable for momentum.
+        let carry = std::mem::take(&mut self.carry_velocity);
+        self.trim_samples(at);
+        let Some(first) = self.samples.front() else {
             return [0.0; 2];
         };
-        self.trim_samples(last_at);
-        if self.samples.len() < 2 {
-            return [0.0; 2];
-        }
-
-        let Some(first_at) = self.samples.front().map(|sample| sample.at) else {
-            return [0.0; 2];
-        };
-        let span = last_at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
-        if span <= 0.0 {
-            return [0.0; 2];
-        }
-
-        let (mut dx, mut dy, mut weight) = (0.0, 0.0, 0.0);
+        let first_at = first.at;
+        let duration_ms = at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
+        let (mut sum_x, mut sum_y) = (0.0, 0.0);
         for sample in &self.samples {
-            let age = sample.at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
-            let w = 1.0 + age / span;
-            dx += w * sample.x;
-            dy += w * sample.y;
-            weight += w;
+            sum_x += sample.x;
+            sum_y += sample.y;
         }
-        if weight <= 0.0 {
+        if sum_x.abs().max(sum_y.abs()) <= 10.0 || duration_ms <= 2.0 {
             return [0.0; 2];
         }
-        [dx / weight, dy / weight].map(|px_per_tick| clamp_speed(px_per_tick / MOMENTUM_TICK_MS))
+
+        let average = if self.samples.len() == 1 {
+            let sample = self.samples.front().unwrap();
+            [sample.x, sample.y]
+        } else {
+            let Some(last_at) = self.samples.back().map(|sample| sample.at) else {
+                return [0.0; 2];
+            };
+            let span = last_at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
+            let (mut dx, mut dy, mut weight) = (0.0, 0.0, 0.0);
+            for sample in &self.samples {
+                let age = sample.at.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
+                let w = if span > 0.0 { 1.0 + age / span } else { 1.0 };
+                dx += w * sample.x;
+                dy += w * sample.y;
+                weight += w;
+            }
+            if weight <= 0.0 {
+                return [0.0; 2];
+            }
+            [dx / weight, dy / weight]
+        };
+
+        // Kitty's `add_velocity`: accumulate onto retained velocity when it
+        // agrees in sign (or is absent), otherwise replace it.
+        std::array::from_fn(|axis| {
+            let avg = average[axis] / MOMENTUM_TICK_MS;
+            let retained = carry[axis];
+            let combined = if avg == 0.0 || retained == 0.0 || retained.signum() == avg.signum() {
+                retained + avg
+            } else {
+                avg
+            };
+            clamp_speed(combined)
+        })
     }
 
     fn trim_samples(&mut self, now: Instant) {
@@ -592,4 +676,137 @@ fn a_short_or_zero_span_gesture_does_not_glide() {
     assert_eq!(stationary.tick_pixels(release), [0.0; 2]);
     assert!(!stationary.is_gliding());
     assert_eq!(stationary.next_wakeup(), None);
+}
+
+#[test]
+fn ended_release_starts_gliding_without_the_quiet_gap() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    for step in 0..3 {
+        let at = start + Duration::from_millis(step * 10);
+        scroller.scroll_pixels(gesture(20.0), [1.0; 2], at);
+    }
+
+    // axis_stop 5 ms after the last frame, well before RELEASE_GAP: the
+    // glide starts at the stop, and the tick there already emits the
+    // first interval (~20 px at 2.5 px/ms over one 8 ms frame).
+    let stop = start + Duration::from_millis(25);
+    scroller.release(stop);
+    assert!(scroller.is_gliding());
+
+    let mut total = scroller.tick_pixels(stop)[1];
+    assert!(total > 15.0, "first tick emitted only {total} px");
+    let mut now = stop;
+    while scroller.is_gliding() {
+        now += FRAME;
+        total += scroller.tick_pixels(now)[1];
+    }
+    let expected = 2.5 * GLIDE_TAU_MS;
+    assert!(
+        (total - expected).abs() < expected * 0.04,
+        "glide travelled {total} px, expected about {expected} px"
+    );
+}
+
+#[test]
+fn single_sample_flick_glides_on_release_like_kitty() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    scroller.scroll_pixels(gesture(30.0), [1.0; 2], start);
+
+    // The stop arrives in a later frame, as a lone touchpad frame flick
+    // followed by axis_stop would: velocity is the sample's own delta.
+    scroller.release(start + Duration::from_millis(10));
+    assert!(scroller.is_gliding());
+    let speed = scroller.glide.unwrap().vy;
+    assert!(
+        (speed - 30.0 / MOMENTUM_TICK_MS).abs() < 0.01,
+        "release speed {speed} px/ms, expected {}",
+        30.0 / MOMENTUM_TICK_MS,
+    );
+}
+
+#[test]
+fn tiny_gesture_does_not_glide_on_release() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    scroller.scroll_pixels(gesture(5.0), [1.0; 2], start);
+    scroller.release(start + Duration::from_millis(10));
+    assert!(!scroller.is_gliding());
+    assert_eq!(scroller.next_wakeup(), None);
+}
+
+#[test]
+fn release_speed_is_capped_at_kitty_maximum() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    // 160 px in one frame: uncapped speed would be 20 px/ms, Kitty caps
+    // the tick velocity at 100 px, i.e. 12.5 px/ms here.
+    scroller.scroll_pixels(gesture(160.0), [1.0; 2], start);
+    scroller.release(start + Duration::from_millis(10));
+    assert_eq!(scroller.glide_velocity(), Some([0.0, MAX_GLIDE_SPEED]));
+}
+
+#[test]
+fn interrupted_glide_velocity_carries_into_the_next_release() {
+    let start = Instant::now();
+    let gesture = |y| Delta {
+        x: 0.0,
+        y,
+        unit: Unit::Pixels,
+    };
+    let mut scroller = Scroller::new(true);
+    for step in 0..3 {
+        let at = start + Duration::from_millis(step * 10);
+        scroller.scroll_pixels(gesture(20.0), [1.0; 2], at);
+    }
+    scroller.release(start + Duration::from_millis(25));
+    assert_eq!(scroller.glide_velocity(), Some([0.0, 2.5]));
+
+    // A new flick interrupts the glide 100 ms after its (backdated) start:
+    // retained velocity decays to 2.5 * exp(-108/196) ~= 1.44 px/ms, and
+    // the next release adds its own 2.5 px/ms average on top, like
+    // Kitty's `add_velocity`.
+    for step in 0..3 {
+        let at = start + Duration::from_millis(125 + step * 10);
+        scroller.scroll_pixels(gesture(20.0), [1.0; 2], at);
+    }
+    scroller.release(start + Duration::from_millis(150));
+    let vy = scroller.glide_velocity().unwrap()[1];
+    let retained = 2.5 * (-108.0 / GLIDE_TAU_MS).exp();
+    assert!(
+        (vy - (2.5 + retained)).abs() < 0.05,
+        "carried release speed {vy} px/ms, expected about {}",
+        2.5 + retained,
+    );
+
+    // An explicit cancel drops the retained velocity: the following
+    // release is the gesture average alone.
+    scroller.cancel();
+    for step in 0..3 {
+        let at = start + Duration::from_millis(300 + step * 10);
+        scroller.scroll_pixels(gesture(20.0), [1.0; 2], at);
+    }
+    scroller.release(start + Duration::from_millis(325));
+    assert_eq!(scroller.glide_velocity(), Some([0.0, 2.5]));
 }

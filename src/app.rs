@@ -449,6 +449,9 @@ struct App {
     consumed_keys: HashMap<PhysicalKey, bool>,
     key_bytes: Vec<u8>,
     key_debug: bool,
+    scroll_debug: bool,
+    /// Previous wheel event time, for `TEAL_SCROLL_DEBUG` inter-arrival logs.
+    last_scroll_at: Option<Instant>,
     /// Wheel/touchpad accumulation and momentum.
     scroller: scroll::Scroller,
     scroll_route: ScrollRoute,
@@ -474,6 +477,7 @@ impl App {
         initial_command: Option<Vec<String>>,
     ) -> Self {
         let key_debug = std::env::var_os("TEAL_KEY_DEBUG").is_some();
+        let scroll_debug = std::env::var_os("TEAL_SCROLL_DEBUG").is_some();
         if key_debug {
             use crate::input::binding::Trigger;
             eprintln!(
@@ -567,6 +571,8 @@ impl App {
             consumed_keys: HashMap::new(),
             key_bytes: Vec::new(),
             key_debug,
+            scroll_debug,
+            last_scroll_at: None,
             scroller,
             scroll_route: ScrollRoute::Viewport,
             reported_unsupported: HashSet::new(),
@@ -2658,6 +2664,12 @@ impl ApplicationHandler<SessionEvent> for App {
             let route = self.sync_scroll_route();
             if self.pixel_scroll(route) {
                 let [_, pixels] = self.scroller.tick_pixels(now);
+                if self.scroll_debug {
+                    eprintln!(
+                        "teal: glide tick pixels={pixels:.1} velocity={:?}",
+                        self.scroller.glide_velocity()
+                    );
+                }
                 self.apply_pixel_scroll(pixels);
             } else {
                 let steps = self.scroller.tick(self.scroll_cell_px(), now);
@@ -3000,6 +3012,16 @@ impl ApplicationHandler<SessionEvent> for App {
                 let delta = winit_bridge::scroll_delta(delta, INVERT_SCROLL);
                 let cell = self.scroll_cell_px();
                 let pixel_scroll = self.pixel_scroll(route);
+                let now = Instant::now();
+                if self.scroll_debug {
+                    let dt_ms = self
+                        .last_scroll_at
+                        .map_or(0.0, |last| now.duration_since(last).as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "teal: scroll +{dt_ms:.1}ms phase={phase:?} delta={delta:?} pixel_scroll={pixel_scroll}"
+                    );
+                }
+                self.last_scroll_at = Some(now);
                 #[cfg(windows)]
                 if delta.unit == scroll::Unit::Lines {
                     if route != ScrollRoute::Viewport {
@@ -3021,11 +3043,35 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 }
                 if pixel_scroll {
-                    let [_, pixels] = self.scroller.scroll_pixels(delta, cell, Instant::now());
+                    let [_, pixels] = self.scroller.scroll_pixels(delta, cell, now);
                     self.apply_pixel_scroll(pixels);
                 } else {
-                    let steps = self.scroller.scroll(delta, cell, Instant::now());
+                    let steps = self.scroller.scroll(delta, cell, now);
                     self.apply_scroll(steps, route);
+                }
+                // Wayland reports the finger lifting as axis_stop in the
+                // same merged event (TouchPhase::Ended), with any final
+                // delta already fed above. Start momentum here, in the stop
+                // event, like Kitty, instead of inferring the release
+                // RELEASE_GAP later; the tick emits the first interval now.
+                // Platforms without a stop phase keep the inferred path in
+                // about_to_wait, and an empty delta (stop-only event) still
+                // releases the samples collected so far.
+                if phase == TouchPhase::Ended {
+                    self.scroller.release(now);
+                    if self.scroll_debug {
+                        eprintln!(
+                            "teal: glide release velocity={:?}",
+                            self.scroller.glide_velocity()
+                        );
+                    }
+                    if pixel_scroll {
+                        let [_, pixels] = self.scroller.tick_pixels(now);
+                        self.apply_pixel_scroll(pixels);
+                    } else {
+                        let steps = self.scroller.tick(cell, now);
+                        self.apply_scroll(steps, route);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
