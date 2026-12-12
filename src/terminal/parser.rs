@@ -42,8 +42,8 @@ pub const MAX_PARAMS: usize = 24;
 
 /// The state of the VT parser state machine.
 ///
-/// The order matches Ghostty's `Parser.State`; [`crate::terminal::parse_table`]
-/// indexes the transition table by these values.
+/// The first states match Ghostty's `Parser.State`; the transition table
+/// indexes by these values.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
@@ -61,11 +61,13 @@ pub enum State {
     DcsIgnore = 11,
     OscString = 12,
     SosPmApcString = 13,
+    /// ESC after a DCS payload; the next byte completes ST or replaces it.
+    DcsEscape = 14,
 }
 
 impl State {
     /// Every state, in table order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Ground,
         Self::Escape,
         Self::EscapeIntermediate,
@@ -80,6 +82,7 @@ impl State {
         Self::DcsIgnore,
         Self::OscString,
         Self::SosPmApcString,
+        Self::DcsEscape,
     ];
 
     /// Convert a table index to a state.
@@ -180,7 +183,9 @@ pub enum Action {
     /// DCS-related events.
     DcsHook(DCS),
     DcsPut(u8),
-    DcsUnhook,
+    /// The DCS string ended. The payload is `true` only for a complete ST;
+    /// CAN, SUB, and a replacement ESC end the string without one.
+    DcsUnhook(bool),
 
     /// APC data.
     ApcStart,
@@ -199,7 +204,7 @@ impl Action {
             Self::OscDispatch(_) => Tag::OscDispatch,
             Self::DcsHook(_) => Tag::DcsHook,
             Self::DcsPut(_) => Tag::DcsPut,
-            Self::DcsUnhook => Tag::DcsUnhook,
+            Self::DcsUnhook(_) => Tag::DcsUnhook,
             Self::ApcStart => Tag::ApcStart,
             Self::ApcPut(_) => Tag::ApcPut,
             Self::ApcEnd => Tag::ApcEnd,
@@ -373,7 +378,10 @@ impl Parser {
                     .end(Some(c))
                     .cloned()
                     .map(Action::OscDispatch),
-                State::DcsPassthrough => Some(Action::DcsUnhook),
+                State::DcsPassthrough if next_state != State::DcsEscape => {
+                    Some(Action::DcsUnhook(false))
+                }
+                State::DcsEscape => Some(Action::DcsUnhook(c == b'\\')),
                 State::SosPmApcString => Some(Action::ApcEnd),
                 _ => None,
             }
@@ -385,7 +393,7 @@ impl Parser {
             None
         } else {
             match next_state {
-                State::Escape | State::DcsEntry | State::CsiEntry => {
+                State::Escape | State::DcsEscape | State::DcsEntry | State::CsiEntry => {
                     self.clear();
                     None
                 }
@@ -1158,6 +1166,55 @@ mod tests {
                 assert_eq!(hook.final_, b'p');
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    fn start_decrqss(p: &mut Parser) {
+        for &c in b"\x1bP$" {
+            assert_no_actions(&p.next(c));
+        }
+        let a = p.next(b'q');
+        assert!(matches!(a[2], Some(Action::DcsHook(_))));
+    }
+
+    #[test]
+    fn dcs_st_requires_both_esc_and_backslash() {
+        let mut p = Parser::new();
+        start_decrqss(&mut p);
+
+        // ESC alone leaves the DCS command pending.
+        assert_no_actions(&p.next(0x1B));
+        assert_eq!(State::DcsEscape, p.state);
+
+        let a = p.next(b'\\');
+        assert_eq!(State::Ground, p.state);
+        assert!(matches!(a, [Some(Action::DcsUnhook(true)), None, None]));
+    }
+
+    #[test]
+    fn dcs_replacement_sequence_aborts_pending_st() {
+        let mut p = Parser::new();
+        start_decrqss(&mut p);
+        assert_no_actions(&p.next(0x1B));
+
+        let a = p.next(b'[');
+        assert_eq!(State::CsiEntry, p.state);
+        assert!(matches!(a[0], Some(Action::DcsUnhook(false))));
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+    }
+
+    #[test]
+    fn dcs_can_and_sub_abort_without_st() {
+        for terminator in [0x18, 0x1A] {
+            let mut p = Parser::new();
+            start_decrqss(&mut p);
+
+            let a = p.next(terminator);
+            assert_eq!(State::Ground, p.state);
+            assert!(matches!(a[0], Some(Action::DcsUnhook(false))));
+            assert!(matches!(a[1], Some(Action::Execute(c)) if c == terminator));
+            assert!(a[2].is_none());
         }
     }
 

@@ -132,7 +132,9 @@ pub enum Action {
     KittyKeyboardSetNot(KittyKeyboardFlags),
     DcsHook(parser::DCS),
     DcsPut(u8),
-    DcsUnhook,
+    /// The DCS string ended. `true` means a complete ST completed it and its
+    /// command may be dispatched; `false` means it was aborted.
+    DcsUnhook(bool),
     ApcStart,
     ApcEnd(ApcEnd),
     ApcPut(u8),
@@ -251,7 +253,7 @@ impl Action {
             Self::KittyKeyboardSetNot(_) => ActionKey::KittyKeyboardSetNot,
             Self::DcsHook(_) => ActionKey::DcsHook,
             Self::DcsPut(_) => ActionKey::DcsPut,
-            Self::DcsUnhook => ActionKey::DcsUnhook,
+            Self::DcsUnhook(_) => ActionKey::DcsUnhook,
             Self::ApcStart => ActionKey::ApcStart,
             Self::ApcEnd(_) => ActionKey::ApcEnd,
             Self::ApcPut(_) => ActionKey::ApcPut,
@@ -656,8 +658,8 @@ pub trait Handler {
         self.vt(Action::DcsPut(byte));
     }
 
-    fn dcs_unhook(&mut self) {
-        self.vt(Action::DcsUnhook);
+    fn dcs_unhook(&mut self, completed: bool) {
+        self.vt(Action::DcsUnhook(completed));
     }
 
     fn apc_start(&mut self) {
@@ -948,7 +950,11 @@ impl<H: Handler> Stream<H> {
             return;
         }
         let ground = self.ground();
-        let pending = if self.parser.state != State::Ground {
+        let pending = if self.parser.state == State::DcsEscape {
+            // Keep the whole DCS so replay rebuilds the command waiting for
+            // its ST decision.
+            Pending::Dcs
+        } else if self.parser.state != State::Ground {
             Pending::Vt
         } else {
             Pending::Utf8
@@ -1124,7 +1130,7 @@ impl<H: Handler> Stream<H> {
             parser::Action::OscDispatch(cmd) => self.handler.osc_dispatch(&cmd),
             parser::Action::DcsHook(dcs) => self.handler.dcs_hook(&dcs),
             parser::Action::DcsPut(code) => self.handler.dcs_put(code),
-            parser::Action::DcsUnhook => self.handler.dcs_unhook(),
+            parser::Action::DcsUnhook(completed) => self.handler.dcs_unhook(completed),
             parser::Action::ApcStart => self.handler.apc_start(),
             parser::Action::ApcPut(code) => self.handler.apc_put(code),
             parser::Action::ApcEnd => {
@@ -3401,7 +3407,7 @@ mod tests {
                     self.apc_buf.clear();
                     self.committed += 1;
                 }
-                Action::DcsUnhook => {
+                Action::DcsUnhook(_) => {
                     self.dcs_active = false;
                     self.committed += 1;
                 }
@@ -3839,7 +3845,7 @@ mod boundary_tests {
                 Action::Print(_) => self.prints += 1,
                 Action::PrintSlice(s) => self.prints += s.cps.len(),
                 Action::DcsHook(_) => self.dcs_hooks += 1,
-                Action::DcsUnhook => self.dcs_unhooks += 1,
+                Action::DcsUnhook(_) => self.dcs_unhooks += 1,
                 Action::WindowTitle(_) => self.titles += 1,
                 Action::ClipboardContents(_) => self.clipboards += 1,
                 _ => {}
@@ -4144,7 +4150,11 @@ mod boundary_tests {
             },
             0x1B => DcsExit {
                 reason: Some(EndReason::StEsc),
-                state: Some(State::Escape),
+                state: Some(if state == State::DcsPassthrough {
+                    State::DcsEscape
+                } else {
+                    State::Escape
+                }),
             },
             0x9C => {
                 if header {
@@ -4250,7 +4260,12 @@ mod boundary_tests {
                     assert_eq!(c, end.byte);
                     let hooked = usize::from(*entry_state == State::DcsPassthrough);
                     assert_eq!(hooked, s.handler.dcs_hooks);
-                    assert_eq!(hooked, s.handler.dcs_unhooks);
+                    // ESC only starts ST here; the following byte decides.
+                    // CAN and SUB abort immediately and discard the command.
+                    let aborted = usize::from(
+                        *entry_state == State::DcsPassthrough && matches!(c, 0x18 | 0x1A),
+                    );
+                    assert_eq!(aborted, s.handler.dcs_unhooks);
                 } else {
                     assert!(stop.is_none());
                     assert_eq!(0, s.handler.dcs_unhooks);

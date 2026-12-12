@@ -122,7 +122,9 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
     if c1_restart {
         return Err(ValidateError::NonCanonicalContinuation);
     }
-    let replay_start = if scanner.parser.state != State::Ground {
+    let replay_start = if scanner.parser.state == State::DcsEscape {
+        find_dcs_replay_start(bytes)
+    } else if scanner.parser.state != State::Ground {
         find_vt_replay_start(bytes)
     } else {
         find_utf8_replay_start(bytes)
@@ -148,6 +150,10 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
 pub enum Pending {
     Vt,
     Utf8,
+    /// A DCS passthrough is waiting for the byte after ESC to decide whether
+    /// it completes ST. The whole DCS string must be replayed so its command
+    /// survives the cut.
+    Dcs,
 }
 
 /// Retains the input needed to reconstruct unfinished Stream parser state.
@@ -166,9 +172,9 @@ pub enum Pending {
 ///     feed, and otherwise extends the suffix with this whole feed because
 ///     the unfinished state began in an earlier one.
 ///
-/// The saved bytes always begin at the last ESC or UTF-8 lead byte. Finding
-/// those only takes a quick search of each feed, so the tracker adds almost
-/// no cost to normal input processing.
+/// The saved bytes begin at the last ESC or UTF-8 lead byte, except when an
+/// ESC might complete a DCS. In that case replay starts at the DCS introducer.
+/// Finding that byte only takes a quick search of each feed.
 ///
 /// If the suffix exceeds `max_bytes`, or retaining it fails, [`Tracker::is_broken`]
 /// is set until a later feed ends at ground (`reset`) or contains a new
@@ -243,6 +249,7 @@ impl Tracker {
         let start = match pending {
             Pending::Vt => find_vt_replay_start(input),
             Pending::Utf8 => find_utf8_replay_start(input),
+            Pending::Dcs => find_dcs_replay_start(input),
         };
         match start {
             Some(start) => self.replace(&input[start..]),
@@ -369,6 +376,17 @@ impl Tracker {
 /// must be appended to the continuation bytes already retained.
 pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
     crate::simd::last_escape(input)
+}
+
+/// Find where replay must begin when a DCS ends with ESC and waits for `\`.
+///
+/// That trailing ESC is not a replay start: a DCS cannot contain ESC, so the
+/// last ESC before it introduces the DCS itself. A `None` result means the
+/// introducer was in an earlier feed and this entire input extends the suffix.
+fn find_dcs_replay_start(input: &[u8]) -> Option<usize> {
+    let pending = input.len().checked_sub(1)?;
+    debug_assert_eq!(Some(&0x1B), input.get(pending));
+    find_vt_replay_start(&input[..pending])
 }
 
 /// Find where replay must begin when a feed ends inside a UTF-8 codepoint.
@@ -613,7 +631,11 @@ mod tests {
         assert_eq!(Effect::Uncommitted, dcs.next(b'P'));
         assert_eq!(Effect::Uncommitted, dcs.next(b'q'));
         assert_eq!(Effect::Uncommitted, dcs.next(b'x'));
-        assert_eq!(Effect::Committed, dcs.next(0x1B));
+        // ESC only starts ST; the command remains pending for replay.
+        assert_eq!(Effect::Uncommitted, dcs.next(0x1B));
+        assert_eq!(dcs.parser.state, State::DcsEscape);
+        assert_eq!(Effect::Committed, dcs.next(b'\\'));
+        assert!(dcs.ground());
     }
 
     #[test]

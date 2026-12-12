@@ -24,6 +24,10 @@
 //! - [`XtgetTcap::keys`] returns a restartable [`Keys`] iterator rather than
 //!   mutating an index inside the command, so the upstream key sequence is
 //!   preserved without shadowing [`Iterator::next`].
+//! - A command is dispatched only after a complete ST. Ghostty's parser emits
+//!   `dcs_unhook` on every exit from `dcs_passthrough`, so CAN, SUB, or a
+//!   replacement ESC also finalize the command. This port treats those exits
+//!   as cancellation and discards the buffered command instead.
 
 use super::modes::Mode;
 use super::parser;
@@ -87,7 +91,10 @@ impl Handler {
         None
     }
 
-    /// Handle the end of a DCS command.
+    /// Handle the completed end of a DCS command (ST).
+    ///
+    /// The stream must call this only when a full ST ended the string. Use
+    /// [`Handler::discard`] for CAN, SUB, or a replacement ESC.
     pub fn unhook(&mut self) -> Option<Command> {
         // Some commands transfer memory ownership into the returned command
         // (XTGETTCAP here), so the state is replaced rather than deinitialized
@@ -175,7 +182,12 @@ impl Handler {
         Ok(())
     }
 
-    fn discard(&mut self) {
+    /// Abandon the current command without dispatching it.
+    ///
+    /// The stream calls this when CAN, SUB, or a replacement ESC ends a DCS
+    /// string. Only [`Handler::unhook`] after a complete ST may return a
+    /// command.
+    pub(crate) fn discard(&mut self) {
         // Dropping the old state releases any buffered XTGETTCAP bytes.
         self.state = State::Inactive;
     }

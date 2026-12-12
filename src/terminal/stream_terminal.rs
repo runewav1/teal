@@ -865,7 +865,7 @@ impl Handler {
 
             Action::DcsHook(value) => self.dcs_hook(&value),
             Action::DcsPut(byte) => self.dcs_put(byte),
-            Action::DcsUnhook => self.dcs_unhook(),
+            Action::DcsUnhook(completed) => self.dcs_unhook(completed),
 
             Action::TitlePush(index) => self.terminal_mut().push_title(index, true),
             Action::TitlePushIcon(index) => self.terminal_mut().push_title(index, false),
@@ -2216,8 +2216,13 @@ impl Handler {
         }
     }
 
-    fn dcs_unhook(&mut self) {
-        let command = self.dcs_handler.unhook();
+    fn dcs_unhook(&mut self, completed: bool) {
+        let command = if completed {
+            self.dcs_handler.unhook()
+        } else {
+            self.dcs_handler.discard();
+            None
+        };
         if let Some(command) = command {
             self.dcs_command(&command);
         }
@@ -2534,6 +2539,18 @@ mod tests {
             handler,
             allocator: true,
             continuation_max_bytes: None,
+            osc_unknown_max_bytes: 0,
+        })
+    }
+
+    fn tracked_stream_with(t: &mut Terminal, configure: impl FnOnce(&mut Handler)) -> Stream {
+        // SAFETY: `t` outlives the returned stream at every call site.
+        let mut handler = unsafe { Handler::new(t) };
+        configure(&mut handler);
+        init(stream::Options {
+            handler,
+            allocator: true,
+            continuation_max_bytes: Some(1024),
             osc_unknown_max_bytes: 0,
         })
     }
@@ -3307,6 +3324,165 @@ mod tests {
         s.next_slice(b"\x1bP+q536D756C78\x1b\\");
         s.next_slice(b"\x1bP+q536D756C78");
         s.deinit();
+    }
+
+    /// Feed a DCS request and assert its exact reply, using the same request
+    /// and response as the other DECRQSS tests.
+    const DCS_REQUEST: &[u8] = b"\x1bP$qm\x1b\\";
+    const DCS_RESPONSE: &str = "\x1bP1$r0m\x1b\\";
+
+    #[test]
+    fn dcs_reply_requires_complete_st() {
+        // Same chunk and every split, including between ESC and `\`.
+        for split in 0..=DCS_REQUEST.len() {
+            reset();
+            let mut t = terminal(80, 24);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&DCS_REQUEST[..split]);
+            if split < DCS_REQUEST.len() {
+                assert_eq!(0, writes().len(), "split {split}");
+                s.next_slice(&DCS_REQUEST[split..]);
+            }
+            expect_write(DCS_RESPONSE);
+            assert_eq!(1, cap(|c| c.write_count), "split {split}");
+        }
+
+        // Single-byte feeds.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        let (&last, prefix) = DCS_REQUEST.split_last().unwrap();
+        for &byte in prefix {
+            s.next(byte);
+        }
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next(last);
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+
+        // A DCS-end boundary stops on the ESC of ST. The reply still waits
+        // for the `\` in the next feed.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        let stop = s
+            .next_slice_until(
+                DCS_REQUEST,
+                stream::BoundarySet::single(stream::Boundary::DcsEnd),
+            )
+            .unwrap();
+        assert_eq!(DCS_REQUEST.len() - 1, stop.consumed);
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next_slice(b"\\");
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
+    #[test]
+    fn dcs_cancel_does_not_reply() {
+        for cancelled in [b"\x1bP$qm\x18", b"\x1bP$qm\x1a"] {
+            for split in 0..cancelled.len() {
+                reset();
+                let mut t = terminal(80, 24);
+                let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+                s.next_slice(&cancelled[..split]);
+                s.next_slice(&cancelled[split..]);
+                assert_eq!(0, cap(|c| c.write_count), "{cancelled:?}, split {split}");
+                assert!(s.ground());
+                s.next_slice(DCS_REQUEST);
+                expect_write(DCS_RESPONSE);
+                assert_eq!(1, cap(|c| c.write_count));
+            }
+        }
+    }
+
+    #[test]
+    fn dcs_bare_esc_does_not_reply() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // A bare ESC ends the feed but is only the first byte of ST.
+        s.next_slice(b"\x1bP$qm");
+        s.next(0x1B);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The next byte aborts the DCS and replaces it with a CSI. The CSI
+        // still works and later requests reply normally.
+        s.next_slice(b"[1mB");
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next_slice(b"\x1b[0m");
+        s.next_slice(DCS_REQUEST);
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+
+        // The replacement can also arrive in the same feed.
+        take_writes();
+        s.next_slice(b"\x1bP$qm\x1b[1mC");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert_eq!("BC", plain(&mut t));
+
+        // Per-byte feeds take the scalar path through the same decision.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        for &byte in b"\x1bP$qm\x1b[1m" {
+            s.next(byte);
+        }
+        assert_eq!(0, cap(|c| c.write_count));
+    }
+
+    #[test]
+    fn dcs_c1_st_is_payload_inside_passthrough() {
+        // 8-bit ST is not a DCS terminator here, matching the parser table's
+        // UTF-8-safe treatment of high bytes. It must not be taken as ST.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1bP+q436F\x9c");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert_eq!(
+            crate::terminal::parser::State::DcsPassthrough,
+            s.parser.state
+        );
+
+        // The 0x9C became part of the XTGETTCAP key, so the complete ST below
+        // ends an unknown request without a reply.
+        s.next_slice(b"\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert!(s.ground());
+    }
+
+    #[test]
+    fn dcs_continuation_keeps_command_pending_until_st() {
+        reset();
+        let mut source_terminal = terminal(80, 24);
+        let mut source = tracked_stream_with(&mut source_terminal, |_| {});
+        // Keep the DCS prefix when a later feed ends at the ESC of ST.
+        source.next_slice(b"\x1bP$q");
+        source.next_slice(b"m\x1b");
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(b"\x1bP$qm\x1b", continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(80, 24);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The restored pending state is canonical and still waits for `\`.
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        restored.next_slice(b"\\");
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
     }
 
     #[test]
