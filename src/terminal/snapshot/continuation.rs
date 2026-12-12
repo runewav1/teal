@@ -168,6 +168,7 @@ mod tests {
             &b"\x1b"[..],
             b"\x1b[31",
             b"\x1b]2;title",
+            b"\x1b]2;title\x1b",
             b"\x1bPqdata",
             b"\x1b_Gdata",
             b"\xF0\x9F\x98",

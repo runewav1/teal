@@ -122,12 +122,10 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
     if c1_restart {
         return Err(ValidateError::NonCanonicalContinuation);
     }
-    let replay_start = if scanner.parser.state == State::DcsEscape {
-        find_dcs_replay_start(bytes)
-    } else if scanner.parser.state != State::Ground {
-        find_vt_replay_start(bytes)
-    } else {
-        find_utf8_replay_start(bytes)
+    let replay_start = match scanner.parser.state {
+        State::DcsEscape | State::OscEscape => find_string_replay_start(bytes),
+        State::Ground => find_utf8_replay_start(bytes),
+        _ => find_vt_replay_start(bytes),
     };
     if replay_start != Some(0) {
         return Err(ValidateError::NonCanonicalContinuation);
@@ -150,10 +148,9 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
 pub enum Pending {
     Vt,
     Utf8,
-    /// A DCS passthrough is waiting for the byte after ESC to decide whether
-    /// it completes ST. The whole DCS string must be replayed so its command
-    /// survives the cut.
-    Dcs,
+    /// A string is waiting for the byte after ESC to decide whether it
+    /// completes ST. Replay needs the entire pending string.
+    StringTerminator,
 }
 
 /// Retains the input needed to reconstruct unfinished Stream parser state.
@@ -173,8 +170,8 @@ pub enum Pending {
 ///     the unfinished state began in an earlier one.
 ///
 /// The saved bytes begin at the last ESC or UTF-8 lead byte, except when an
-/// ESC might complete a DCS. In that case replay starts at the DCS introducer.
-/// Finding that byte only takes a quick search of each feed.
+/// ESC might complete a DCS or OSC. In that case replay starts at the string
+/// introducer. Finding that byte only takes a quick search of each feed.
 ///
 /// If the suffix exceeds `max_bytes`, or retaining it fails, [`Tracker::is_broken`]
 /// is set until a later feed ends at ground (`reset`) or contains a new
@@ -249,7 +246,7 @@ impl Tracker {
         let start = match pending {
             Pending::Vt => find_vt_replay_start(input),
             Pending::Utf8 => find_utf8_replay_start(input),
-            Pending::Dcs => find_dcs_replay_start(input),
+            Pending::StringTerminator => find_string_replay_start(input),
         };
         match start {
             Some(start) => self.replace(&input[start..]),
@@ -378,12 +375,11 @@ pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
     crate::simd::last_escape(input)
 }
 
-/// Find where replay must begin when a DCS ends with ESC and waits for `\`.
+/// Find where replay must begin when a DCS or OSC ends with ESC and waits for `\`.
 ///
-/// That trailing ESC is not a replay start: a DCS cannot contain ESC, so the
-/// last ESC before it introduces the DCS itself. A `None` result means the
-/// introducer was in an earlier feed and this entire input extends the suffix.
-fn find_dcs_replay_start(input: &[u8]) -> Option<usize> {
+/// The trailing ESC is part of the pending string, so look for the preceding
+/// ESC instead. A `None` result means this feed extends the earlier suffix.
+fn find_string_replay_start(input: &[u8]) -> Option<usize> {
     let pending = input.len().checked_sub(1)?;
     debug_assert_eq!(Some(&0x1B), input.get(pending));
     find_vt_replay_start(&input[..pending])
@@ -636,6 +632,18 @@ mod tests {
         assert_eq!(dcs.parser.state, State::DcsEscape);
         assert_eq!(Effect::Committed, dcs.next(b'\\'));
         assert!(dcs.ground());
+
+        let mut osc = BoundaryScanner::new();
+        assert_eq!(Effect::Uncommitted, osc.next(0x1B));
+        assert_eq!(Effect::Uncommitted, osc.next(b']'));
+        assert_eq!(Effect::Uncommitted, osc.next(b'2'));
+        assert_eq!(Effect::Uncommitted, osc.next(b';'));
+        assert_eq!(Effect::Uncommitted, osc.next(b't'));
+        // ESC only starts ST; the title remains pending for replay.
+        assert_eq!(Effect::Uncommitted, osc.next(0x1B));
+        assert_eq!(osc.parser.state, State::OscEscape);
+        assert_eq!(Effect::Committed, osc.next(b'\\'));
+        assert!(osc.ground());
     }
 
     #[test]
@@ -678,6 +686,18 @@ mod tests {
                 assert_eq!(Some(idx), find_vt_replay_start(&buf));
             }
         }
+    }
+
+    #[test]
+    fn find_string_replay_start_skips_the_pending_esc() {
+        assert_eq!(None, find_string_replay_start(b""));
+        assert_eq!(None, find_string_replay_start(b"\x1b"));
+        assert_eq!(Some(0), find_string_replay_start(b"\x1bP$qm\x1b"));
+        assert_eq!(Some(4), find_string_replay_start(b"text\x1b]2;t\x1b"));
+        assert_eq!(
+            Some(12),
+            find_string_replay_start(b"text\x1b]0;a\x1b\\x\x1b]2;t\x1b")
+        );
     }
 
     #[test]

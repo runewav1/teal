@@ -3516,6 +3516,39 @@ mod tests {
     }
 
     #[test]
+    fn osc_continuation_keeps_command_pending_until_st() {
+        reset();
+        let mut source_terminal = terminal(10, 10);
+        let mut source = tracked_stream_with(&mut source_terminal, |_| {});
+        source.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        source.next_slice(b"\x1b]4;2;?\x1b");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(b"\x1b]4;2;?\x1b", continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(10, 10);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The restored pending state is canonical and still waits for `\`.
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        restored.next_slice(b"\\");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x1b\\");
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
+    #[test]
     fn decaln_screen_alignment() {
         reset();
         let mut t = terminal(10, 3);
@@ -5364,6 +5397,81 @@ mod tests {
         s.next_slice(b"\x1b]2;after\x1b\\");
         assert_eq!(Some(b"after".as_slice()), t.get_title());
         assert_eq!(2, cap(|c| c.title));
+    }
+
+    #[test]
+    fn window_title_waits_for_complete_osc_st() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+
+        // ESC alone leaves the title pending, including across feeds.
+        s.next_slice(b"\x1b]2;pending\x1b");
+        assert!(t.get_title().is_none());
+        assert_eq!(0, cap(|c| c.title));
+        assert_eq!(s.parser.state, crate::terminal::parser::State::OscEscape);
+
+        // A replacement escape cancels it and still runs normally.
+        s.next_slice_with(b"[1mX", &mut t);
+        assert!(t.get_title().is_none());
+        assert_eq!(0, cap(|c| c.title));
+        assert_eq!("X", plain(&mut t));
+
+        // Complete ST commits after the second byte.
+        s.next_slice_with(b"\x1b]2;done\x1b", &mut t);
+        assert!(t.get_title().is_none());
+        s.next_slice_with(b"\\", &mut t);
+        assert_eq!(Some(b"done".as_slice()), t.get_title());
+        assert_eq!(1, cap(|c| c.title));
+    }
+
+    #[test]
+    fn osc_esc_and_bel_completion_replies_are_exact() {
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        assert!(writes().is_empty());
+
+        // The query is not answered until the `\` after ESC arrives.
+        s.next_slice(b"\x1b]4;2;?\x1b");
+        assert!(writes().is_empty());
+        s.next_slice(b"\\");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x1b\\");
+        take_writes();
+
+        // BEL completes immediately and replies with BEL.
+        s.next_slice(b"\x1b]4;2;?\x07");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x07");
+    }
+
+    #[test]
+    fn osc_replacement_and_cancel_do_not_reply_or_set_title() {
+        for ending in [b"\x1b[1m".as_slice(), b"\x1b\x1b[1m", b"\x18", b"\x1a"] {
+            reset();
+            let mut t = terminal(10, 10);
+            let mut s = stream_with(&mut t, |h| {
+                h.effects.write_pty = Some(write_pty);
+                h.effects.title_changed = Some(title_changed);
+            });
+            s.next_slice(b"\x1b]2;bad");
+            s.next_slice(ending);
+            s.next_slice(b"\x1b]4;2;?");
+            s.next_slice(ending);
+            assert!(t.get_title().is_none(), "ending {ending:?}");
+            assert_eq!(0, cap(|c| c.title), "ending {ending:?}");
+            assert!(writes().is_empty(), "ending {ending:?}");
+            assert!(s.ground(), "ending {ending:?}");
+        }
+
+        // Cancellation does not poison the next OSC.
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+        s.next_slice(b"\x1b]2;bad\x1b[1m");
+        s.next_slice(b"\x1b]2;good\x1b\\");
+        assert_eq!(Some(b"good".as_slice()), t.get_title());
+        assert_eq!(1, cap(|c| c.title));
     }
 
     #[test]

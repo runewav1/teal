@@ -63,11 +63,13 @@ pub enum State {
     SosPmApcString = 13,
     /// ESC after a DCS payload; the next byte completes ST or replaces it.
     DcsEscape = 14,
+    /// ESC after an OSC payload; the next byte completes ST or replaces it.
+    OscEscape = 15,
 }
 
 impl State {
     /// Every state, in table order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Ground,
         Self::Escape,
         Self::EscapeIntermediate,
@@ -83,6 +85,7 @@ impl State {
         Self::OscString,
         Self::SosPmApcString,
         Self::DcsEscape,
+        Self::OscEscape,
     ];
 
     /// Convert a table index to a state.
@@ -377,11 +380,20 @@ impl Parser {
             None
         } else {
             match self.state {
-                State::OscString => self
+                State::OscString if next_state != State::OscEscape => self
                     .osc_parser
                     .end(Some(c))
                     .cloned()
                     .map(Action::OscDispatch),
+                State::OscEscape if c == b'\\' => self
+                    .osc_parser
+                    .end(Some(0x1B))
+                    .cloned()
+                    .map(Action::OscDispatch),
+                State::OscEscape => {
+                    self.osc_parser.reset();
+                    None
+                }
                 State::DcsPassthrough if next_state != State::DcsEscape => {
                     Some(Action::DcsUnhook(false))
                 }
@@ -397,7 +409,11 @@ impl Parser {
             None
         } else {
             match next_state {
-                State::Escape | State::DcsEscape | State::DcsEntry | State::CsiEntry => {
+                State::Escape
+                | State::DcsEscape
+                | State::OscEscape
+                | State::DcsEntry
+                | State::CsiEntry => {
                     self.clear();
                     None
                 }
@@ -1010,8 +1026,12 @@ mod tests {
         let _ = p.next(b'b');
         let _ = p.next(b'c');
 
+        // ESC is only the first byte of ST. The command stays pending.
         let a = p.next(0x1B);
-        let _ = p.next(b'\\');
+        assert_eq!(State::OscEscape, p.state);
+        assert!(a.iter().all(Option::is_none));
+
+        let a = p.next(b'\\');
         assert_eq!(p.state, State::Ground);
         assert!(a[1].is_none());
         assert!(a[2].is_none());
@@ -1022,6 +1042,91 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn osc_replacement_escape_cancels_pending_command() {
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;abc" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        assert_eq!(State::OscEscape, p.state);
+
+        // `[` replaces the pending ST with a CSI and never dispatches the
+        // title. The CSI itself still works.
+        let a = p.next(b'[');
+        assert_eq!(State::CsiEntry, p.state);
+        assert!(a.iter().all(Option::is_none));
+        assert_no_actions(&p.next(b'1'));
+        let a = p.next(b'm');
+        assert!(matches!(a[1], Some(Action::CsiDispatch(_))));
+
+        // A second ESC also replaces the pending ST.
+        for &c in b"\x1b]0;def" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        let a = p.next(0x1B);
+        assert_eq!(State::Escape, p.state);
+        assert!(a.iter().all(Option::is_none));
+        assert_no_actions(&p.next(b'['));
+    }
+
+    #[test]
+    fn osc_can_sub_and_bel_end_distinctly() {
+        for (terminator, dispatched) in [(0x07, true), (0x18, false), (0x1A, false)] {
+            let mut p = Parser::new();
+            for &c in b"\x1b]0;abc" {
+                assert_no_actions(&p.next(c));
+            }
+            let a = p.next(terminator);
+            assert_eq!(State::Ground, p.state);
+            if dispatched {
+                assert!(matches!(
+                    a[0],
+                    Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { .. }))
+                ));
+            } else {
+                assert!(
+                    !a.iter()
+                        .flatten()
+                        .any(|action| matches!(action, Action::OscDispatch(_)))
+                );
+                assert!(matches!(a[1], Some(Action::Execute(c)) if c == terminator));
+            }
+        }
+    }
+
+    #[test]
+    fn osc_pending_st_requires_ascii_backslash() {
+        // A raw C1 ST is OSC payload data here, matching the existing parser
+        // policy. After ESC it is a replacement control, not the second byte
+        // of `ESC \`, so it cancels the pending command like Windows Terminal
+        // and the DCS path.
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;abc" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        let a = p.next(0x9C);
+        assert_eq!(State::Ground, p.state);
+        assert!(
+            !a.iter()
+                .flatten()
+                .any(|action| matches!(action, Action::OscDispatch(_)))
+        );
+
+        // Inside the payload, 0x9C remains data and the title completes at BEL.
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;a\x9cb" {
+            assert_no_actions(&p.next(c));
+        }
+        let a = p.next(0x07);
+        assert!(matches!(
+            &a[0],
+            Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { title })) if title == b"a\x9cb"
+        ));
     }
 
     // https://github.com/darrenstarr/VtNetCore/pull/14

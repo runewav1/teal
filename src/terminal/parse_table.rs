@@ -976,26 +976,24 @@ fn generate() -> Table {
         );
     }
 
-    // After a DCS payload, ESC starts either ST or a replacement escape
-    // sequence. Match Escape for the replacement byte and consume `\` as
-    // part of ST rather than dispatching a standalone escape.
-    for transitions in &mut table {
-        transitions[State::DcsEscape as usize] = transitions[State::Escape as usize];
+    // ESC after a payload starts either ST or a replacement escape sequence.
+    // Match Escape for the replacement byte and consume `\` as part of ST.
+    for (string, escape) in [
+        (State::DcsPassthrough, State::DcsEscape),
+        (State::OscString, State::OscEscape),
+    ] {
+        for transitions in &mut table {
+            transitions[escape as usize] = transitions[State::Escape as usize];
+        }
+        single(&mut table, 0x1B, string, escape, TransitionAction::None);
+        single(
+            &mut table,
+            b'\\',
+            escape,
+            State::Ground,
+            TransitionAction::None,
+        );
     }
-    single(
-        &mut table,
-        0x1B,
-        State::DcsPassthrough,
-        State::DcsEscape,
-        TransitionAction::None,
-    );
-    single(
-        &mut table,
-        b'\\',
-        State::DcsEscape,
-        State::Ground,
-        TransitionAction::None,
-    );
 
     table
 }

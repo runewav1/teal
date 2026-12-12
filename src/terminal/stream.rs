@@ -971,14 +971,10 @@ impl<H: Handler> Stream<H> {
             return;
         }
         let ground = self.ground();
-        let pending = if self.parser.state == State::DcsEscape {
-            // Keep the whole DCS so replay rebuilds the command waiting for
-            // its ST decision.
-            Pending::Dcs
-        } else if self.parser.state != State::Ground {
-            Pending::Vt
-        } else {
-            Pending::Utf8
+        let pending = match self.parser.state {
+            State::DcsEscape | State::OscEscape => Pending::StringTerminator,
+            State::Ground => Pending::Utf8,
+            _ => Pending::Vt,
         };
         let tracker = self.continuation.as_mut().expect("checked above");
         if ground {
@@ -1321,25 +1317,16 @@ impl<H: Handler> Stream<H> {
                     continue;
                 }
 
-                match c {
-                    0x1B => {
-                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x1B)).cloned() {
-                            self.handler.osc_dispatch(&cmd);
-                        }
-                        self.parser.clear();
-                        self.parser.state = State::Escape;
-                        offset += 1;
-                        continue;
+                // BEL terminates the string directly. ESC is left to the
+                // parser below so it can hold the command until the next byte
+                // completes or replaces ST.
+                if c == 0x07 {
+                    if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
+                        self.handler.osc_dispatch(&cmd);
                     }
-                    0x07 => {
-                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
-                            self.handler.osc_dispatch(&cmd);
-                        }
-                        self.parser.state = State::Ground;
-                        offset += 1;
-                        continue;
-                    }
-                    _ => {}
+                    self.parser.state = State::Ground;
+                    offset += 1;
+                    continue;
                 }
             }
 
@@ -3115,6 +3102,9 @@ mod tests {
             b"\x1b]52;c;aGVsbG8=\x1a".to_vec(),
             b"\x1b]0;ab\x9ccd\x07".to_vec(),
             b"\x1b]0;a title\x07x".to_vec(),
+            b"\x1b]0;pending\x1b".to_vec(),
+            b"\x1b]0;replaced\x1b[1mX".to_vec(),
+            b"\x1b]0;replaced\x1b\x1b[1mX".to_vec(),
             b"\x1b]2;another title\x1b\\\x1b]0;t2\x07".to_vec(),
             b"\x1b]5522;type=write;aGVsbG8=\x1b\\".to_vec(),
             b"\x1b]999;junk\x07".to_vec(),
@@ -3133,6 +3123,17 @@ mod tests {
 
             let whole = run_alloc(&case);
             assert_eq!(reference, whole.handler.actions, "case {case:?}");
+
+            let mut scalar = Stream::init(Options {
+                handler: Recorder::default(),
+                allocator: true,
+                continuation_max_bytes: None,
+                osc_unknown_max_bytes: 0,
+            });
+            for &byte in &case {
+                scalar.next(byte);
+            }
+            assert_eq!(reference, scalar.handler.actions, "case {case:?} scalar");
 
             for split in 0..=case.len() {
                 let mut s = Stream::init(Options {
@@ -3590,6 +3591,8 @@ mod tests {
             (b"text\x1b[12;", b"\x1b[12;"),
             (b"text\x1b[1\x07;2", b"\x1b[1;2"),
             (b"text\x1b]2;hello", b"\x1b]2;hello"),
+            (b"text\x1b]2;pending\x1b", b"\x1b]2;pending\x1b"),
+            (b"text\x1b[1\x9d2;pending\x1b", b"\x1b]2;pending\x1b"),
             (b"text\x1b_Gabc", b"\x1b_Gabc"),
             (b"text\x1bXabc", b"\x1bXabc"),
             (b"text\x1b^abc", b"\x1b^abc"),
@@ -3709,6 +3712,30 @@ mod tests {
     }
 
     #[test]
+    fn continuation_after_osc_end_boundary_keeps_string() {
+        // Stopping on the ESC of ST must retain the whole OSC so the command
+        // can still complete after continuation replay.
+        let mut source = continuation_stream(1024);
+        let input = b"\x1b]2;title\x1b";
+        let stop = source
+            .next_slice_until(input, BoundarySet::single(Boundary::OscEnd))
+            .unwrap();
+        assert_eq!(input.len(), stop.consumed);
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(input, continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored = continuation_stream(1024);
+        restored.next_slice(&continuation);
+        assert_eq!(0, restored.handler.committed);
+        restored.next_slice(b"\\");
+        assert_eq!(1, restored.handler.committed);
+        assert!(restored.ground());
+    }
+
+    #[test]
     fn continuation_cap_and_recovery() {
         let mut seeded = continuation_stream(4);
         seeded.next_slice(b"committed text\x1b[1");
@@ -3811,6 +3838,9 @@ mod tests {
             b"bad \xE0\xA0\xF0\x9F\x98\x84 utf8",
             b"\x1b[1\x07;2mstyled\x1b[0m",
             b"\x1b]2;window title\x1b\\text",
+            b"\x1b]2;replaced\x1b[1mtext",
+            b"\x1b]2;cancel\x18text",
+            b"\x1b]2;sub\x1atext",
             b"\x1bP$qm\x1b\\text",
             b"\x1b_Ga=q;payload\x1b\\text",
             b"\x1b_25a1;s\x1b\\text",
@@ -4226,7 +4256,7 @@ mod boundary_tests {
             },
             0x1B => StringExit {
                 reason: Some(EndReason::StEsc),
-                state: State::Escape,
+                state: State::OscEscape,
             },
             _ => StringExit {
                 reason: None,
@@ -4255,8 +4285,12 @@ mod boundary_tests {
                 assert_eq!(StringKind::Osc, end.kind);
                 assert_eq!(reason, end.reason);
                 assert_eq!(c, end.byte);
-                if matches!(reason, EndReason::Bel | EndReason::StEsc) {
+                if matches!(reason, EndReason::Bel) {
                     assert_eq!(1, s.handler.titles);
+                } else {
+                    // ESC only starts ST; the next byte decides whether the
+                    // command completes or is replaced.
+                    assert_eq!(0, s.handler.titles);
                 }
             } else {
                 assert!(stop.is_none());
@@ -4282,18 +4316,32 @@ mod boundary_tests {
 
     #[test]
     fn next_slice_until_osc_st_esc_leaves_next_byte() {
-        for input in [&b"\x1b\\x"[..], &b"\x1b[1mx"[..]] {
-            let mut s = bs();
-            s.next_slice(b"\x1b]2;ab");
-            let stop = s.next_slice_until(input, osc_end_set()).unwrap();
-            assert_eq!(1, stop.consumed);
-            assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-            assert_eq!(State::Escape, s.parser.state);
-            assert!(s.next_slice_until(&input[1..], osc_end_set()).is_none());
-            assert!(s.ground());
-            assert_eq!(1, s.handler.titles);
-            assert_eq!(1, s.handler.prints);
-        }
+        // Complete ST: the boundary stops on ESC and dispatch waits for `\`.
+        let mut s = bs();
+        s.next_slice(b"\x1b]2;ab");
+        let stop = s.next_slice_until(b"\x1b\\x", osc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(State::OscEscape, s.parser.state);
+        assert_eq!(0, s.handler.titles);
+        assert!(s.next_slice_until(b"\\x", osc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(1, s.handler.titles);
+        assert_eq!(1, s.handler.prints);
+
+        // A replacement ESC sequence cancels the pending title and starts a
+        // new CSI in the next feed.
+        let mut s = bs();
+        s.next_slice(b"\x1b]2;ab");
+        let stop = s.next_slice_until(b"\x1b[1mx", osc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(State::OscEscape, s.parser.state);
+        assert_eq!(0, s.handler.titles);
+        assert!(s.next_slice_until(b"[1mx", osc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(0, s.handler.titles);
+        assert_eq!(1, s.handler.prints);
     }
 
     struct DcsExit {
