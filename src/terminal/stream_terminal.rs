@@ -3533,6 +3533,56 @@ mod tests {
     }
 
     #[test]
+    fn only_apc_introducers_reach_apc_handlers() {
+        const REPLY: &str = "\x1b_25a1;s;fmt=glyf\x1b\\";
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x1b_25a1;s\x1b\\", true),
+            (b"\x1bX25a1;s\x1b\\", false),
+            (b"\x1b^25a1;s\x1b\\", false),
+            (b"\x1b[1\x9f25a1;s\x9c", true),
+            (b"\x1b[1\x9825a1;s\x9c", false),
+            (b"\x1b[1\x9e25a1;s\x9c", false),
+        ];
+
+        for &(input, expect_reply) in cases {
+            for split in 0..=input.len() {
+                reset();
+                let mut t = terminal(80, 24);
+                let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+                s.next_slice(&input[..split]);
+                s.next_slice(&input[split..]);
+                if expect_reply {
+                    expect_write(REPLY);
+                } else {
+                    assert!(writes().is_empty(), "input {input:?} split {split}");
+                }
+                assert!(s.ground(), "input {input:?} split {split}");
+            }
+
+            reset();
+            let mut t = terminal(80, 24);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            for &byte in input {
+                s.next(byte);
+            }
+            if expect_reply {
+                expect_write(REPLY);
+            } else {
+                assert!(writes().is_empty(), "input {input:?} scalar");
+            }
+            assert!(s.ground(), "input {input:?} scalar");
+        }
+
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1b_25a1;s\x18\x1b^25a1;s\x1b\\\x1bX25a1;s\x9c\x1b_25a1;s\x1b\\");
+        expect_write(REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
+    #[test]
     fn ignores_query_actions() {
         reset();
         let mut t = terminal(80, 24);

@@ -289,6 +289,9 @@ pub struct Parser {
     param_acc: u16,
     param_acc_idx: u8,
 
+    /// Valid in the shared SOS/PM/APC state; only APC dispatches actions.
+    apc_string: bool,
+
     /// Parser for OSC sequences.
     pub osc_parser: osc::Parser,
 }
@@ -311,6 +314,7 @@ impl Parser {
             params_idx: 0,
             param_acc: 0,
             param_acc_idx: 0,
+            apc_string: false,
             osc_parser: osc::Parser::new(),
         }
     }
@@ -382,7 +386,7 @@ impl Parser {
                     Some(Action::DcsUnhook(false))
                 }
                 State::DcsEscape => Some(Action::DcsUnhook(c == b'\\')),
-                State::SosPmApcString => Some(Action::ApcEnd),
+                State::SosPmApcString => self.apc_string.then_some(Action::ApcEnd),
                 _ => None,
             }
         };
@@ -420,7 +424,12 @@ impl Parser {
                         }))
                     }
                 }
-                State::SosPmApcString => Some(Action::ApcStart),
+                State::SosPmApcString => {
+                    // The shared state is entered by ESC X, ^, _ or the C1
+                    // forms 0x98, 0x9E, 0x9F. Only APC has a handler.
+                    self.apc_string = c == b'_' || c == 0x9F;
+                    self.apc_string.then_some(Action::ApcStart)
+                }
                 _ => None,
             }
         };
@@ -519,8 +528,14 @@ impl Parser {
                 final_: c,
             })),
             TransitionAction::Put => Some(Action::DcsPut(c)),
-            TransitionAction::ApcPut => Some(Action::ApcPut(c)),
+            TransitionAction::ApcPut => self.apc_string.then_some(Action::ApcPut(c)),
         }
+    }
+
+    /// Whether the payload in the shared SOS/PM/APC state belongs to APC.
+    pub(crate) fn in_apc_string(&self) -> bool {
+        debug_assert_eq!(self.state, State::SosPmApcString);
+        self.apc_string
     }
 
     /// Clear the current sequence state.
@@ -593,6 +608,43 @@ mod tests {
             assert!(a[0].is_none());
             assert!(matches!(a[1], Some(Action::Execute(_))));
             assert!(a[2].is_none());
+        }
+    }
+
+    #[test]
+    fn only_apc_dispatches_apc_actions() {
+        let apc_expected = [
+            Action::ApcStart,
+            Action::ApcPut(b'a'),
+            Action::ApcPut(b'b'),
+            Action::ApcEnd,
+        ];
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x1b_ab\x1b\\", true),
+            (b"\x1bXab\x1b\\", false),
+            (b"\x1b^ab\x1b\\", false),
+            (b"\x1b[1\x9fab\x9c", true),
+            (b"\x1b[1\x98ab\x9c", false),
+            (b"\x1b[1\x9eab\x9c", false),
+        ];
+
+        for &(input, is_apc) in cases {
+            let mut p = Parser::new();
+            let mut actions = Vec::new();
+            for &c in input {
+                actions.extend(p.next(c).into_iter().flatten());
+            }
+            let apc_actions: Vec<_> = actions
+                .into_iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        Action::ApcStart | Action::ApcPut(_) | Action::ApcEnd
+                    )
+                })
+                .collect();
+            let expected: &[Action] = if is_apc { &apc_expected } else { &[] };
+            assert_eq!(expected, apc_actions.as_slice(), "input {input:?}");
         }
     }
 

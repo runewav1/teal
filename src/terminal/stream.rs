@@ -687,9 +687,12 @@ pub enum Boundary {
     /// The stream is not inside any escape sequence or partial UTF-8
     /// character. Ground is a state, not an event.
     Ground,
-    /// The byte that started an APC, SOS, or PM string.
+    /// The byte that started an APC, SOS, or PM string. Only APC strings
+    /// dispatch APC actions; this boundary also reports the shared SOS/PM
+    /// parser state.
     ApcStart,
-    /// The byte that ended an APC, SOS, or PM string.
+    /// The byte that ended an APC, SOS, or PM string. Only APC strings
+    /// dispatch APC actions.
     ApcEnd,
     /// The byte that started a DCS string.
     DcsStart,
@@ -1256,11 +1259,15 @@ impl<H: Handler> Stream<H> {
                 continue;
             }
 
-            // Bulk APC payload.
+            // Bulk APC payload. SOS and PM share this parser state but their
+            // contents are ignored rather than fed to the APC handler.
             if self.parser.state == State::SosPmApcString {
+                let apc = self.parser.in_apc_string();
                 let end = offset + crate::simd::apc_payload_run(&input[offset..]);
                 if end > offset {
-                    self.handler.apc_put_slice(&input[offset..end]);
+                    if apc {
+                        self.handler.apc_put_slice(&input[offset..end]);
+                    }
                     offset = end;
                     continue;
                 }
@@ -1269,13 +1276,17 @@ impl<H: Handler> Stream<H> {
                     0x1B => {
                         self.parser.clear();
                         self.parser.state = State::Escape;
-                        self.handler.apc_end(true);
+                        if apc {
+                            self.handler.apc_end(true);
+                        }
                         offset += 1;
                         continue;
                     }
                     0x9C => {
                         self.parser.state = State::Ground;
-                        self.handler.apc_end(true);
+                        if apc {
+                            self.handler.apc_end(true);
+                        }
                         offset += 1;
                         continue;
                     }
@@ -3436,6 +3447,10 @@ mod tests {
             (b"text\x1b[1\x07;2", b"\x1b[1;2"),
             (b"text\x1b]2;hello", b"\x1b]2;hello"),
             (b"text\x1b_Gabc", b"\x1b_Gabc"),
+            (b"text\x1bXabc", b"\x1bXabc"),
+            (b"text\x1b^abc", b"\x1b^abc"),
+            (b"text\x1b[1\x98abc", b"\x1bXabc"),
+            (b"text\x1b[1\x9Eabc", b"\x1b^abc"),
             (b"text\x1bP+qabc", b"\x1bP+qabc"),
             (b"text\xE0\xA0\xF0", b"\xF0"),
             (b"text\x1b[12\x1b", b"\x1b"),
@@ -3468,6 +3483,8 @@ mod tests {
             (b"\x1bP:", State::DcsIgnore),
             (b"\x1b]2;title", State::OscString),
             (b"\x1b_Gpayload", State::SosPmApcString),
+            (b"\x1bXpayload", State::SosPmApcString),
+            (b"\x1b^payload", State::SosPmApcString),
         ];
 
         for (input, state) in cases {
@@ -3653,6 +3670,10 @@ mod tests {
             b"\x1bP$qm\x1b\\text",
             b"\x1b_Ga=q;payload\x1b\\text",
             b"\x1b_25a1;s\x1b\\text",
+            b"\x1bX25a1;s\x1b\\text",
+            b"\x1b^25a1;s\x1b\\text",
+            b"\x1b[1\x9825a1;s\x9c\x1b[31m",
+            b"\x1b[1\x9e25a1;s\x9c\x1b[31m",
             b"\x1b]2;first\x1b\\\x1b_Gsecond",
             b"\x1b[12\x9D2;title\x1b\\text",
             b"\x1b[12\x18text\x1b[1\x1Atext",
@@ -4017,7 +4038,8 @@ mod boundary_tests {
             assert_eq!(Introducer::Esc, start.introducer);
             assert_eq!(final_, start.byte);
             assert_eq!(State::SosPmApcString, s.parser.state);
-            assert_eq!(1, s.handler.started);
+            // The boundary API covers SOS and PM, but only APC reaches handlers.
+            assert_eq!(usize::from(final_ == b'_'), s.handler.started);
             assert!(s.handler.buf.is_empty());
         }
 
@@ -4043,6 +4065,7 @@ mod boundary_tests {
                 assert_eq!(Introducer::C1, start.introducer);
                 assert_eq!(c1, start.byte);
                 assert_eq!(State::SosPmApcString, s.parser.state);
+                assert_eq!(usize::from(c1 == 0x9F), s.handler.started);
             }
         }
     }
