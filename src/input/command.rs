@@ -653,16 +653,10 @@ fn build_defaults() -> Vec<Command> {
 
     command!(Action::Quit, "Quit", "Quit the application.");
 
-    command!(
-        Action::Text("👻".to_string()),
-        "Ghostty",
-        "Put a little Ghostty in your terminal."
-    );
-
     // The remaining upstream actions intentionally have no default command
     // entries:
     //
-    // - parameterized actions without obvious values: csi, esc, cursor_key,
+    // - parameterized actions without obvious values: csi, esc, text, cursor_key,
     //   set_font_size, set_surface_title, set_tab_title, set_window_title,
     //   search, scroll_to_row, scroll_page_fractional, scroll_page_lines,
     //   adjust_selection, jump_to_prompt, write_scrollback_file, goto_tab,
