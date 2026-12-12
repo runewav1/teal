@@ -20,10 +20,12 @@
 //!   by [`Handler::vt_raw`] (default: not intercepted) and
 //!   [`Handler::print_ascii`] (default: per-codepoint prints). Rust cannot
 //!   detect whether a handler overrides `vt_raw` at compile time, so the bulk
-//!   APC and OSC paths are always used; a raw-action handler sees scalar
-//!   actions for everything the bulk paths do not dispatch directly, and sees
-//!   APC/OSC payloads through `apc_put_slice`/the OSC parser rather than as
-//!   raw `apc_put`/`osc_put` parser actions.
+//!   APC, DCS, and OSC paths are always used; a raw-action handler sees scalar
+//!   actions for everything the bulk paths do not dispatch directly. The
+//!   default `dcs_put_slice` still offers every `DcsPut` to `vt_raw` before
+//!   `dcs_put`, but APC payloads arrive through `apc_put_slice` and OSC
+//!   payloads through the OSC parser rather than as raw
+//!   `apc_put`/`osc_put` parser actions.
 //! - Actions own their variable-length payloads so handlers can retain them.
 //!   Handlers can opt in to borrowing CSI parameters for the duration of
 //!   dispatch.
@@ -656,6 +658,22 @@ pub trait Handler {
 
     fn dcs_put(&mut self, byte: u8) {
         self.vt(Action::DcsPut(byte));
+    }
+
+    /// Receive a run of DCS payload bytes.
+    ///
+    /// The default preserves the byte-at-a-time path: it offers each
+    /// [`parser::Action::DcsPut`] to [`Handler::vt_raw`] first and only then
+    /// forwards non-intercepted bytes to [`Handler::dcs_put`]. Handlers that
+    /// collect payloads can override this to process the run in bulk.
+    fn dcs_put_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let action = parser::Action::DcsPut(byte);
+            if self.vt_raw(&action) {
+                continue;
+            }
+            self.dcs_put(byte);
+        }
     }
 
     fn dcs_unhook(&mut self, completed: bool) {
@@ -1325,10 +1343,27 @@ impl<H: Handler> Stream<H> {
                 }
             }
 
-            self.next_non_utf8(c);
+            if self.parser.state == State::DcsPassthrough {
+                offset += self.consume_dcs_payload(&input[offset..]);
+                if offset == input.len() {
+                    break;
+                }
+            }
+
+            self.next_non_utf8(input[offset]);
             offset += 1;
         }
         offset
+    }
+
+    /// Consume payload only, leaving DEL and string boundaries to the parser.
+    #[cold]
+    fn consume_dcs_payload(&mut self, input: &[u8]) -> usize {
+        let end = crate::simd::dcs_payload_run(input);
+        if end != 0 {
+            self.handler.dcs_put_slice(&input[..end]);
+        }
+        end
     }
 
     fn print(&mut self, c: u32) {
@@ -2280,6 +2315,63 @@ mod tests {
     }
 
     #[test]
+    fn bulk_dcs_payload_matches_bytewise_actions() {
+        // Every payload byte that does not exit DCS: C0 (except CAN/SUB),
+        // DEL (ignored by the parser), printable ASCII, and high bytes.
+        let mut payload = Vec::new();
+        for byte in 0u8..=u8::MAX {
+            if !matches!(byte, 0x18 | 0x1A | 0x1B) {
+                payload.push(byte);
+            }
+        }
+
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1bP+q");
+        input.extend_from_slice(&payload);
+        input.extend_from_slice(b"\x1b\\");
+        input.extend_from_slice(b"X");
+
+        let make_stream = || Stream::init(Options::new(Recorder::default()));
+        let mut scalar = make_stream();
+        for &byte in &input {
+            scalar.next(byte);
+        }
+
+        for width in [1, 2, 15, 16, 17, 31, 32, 33, 64, input.len()] {
+            let mut bulk = make_stream();
+            for chunk in input.chunks(width) {
+                bulk.next_slice(chunk);
+            }
+            assert_eq!(
+                bulk.handler.actions, scalar.handler.actions,
+                "width {width}"
+            );
+            assert_eq!(bulk.ground(), scalar.ground(), "width {width}");
+        }
+    }
+
+    #[test]
+    fn bulk_dcs_payload_stops_at_every_exit() {
+        for exit in [b"\x18x".as_slice(), b"\x1ax", b"\x1b[1mX", b"\x1b\\X"] {
+            let mut input = Vec::new();
+            input.extend_from_slice(b"\x1bP+q");
+            input.extend(std::iter::repeat_n(b'a', 64));
+            input.extend_from_slice(exit);
+
+            let make_stream = || Stream::init(Options::new(Recorder::default()));
+            let mut scalar = make_stream();
+            for &byte in &input {
+                scalar.next(byte);
+            }
+            let mut bulk = make_stream();
+            bulk.next_slice(&input);
+
+            assert_eq!(bulk.handler.actions, scalar.handler.actions, "{exit:?}");
+            assert_eq!(bulk.ground(), scalar.ground(), "{exit:?}");
+        }
+    }
+
+    #[test]
     fn bulk_utf8_matches_bytewise_actions_and_continuation() {
         let mut input = "é你好😀abc\u{009b}שלום".repeat(23).into_bytes();
         input.extend_from_slice(b"\xe0\x80\xed\xa0\x80\xf4\x90\x80\x80\xc2\x1b[31m");
@@ -2520,6 +2612,58 @@ mod tests {
         stream.next_slice(b"\x1b[4:3;");
         stream.next_slice(b"31m");
         assert!(stream.handler.0);
+    }
+
+    #[test]
+    fn bulk_dcs_default_slice_preserves_raw_suppression_and_order() {
+        #[derive(Default)]
+        struct RawDcs {
+            raw: Vec<u8>,
+            put: Vec<u8>,
+        }
+
+        impl Handler for RawDcs {
+            fn vt_raw(&mut self, action: &parser::Action) -> bool {
+                let parser::Action::DcsPut(byte) = action else {
+                    return false;
+                };
+                self.raw.push(*byte);
+                byte % 3 == 0
+            }
+
+            fn dcs_put(&mut self, byte: u8) {
+                self.put.push(byte);
+            }
+        }
+
+        let mut payload = Vec::new();
+        for byte in 0u8..=u8::MAX {
+            if !matches!(byte, 0x18 | 0x1A | 0x1B) {
+                payload.push(byte);
+            }
+        }
+        let mut input = b"\x1bP+q".to_vec();
+        input.extend_from_slice(&payload);
+        input.extend_from_slice(b"\x1b\\");
+
+        let make_stream = || Stream::new(Options::new(RawDcs::default()));
+        let mut scalar = make_stream();
+        for &byte in &input {
+            scalar.next(byte);
+        }
+        let mut bulk = make_stream();
+        bulk.next_slice(&input);
+
+        assert_eq!(scalar.handler.raw, bulk.handler.raw);
+        assert_eq!(scalar.handler.put, bulk.handler.put);
+        let expected_raw: Vec<u8> = payload.iter().copied().filter(|&b| b != 0x7F).collect();
+        assert_eq!(expected_raw, bulk.handler.raw);
+        let expected_put: Vec<u8> = expected_raw
+            .iter()
+            .copied()
+            .filter(|b| b % 3 != 0)
+            .collect();
+        assert_eq!(expected_put, bulk.handler.put);
     }
 
     #[test]

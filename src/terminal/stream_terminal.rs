@@ -2319,6 +2319,10 @@ impl stream::Handler for Handler {
     fn apc_put_slice(&mut self, bytes: &[u8]) {
         self.apc_handler.feed_slice(bytes);
     }
+
+    fn dcs_put_slice(&mut self, bytes: &[u8]) {
+        self.dcs_handler.put_slice(bytes);
+    }
 }
 
 const fn mouse_default() -> mouse::Shape {
@@ -3264,6 +3268,32 @@ mod tests {
         s.next_slice(b"\x1bP+q5A5A\x1b\\");
         assert_eq!(0, cap(|c| c.write_count));
         assert!(!s.handler.semantic_failure);
+    }
+
+    #[test]
+    fn xtgettcap_limit_is_bulk_and_recovers_after_overflow() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // Exactly at the limit: both keys are answered.
+        s.handler.dcs_handler.max_bytes = 9;
+        s.next_slice(b"\x1bP+q436F;436F\x1b\\");
+        expect_write("\x1bP1+r436F=323536\x1b\\\x1bP1+r436F=323536\x1b\\");
+        take_writes();
+
+        // One byte over: discard the whole command, including any prior run.
+        for split in [0, 4, 8, 13] {
+            let input = b"\x1bP+q436F;436F;\x1b\\";
+            s.next_slice(&input[..split]);
+            s.next_slice(&input[split..]);
+            assert_eq!(0, cap(|c| c.write_count), "split {split}");
+            assert!(s.ground());
+        }
+
+        // The handler recovers for the next request.
+        s.next_slice(b"\x1bP+q436F\x1b\\");
+        expect_write("\x1bP1+r436F=323536\x1b\\");
     }
 
     #[test]

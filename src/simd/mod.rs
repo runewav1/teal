@@ -41,6 +41,14 @@ pub(crate) fn osc_payload_run(input: &[u8]) -> usize {
     scan::<OSC>(input).unwrap_or(input.len())
 }
 
+/// Length of the leading DCS payload.
+///
+/// Stops at CAN (`0x18`), SUB (`0x1A`), ESC (`0x1B`), and DEL (`0x7F`).
+/// Every other byte, including high bytes through `0xFF`, is DCS payload.
+pub(crate) fn dcs_payload_run(input: &[u8]) -> usize {
+    scan::<DCS>(input).unwrap_or(input.len())
+}
+
 /// Index of the final ESC byte in a VT continuation.
 pub(crate) fn last_escape(input: &[u8]) -> Option<usize> {
     scan::<ESC_REVERSE>(input)
@@ -50,6 +58,7 @@ const PRINTABLE: u8 = 0;
 const APC: u8 = 1;
 const OSC: u8 = 2;
 const ESC_REVERSE: u8 = 3;
+const DCS: u8 = 4;
 
 #[inline]
 fn scan<const KIND: u8>(input: &[u8]) -> Option<usize> {
@@ -81,6 +90,9 @@ fn scan_scalar<const KIND: u8>(input: &[u8]) -> Option<usize> {
             .position(|&b| matches!(b, 0x18 | 0x1A | 0x1B | 0x80..=0xFF)),
         OSC => input.iter().position(|&b| b < 0x20),
         ESC_REVERSE => input.iter().rposition(|&b| b == 0x1B),
+        DCS => input
+            .iter()
+            .position(|&b| matches!(b, 0x18 | 0x1A | 0x1B | 0x7F)),
         _ => unreachable!(),
     }
 }
@@ -131,6 +143,10 @@ macro_rules! x86_scan {
                     ),
                     OSC => $eq($and(bytes, $splat(0xE0u8 as i8)), $splat(0)),
                     ESC_REVERSE => $eq(bytes, $splat(0x1B)),
+                    DCS => $or(
+                        $or($eq(bytes, $splat(0x18)), $eq(bytes, $splat(0x1A))),
+                        $or($eq(bytes, $splat(0x1B)), $eq(bytes, $splat(0x7F))),
+                    ),
                     _ => unreachable!(),
                 };
                 let bits = $movemask(mask) as u32;
@@ -192,6 +208,16 @@ unsafe fn scan_neon<const KIND: u8>(input: &[u8]) -> Option<usize> {
             ),
             OSC => vcltq_u8(bytes, vdupq_n_u8(0x20)),
             ESC_REVERSE => vceqq_u8(bytes, vdupq_n_u8(0x1B)),
+            DCS => vorrq_u8(
+                vorrq_u8(
+                    vceqq_u8(bytes, vdupq_n_u8(0x18)),
+                    vceqq_u8(bytes, vdupq_n_u8(0x1A)),
+                ),
+                vorrq_u8(
+                    vceqq_u8(bytes, vdupq_n_u8(0x1B)),
+                    vceqq_u8(bytes, vdupq_n_u8(0x7F)),
+                ),
+            ),
             _ => unreachable!(),
         };
         // NEON has no byte movemask. Only inspect lanes in a matching block.
@@ -240,6 +266,17 @@ mod tests {
     }
 
     #[test]
+    fn dcs_payload_stops_only_at_terminators_and_del() {
+        assert_eq!(dcs_payload_run(b"payload"), 7);
+        assert_eq!(dcs_payload_run(b"pay\x1bload"), 3);
+        assert_eq!(dcs_payload_run(b"pay\x18load"), 3);
+        assert_eq!(dcs_payload_run(b"pay\x1aload"), 3);
+        assert_eq!(dcs_payload_run(b"pay\x7fload"), 3);
+        assert_eq!(dcs_payload_run(b"pay\x00\x07load"), 9);
+        assert_eq!(dcs_payload_run(b"pay\xc3\xa9load"), 9);
+    }
+
+    #[test]
     fn crosses_simd_widths() {
         for length in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1024] {
             let input = vec![b'a'; length];
@@ -267,6 +304,7 @@ mod tests {
                     input[index] = byte;
                     assert_eq!(scan::<APC>(input), scan_scalar::<APC>(input));
                     assert_eq!(scan::<OSC>(input), scan_scalar::<OSC>(input));
+                    assert_eq!(scan::<DCS>(input), scan_scalar::<DCS>(input));
                     assert_eq!(last_escape(input), scan_scalar::<ESC_REVERSE>(input));
                 }
                 input[index] = b'x';
