@@ -2154,15 +2154,18 @@ impl Handler {
     // -----------------------------------------------------------------
 
     fn apc_end(&mut self, terminated: bool) {
+        // Aborted strings are discarded before parsing so their contents can
+        // never produce a reply or terminal effect.
+        if !terminated {
+            self.apc_handler.cancel();
+            return;
+        }
+
         let Some(result) = self.apc_handler.end() else {
             return;
         };
         // Rely on ownership for cleanup; calling `Command::deinit` here would
         // clear an unknown capture before it is reported.
-
-        if !terminated {
-            return;
-        }
 
         match result {
             apc::Command::Unknown(unknown) => {
@@ -6111,13 +6114,100 @@ mod tests {
 
     // ---- Kitty graphics via APC -----------------------------------------
 
+    const KITTY_TRANSMIT: &[u8] = b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\";
+    const KITTY_REPLY: &str = "\x1b_Gi=1;OK\x1b\\";
+
     #[test]
-    fn kitty_graphics_apc_response() {
+    fn kitty_graphics_apc_reply_requires_complete_st() {
+        // Every split, including between ESC and `\`.
+        for split in 0..=KITTY_TRANSMIT.len() {
+            reset();
+            let mut t = terminal(10, 10);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&KITTY_TRANSMIT[..split]);
+            if split < KITTY_TRANSMIT.len() {
+                assert!(writes().is_empty(), "split {split}");
+                assert!(
+                    t.screens.active().kitty_images.image_by_id(1).is_none(),
+                    "split {split}"
+                );
+                s.next_slice_with(&KITTY_TRANSMIT[split..], &mut t);
+            }
+            expect_write(KITTY_REPLY);
+            assert_eq!(1, cap(|c| c.write_count), "split {split}");
+            assert!(
+                t.screens.active().kitty_images.image_by_id(1).is_some(),
+                "split {split}"
+            );
+        }
+
+        // Per-byte feeds.
         reset();
         let mut t = terminal(10, 10);
         let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
-        s.next_slice(b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\");
-        expect_write("\x1b_Gi=1;OK\x1b\\");
+        let (&last, prefix) = KITTY_TRANSMIT.split_last().unwrap();
+        for &byte in prefix {
+            s.next(byte);
+        }
+        assert!(writes().is_empty());
+        s.next(last);
+        expect_write(KITTY_REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
+        assert!(t.screens.active().kitty_images.image_by_id(1).is_some());
+    }
+
+    #[test]
+    fn kitty_graphics_apc_continuation_replays_pending_command_once() {
+        reset();
+        let mut source_terminal = terminal(10, 10);
+        let mut source = tracked_stream_with(&mut source_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        let stop = source
+            .next_slice_until(
+                KITTY_TRANSMIT,
+                stream::BoundarySet::single(stream::Boundary::ApcEnd),
+            )
+            .unwrap();
+        assert_eq!(KITTY_TRANSMIT.len() - 1, stop.consumed);
+        assert_eq!(stream::EndReason::StEsc, stop.end.unwrap().reason);
+        assert!(writes().is_empty());
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(&KITTY_TRANSMIT[..stop.consumed], continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(10, 10);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+        assert!(
+            restored_terminal
+                .screens
+                .active()
+                .kitty_images
+                .image_by_id(1)
+                .is_none()
+        );
+
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+
+        restored.next_slice_with(b"\\", &mut restored_terminal);
+        expect_write(KITTY_REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
+        assert!(
+            restored_terminal
+                .screens
+                .active()
+                .kitty_images
+                .image_by_id(1)
+                .is_some()
+        );
     }
 
     #[test]
@@ -6125,7 +6215,7 @@ mod tests {
         reset();
         let mut t = terminal(10, 10);
         let mut s = stream_with(&mut t, |_| {});
-        s.next_slice(b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\");
+        s.next_slice(KITTY_TRANSMIT);
         let image = t
             .screens
             .active()
@@ -6137,14 +6227,50 @@ mod tests {
 
     #[test]
     fn kitty_graphics_apc_cancelled_or_aborted_is_discarded() {
-        for ending in [b"\x18".as_slice(), b"\x1a", b"\x9b"] {
+        for ending in [
+            b"\x18".as_slice(),
+            b"\x1a",
+            b"\x1b\x18",
+            b"\x1b\x1a",
+            b"\x1b\x9c",
+            b"\x9b2;3HX",
+            b"\x1b[2;3HX",
+            b"\x1b\x1b[2;3HX",
+        ] {
             reset();
             let mut t = terminal(10, 10);
-            let mut s = stream_with(&mut t, |_| {});
-            s.next_slice(b"\x1b_Ga=t,f=24,s=1,v=1,i=7;AAAA");
-            s.next_slice(ending);
-            assert!(t.screens.active().kitty_images.image_by_id(7).is_none());
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&KITTY_TRANSMIT[..KITTY_TRANSMIT.len() - 2]);
+            for &byte in ending {
+                s.next(byte);
+            }
+            assert!(s.ground(), "ending {ending:?}");
+            assert!(writes().is_empty(), "ending {ending:?}");
+            assert!(
+                t.screens.active().kitty_images.image_by_id(1).is_none(),
+                "ending {ending:?}"
+            );
+            if ending.ends_with(b"HX") {
+                let cursor = &t.screens.active().cursor;
+                assert_eq!((3, 1), (cursor.x, cursor.y), "ending {ending:?}");
+            }
+
+            s.next_slice_with(KITTY_TRANSMIT, &mut t);
+            expect_write(KITTY_REPLY);
+            assert_eq!(1, cap(|c| c.write_count));
         }
+    }
+
+    #[test]
+    fn kitty_graphics_apc_raw_c1_st_is_a_complete_terminator() {
+        // Raw C1 ST keeps completing an APC payload directly.
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(&KITTY_TRANSMIT[..KITTY_TRANSMIT.len() - 2]);
+        s.next_slice(b"\x9c");
+        expect_write(KITTY_REPLY);
+        assert!(t.screens.active().kitty_images.image_by_id(1).is_some());
     }
 
     // ---- Continuation ----------------------------------------------------

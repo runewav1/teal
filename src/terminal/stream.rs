@@ -446,9 +446,9 @@ pub struct ApcPutSlice {
 /// Sent when an APC string ends, for any reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApcEnd {
-    /// True when the string terminator ended the APC. False when the
-    /// APC was cancelled or aborted, in which case its contents
-    /// should be discarded.
+    /// True when a complete terminator ended the APC: `ESC \` or a raw 0x9C
+    /// during the payload. False when the APC was cancelled or aborted, in
+    /// which case its contents should be discarded.
     pub terminated: bool,
 }
 
@@ -972,7 +972,7 @@ impl<H: Handler> Stream<H> {
         }
         let ground = self.ground();
         let pending = match self.parser.state {
-            State::DcsEscape | State::OscEscape => Pending::StringTerminator,
+            State::DcsEscape | State::OscEscape | State::ApcEscape => Pending::StringTerminator,
             State::Ground => Pending::Utf8,
             _ => Pending::Vt,
         };
@@ -1134,11 +1134,11 @@ impl<H: Handler> Stream<H> {
             if self.handler.vt_raw(&action) {
                 continue;
             }
-            self.dispatch(action, c);
+            self.dispatch(action);
         }
     }
 
-    fn dispatch(&mut self, action: parser::Action, c: u8) {
+    fn dispatch(&mut self, action: parser::Action) {
         match action {
             parser::Action::Print(p) => self.print(p),
             parser::Action::Execute(code) => self.execute(code),
@@ -1150,9 +1150,7 @@ impl<H: Handler> Stream<H> {
             parser::Action::DcsUnhook(completed) => self.handler.dcs_unhook(completed),
             parser::Action::ApcStart => self.handler.apc_start(),
             parser::Action::ApcPut(code) => self.handler.apc_put(code),
-            parser::Action::ApcEnd => {
-                self.handler.apc_end(c == 0x1B || c == 0x9C);
-            }
+            parser::Action::ApcEnd(terminated) => self.handler.apc_end(terminated),
         }
     }
 
@@ -1274,7 +1272,9 @@ impl<H: Handler> Stream<H> {
             }
 
             // Bulk APC payload. SOS and PM share this parser state but their
-            // contents are ignored rather than fed to the APC handler.
+            // contents are ignored rather than fed to the APC handler. ESC,
+            // CAN, SUB, and C1 bytes are left to the parser so they can wait
+            // for a complete ST or abort the string.
             if self.parser.state == State::SosPmApcString {
                 let apc = self.parser.in_apc_string();
                 let end = offset + crate::simd::apc_payload_run(&input[offset..]);
@@ -1284,27 +1284,6 @@ impl<H: Handler> Stream<H> {
                     }
                     offset = end;
                     continue;
-                }
-
-                match c {
-                    0x1B => {
-                        self.parser.clear();
-                        self.parser.state = State::Escape;
-                        if apc {
-                            self.handler.apc_end(true);
-                        }
-                        offset += 1;
-                        continue;
-                    }
-                    0x9C => {
-                        self.parser.state = State::Ground;
-                        if apc {
-                            self.handler.apc_end(true);
-                        }
-                        offset += 1;
-                        continue;
-                    }
-                    _ => {}
                 }
             }
 
@@ -3594,6 +3573,8 @@ mod tests {
             (b"text\x1b]2;pending\x1b", b"\x1b]2;pending\x1b"),
             (b"text\x1b[1\x9d2;pending\x1b", b"\x1b]2;pending\x1b"),
             (b"text\x1b_Gabc", b"\x1b_Gabc"),
+            (b"text\x1b_Gabc\x1b", b"\x1b_Gabc\x1b"),
+            (b"text\x1b[1\x9fGabc\x1b", b"\x1b_Gabc\x1b"),
             (b"text\x1bXabc", b"\x1bXabc"),
             (b"text\x1b^abc", b"\x1b^abc"),
             (b"text\x1b[1\x98abc", b"\x1bXabc"),
@@ -3630,6 +3611,7 @@ mod tests {
             (b"\x1bP:", State::DcsIgnore),
             (b"\x1b]2;title", State::OscString),
             (b"\x1b_Gpayload", State::SosPmApcString),
+            (b"\x1b_Gpayload\x1b", State::ApcEscape),
             (b"\x1bXpayload", State::SosPmApcString),
             (b"\x1b^payload", State::SosPmApcString),
         ];
@@ -3733,6 +3715,37 @@ mod tests {
         restored.next_slice(b"\\");
         assert_eq!(1, restored.handler.committed);
         assert!(restored.ground());
+    }
+
+    #[test]
+    fn continuation_after_pending_string_esc_replaced_by_c0_is_bare_esc() {
+        // A feed can end at the ESC of a pending DCS, OSC, or APC. If the next
+        // feed only executes a C0 in Escape, the pending string must be
+        // replaced by a canonical bare ESC, not replayed.
+        for (pending, cap) in [
+            (b"\x1bP$qm\x1b".as_slice(), 1024),
+            (b"\x1b]2;title\x1b", 1024),
+            (b"\x1b_Gabc\x1b", 1024),
+            (b"\x1b_Gabc\x1b", 4),
+        ] {
+            let mut source = continuation_stream(cap);
+            source.next_slice(pending);
+            let mut continuation = Vec::new();
+            let saved = source.write_continuation(&mut continuation);
+            if pending.len() > cap {
+                assert_eq!(Err(ContinuationError::Unavailable), saved);
+            } else {
+                saved.unwrap();
+                assert_eq!(pending, continuation);
+                continuation.clear();
+            }
+            source.next_slice(b"\x07");
+            assert_eq!(State::Escape, source.parser.state);
+
+            source.write_continuation(&mut continuation).unwrap();
+            assert_eq!(b"\x1b", continuation.as_slice(), "pending {pending:?}");
+            crate::terminal::stream_continuation::validate(&continuation).unwrap();
+        }
     }
 
     #[test]
@@ -4097,7 +4110,7 @@ mod boundary_tests {
             },
             0x1B => StringExit {
                 reason: Some(EndReason::StEsc),
-                state: State::Escape,
+                state: State::ApcEscape,
             },
             0x9C => StringExit {
                 reason: Some(EndReason::StC1),
@@ -4156,10 +4169,22 @@ mod boundary_tests {
                 assert_eq!(StringKind::Apc, end.kind);
                 assert_eq!(reason, end.reason);
                 assert_eq!(c, end.byte);
-                assert_eq!(1, s.handler.ended);
-                let terminated =
-                    matches!(reason, EndReason::StEsc | EndReason::StC1 | EndReason::Bel);
-                assert_eq!(Some(terminated), s.handler.last_terminated);
+                match reason {
+                    // ESC only starts ST; the following byte decides whether
+                    // the APC completes or is replaced.
+                    EndReason::StEsc => {
+                        assert_eq!(0, s.handler.ended);
+                        assert_eq!(None, s.handler.last_terminated);
+                    }
+                    EndReason::StC1 => {
+                        assert_eq!(1, s.handler.ended);
+                        assert_eq!(Some(true), s.handler.last_terminated);
+                    }
+                    _ => {
+                        assert_eq!(1, s.handler.ended);
+                        assert_eq!(Some(false), s.handler.last_terminated);
+                    }
+                }
             } else {
                 assert!(stop.is_none(), "byte {c:#x}");
                 assert_eq!(0, s.handler.ended);
@@ -4175,26 +4200,34 @@ mod boundary_tests {
 
     #[test]
     fn next_slice_until_apc_st_esc_leaves_next_byte() {
+        // Complete ST: the boundary stops on ESC and dispatch waits for `\`.
         let mut s = bs();
         s.next_slice(b"\x1b_Gab");
         let stop = s.next_slice_until(b"\x1b\\x", apc_end_set()).unwrap();
         assert_eq!(1, stop.consumed);
         assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-        assert_eq!(State::Escape, s.parser.state);
+        assert_eq!(State::ApcEscape, s.parser.state);
+        assert_eq!(0, s.handler.ended);
         assert!(s.next_slice_until(b"\\x", apc_end_set()).is_none());
         assert!(s.ground());
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(Some(true), s.handler.last_terminated);
         assert_eq!(1, s.handler.prints);
         assert_eq!(b"Gab", s.handler.buf.as_slice());
 
+        // A replacement ESC sequence cancels the pending APC and starts a
+        // new CSI in the next feed.
         let mut s = bs();
         s.next_slice(b"\x1b_Gab");
         let stop = s.next_slice_until(b"\x1b[1mx", apc_end_set()).unwrap();
         assert_eq!(1, stop.consumed);
         assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-        assert_eq!(1, s.handler.ended);
-        assert_eq!(Some(true), s.handler.last_terminated);
+        assert_eq!(State::ApcEscape, s.parser.state);
+        assert_eq!(0, s.handler.ended);
         assert!(s.next_slice_until(b"[1mx", apc_end_set()).is_none());
         assert!(s.ground());
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(Some(false), s.handler.last_terminated);
         assert_eq!(1, s.handler.prints);
     }
 

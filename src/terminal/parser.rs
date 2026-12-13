@@ -65,11 +65,13 @@ pub enum State {
     DcsEscape = 14,
     /// ESC after an OSC payload; the next byte completes ST or replaces it.
     OscEscape = 15,
+    /// ESC after an APC payload; the next byte completes ST or replaces it.
+    ApcEscape = 16,
 }
 
 impl State {
     /// Every state, in table order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Ground,
         Self::Escape,
         Self::EscapeIntermediate,
@@ -86,6 +88,7 @@ impl State {
         Self::SosPmApcString,
         Self::DcsEscape,
         Self::OscEscape,
+        Self::ApcEscape,
     ];
 
     /// Convert a table index to a state.
@@ -193,7 +196,10 @@ pub enum Action {
     /// APC data.
     ApcStart,
     ApcPut(u8),
-    ApcEnd,
+    /// The APC string ended. The payload is `true` only when `ESC \` or a raw
+    /// 0x9C during the payload completed it; CAN, SUB, and a replacement ESC
+    /// end the string with `false`.
+    ApcEnd(bool),
 }
 
 impl Action {
@@ -210,7 +216,7 @@ impl Action {
             Self::DcsUnhook(_) => Tag::DcsUnhook,
             Self::ApcStart => Tag::ApcStart,
             Self::ApcPut(_) => Tag::ApcPut,
-            Self::ApcEnd => Tag::ApcEnd,
+            Self::ApcEnd(_) => Tag::ApcEnd,
         }
     }
 }
@@ -349,14 +355,13 @@ impl Parser {
         dispatch_csi: impl FnOnce(CsiRef<'_>) -> bool,
     ) -> [Option<Action>; 3] {
         let effect = parse_table::table()[usize::from(c)][self.state as usize];
-        let next_state = effect.state;
         let action = effect.action;
 
         // CSI dispatch always transitions from a CSI state to Ground, with
         // no entry or exit actions to deliver around it.
         if action == TransitionAction::CsiDispatch {
-            debug_assert_eq!(next_state, State::Ground);
-            self.state = next_state;
+            debug_assert_eq!(effect.state, State::Ground);
+            self.state = State::Ground;
             let action = self.finish_csi(c).and_then(|csi| {
                 (!dispatch_csi(csi)).then(|| {
                     Action::CsiDispatch(CSI {
@@ -369,6 +374,13 @@ impl Parser {
             });
             return [None, action, None];
         }
+
+        // Only APC has a command to hold for ST. ESC after an ignored PM or
+        // SOS leaves an ordinary escape, just as it did before.
+        let next_state = match effect.state {
+            State::ApcEscape if !self.apc_string => State::Escape,
+            state => state,
+        };
 
         // When going from one state to another, the actions take place in
         // this order:
@@ -398,7 +410,10 @@ impl Parser {
                     Some(Action::DcsUnhook(false))
                 }
                 State::DcsEscape => Some(Action::DcsUnhook(c == b'\\')),
-                State::SosPmApcString => self.apc_string.then_some(Action::ApcEnd),
+                State::SosPmApcString if next_state != State::ApcEscape => {
+                    self.apc_string.then_some(Action::ApcEnd(c == 0x9C))
+                }
+                State::ApcEscape => Some(Action::ApcEnd(c == b'\\')),
                 _ => None,
             }
         };
@@ -412,6 +427,7 @@ impl Parser {
                 State::Escape
                 | State::DcsEscape
                 | State::OscEscape
+                | State::ApcEscape
                 | State::DcsEntry
                 | State::CsiEntry => {
                     self.clear();
@@ -633,12 +649,13 @@ mod tests {
             Action::ApcStart,
             Action::ApcPut(b'a'),
             Action::ApcPut(b'b'),
-            Action::ApcEnd,
+            Action::ApcEnd(true),
         ];
         let cases: &[(&[u8], bool)] = &[
             (b"\x1b_ab\x1b\\", true),
             (b"\x1bXab\x1b\\", false),
             (b"\x1b^ab\x1b\\", false),
+            (b"\x1b[1\x9fab\x1b\\", true),
             (b"\x1b[1\x9fab\x9c", true),
             (b"\x1b[1\x98ab\x9c", false),
             (b"\x1b[1\x9eab\x9c", false),
@@ -655,12 +672,23 @@ mod tests {
                 .filter(|action| {
                     matches!(
                         action,
-                        Action::ApcStart | Action::ApcPut(_) | Action::ApcEnd
+                        Action::ApcStart | Action::ApcPut(_) | Action::ApcEnd(_)
                     )
                 })
                 .collect();
             let expected: &[Action] = if is_apc { &apc_expected } else { &[] };
             assert_eq!(expected, apc_actions.as_slice(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn esc_after_pm_or_sos_is_an_ordinary_escape() {
+        for &introducer in b"X^" {
+            let mut p = Parser::new();
+            for byte in [0x1B, introducer, b'x', 0x1B] {
+                assert_no_actions(&p.next(byte));
+            }
+            assert_eq!(State::Escape, p.state);
         }
     }
 

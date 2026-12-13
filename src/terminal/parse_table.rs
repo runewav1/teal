@@ -981,6 +981,7 @@ fn generate() -> Table {
     for (string, escape) in [
         (State::DcsPassthrough, State::DcsEscape),
         (State::OscString, State::OscEscape),
+        (State::SosPmApcString, State::ApcEscape),
     ] {
         for transitions in &mut table {
             transitions[escape as usize] = transitions[State::Escape as usize];

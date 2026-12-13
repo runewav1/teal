@@ -123,7 +123,7 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
         return Err(ValidateError::NonCanonicalContinuation);
     }
     let replay_start = match scanner.parser.state {
-        State::DcsEscape | State::OscEscape => find_string_replay_start(bytes),
+        State::DcsEscape | State::OscEscape | State::ApcEscape => find_string_replay_start(bytes),
         State::Ground => find_utf8_replay_start(bytes),
         _ => find_vt_replay_start(bytes),
     };
@@ -169,13 +169,13 @@ pub enum Pending {
 ///     feed, and otherwise extends the suffix with this whole feed because
 ///     the unfinished state began in an earlier one.
 ///
-/// The saved bytes begin at the last ESC or UTF-8 lead byte, except when an
-/// ESC might complete a DCS or OSC. In that case replay starts at the string
-/// introducer. Finding that byte only takes a quick search of each feed.
+/// The saved bytes begin at the last ESC or UTF-8 lead byte. While waiting
+/// for the backslash of ST, replay starts at the string introducer instead.
 ///
 /// If the suffix exceeds `max_bytes`, or retaining it fails, [`Tracker::is_broken`]
 /// is set until a later feed ends at ground (`reset`) or contains a new
-/// replay start (`append`), both of which need nothing that was lost.
+/// replay start (`append`). A replacement of pending ST also recovers because
+/// only the trailing ESC is needed from the discarded string.
 ///
 /// Replay semantics are guaranteed for the standard TerminalStream handler.
 /// Custom handlers, including handlers that intercept raw actions, are
@@ -185,6 +185,8 @@ pub struct Tracker {
     max_bytes: usize,
     bytes: Vec<u8>,
     broken: bool,
+    /// The previous append ended at the ESC of a pending string terminator.
+    pending_string_terminator: bool,
 }
 
 impl Tracker {
@@ -198,6 +200,7 @@ impl Tracker {
             max_bytes,
             bytes: Vec::new(),
             broken: false,
+            pending_string_terminator: false,
         };
         // This reservation is only an optimization. Allocation failure is not
         // recoverable in Rust, so a later append cannot mark us broken because
@@ -222,6 +225,7 @@ impl Tracker {
     pub fn reset(&mut self) {
         self.broken = false;
         self.bytes.clear();
+        self.pending_string_terminator = false;
     }
 
     /// True if the retained suffix was lost and cannot be written.
@@ -250,8 +254,15 @@ impl Tracker {
         };
         match start {
             Some(start) => self.replace(&input[start..]),
+            None if pending == Pending::Vt && self.pending_string_terminator => {
+                // The previous feed's ESC now introduces the replacement.
+                // Retain just that byte, even if the old string hit the cap.
+                self.replace(b"\x1b");
+                self.extend(input);
+            }
             None => self.extend(input),
         }
+        self.pending_string_terminator = pending == Pending::StringTerminator;
     }
 
     /// Replace the continuation suffix with one that has a new replay start.
@@ -375,7 +386,8 @@ pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
     crate::simd::last_escape(input)
 }
 
-/// Find where replay must begin when a DCS or OSC ends with ESC and waits for `\`.
+/// Find where replay must begin when a control string ends with ESC and waits
+/// for `\`.
 ///
 /// The trailing ESC is part of the pending string, so look for the preceding
 /// ESC instead. A `None` result means this feed extends the earlier suffix.
@@ -620,7 +632,11 @@ mod tests {
         assert_eq!(Effect::Uncommitted, apc.next(0x1B));
         assert_eq!(Effect::Uncommitted, apc.next(b'_'));
         assert_eq!(Effect::Uncommitted, apc.next(b'G'));
-        assert_eq!(Effect::Committed, apc.next(0x1B));
+        // ESC only starts ST; the payload remains pending for replay.
+        assert_eq!(Effect::Uncommitted, apc.next(0x1B));
+        assert_eq!(apc.parser.state, State::ApcEscape);
+        assert_eq!(Effect::Committed, apc.next(b'\\'));
+        assert!(apc.ground());
 
         let mut dcs = BoundaryScanner::new();
         assert_eq!(Effect::Uncommitted, dcs.next(0x1B));
