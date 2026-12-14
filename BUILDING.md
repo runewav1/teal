@@ -113,6 +113,17 @@ To update, `scoop update teal` installs the next manifest version and re-points
 the current version. There is one Windows constraint: a running `teal.exe`
 cannot be replaced. Scoop refuses updates while Teal is running, and a
 `scoop update teal` typed inside Teal itself will fail for the same reason.
-Updating from inside the terminal therefore needs a small detached updater
-that waits for Teal to exit, runs `scoop update teal`, and optionally relaunches
-Teal. Until that exists, close Teal and update from another shell.
+Run `teal +quit --no-persist` and update from another shell. Closing the window
+or choosing **Quit** leaves the resident process running and does not release
+the executable for replacement.
+
+## Resident sessions
+
+**Quit** and closing the window release the window and renderer. The same Teal
+process keeps its workspace, shells, and terminal state. Run `teal` without
+arguments to reopen the resident workspace. An explicit `-e` command or CLI
+config override still starts its own instance.
+
+Use `teal +quit --no-persist` for a full exit, which ends the local sessions.
+Inside a Teal pane this targets its owning process; from another terminal it
+targets the resident instance. Use `--pid=PID` to select a different instance.

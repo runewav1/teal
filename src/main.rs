@@ -43,6 +43,16 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(code.into());
     }
 
+    // A plain `teal` launch reopens the resident workspace. Explicit config
+    // overrides or a `-e` command start their own process so those arguments
+    // are not silently dropped.
+    let plain_launch =
+        parsed.config_args.is_empty() && parsed.command.is_none() && parsed.diagnostics.is_empty();
+    if plain_launch && teal::cli::reopen_resident()? {
+        flush();
+        return Ok(());
+    }
+
     // In the GUI path these are recoverable: report them and keep starting.
     for diagnostic in &parsed.diagnostics {
         eprintln!("teal: {diagnostic}");

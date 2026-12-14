@@ -359,8 +359,7 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    #[cfg(windows)]
-    let _control = match crate::control::Server::start(proxy.clone()) {
+    let control = match crate::control::Server::start(proxy.clone()) {
         Ok(server) => Some(server),
         Err(err) => {
             eprintln!("teal: could not start CLI control: {err}");
@@ -368,6 +367,7 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
+    app.can_detach = control.is_some();
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -395,6 +395,8 @@ struct App {
     // surface for the window, so it must be released before the window itself.
     renderer: Option<Renderer>,
     window: Option<Arc<Window>>,
+    can_detach: bool,
+    detached_size: Option<PhysicalSize<u32>>,
     workspace: Option<Workspace>,
     /// Last computed pane layout for hit-testing and mouse encoding.
     layout: Option<ContentLayout>,
@@ -529,6 +531,8 @@ impl App {
             pane_spawner: pane_spawn::PaneSpawner::default(),
             config_generation: 0,
             window: None,
+            can_detach: false,
+            detached_size: None,
             renderer: None,
             workspace: None,
             layout: None,
@@ -642,10 +646,10 @@ impl App {
 
     /// Request a redraw immediately, or schedule one at the next refresh slot.
     fn request_content_redraw(&mut self) {
-        self.content_redraw = true;
         let Some(window) = &self.window else {
             return;
         };
+        self.content_redraw = true;
         let due = self
             .renderer
             .as_ref()
@@ -1586,6 +1590,7 @@ impl App {
         let zoomed;
         let closed_panes;
         let mut pending = None;
+        let detach_window;
         let config_generation = self.config_generation;
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
@@ -1600,6 +1605,7 @@ impl App {
             .flatten();
         {
             let mut context = action::Context {
+                detach_window: false,
                 config: &mut self.config,
                 window: self.window.as_deref(),
                 renderer: self.renderer.as_mut(),
@@ -1640,6 +1646,9 @@ impl App {
                 } else {
                     context.execute(action);
                 }
+                if context.detach_window {
+                    break;
+                }
                 if let Some(launch) = context.pane_launch.take() {
                     pending = Some((launch, &actions[index + 1..]));
                     break;
@@ -1650,6 +1659,11 @@ impl App {
             layout_changed = context.layout_changed;
             zoomed = context.zoomed;
             closed_panes = context.closed_panes;
+            detach_window = context.detach_window;
+        }
+        if detach_window {
+            self.detach_window(event_loop);
+            return Some(pasted);
         }
         if layout_changed {
             self.start_layout_motion(tab_before, &[], closed_panes);
@@ -1679,8 +1693,21 @@ impl App {
         Some(pasted)
     }
 
-    #[cfg(windows)]
     fn control_command(&mut self, event_loop: &ActiveEventLoop, command: &str) -> Result<String> {
+        match command {
+            "reopen" => {
+                self.open_window(event_loop)?;
+                if let Some(window) = &self.window {
+                    window.focus_window();
+                }
+                return Ok(String::new());
+            }
+            "quit-no-persist" => {
+                event_loop.exit();
+                return Ok(String::new());
+            }
+            _ => {}
+        }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
         anyhow::ensure!(
             !self.awaiting_close && workspace.tab_count() != 0,
@@ -2082,6 +2109,7 @@ impl App {
         if steps != 0.0 {
             let delta = steps * self.config.mouse.scroll_zoom_step;
             let mut context = action::Context {
+                detach_window: false,
                 config: &mut self.config,
                 window: self.window.as_deref(),
                 renderer: self.renderer.as_mut(),
@@ -2389,7 +2417,8 @@ impl App {
             return;
         }
 
-        let animate = !workspace::motion::swap_duration(&self.config.window).is_zero()
+        let animate = self.renderer.is_some()
+            && !workspace::motion::swap_duration(&self.config.window).is_zero()
             && !crate::renderer::os_reduced_motion();
         let mut closed = false;
         let mut snapshots = Vec::new();
@@ -2468,7 +2497,7 @@ impl App {
     fn initialize(
         &self,
         event_loop: &ActiveEventLoop,
-    ) -> Result<(Arc<Window>, Renderer, Workspace)> {
+    ) -> Result<(Arc<Window>, Renderer, Option<Workspace>)> {
         // Resolve the backdrop before creating the window: the no-redirection
         // style can only be requested at creation time.
         let backdrop = BackdropOptions::from_config(&self.config);
@@ -2476,13 +2505,17 @@ impl App {
         let window_config = &self.config.window;
         // `window-width`/`window-height` are in cells; finish sizing the
         // hidden window before launching the PTY.
-        let sized_in_cells = window_config.width > 0 && window_config.height > 0;
+        let sized_in_cells =
+            self.detached_size.is_none() && window_config.width > 0 && window_config.height > 0;
         // Windows `auto` is client-side: the native caption is removed and the
         // tab strip becomes the drag region. `server` keeps the native frame.
         let client_side = window_config.decorations.client_side();
         let mut attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
+            .with_inner_size(self.detached_size.map_or_else(
+                || winit::dpi::Size::Logical(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT)),
+                winit::dpi::Size::Physical,
+            ))
             .with_visible(false)
             .with_decorations(!client_side)
             .with_theme(window_theme(&self.config))
@@ -2576,6 +2609,9 @@ impl App {
                             Renderer::show_startup_background(&window, startup_color);
                         }
                     }
+                    if self.workspace.is_some() {
+                        return Ok(None);
+                    }
                     let size = window.inner_size();
                     let (cols, rows) = crate::renderer::GridFit {
                         rect: SurfaceRect {
@@ -2599,12 +2635,17 @@ impl App {
                                 cols, rows, cell.0, cell.1, proxy, config, command,
                             )
                         })
+                        .map(Some)
                         .context("failed to start the first pane launcher")
                 },
             )?;
             let session = session
-                .join()
-                .map_err(|_| anyhow::anyhow!("first pane launcher panicked"))??;
+                .map(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("first pane launcher panicked"))?
+                })
+                .transpose()?;
             Ok::<_, anyhow::Error>((renderer, session))
         })?;
         // Animations (the cursor trail) run at the display refresh rate.
@@ -2615,7 +2656,58 @@ impl App {
         {
             renderer.set_frame_interval(Duration::from_secs_f64(1000.0 / f64::from(millihertz)));
         }
-        Ok((window, renderer, Workspace::new(session)))
+        Ok((window, renderer, session.map(Workspace::new)))
+    }
+
+    fn detach_window(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.can_detach {
+            event_loop.exit();
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            self.detached_size = Some(size);
+        }
+        window.set_visible(false);
+        self.finish_layout_motion();
+        self.renderer = None;
+        self.window = None;
+        self.layout = None;
+        self.image_frame_at = None;
+        self.content_redraw = false;
+    }
+
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+            return Ok(());
+        }
+        let (window, renderer, workspace) = self.initialize(event_loop)?;
+        let window_id = window.id();
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        if let Some(workspace) = workspace {
+            self.workspace = Some(workspace);
+        }
+        self.apply_layout();
+        self.drain_session_wakeups();
+        self.refresh_title();
+        // Paint composited windows before exposing them.
+        if self.window.as_ref().and_then(|window| window.is_visible()) != Some(true) {
+            self.window_event(event_loop, window_id, WindowEvent::RedrawRequested);
+            if let Some(window) = &self.window {
+                window.set_visible(true);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        self.sync_cursor();
+        Ok(())
     }
 }
 
@@ -2642,34 +2734,9 @@ impl ApplicationHandler<SessionEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(window) = &self.window {
-            window.request_redraw();
-            return;
-        }
-
-        match self.initialize(event_loop) {
-            Ok((window, renderer, workspace)) => {
-                let window_id = window.id();
-                self.window = Some(window);
-                self.renderer = Some(renderer);
-                self.workspace = Some(workspace);
-                self.apply_layout();
-                self.drain_session_wakeups();
-                // Composited windows have no native background to show during
-                // startup; paint their configured surface before exposing it.
-                if self.window.as_ref().and_then(|window| window.is_visible()) != Some(true) {
-                    self.window_event(event_loop, window_id, WindowEvent::RedrawRequested);
-                    if let Some(window) = &self.window {
-                        window.set_visible(true);
-                    }
-                }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-                self.sync_cursor();
-            }
-            Err(err) => {
-                eprintln!("teal: startup failed: {err:#}");
+        if let Err(err) = self.open_window(event_loop) {
+            eprintln!("teal: startup failed: {err:#}");
+            if self.workspace.is_none() {
                 event_loop.exit();
             }
         }
@@ -2743,7 +2810,6 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
-            #[cfg(windows)]
             SessionEvent::Control(request) => {
                 let result = if Instant::now() < request.expires_at {
                     self.control_command(event_loop, &request.command)
@@ -2766,11 +2832,18 @@ impl ApplicationHandler<SessionEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .window
+            .as_ref()
+            .is_none_or(|window| window.id() != window_id)
+        {
+            return;
+        }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.detach_window(event_loop),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 if self.modifiers != ModifiersState::CONTROL {

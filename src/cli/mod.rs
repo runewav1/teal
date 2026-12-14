@@ -15,7 +15,8 @@
 //!   generated from Zig doc comments.
 //! - There is no pager or terminal UI. Output is always the plain listing that
 //!   upstream emits when stdout is not a TTY.
-//! - Live action control uses the Windows GUI's local IPC endpoint.
+//! - Live action control uses the GUI's private local IPC endpoint on Windows
+//!   (named pipe) and Unix (runtime-directory socket).
 //! - SSH integration, crash reporting and renderer diagnostic commands remain
 //!   stubs.
 //! - `+edit-config` uses the OS default opener when `$VISUAL`/`$EDITOR` is
@@ -32,6 +33,7 @@ mod list_colors;
 mod list_fonts;
 mod list_keybinds;
 mod list_themes;
+mod quit;
 mod show_config;
 mod validate_config;
 mod version;
@@ -82,6 +84,8 @@ pub enum Action {
     NewTab,
     /// Use IPC to toggle the quick terminal.
     ToggleQuickTerminal,
+    /// Exit the resident Teal process from the command line.
+    Quit,
 }
 
 impl Action {
@@ -106,6 +110,7 @@ impl Action {
         Self::NewWindow,
         Self::NewTab,
         Self::ToggleQuickTerminal,
+        Self::Quit,
     ];
 
     /// The `+action` spelling without the leading `+`.
@@ -130,6 +135,7 @@ impl Action {
             Self::NewWindow => "new-window",
             Self::NewTab => "new-tab",
             Self::ToggleQuickTerminal => "toggle-quick-terminal",
+            Self::Quit => "quit",
         }
     }
 
@@ -165,6 +171,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ListActions => list_actions::run(args),
         Action::Exec => exec::run(args),
         Action::NewTab => exec::new_tab(args),
+        Action::Quit => quit::run(args),
         Action::EditConfig => edit_config::run(args),
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
@@ -181,4 +188,12 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
 fn not_implemented(action: Action) -> Result<u8> {
     println!("+{}: not implemented", action.name());
     Ok(1)
+}
+
+/// Ask the resident Teal process to reopen its window.
+///
+/// Returns `Ok(false)` when no resident instance is running, allowing a plain
+/// launch to start normally.
+pub fn reopen_resident() -> Result<bool> {
+    Ok(crate::control::request_resident("reopen")?.is_some())
 }

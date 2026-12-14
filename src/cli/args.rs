@@ -331,6 +331,16 @@ mod tests {
     }
 
     #[test]
+    fn detects_quit_with_options() {
+        let parsed = parse(&args("+quit --no-persist --pid=42")).unwrap();
+        assert_eq!(parsed.action, Some(Action::Quit));
+        assert_eq!(
+            command_args(&args("+quit --no-persist --pid=42")),
+            vec!["--no-persist", "--pid=42"]
+        );
+    }
+
+    #[test]
     fn splits_command_tail() {
         let parsed = parse(&args("--font-size=14 -e vim file.txt")).unwrap();
         assert_eq!(parsed.config_args, vec!["--font-size=14"]);

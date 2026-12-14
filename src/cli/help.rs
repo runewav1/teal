@@ -243,5 +243,17 @@ Usage: teal +toggle-quick-terminal
 
 Teal's quick terminal is not implemented yet."
         }
+        Action::Quit => {
+            "\
+Usage: teal +quit --no-persist [--pid=PID]
+
+Exit the running Teal process. Ordinary quit bindings and closing the window
+only detach the renderer and keep the resident workspace alive.
+
+Options:
+  --no-persist  Exit without saving workspace state
+  --pid=PID     Select a running Teal process (defaults to the calling pane's
+                Teal when run inside one, otherwise the resident instance)"
+        }
     }
 }

@@ -88,6 +88,7 @@ fn zoom_does_not_grow_a_cell_past_the_padded_pane() {
 
 /// The live state an action may touch.
 pub struct Context<'a> {
+    pub detach_window: bool,
     /// The configuration currently in effect.
     pub config: &'a mut Config,
 
@@ -597,7 +598,9 @@ impl Context<'_> {
                 }
             }
 
-            Action::Quit | Action::CloseWindow | Action::CloseAllWindows => self.event_loop.exit(),
+            Action::Quit | Action::CloseWindow | Action::CloseAllWindows => {
+                self.detach_window = true;
+            }
 
             _ => self.unsupported(action),
         }

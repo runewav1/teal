@@ -51,7 +51,6 @@ pub enum SessionEvent {
     /// The pane launcher has delivered a completed session.
     Spawned,
     /// A command-line client requested an action or the live action list.
-    #[cfg(windows)]
     Control(crate::control::Request),
     /// The PTY reader reached EOF.
     Closed,
@@ -1410,7 +1409,6 @@ fn configure_command(
         builder.env(key, value);
     }
     crate::user_actions::clear_context(&mut builder);
-    #[cfg(windows)]
     builder.env(crate::control::PID_ENV, std::process::id().to_string());
 
     // Shell integration runs after user `env` so feature vars win over a
