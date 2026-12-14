@@ -17,6 +17,9 @@ pub mod cell_glyph;
 /// Terminal grid padding color policy.
 pub mod padding;
 
+#[cfg(target_os = "windows")]
+mod text_sizing;
+
 // The trail compares floating-point decays directly to mirror Kitty; the
 // negated comparisons deliberately treat NaN as "no motion".
 #[allow(clippy::neg_cmp_op_on_partial_ord)]

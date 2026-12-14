@@ -128,6 +128,10 @@ pub struct RenderCursor {
     /// cursor is not visible within the viewport.
     pub viewport: Option<CursorViewport>,
 
+    /// Bounds of the visible cells of an OSC 66 character under the cursor,
+    /// in viewport coordinates: left, top, right, bottom (exclusive).
+    pub text_block: Option<[CellCountInt; 4]>,
+
     /// The cell at the cursor position. Managed memory must not be read
     /// through this value.
     pub cell: PageCell,
@@ -158,6 +162,7 @@ impl Default for RenderCursor {
         Self {
             active: Coordinate::default(),
             viewport: None,
+            text_block: None,
             cell: PageCell::default(),
             style: Style::DEFAULT,
             visual_style: cursor::Style::Block,
@@ -204,6 +209,42 @@ struct GraphemeEntry {
     start: u32,
 }
 
+/// A contiguous row of a sized character, including the text needed to draw
+/// it when the first row of the character is outside the viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderTextBlock {
+    /// Columns occupied in this captured row.
+    pub columns: std::ops::Range<CellCountInt>,
+    /// Column and row of this span's first cell in the complete character.
+    pub offset: [CellCountInt; 2],
+    /// Dimensions and font scale of the complete character.
+    pub layout: super::text_sizing::TextBlock,
+    selected: bool,
+    raw: PageCell,
+    grapheme: Vec<u32>,
+}
+
+impl RenderTextBlock {
+    pub fn cell(&self, style: Style) -> RenderCell<'_> {
+        RenderCell {
+            raw: self.raw,
+            grapheme: &self.grapheme,
+            style,
+        }
+    }
+
+    fn continues_below(&self, other: &Self) -> bool {
+        self.offset[1] + 1 == other.offset[1]
+            && self.columns.start < other.columns.end
+            && other.columns.start < self.columns.end
+            && i32::from(self.columns.start) - i32::from(self.offset[0])
+                == i32::from(other.columns.start) - i32::from(other.offset[0])
+            && self.layout == other.layout
+            && self.raw.codepoint() == other.raw.codepoint()
+            && self.grapheme == other.grapheme
+    }
+}
+
 /// One captured row.
 #[derive(Debug, Clone)]
 pub struct RenderRow {
@@ -236,6 +277,8 @@ pub struct RenderRow {
     /// Kitty graphics placeholder runs in this row, left to right.
     pub placeholders: Vec<RenderPlaceholder>,
 
+    pub text_blocks: Vec<RenderTextBlock>,
+
     /// The resolved non-default styles, ordered by column.
     applied_styles: Vec<StyleRun>,
 }
@@ -255,12 +298,22 @@ impl Default for RenderRow {
             selection: None,
             highlights: Vec::new(),
             placeholders: Vec::new(),
+            text_blocks: Vec::new(),
             applied_styles: Vec::new(),
         }
     }
 }
 
 impl RenderRow {
+    pub fn text_block_selected(&self, column: CellCountInt) -> bool {
+        let index = self
+            .text_blocks
+            .partition_point(|block| block.columns.end <= column);
+        self.text_blocks
+            .get(index)
+            .is_some_and(|block| block.selected && block.columns.contains(&column))
+    }
+
     /// Walk the row without searching its style runs or graphemes per cell.
     #[inline]
     pub fn cells(&self) -> impl Iterator<Item = RenderCell<'_>> {
@@ -826,6 +879,7 @@ impl RenderState {
         self.cursor.blinking = t.modes.get(super::modes::Mode::CursorBlinking);
         self.cursor.positioned_by_client = t.cursor_positioned_by_client;
         self.cursor.viewport = None;
+        self.cursor.text_block = None;
 
         // Colors.
         self.colors.cursor = t.colors.cursor.get();
@@ -874,6 +928,7 @@ impl RenderState {
         let row_data_end = first + top_above + usize::from(self.rows) + below;
         let mut y = first;
         let mut any_dirty = false;
+        let mut text_block_rows = Vec::new();
         let mut page_it = s
             .pages
             .pin_page_iterator(top_pin, Direction::RightDown, None);
@@ -929,7 +984,15 @@ impl RenderState {
                     let py = start + j;
                     let raw = page.rows_at(py, 1)[0];
                     if rebuild || raw.dirty() {
-                        build_row(self, page, raw, py, y + i + j);
+                        let index = y + i + j;
+                        build_row(self, page, raw, py, index);
+                        let row = &mut self.row_data[index];
+                        row.text_blocks.clear();
+                        let mask = page::Mask::<PageCell, 8>::new(PageCell::MASK_TEXT_BLOCK);
+                        let column = mask.eql_end(&row.cells, 0, 0);
+                        if column < row.cells.len() {
+                            text_block_rows.push((index, column));
+                        }
                         page.clear_row_dirty(py);
                         any_dirty = true;
                     }
@@ -939,11 +1002,17 @@ impl RenderState {
             y += take;
         }
         assert_eq!(y, row_data_end);
+        for (index, column) in text_block_rows {
+            capture_text_blocks(&mut s.pages, &mut self.row_data[index], column);
+        }
 
         self.overscan = Overscan {
             above: top_above as CellCountInt,
             below: below as CellCountInt,
         };
+        if self.cursor.cell.is_text_block() {
+            self.cursor.text_block = self.text_block_cursor();
+        }
 
         // Drop the screen borrow before kitty update, which takes the terminal
         // again.
@@ -961,7 +1030,7 @@ impl RenderState {
         if selection_colors_changed && !redraw {
             let range = self.row_data_range();
             for row in &mut self.row_data[range.start..range.end] {
-                if row.selection.is_some() {
+                if row.selection.is_some() || row.text_blocks.iter().any(|block| block.selected) {
                     row.dirty = true;
                     any_dirty = true;
                 }
@@ -975,6 +1044,44 @@ impl RenderState {
         } else if any_dirty && self.dirty == Dirty::False {
             self.dirty = Dirty::Partial;
         }
+    }
+
+    fn text_block_cursor(&self) -> Option<[CellCountInt; 4]> {
+        let CursorViewport { x, y, .. } = self.cursor.viewport?;
+        let rows = &self.row_data[self.viewport_start()..][..usize::from(self.rows)];
+        let span_at = |row: CellCountInt| {
+            rows[usize::from(row)]
+                .text_blocks
+                .iter()
+                .find(|span| span.columns.contains(&x))
+        };
+        let span = span_at(y)?;
+        let mut top = y;
+        let mut upper = span;
+        while let Some(next) = top.checked_sub(1).and_then(span_at) {
+            if !next.continues_below(upper) {
+                break;
+            }
+            top -= 1;
+            upper = next;
+        }
+        let mut bottom = y + 1;
+        let mut lower = span;
+        while bottom < self.rows {
+            let Some(next) = span_at(bottom).filter(|next| lower.continues_below(next)) else {
+                break;
+            };
+            bottom += 1;
+            lower = next;
+        }
+        // Like Kitty, only the first visible cell of the character draws a
+        // large cursor. Other cells use an ordinary cursor.
+        (x == span.columns.start && y == top).then_some([
+            span.columns.start,
+            top,
+            span.columns.end,
+            bottom,
+        ])
     }
 
     /// Mark all captured rows covered by `sel`. Returns the updated dirty
@@ -1037,7 +1144,8 @@ impl RenderState {
         };
         let br = br_point.coord();
 
-        for row in &mut self.row_data[range.start..range.end] {
+        let rows = &mut self.row_data[range.start..range.end];
+        for row in rows.iter_mut() {
             let pin = row.pin;
             let Some(p) = pages.point_from_pin(Tag::Screen, pin) else {
                 continue;
@@ -1073,8 +1181,7 @@ impl RenderState {
                 }
             }
         }
-
-        any_dirty
+        mark_text_block_selection(rows) || any_dirty
     }
 
     /// Complete a prior [`Self::begin_update`] by installing pending style runs.
@@ -1362,6 +1469,81 @@ impl RenderState {
         }
         true
     }
+}
+
+fn capture_text_blocks(pages: &mut PageList, row: &mut RenderRow, mut column: usize) {
+    while column < row.cells.len() {
+        if !row.cells[column].is_text_block() {
+            column += 1;
+            continue;
+        }
+        let Some(span) = pages.text_block_span(row.pin, column as CellCountInt) else {
+            column += 1;
+            continue;
+        };
+        column = usize::from(span.columns.end);
+        row.text_blocks.push(RenderTextBlock {
+            columns: span.columns,
+            offset: [span.offset.0, span.offset.1],
+            layout: span.layout,
+            selected: false,
+            raw: span.raw_anchor,
+            grapheme: span.grapheme,
+        });
+    }
+}
+
+/// A selection covers all connected pieces of a character, including pieces
+/// drawn by separate OSC 66 commands.
+fn mark_text_block_selection(rows: &mut [RenderRow]) -> bool {
+    let mut dirty = false;
+    let mut queue = Vec::new();
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (index, block) in row.text_blocks.iter_mut().enumerate() {
+            let selected = row.selection.is_some_and(|[left, right]| {
+                block.columns.start <= right && block.columns.end > left
+            });
+            if block.selected != selected {
+                block.selected = selected;
+                row.dirty = true;
+                dirty = true;
+            }
+            if selected {
+                queue.push((y, index));
+            }
+        }
+    }
+    while let Some((y, index)) = queue.pop() {
+        let (above, current) = rows.split_at_mut(y);
+        let (row, below) = current.split_first_mut().expect("queued row");
+        let source = &row.text_blocks[index];
+        for (neighbor_y, neighbor) in [
+            (y.saturating_sub(1), above.last_mut()),
+            (y + 1, below.first_mut()),
+        ] {
+            let Some(neighbor) = neighbor else { continue };
+            let start = neighbor
+                .text_blocks
+                .partition_point(|block| block.columns.end <= source.columns.start);
+            for (index, block) in neighbor.text_blocks.iter_mut().enumerate().skip(start) {
+                if block.columns.start >= source.columns.end {
+                    break;
+                }
+                let continues = if neighbor_y < y {
+                    block.continues_below(source)
+                } else {
+                    source.continues_below(block)
+                };
+                if !block.selected && continues {
+                    block.selected = true;
+                    neighbor.dirty = true;
+                    dirty = true;
+                    queue.push((neighbor_y, index));
+                }
+            }
+        }
+    }
+    dirty
 }
 
 /// Build one render row from a page row.
@@ -2065,6 +2247,32 @@ mod tests {
 
     fn terminal(cols: CellCountInt, rows: CellCountInt) -> Terminal {
         Terminal::init(options(cols, rows)).unwrap()
+    }
+
+    #[test]
+    fn selecting_a_text_block_tail_marks_the_whole_character() {
+        let mut t = terminal(8, 4);
+        // SAFETY: the stream uses the supplied terminal borrow on every feed.
+        let mut stream = unsafe { t.vt_stream() };
+        stream.next_slice_with(b"\x1b]66;s=2;A\x07\x1b]66;s=2;B\x07", &mut t);
+        let screen = t.screens.active_mut();
+        let tail = screen
+            .pages
+            .pin(Point::Active(Coordinate { x: 1, y: 1 }))
+            .unwrap();
+        screen.select(Some(Selection::init(tail, tail, true)));
+
+        let mut render = RenderState::new();
+        render.update(&mut t);
+        for row in &render.row_data[..2] {
+            assert!(row.text_block_selected(0));
+            assert!(row.text_block_selected(1));
+            assert!(!row.text_block_selected(2));
+        }
+        render.clean();
+        t.screens.active_mut().select(None);
+        render.update(&mut t);
+        assert!(!render.row_data[0].text_block_selected(0));
     }
 
     fn print(t: &mut Terminal, text: &str) {

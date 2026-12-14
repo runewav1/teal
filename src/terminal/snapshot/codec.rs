@@ -1674,12 +1674,7 @@ mod tests {
         let mut decoded = decode_bytes(&encoded, test_decode_options());
         let restored = decoded.terminal.as_mut().unwrap();
         assert_eq!(4, restored.screens.active().cursor.x);
-        for (x, expected) in [
-            (0, u32::from('a')),
-            (1, u32::from('b')),
-            (2, 0),
-            (3, u32::from('👻')),
-        ] {
+        for (x, expected) in [(0, u32::from('a')), (1, 0), (2, 0), (3, u32::from('👻'))] {
             let cell = restored
                 .screens
                 .active_mut()
@@ -1693,6 +1688,50 @@ mod tests {
         let mut restored = decoded.to_owned();
         let reencoded = encode_terminal(&mut restored, test_encode_options());
         assert_eq!(encoded, reencoded);
+    }
+
+    #[test]
+    fn text_sizing_parts_survive_snapshot_roundtrip() {
+        let mut terminal = test_terminal(8, 4);
+        {
+            let mut stream = stream_terminal::Stream::new(stream::Options {
+                // SAFETY: `terminal` lives until the stream is dropped.
+                handler: unsafe { stream_terminal::Handler::new(&mut terminal) },
+                allocator: true,
+                continuation_max_bytes: None,
+                osc_unknown_max_bytes: 0,
+            });
+            stream.next_slice(b"\x1b[2;1H\x1b]66;w=1:s=2:y=1:r=1;A\x07");
+        }
+        let encoded = encode_terminal(&mut terminal, test_encode_options());
+        let mut decoded = decode_bytes(&encoded, test_decode_options());
+        let restored = decoded.terminal.as_mut().unwrap();
+        for (x, block_x) in [(0u16, 0u16), (1, 1)] {
+            let pin = restored
+                .screens
+                .active_mut()
+                .pages
+                .pin(Point::Active(Coordinate { x, y: 1 }))
+                .unwrap();
+            let info = restored
+                .screens
+                .active_mut()
+                .pages
+                .text_block_cell_info(pin)
+                .unwrap();
+            assert_eq!(2, info.layout.scale);
+            assert_eq!(1, info.layout.width);
+            assert_eq!((block_x, 1), (info.x, info.y));
+            assert_eq!(
+                Some(crate::terminal::text_sizing::BlockPart {
+                    x: 0,
+                    y: 1,
+                    columns: 2,
+                    rows: 1,
+                }),
+                info.part
+            );
+        }
     }
 
     #[test]

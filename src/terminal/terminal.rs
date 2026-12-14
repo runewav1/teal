@@ -58,7 +58,7 @@ use super::screen_set::{Key, ScreenSet};
 use super::size::CellCountInt;
 use super::style;
 use super::tabstops::Tabstops;
-use super::text_sizing::{FractionalSize, TextBlock};
+use super::text_sizing::{BlockCellMeta, BlockPart, TextBlock};
 use super::unicode;
 use super::xt_checksum;
 
@@ -913,7 +913,7 @@ impl Terminal {
         Ok(())
     }
 
-    /// OSC 66 width overrides and text blocks.
+    /// OSC 66 width overrides, scale, and partial blocks.
     pub(crate) fn print_text_sizing(
         &mut self,
         value: &osc::parsers::kitty_text_sizing::OSC,
@@ -922,86 +922,103 @@ impl Terminal {
             return Ok(());
         }
         let text = std::str::from_utf8(&value.text).expect("OSC 66 parser validates UTF-8");
-
+        let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
+        let scale = value.scale.max(1);
         let width = usize::from(value.width);
         let fraction = value.fractional_size();
-        if value.scale == 1 && width == 0 && fraction.is_none() {
-            for ch in text.chars() {
-                self.print(ch as u32)?;
+        let has_part = value.part_x != 0
+            || value.part_y != 0
+            || value.part_columns != 0
+            || value.part_rows != 0;
+
+        if has_part {
+            // Parts require a known block size.
+            if width == 0 {
+                return Ok(());
             }
-            return Ok(());
+            let block_width = width * usize::from(scale);
+            let block_height = usize::from(scale);
+            let part_x = usize::from(value.part_x);
+            let part_y = usize::from(value.part_y);
+            if part_x >= block_width || part_y >= block_height {
+                return Ok(());
+            }
+            let columns = if value.part_columns == 0 {
+                block_width - part_x
+            } else {
+                usize::from(value.part_columns)
+            };
+            let rows = if value.part_rows == 0 {
+                block_height - part_y
+            } else {
+                usize::from(value.part_rows)
+            };
+            if columns == 0
+                || rows == 0
+                || columns > block_width - part_x
+                || rows > block_height - part_y
+            {
+                return Ok(());
+            }
+            let layout = TextBlock {
+                width: value.width,
+                scale,
+                fraction,
+                natural: false,
+            };
+            return self.print_text_block(
+                &cps,
+                layout,
+                Some(BlockPart {
+                    x: value.part_x,
+                    y: value.part_y,
+                    columns: columns as u8,
+                    rows: rows as u8,
+                }),
+            );
         }
 
-        let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
-        if width == 0 {
-            let mut remaining = cps.as_slice();
-            while !remaining.is_empty() {
-                let grapheme = unicode::grapheme_width(remaining);
-                let (cluster, rest) = remaining.split_at(grapheme.len);
-                let width = usize::from(grapheme.width);
-                if width == 0 {
-                    for &cp in cluster {
-                        self.print(cp)?;
-                    }
-                } else if value.scale > 1 {
-                    self.print_text_block(
-                        cluster,
-                        TextBlock {
-                            width: grapheme.width,
-                            scale: value.scale,
-                            fraction,
-                        },
-                    )?;
-                } else if let Some(right_limit) = self.prepare_text_sizing(width, 1)? {
-                    self.print_text_sizing_cluster(cluster, width, right_limit, fraction)?;
-                }
-                remaining = rest;
-            }
-            return Ok(());
-        }
-
-        let first = unicode::grapheme_width(&cps);
-        if value.scale > 1 || (fraction.is_some() && (first.len != cps.len() || width > 2)) {
+        if width != 0 {
             return self.print_text_block(
                 &cps,
                 TextBlock {
                     width: value.width,
-                    scale: value.scale,
+                    scale,
                     fraction,
+                    natural: false,
                 },
+                None,
             );
         }
-        let Some(right_limit) = self.prepare_text_sizing(width, 1)? else {
-            return Ok(());
-        };
-        if width <= 2 && first.len == cps.len() && first.width > 0 {
-            return self.print_text_sizing_cluster(&cps, width, right_limit, fraction);
-        }
 
-        let mut used = 0usize;
+        // Natural size: split the text into graphemes, each in its own scaled
+        // block sized like ordinary text.
         let mut remaining = cps.as_slice();
         while !remaining.is_empty() {
             let grapheme = unicode::grapheme_width(remaining);
-            let cluster_width = usize::from(grapheme.width);
-            if used + cluster_width > width {
+            if grapheme.len == 0 {
                 break;
             }
-
-            if cluster_width > 0 {
-                self.print_text_sizing_cluster(
-                    &remaining[..grapheme.len],
-                    cluster_width,
-                    right_limit,
+            let (cluster, rest) = remaining.split_at(grapheme.len);
+            if grapheme.width == 0 {
+                // No previous cell to join: retain the old behavior of printing
+                // the codepoints normally, which also handles spacing marks.
+                for &cp in cluster {
+                    self.print(cp)?;
+                }
+            } else {
+                self.print_text_block(
+                    cluster,
+                    TextBlock {
+                        width: grapheme.width,
+                        scale,
+                        fraction,
+                        natural: true,
+                    },
                     None,
                 )?;
-                used += cluster_width;
             }
-            remaining = &remaining[grapheme.len..];
-        }
-
-        while used < width {
-            self.print_text_sizing_cluster(&[0], 1, right_limit, None)?;
-            used += 1;
+            remaining = rest;
         }
         Ok(())
     }
@@ -1009,54 +1026,172 @@ impl Terminal {
     fn print_text_block(
         &mut self,
         cps: &[u32],
-        block: TextBlock,
+        layout: TextBlock,
+        part: Option<BlockPart>,
     ) -> Result<(), pagelist::IncreaseCapacityError> {
-        let width = usize::from(block.columns());
-        let height = u16::from(block.scale);
-        let Some(right) = self.prepare_text_sizing(width, height)? else {
+        let width = part.map_or(usize::from(layout.columns()), |p| usize::from(p.columns));
+        let height = part.map_or(usize::from(layout.scale), |p| usize::from(p.rows));
+        if width == 0
+            || height == 0
+            || width > usize::from(self.cols)
+            || height > usize::from(self.rows)
+        {
+            return Ok(());
+        }
+
+        let start = self.screens.active().cursor_pin();
+        let preserve =
+            part.is_none() && self.text_block_span_matches(start, layout, cps, width, height);
+
+        let Some(right) =
+            self.prepare_text_block(width, height as CellCountInt, preserve, part.is_none())?
+        else {
             return Ok(());
         };
-        let screen = self.screens.active_mut();
-        let (x, y) = (screen.cursor.x, screen.cursor.y);
-        let top = screen.cursor_pin();
-        for dy in 0..height {
-            let pin = screen
-                .pages
-                .pin_down(top, usize::from(dy))
-                .expect("reserved block row");
-            screen.clear_text_blocks(pin, usize::from(x), usize::from(x) + width, false);
-        }
-
-        screen.print_cell(cps[0], Wide::Narrow, charsets::Charset::Utf8);
-        if cps.len() > 1 {
-            screen.set_graphemes_left(0, &cps[1..])?;
-        }
-        // Only install occupancy after the fallible text allocation.
-        let anchor = screen.cursor_row_and_cell().cell;
-        // SAFETY: the pointer refers to the live cursor cell.
-        unsafe { (*anchor).set_text_block(block) };
-        for dy in 0..height {
-            for dx in u16::from(dy == 0)..block.columns() {
-                screen.cursor_absolute(x + dx, y + dy);
-                screen.print_cell(0, Wide::Narrow, charsets::Charset::Utf8);
-                let cell = screen.cursor_row_and_cell().cell;
-                // SAFETY: the pointer refers to the live cursor cell just written.
-                unsafe { (*cell).set_text_block_offset(dx, dy) };
+        let (sx, sy) = {
+            let cursor = &self.screens.active().cursor;
+            (cursor.x, cursor.y)
+        };
+        if self.modes.get(Mode::Insert) {
+            for dy in 0..height {
+                self.screens
+                    .active_mut()
+                    .cursor_absolute(sx, sy + dy as CellCountInt);
+                self.insert_blanks(width);
             }
+            self.screens.active_mut().cursor_absolute(sx, sy);
         }
 
-        let end = x + block.columns();
-        screen.cursor_absolute(end.min(right - 1), y);
-        screen.cursor.pending_wrap = end == right;
+        for dy in 0..height {
+            for dx in 0..width {
+                let x = sx + dx as CellCountInt;
+                let y = sy + dy as CellCountInt;
+                self.screens.active_mut().cursor_absolute(x, y);
+                let part_cell = part.map(|p| BlockPart {
+                    x: p.x + dx as u8,
+                    y: p.y + dy as u8,
+                    columns: p.columns,
+                    rows: p.rows,
+                });
+                let same = part_cell.is_none() && preserve
+                    || part_cell.is_some_and(|cell_part| {
+                        let pin = self.screens.active().cursor_pin();
+                        self.screens.active_mut().text_block_cell_matches(
+                            pin,
+                            layout,
+                            u16::from(cell_part.x),
+                            u16::from(cell_part.y),
+                            part,
+                            cps,
+                        )
+                    });
+                if !same {
+                    let pin = self.screens.active().cursor_pin();
+                    self.screens.active_mut().nuke_text_block_at(
+                        pin,
+                        usize::from(pin.x),
+                        false,
+                        false,
+                    );
+                }
+
+                let is_anchor = dx == 0 && dy == 0;
+                // Complete-block continuations are textless, like Kitty's CPU
+                // cells. Parts keep their text on every cell so a row/column
+                // split cannot orphan the payload from its anchor.
+                let cell_cp = if part.is_some() || is_anchor {
+                    cps[0]
+                } else {
+                    0
+                };
+                self.screens
+                    .active_mut()
+                    .write_text_block_cell(cell_cp, same);
+                if cell_cp != 0 && cps[0] == kitty::graphics::PLACEHOLDER {
+                    self.mark_cursor_kitty_placeholder();
+                }
+                let screen = self.screens.active_mut();
+                if dx == 0 && dy == 0 {
+                    screen.set_text_block_layout(layout);
+                } else {
+                    screen.set_text_block_cell_offset(dx as u16, dy as u16);
+                }
+                let meta = part_cell.zip(part).map(|(cell_part, rect)| BlockCellMeta {
+                    layout,
+                    x: cell_part.x,
+                    y: cell_part.y,
+                    part: rect,
+                });
+                if meta.is_some() || (is_anchor && cps.len() > 1) {
+                    let tail = if part.is_some() || is_anchor {
+                        &cps[1..]
+                    } else {
+                        &[][..]
+                    };
+                    screen.set_text_block_graphemes_left(tail, meta)?;
+                }
+            }
+            self.screens.active_mut().cursor_absolute(sx, sy);
+        }
+
+        let end = sx + width as CellCountInt;
+        let screen = self.screens.active_mut();
+        if end >= right {
+            screen.cursor_absolute(right - 1, sy);
+            screen.cursor.pending_wrap = true;
+        } else {
+            screen.cursor_absolute(end, sy);
+            screen.cursor.pending_wrap = false;
+        }
         self.previous_char = cps.last().copied();
         Ok(())
     }
 
+    /// Whether the current cursor location already holds this complete block.
+    fn text_block_span_matches(
+        &mut self,
+        start: Pin,
+        layout: TextBlock,
+        cps: &[u32],
+        width: usize,
+        height: usize,
+    ) -> bool {
+        if width != usize::from(layout.columns()) || height != usize::from(layout.scale) {
+            return false;
+        }
+        let Some(anchor) = self.screens.active_mut().pages.text_block_cell_info(start) else {
+            return false;
+        };
+        if !anchor.layout.same_cell_params(layout) || anchor.x != 0 || anchor.y != 0 {
+            return false;
+        }
+        if self.screens.active_mut().text_block_text(start, &anchor) != (cps[0], cps[1..].to_vec())
+        {
+            return false;
+        }
+        for dy in 0..height {
+            for dx in 0..width {
+                let mut pin = start;
+                pin.x += dx as CellCountInt;
+                pin.y += dy as CellCountInt;
+                let Some(cell) = self.screens.active_mut().pages.text_block_cell_info(pin) else {
+                    return false;
+                };
+                if !cell.anchor.eql(anchor.anchor) || cell.x != dx as u16 || cell.y != dy as u16 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Reserve a block, wrapping or shifting it into the margins.
-    fn prepare_text_sizing(
+    fn prepare_text_block(
         &mut self,
         width: usize,
         height: CellCountInt,
+        same_cells: bool,
+        skip_lower_rows: bool,
     ) -> Result<Option<CellCountInt>, pagelist::IncreaseCapacityError> {
         if height > self.rows {
             return Ok(None);
@@ -1090,21 +1225,26 @@ impl Terminal {
                 }
                 limit
             };
-            let screen = self.screens.active_mut();
-            if let Some(next) = screen.text_block_skip(screen.cursor_pin(), width) {
-                if usize::from(next) + width <= usize::from(right_limit) {
-                    screen.cursor_horizontal_absolute(next);
-                } else if screen.cursor.y == self.rows - 1
-                    && screen.cursor.y > self.scrolling_region.bottom
-                {
-                    return Ok(None);
-                } else {
-                    self.print_wrap()?;
+            if !same_cells && skip_lower_rows {
+                let screen = self.screens.active_mut();
+                if let Some(next) = screen.text_block_skip(screen.cursor_pin(), width) {
+                    if usize::from(next) + width <= usize::from(right_limit) {
+                        screen.cursor_horizontal_absolute(next);
+                    } else if screen.cursor.y == self.rows - 1
+                        && screen.cursor.y > self.scrolling_region.bottom
+                    {
+                        return Ok(None);
+                    } else {
+                        self.print_wrap()?;
+                    }
+                    continue;
                 }
-                continue;
             }
 
-            let y = screen.cursor.y;
+            let (cursor_x, y) = {
+                let screen = self.screens.active();
+                (screen.cursor.x, screen.cursor.y)
+            };
             let in_region = self.cursor_in_scrolling_region();
             let top = if in_region {
                 self.scrolling_region.top
@@ -1122,63 +1262,21 @@ impl Terminal {
             let last_start = bottom + 1 - height;
             if y > last_start {
                 if !in_region {
-                    return Ok(None);
+                    // Below the scrolling region: the region cannot scroll, so
+                    // move the cursor up until the block fits, as Kitty does.
+                    self.screens
+                        .active_mut()
+                        .cursor_absolute(cursor_x, last_start);
+                    continue;
                 }
                 self.scroll_up(usize::from(y - last_start))?;
-                let screen = self.screens.active_mut();
-                screen.cursor_absolute(screen.cursor.x, last_start);
+                self.screens
+                    .active_mut()
+                    .cursor_absolute(cursor_x, last_start);
                 continue;
-            }
-            if self.modes.get(Mode::Insert) {
-                self.insert_blanks(width);
             }
             return Ok(Some(right_limit));
         }
-    }
-
-    /// Write already-segmented UTF-8 text using the width chosen by OSC 66.
-    fn print_text_sizing_cluster(
-        &mut self,
-        cps: &[u32],
-        width: usize,
-        right_limit: CellCountInt,
-        fraction: Option<FractionalSize>,
-    ) -> Result<(), pagelist::IncreaseCapacityError> {
-        let wide = if width == 2 { Wide::Wide } else { Wide::Narrow };
-        let screen = self.screens.active_mut();
-        let pin = screen.cursor_pin();
-        let x = usize::from(pin.x);
-        screen.clear_text_blocks(pin, x, x + width, false);
-        self.print_cell_wide(cps[0], wide);
-        if cps[0] == kitty::graphics::PLACEHOLDER {
-            self.mark_cursor_kitty_placeholder();
-        }
-        let screen = self.screens.active_mut();
-        if let Some(size) = fraction {
-            let cell = screen.cursor_row_and_cell().cell;
-            // SAFETY: the live cursor cell was just written and is still on this row.
-            unsafe { (*cell).set_fractional_size(size) };
-        }
-        if width == 2 {
-            screen.cursor_right(1);
-            screen.print_cell(0, Wide::SpacerTail, charsets::Charset::Utf8);
-        }
-
-        if cps.len() > 1 {
-            // Writing the pair first leaves a valid wide pair if the
-            // grapheme allocation fails. Resolve the base after those writes
-            // since writing a hyperlink can grow and replace the page.
-            screen.set_graphemes_left((width - 1) as CellCountInt, &cps[1..])?;
-        }
-        if cps[0] != 0 {
-            self.previous_char = Some(cps[0]);
-        }
-        if screen.cursor.x + 1 < right_limit {
-            screen.cursor_right(1);
-        } else {
-            screen.cursor.pending_wrap = true;
-        }
-        Ok(())
     }
 
     /// Whether the slice printer may use the batched narrow-cell writer.
@@ -1389,7 +1487,10 @@ impl Terminal {
                             self.print_cell_wide(0, Wide::Narrow);
                         }
                         self.print_wrap()?;
-                        right_limit = self.scrolling_region.right + 1;
+                        // Re-enter the scalar printer on the new line. It will
+                        // skip lower rows of multiline characters (and may wrap
+                        // again) before placing the wide glyph, matching Kitty.
+                        return self.print(c);
                     }
 
                     self.print_cell_wide(c, Wide::Wide);
@@ -2522,9 +2623,11 @@ impl Terminal {
         rows: usize,
         discarded: std::ops::Range<usize>,
     ) {
-        let screen = self.screens.active_mut();
-        let top = screen.cursor_pin();
+        let top = self.screens.active().cursor_pin();
+        let truncate_at_screen_bottom =
+            discarded.start != 0 && self.scrolling_region.bottom == self.rows - 1;
         let affected = if left == 0 && right == usize::from(self.cols) {
+            let screen = self.screens.active_mut();
             screen.split_text_block_rows(top);
             if let Some(after) = screen.pages.pin_down(top, rows) {
                 screen.split_text_block_rows(after);
@@ -2535,11 +2638,22 @@ impl Terminal {
             0..rows
         };
         for dy in affected {
-            let pin = screen
+            let pin = self
+                .screens
+                .active()
                 .pages
                 .pin_down(top, dy)
                 .expect("row in scroll region");
-            screen.clear_text_blocks(pin, left, right, false);
+            if truncate_at_screen_bottom {
+                // Inserting lines that push rows off the bottom of the screen
+                // truncates characters instead of erasing them; the remaining
+                // rows stay visible.
+                self.clear_row_at(pin, left, right, false);
+            } else {
+                self.screens
+                    .active_mut()
+                    .clear_text_blocks(pin, left, right, false);
+            }
         }
     }
 
@@ -2714,12 +2828,15 @@ impl Terminal {
 
         let pin = self.screens.active().cursor_pin();
         let x = usize::from(pin.x);
-        self.screens.active_mut().clear_text_blocks(
-            pin,
-            x,
-            usize::from(self.scrolling_region.right) + 1,
-            false,
-        );
+        let right = usize::from(self.scrolling_region.right) + 1;
+        {
+            let screen = self.screens.active_mut();
+            // ICH only erases multiline characters in the shifted span and a
+            // single-line character split at the insertion point. Intact
+            // single-line blocks move with their cells.
+            screen.nuke_multiline_text_blocks_in_span(pin, x, right, false);
+            screen.nuke_split_text_block_at(pin, x, true, false);
+        }
         let blank = self.screens.active().blank_cell();
         let page = self.screens.active_mut().pages.page(pin.node);
         let row = page.get_row(usize::from(pin.y));
@@ -2770,6 +2887,11 @@ impl Terminal {
 
         // SAFETY: the inserted range is in bounds.
         unsafe { page.clear_cells(row, x, x + adjusted, blank) };
+        if right > 0 {
+            self.screens
+                .active_mut()
+                .nuke_split_text_block_at(pin, right - 1, false, false);
+        }
         self.screens.active_mut().cursor_mark_dirty();
     }
 
@@ -2783,9 +2905,14 @@ impl Terminal {
         let x = usize::from(pin.x);
         let rem = usize::from(self.scrolling_region.right) - x + 1;
         let count = count_req.min(rem);
-        self.screens
-            .active_mut()
-            .clear_text_blocks(pin, x, x + rem, false);
+        {
+            let screen = self.screens.active_mut();
+            // DCH erases multiline characters in the shifted span and a
+            // single-line character split at the deletion point. Intact
+            // single-line blocks move left with their cells.
+            screen.nuke_multiline_text_blocks_in_span(pin, x, x + rem, false);
+            screen.nuke_split_text_block_at(pin, x, true, false);
+        }
         let blank = self.screens.active().blank_cell();
 
         {
@@ -2810,6 +2937,14 @@ impl Terminal {
         // SAFETY: the vacated range is in bounds.
         unsafe {
             page.clear_cells(row, x + scroll_amount, x + rem, blank);
+        }
+        let region_right = usize::from(self.scrolling_region.right) + 1;
+        {
+            let screen = self.screens.active_mut();
+            screen.nuke_incomplete_text_blocks(pin, x, x + rem, false);
+            if region_right > 0 {
+                screen.nuke_split_text_block_at(pin, region_right - 1, false, false);
+            }
         }
 
         self.screens.active_mut().cursor_reset_wrap();
@@ -7278,18 +7413,21 @@ mod tests_text_sizing {
         assert_eq!(t.screens.active().cursor.x, 5);
         let size = cell(&mut t, 0, 0).fractional_size().unwrap();
         assert_eq!(size.factor(), 0.5);
-        assert_eq!(cell(&mut t, 1, 0).wide(), Wide::Wide);
-        assert_eq!(cell(&mut t, 1, 0).fractional_size(), Some(size));
-        assert_eq!(cell(&mut t, 2, 0).wide(), Wide::SpacerTail);
-        assert_eq!(cell(&mut t, 2, 0).fractional_size(), None);
+        assert_eq!(1, info(&mut t, 0, 0).unwrap().layout.width);
+        assert_eq!(2, info(&mut t, 1, 0).unwrap().layout.width);
+        assert_eq!(Some(size), info(&mut t, 1, 0).unwrap().layout.fraction);
+        assert_eq!(1, info(&mut t, 2, 0).unwrap().x);
+        assert_eq!(Some(size), info(&mut t, 2, 0).unwrap().layout.fraction);
         assert!(cell(&mut t, 3, 0).has_grapheme());
-        assert_eq!(cell(&mut t, 3, 0).fractional_size(), Some(size));
-        assert_eq!(cell(&mut t, 4, 0).fractional_size(), None);
+        assert_eq!(1, info(&mut t, 3, 0).unwrap().layout.width);
+        assert_eq!(Some(size), info(&mut t, 3, 0).unwrap().layout.fraction);
+        assert!(info(&mut t, 4, 0).is_none());
 
         feed(&mut t, b"\x1b[HBC");
         assert_eq!(cell(&mut t, 0, 0).fractional_size(), None);
         assert_eq!(cell(&mut t, 1, 0).fractional_size(), None);
         assert!(cell(&mut t, 2, 0).is_empty());
+        assert!(info(&mut t, 3, 0).is_some());
     }
 
     #[test]
@@ -7304,9 +7442,10 @@ mod tests_text_sizing {
         assert_eq!(size.factor(), 2.0 / 3.0);
         assert_eq!(size.halign, super::super::text_sizing::HAlign::Right);
         assert_eq!(size.valign, super::super::text_sizing::VAlign::Center);
-        assert_eq!(cell(&mut t, 1, 0).wide(), Wide::SpacerTail);
+        assert_eq!(1, info(&mut t, 1, 0).unwrap().x);
         assert_eq!(cell(&mut t, 2, 0).codepoint(), u32::from('B'));
-        assert_eq!(cell(&mut t, 2, 0).fractional_size(), None);
+        assert_eq!(info(&mut t, 2, 0).unwrap().layout.fraction, None);
+        assert!(info(&mut t, 2, 0).unwrap().layout.natural);
     }
 
     #[test]
@@ -7323,8 +7462,10 @@ mod tests_text_sizing {
 
         t.screens.active().assert_integrity();
         assert_eq!(cell(&mut t, 0, 1).codepoint(), u32::from('C'));
-        assert_eq!(cell(&mut t, 0, 1).fractional_size(), Some(size));
-        assert_eq!(cell(&mut t, 1, 1).wide(), Wide::SpacerTail);
+        let block = info(&mut t, 0, 1).unwrap();
+        assert_eq!(block.layout.fraction, Some(size));
+        assert_eq!(2, block.layout.width);
+        assert_eq!(1, info(&mut t, 1, 1).unwrap().x);
     }
 
     #[test]
@@ -7335,8 +7476,24 @@ mod tests_text_sizing {
         assert_eq!(3, t.screens.active().cursor.x);
         assert!(!t.screens.active().cursor.pending_wrap);
         assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
-        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
-        assert!(cell(&mut t, 2, 0).is_empty());
+        for x in 0..3 {
+            let block = info(&mut t, x, 0).unwrap();
+            assert_eq!(3, block.layout.width);
+            assert_eq!(x, block.x);
+        }
+        let pin = t
+            .screens
+            .active_mut()
+            .pages
+            .pin(Point::Active(Coordinate { x: 0, y: 0 }))
+            .unwrap();
+        let span = t
+            .screens
+            .active_mut()
+            .pages
+            .text_block_span(pin, 0)
+            .unwrap();
+        assert_eq!(&[u32::from('b')][..], span.grapheme);
     }
 
     #[test]
@@ -7346,7 +7503,8 @@ mod tests_text_sizing {
 
         assert_eq!(2, t.screens.active().cursor.x);
         assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
-        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
+        assert_eq!(2, info(&mut t, 0, 0).unwrap().layout.width);
+        assert_eq!(1, info(&mut t, 1, 0).unwrap().x);
         assert!(cell(&mut t, 2, 0).is_empty());
     }
 
@@ -7371,8 +7529,9 @@ mod tests_text_sizing {
         assert_eq!(1, t.screens.active().cursor.y);
         assert_eq!(2, t.screens.active().cursor.x);
         assert_eq!(u32::from('A'), cell(&mut t, 0, 1).codepoint());
-        assert_eq!(Wide::Wide, cell(&mut t, 0, 1).wide());
-        assert_eq!(Wide::SpacerTail, cell(&mut t, 1, 1).wide());
+        assert_eq!(Wide::Narrow, cell(&mut t, 0, 1).wide());
+        assert_eq!(2, info(&mut t, 0, 1).unwrap().layout.width);
+        assert_eq!(1, info(&mut t, 1, 1).unwrap().x);
     }
 
     #[test]
@@ -7395,9 +7554,11 @@ mod tests_text_sizing {
         let mut state = RenderState::empty();
         state.update(&mut t);
         let row = &state.row_data[0];
-        assert_eq!(Wide::Wide, row.cell(0).unwrap().raw.wide());
-        assert_eq!(Wide::SpacerTail, row.cell(1).unwrap().raw.wide());
+        assert_eq!(Wide::Narrow, row.cell(0).unwrap().raw.wide());
+        assert_eq!(Wide::Narrow, row.cell(1).unwrap().raw.wide());
         assert_eq!(u32::from('A'), row.cell(0).unwrap().raw.codepoint());
+        assert_eq!(1, row.text_blocks.len());
+        assert_eq!(0..2, row.text_blocks[0].columns);
     }
 
     #[test]
@@ -7406,8 +7567,9 @@ mod tests_text_sizing {
         feed(&mut t, "\x1b]66;w=2;👩\u{200d}👩\x07".as_bytes());
 
         assert_eq!(2, t.screens.active().cursor.x);
-        assert_eq!(Wide::Wide, cell(&mut t, 0, 0).wide());
-        assert_eq!(Wide::SpacerTail, cell(&mut t, 1, 0).wide());
+        assert_eq!(Wide::Narrow, cell(&mut t, 0, 0).wide());
+        assert_eq!(2, info(&mut t, 0, 0).unwrap().layout.width);
+        assert_eq!(1, info(&mut t, 1, 0).unwrap().x);
         assert!(cell(&mut t, 0, 0).has_grapheme());
         assert!(cell(&mut t, 2, 0).is_empty());
     }
@@ -7421,7 +7583,8 @@ mod tests_text_sizing {
         assert_eq!(2, t.screens.active().cursor.x);
         assert_eq!(1, t.screens.active().cursor.y);
         assert_eq!(u32::from('a'), cell(&mut t, 0, 1).codepoint());
-        assert_eq!(u32::from('b'), cell(&mut t, 1, 1).codepoint());
+        assert_eq!(2, info(&mut t, 0, 1).unwrap().layout.width);
+        assert_eq!(1, info(&mut t, 1, 1).unwrap().x);
     }
 
     #[test]
@@ -7442,7 +7605,7 @@ mod tests_text_sizing {
             assert_eq!((x, y, pending), (cursor.x, cursor.y, cursor.pending_wrap));
             if let Some(first) = first {
                 assert_eq!(u32::from('a'), cell(&mut t, first, y).codepoint());
-                assert_eq!(u32::from('b'), cell(&mut t, first + 1, y).codepoint());
+                assert_eq!(1, info(&mut t, first + 1, y).unwrap().x);
             } else {
                 assert!(cell(&mut t, x, y).is_empty());
             }
@@ -7462,16 +7625,16 @@ mod tests_text_sizing {
     }
 
     #[test]
-    fn width_block_is_overwritten_and_erased_cell_by_cell() {
+    fn width_block_is_overwritten_as_one_character() {
         let mut t = term(10, 3);
         feed(&mut t, b"\x1b]66;w=3;abc\x07");
         feed(&mut t, b"\x1b[1;2HX");
-        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert!(cell(&mut t, 0, 0).is_empty());
         assert_eq!(u32::from('X'), cell(&mut t, 1, 0).codepoint());
-        assert_eq!(u32::from('c'), cell(&mut t, 2, 0).codepoint());
+        assert!(cell(&mut t, 2, 0).is_empty());
 
         feed(&mut t, b"\x1b[1;3H\x1b[K");
-        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
+        assert!(cell(&mut t, 0, 0).is_empty());
         assert_eq!(u32::from('X'), cell(&mut t, 1, 0).codepoint());
         assert!(cell(&mut t, 2, 0).is_empty());
     }
@@ -7551,8 +7714,241 @@ mod tests_text_sizing {
         assert_eq!(u32::from('d'), cell(&mut t, 0, 1).codepoint());
     }
 
+    fn info(
+        t: &mut Terminal,
+        x: CellCountInt,
+        y: CellCountInt,
+    ) -> Option<pagelist::TextBlockCellInfo> {
+        let pin = t
+            .screens
+            .active_mut()
+            .pages
+            .pin(Point::Active(Coordinate { x, y: u32::from(y) }))
+            .unwrap();
+        t.screens.active_mut().pages.text_block_cell_info(pin)
+    }
+
     #[test]
-    fn width_block_reflows_as_normal_cells() {
+    fn wide_char_after_wrap_skips_lower_block_rows() {
+        let mut t = term(6, 6);
+        feed(&mut t, b"\x1b]66;s=2;a\x07");
+        t.screens.active_mut().cursor_absolute(3, 0);
+        feed(&mut t, b"\x1b]66;s=2;b\x07");
+        feed(&mut t, "花".as_bytes());
+        assert_eq!(
+            (2, 2),
+            (t.screens.active().cursor.x, t.screens.active().cursor.y)
+        );
+    }
+
+    #[test]
+    fn explicit_width_is_one_atomic_block() {
+        let mut t = term(10, 3);
+        feed(&mut t, b"\x1b]66;w=3;abcdef\x07");
+        assert_eq!(3, t.screens.active().cursor.x);
+        let block = info(&mut t, 0, 0).unwrap();
+        assert_eq!(3, block.layout.width);
+        assert_eq!(1, block.layout.scale);
+        assert!(!block.layout.natural);
+        for x in 0..3 {
+            let cell = info(&mut t, x, 0).unwrap();
+            assert_eq!(block.layout, cell.layout);
+            assert_eq!(x, cell.x);
+            assert_eq!(0, cell.y);
+        }
+        let pin = t
+            .screens
+            .active_mut()
+            .pages
+            .pin(Point::Active(Coordinate { x: 0, y: 0 }))
+            .unwrap();
+        let span = t
+            .screens
+            .active_mut()
+            .pages
+            .text_block_span(pin, 0)
+            .unwrap();
+        assert_eq!(
+            &[
+                u32::from('b'),
+                u32::from('c'),
+                u32::from('d'),
+                u32::from('e'),
+                u32::from('f')
+            ][..],
+            span.grapheme
+        );
+    }
+
+    #[test]
+    fn complete_block_continuations_are_textless() {
+        let mut t = term(6, 3);
+        feed(&mut t, b"\x1b]66;w=2;A\x07");
+        assert_eq!(u32::from('A'), cell(&mut t, 0, 0).codepoint());
+        assert_eq!(0, cell(&mut t, 1, 0).codepoint());
+        assert!(info(&mut t, 1, 0).is_some());
+    }
+
+    #[test]
+    fn part_cells_remain_self_describing_after_the_piece_anchor_is_removed() {
+        let mut t = term(6, 4);
+        t.set_cursor_pos(2, 1);
+        feed(&mut t, b"\x1b]66;w=1:s=2:c=2:r=2;A\x07");
+        // Remove the top-left part cell, simulating a row/column split that
+        // leaves a lower part cell orphaned from the original anchor.
+        let pin = t
+            .screens
+            .active_mut()
+            .pages
+            .pin(Point::Active(Coordinate { x: 0, y: 1 }))
+            .unwrap();
+        {
+            let page = t.screens.active_mut().pages.page(pin.node);
+            let row = page.get_row(usize::from(pin.y));
+            // SAFETY: the cell belongs to this page row.
+            unsafe { page.clear_cells(row, 0, 1, Cell::default()) };
+        }
+        let orphan = info(&mut t, 1, 2).unwrap();
+        assert_eq!(2, orphan.layout.scale);
+        assert_eq!((1, 1), (orphan.x, orphan.y));
+        assert_eq!(u32::from('A'), cell(&mut t, 1, 2).codepoint());
+    }
+
+    #[test]
+    fn maximum_payload_is_one_bounded_atomic_block() {
+        let mut t = term(20, 8);
+        let text = "a".repeat(4096);
+        feed(&mut t, format!("\x1b]66;w=7;{text}\x07").as_bytes());
+        assert_eq!(7, t.screens.active().cursor.x);
+        let block = info(&mut t, 0, 0).unwrap();
+        assert_eq!(7, block.layout.width);
+        assert_eq!(1, block.layout.scale);
+        for x in 0..7 {
+            assert_eq!(x, info(&mut t, x, 0).unwrap().x);
+        }
+        let pin = t
+            .screens
+            .active_mut()
+            .pages
+            .pin(Point::Active(Coordinate { x: 0, y: 0 }))
+            .unwrap();
+        let span = t
+            .screens
+            .active_mut()
+            .pages
+            .text_block_span(pin, 0)
+            .unwrap();
+        assert!(span.grapheme.len() <= crate::terminal::page::GRAPHEME_MAX_LEN);
+    }
+
+    #[test]
+    fn maximum_payload_part_does_not_clone_text_per_cell() {
+        let mut t = term(20, 8);
+        let text = "a".repeat(4096);
+        feed(
+            &mut t,
+            format!("\x1b]66;w=7:s=7:x=1:y=0:c=7:r=7;{text}\x07").as_bytes(),
+        );
+        // 343 part cells, but only the part anchor stores the text payload.
+        for y in 0..7 {
+            for x in 0..7 {
+                let Some(cell) = info(&mut t, x, y) else {
+                    panic!("missing part cell {x},{y}");
+                };
+                assert_eq!(7, cell.layout.scale);
+                assert_eq!(7, cell.layout.width);
+            }
+        }
+    }
+
+    #[test]
+    fn parts_draw_geometry_and_cursor() {
+        let mut t = term(6, 3);
+        t.set_cursor_pos(2, 2);
+        feed(&mut t, b"\x1b]66;w=1:s=2:y=1:r=1;A\x07");
+        assert_eq!(
+            (3, 1),
+            (t.screens.active().cursor.x, t.screens.active().cursor.y)
+        );
+        for (x, block_x) in [(1, 0u16), (2, 1)] {
+            let cell = info(&mut t, x, 1).unwrap();
+            assert_eq!(2, cell.layout.scale);
+            assert_eq!(1, cell.layout.width);
+            assert_eq!(block_x, cell.x);
+            assert_eq!(1, cell.y);
+            assert_eq!(
+                Some(crate::terminal::text_sizing::BlockPart {
+                    x: 0,
+                    y: 1,
+                    columns: 2,
+                    rows: 1,
+                }),
+                cell.part
+            );
+        }
+        assert!(info(&mut t, 1, 0).is_none());
+        assert!(info(&mut t, 2, 2).is_none());
+    }
+
+    #[test]
+    fn invalid_parts_are_ignored_without_moving_the_cursor() {
+        for input in [
+            "\x1b]66;x=1;A\x07",
+            "\x1b]66;w=1:s=2:x=2;A\x07",
+            "\x1b]66;w=1:s=2:y=2;A\x07",
+            "\x1b]66;w=1:s=2:x=1:c=2;A\x07",
+            "\x1b]66;w=1:s=2:y=1:r=2;A\x07",
+        ] {
+            let mut t = term(20, 8);
+            feed(&mut t, input.as_bytes());
+            assert_eq!(
+                (0, 0),
+                (t.screens.active().cursor.x, t.screens.active().cursor.y)
+            );
+            assert!(info(&mut t, 0, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn parts_drawn_next_to_each_other_form_one_character() {
+        let mut t = term(6, 4);
+        t.set_cursor_pos(3, 2);
+        feed(&mut t, b"\x1b]66;w=1:s=2:y=1:r=1;A\x07");
+        t.set_cursor_pos(2, 2);
+        feed(&mut t, b"\x1b]66;w=1:s=2:c=1:r=1;A\x07");
+        t.set_cursor_pos(2, 3);
+        feed(&mut t, b"\x1b]66;w=1:s=2:x=1:c=1:r=1;A\x07");
+        for (x, y, bx, by) in [(1, 1, 0, 0), (2, 1, 1, 0), (1, 2, 0, 1), (2, 2, 1, 1)] {
+            let cell = info(&mut t, x, y).unwrap();
+            assert_eq!((bx, by), (cell.x, cell.y));
+            assert_eq!(2, cell.layout.scale);
+        }
+        t.set_cursor_pos(3, 3);
+        feed(&mut t, b"\x1b[X");
+        for (x, y) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            assert!(info(&mut t, x, y).is_none(), "cell {x},{y} survived");
+        }
+    }
+
+    #[test]
+    fn redrawing_a_part_keeps_the_other_cells_of_the_character() {
+        let mut t = term(6, 4);
+        t.set_cursor_pos(2, 2);
+        feed(&mut t, b"\x1b]66;s=2;A\x07");
+        t.set_cursor_pos(3, 2);
+        feed(&mut t, b"\x1b]66;w=1:s=2:y=1:r=1;A\x07");
+        t.set_cursor_pos(2, 3);
+        feed(&mut t, b"\x1b]66;w=1:s=2:x=1:c=1:r=2;A\x07");
+        for (x, y, bx, by) in [(1, 1, 0, 0), (2, 1, 1, 0), (1, 2, 0, 1), (2, 2, 1, 1)] {
+            let Some(cell) = info(&mut t, x, y) else {
+                panic!("missing cell {x},{y}");
+            };
+            assert_eq!((bx as u16, by as u16), (cell.x, cell.y));
+        }
+    }
+
+    #[test]
+    fn width_block_wider_than_a_shrunk_screen_is_discarded() {
         let mut t = term(6, 3);
         feed(&mut t, b"\x1b]66;w=3;abc\x07");
         t.resize(Resize {
@@ -7563,8 +7959,10 @@ mod tests_text_sizing {
         .unwrap();
 
         t.screens.active().assert_integrity();
-        assert_eq!(u32::from('a'), cell(&mut t, 0, 0).codepoint());
-        assert_eq!(u32::from('b'), cell(&mut t, 1, 0).codepoint());
-        assert_eq!(u32::from('c'), cell(&mut t, 0, 1).codepoint());
+        for y in 0..4 {
+            for x in 0..2 {
+                assert!(cell(&mut t, x, y).is_empty(), "cell {x},{y} survived");
+            }
+        }
     }
 }

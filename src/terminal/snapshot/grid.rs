@@ -355,8 +355,19 @@ fn decode_graphemes(page: &mut Page, reader: &mut io::Reader<'_>) -> Result<()> 
         };
 
         let mut codepoints = Vec::with_capacity(cp_count.min(GRAPHEME_MAX_LEN));
-        for _ in 0..cp_count {
+        let mut meta_words = 0usize;
+        for index in 0..cp_count {
             let cp = reader.read_int::<u32>()?;
+            if index == 0 && cp == crate::terminal::text_sizing::TEXT_BLOCK_META_MARKER {
+                codepoints.push(cp);
+                meta_words = crate::terminal::text_sizing::TEXT_BLOCK_META_WORDS.saturating_sub(1);
+                continue;
+            }
+            if meta_words > 0 {
+                codepoints.push(cp);
+                meta_words -= 1;
+                continue;
+            }
             if cp != 0 && valid_scalar(cp) && codepoints.len() < GRAPHEME_MAX_LEN {
                 codepoints.push(cp);
             }
@@ -378,6 +389,67 @@ fn decode_graphemes(page: &mut Page, reader: &mut io::Reader<'_>) -> Result<()> 
 
 fn valid_scalar(cp: u32) -> bool {
     cp <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&cp)
+}
+
+/// Optional trailing section preserving OSC 66 cell bits that the compact
+/// grid encoding does not have room for.
+const TEXT_BLOCK_MAGIC: u32 = 0x5442_4c4b;
+
+/// Append text-block cell bits when a page contains any OSC 66 cells.
+pub fn encode_text_blocks(page: &Page, out: &mut Vec<u8>) {
+    let mut count = 0u32;
+    for y in 0..usize::from(page.size.rows) {
+        let cells = page.get_cells_at(y);
+        count += cells.iter().filter(|cell| cell.is_text_block()).count() as u32;
+    }
+    if count == 0 {
+        return;
+    }
+    io::write_int(out, TEXT_BLOCK_MAGIC);
+    io::write_int(out, count);
+    for y in 0..usize::from(page.size.rows) {
+        let cells = page.get_cells_at(y);
+        for (x, cell) in cells.iter().enumerate() {
+            if !cell.is_text_block() {
+                continue;
+            }
+            let bits = (cell.bits() >> 48) as u16;
+            let width = ((cell.bits() >> 23) & 7) as u32;
+            let natural = u32::from(cell.text_block_natural());
+            let flags = u32::from(bits) | (width << 16) | (natural << 19);
+            io::write_int(out, x as u16);
+            io::write_int(out, y as u16);
+            io::write_int(out, flags);
+        }
+    }
+}
+
+/// Restore a trailing text-block section written by
+/// [`encode_text_blocks`].
+pub fn decode_text_blocks(page: &mut Page, reader: &mut io::Reader<'_>) -> Result<()> {
+    if reader.remaining() < 4 || reader.read_int::<u32>()? != TEXT_BLOCK_MAGIC {
+        return Ok(());
+    }
+    let count = reader.read_int::<u32>()? as usize;
+    for _ in 0..count {
+        let x = usize::from(reader.read_int::<u16>()?);
+        let y = usize::from(reader.read_int::<u16>()?);
+        let flags = reader.read_int::<u32>()?;
+        if x >= usize::from(page.size.cols) || y >= usize::from(page.size.rows) {
+            continue;
+        }
+        let rac = page.get_row_and_cell(x, y);
+        // SAFETY: the coordinates were checked and the cell belongs to this
+        // page.
+        let mut bits = unsafe { (*rac.cell).bits() };
+        bits &= !((0xFFFFu64 << 48) | (7u64 << 23) | (1u64 << 42));
+        bits |= (u64::from(flags & 0xFFFF) << 48)
+            | (u64::from((flags >> 16) & 7) << 23)
+            | (u64::from((flags >> 19) & 1) << 42);
+        unsafe { *rac.cell = Cell::from_bits(bits) };
+        unsafe { (*rac.row).set_dirty(true) };
+    }
+    Ok(())
 }
 
 /// Encode every row, cell, and grapheme suffix directly from a page.
@@ -527,7 +599,7 @@ fn encode_graphemes(page: &Page, out: &mut Vec<u8>) -> Result<()> {
             if !cell.has_grapheme() {
                 continue;
             }
-            let cps = unsafe { page.lookup_grapheme(cell as *const Cell) }
+            let cps = unsafe { page.lookup_grapheme_raw(cell as *const Cell) }
                 .expect("grapheme cell has an entry");
             if cps.len() > u16::MAX as usize {
                 return Err(Error::TooManyGraphemes);

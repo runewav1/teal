@@ -69,6 +69,7 @@ const HYPERLINK_BIT: u64 = 1 << HYPERLINK_SHIFT;
 const SEMANTIC_MASK: u64 = 0b11 << SEMANTIC_SHIFT;
 const FRACTIONAL_SIZE_MASK: u64 = 0xFFF << FRACTIONAL_SIZE_SHIFT;
 const BLOCK_WIDTH_SHIFT: u32 = 23;
+const BLOCK_NATURAL: u64 = 1 << WIDE_SHIFT;
 const BLOCK_SCALE_SHIFT: u32 = 60;
 const BLOCK_CONTINUATION: u64 = 1 << 63;
 
@@ -270,6 +271,11 @@ impl Cell {
     }
 
     pub const fn wide(self) -> Wide {
+        // Text-block cells never use the wide/spacer encoding; the bits carry
+        // the natural-width flag instead. They are always narrow for layout.
+        if self.is_text_block() {
+            return Wide::Narrow;
+        }
         Wide::from_u8((self.0 & WIDE_MASK) >> WIDE_SHIFT)
     }
 
@@ -300,7 +306,12 @@ impl Cell {
             width: ((self.0 >> BLOCK_WIDTH_SHIFT) & 7) as u8,
             scale,
             fraction: self.fractional_size(),
+            natural: self.0 & BLOCK_NATURAL != 0,
         })
+    }
+
+    pub const fn text_block_natural(self) -> bool {
+        self.0 & BLOCK_NATURAL != 0
     }
 
     pub fn text_block_offset(self) -> Option<(u16, u16)> {
@@ -313,6 +324,11 @@ impl Cell {
     pub(super) fn set_text_block(&mut self, block: super::text_sizing::TextBlock) {
         self.0 |= (u64::from(block.width) << BLOCK_WIDTH_SHIFT)
             | (u64::from(block.scale) << BLOCK_SCALE_SHIFT);
+        if block.natural {
+            self.0 |= BLOCK_NATURAL;
+        } else {
+            self.0 &= !BLOCK_NATURAL;
+        }
         if let Some(fraction) = block.fraction {
             self.set_fractional_size(fraction);
         }
@@ -1641,7 +1657,8 @@ impl Page {
                 if unsafe { (*s).has_grapheme() } {
                     let mut buf = [0u32; GRAPHEME_MAX_LEN];
                     // SAFETY: the source cell has grapheme data.
-                    let cps = unsafe { other.lookup_grapheme(s) }.expect("missing grapheme data");
+                    let cps =
+                        unsafe { other.lookup_grapheme_raw(s) }.expect("missing grapheme data");
                     debug_assert!(cps.len() <= GRAPHEME_MAX_LEN);
                     buf[..cps.len()].copy_from_slice(cps);
 
@@ -2570,15 +2587,90 @@ impl Page {
 
     /// The codepoints added to `cell` beyond its first codepoint.
     ///
+    /// Text-block metadata stored in the tail is stripped, so callers see the
+    /// text that OSC 66 asked to display.
+    ///
     /// # Safety
     ///
     /// `cell` must belong to this page.
     pub unsafe fn lookup_grapheme(&self, cell: *const Cell) -> Option<&[u32]> {
+        let raw = unsafe { self.lookup_grapheme_raw(cell) }?;
+        if raw.first() == Some(&super::text_sizing::TEXT_BLOCK_META_MARKER) {
+            return raw.get(super::text_sizing::TEXT_BLOCK_META_WORDS..);
+        }
+        Some(raw)
+    }
+
+    /// The raw grapheme tail, including any text-block metadata.
+    ///
+    /// Used when copying rows and snapshots, where the metadata must survive.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page.
+    pub unsafe fn lookup_grapheme_raw(&self, cell: *const Cell) -> Option<&[u32]> {
         let cell_offset = get_offset(self.memory, cell);
         // SAFETY: the map was initialized over this page's memory.
         let map = unsafe { self.grapheme_map.map(self.memory, Default::default()) };
         let slice = map.get(&cell_offset)?;
         Some(unsafe { slice.slice(self.memory) })
+    }
+
+    /// Decode the sparse geometry stored for a cell of a partial text block.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must belong to this page.
+    pub unsafe fn lookup_text_block_meta(
+        &self,
+        cell: *const Cell,
+    ) -> Option<super::text_sizing::BlockCellMeta> {
+        if !unsafe { (*cell).is_text_block() } {
+            return None;
+        }
+        let raw = unsafe { self.lookup_grapheme_raw(cell) }?;
+        if raw.first() != Some(&super::text_sizing::TEXT_BLOCK_META_MARKER) {
+            return None;
+        }
+        let first = *raw.get(1)?;
+        let second = *raw.get(2)?;
+        super::text_sizing::BlockCellMeta::decode(first, second)
+    }
+
+    /// Set the tail and optional text-block metadata for a fresh text cell.
+    ///
+    /// The cell's first codepoint remains in its content bits, matching the
+    /// normal grapheme representation. Metadata is prepended to the tail so
+    /// raw copies preserve it.
+    pub(crate) fn set_text_block_graphemes_at(
+        &mut self,
+        x: usize,
+        y: usize,
+        user_tail: &[u32],
+        meta: Option<super::text_sizing::BlockCellMeta>,
+    ) -> Result<(), GraphemeError> {
+        let mut raw = Vec::with_capacity(
+            user_tail.len()
+                + if meta.is_some() {
+                    super::text_sizing::TEXT_BLOCK_META_WORDS
+                } else {
+                    0
+                },
+        );
+        if let Some(meta) = meta {
+            let [first, second] = meta.encode();
+            raw.push(super::text_sizing::TEXT_BLOCK_META_MARKER);
+            raw.push(first);
+            raw.push(second);
+        }
+        raw.extend_from_slice(user_tail);
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let rac = self.get_row_and_cell(x, y);
+        // SAFETY: both pointers are from this page and the coordinates were
+        // checked before deriving them.
+        unsafe { self.set_graphemes(rac.row, rac.cell, &raw) }
     }
 
     /// Move the graphemes from one cell to another.

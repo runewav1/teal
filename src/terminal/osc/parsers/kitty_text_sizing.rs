@@ -25,6 +25,14 @@ pub struct OSC {
     pub denominator: u8,
     pub valign: VAlign,
     pub halign: HAlign,
+    /// First column of the block to draw (`x`).
+    pub part_x: u8,
+    /// First row of the block to draw (`y`).
+    pub part_y: u8,
+    /// Number of columns to draw (`c`), zero for the rest of the block.
+    pub part_columns: u8,
+    /// Number of rows to draw (`r`), zero for the rest of the block.
+    pub part_rows: u8,
     pub text: Vec<u8>,
 }
 
@@ -37,6 +45,10 @@ impl Default for OSC {
             denominator: 0,
             valign: VAlign::Top,
             halign: HAlign::Left,
+            part_x: 0,
+            part_y: 0,
+            part_columns: 0,
+            part_rows: 0,
             text: Vec::new(),
         }
     }
@@ -48,9 +60,10 @@ impl OSC {
     }
 
     fn update(&mut self, key: u8, value: &[u8]) -> Result<(), ()> {
-        // All values are numeric.
+        // All values are numeric. Values that are out of range are ignored by
+        // the caller, leaving the default in place for that key.
         let v = parse_uint(value, 10).ok_or(())?;
-        let v = u8::try_from(v).ok().filter(|&v| v <= 15).ok_or(())?;
+        let v = u8::try_from(v).map_err(|_| ())?;
 
         match key {
             b's' => {
@@ -65,8 +78,18 @@ impl OSC {
                 }
                 self.width = v;
             }
-            b'n' => self.numerator = v,
-            b'd' => self.denominator = v,
+            b'n' => {
+                if v > 15 {
+                    return Err(());
+                }
+                self.numerator = v;
+            }
+            b'd' => {
+                if v > 15 {
+                    return Err(());
+                }
+                self.denominator = v;
+            }
             b'v' => {
                 self.valign = match v {
                     0 => VAlign::Top,
@@ -82,6 +105,30 @@ impl OSC {
                     2 => HAlign::Center,
                     _ => return Err(()),
                 };
+            }
+            b'x' => {
+                if v > 48 {
+                    return Err(());
+                }
+                self.part_x = v;
+            }
+            b'y' => {
+                if v > 6 {
+                    return Err(());
+                }
+                self.part_y = v;
+            }
+            b'c' => {
+                if v > 49 {
+                    return Err(());
+                }
+                self.part_columns = v;
+            }
+            b'r' => {
+                if v > 7 {
+                    return Err(());
+                }
+                self.part_rows = v;
             }
             _ => return Err(()),
         }

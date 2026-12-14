@@ -1381,15 +1381,191 @@ impl Screen {
             .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)
     }
 
-    fn text_block_anchor(&mut self, pin: Pin, cell: Cell) -> Option<(Pin, page::Cell)> {
-        if let Some((dx, dy)) = cell.text_block_offset() {
-            let mut anchor = self.pages.pin_up(pin, usize::from(dy))?;
-            anchor.x = pin.x.checked_sub(dx)?;
-            let base = self.pages.pin_cells(anchor, CellSubset::All)[usize::from(anchor.x)];
-            let block = base.text_block()?;
-            (dx < block.columns() && dy < u16::from(block.scale)).then_some((anchor, base))
+    /// Set the grapheme tail and sparse text-block metadata on the cursor
+    /// cell. Unlike [`Self::set_graphemes_left`] this preserves metadata when
+    /// the page has to grow.
+    pub(crate) fn set_text_block_graphemes_left(
+        &mut self,
+        tail: &[u32],
+        meta: Option<crate::terminal::text_sizing::BlockCellMeta>,
+    ) -> Result<(), pagelist::IncreaseCapacityError> {
+        for _ in 0..8 {
+            let pin = self.cursor_pin();
+            let x = usize::from(pin.x);
+            let y = usize::from(pin.y);
+            if self
+                .pages
+                .page(pin.node)
+                .set_text_block_graphemes_at(x, y, tail, meta)
+                .is_ok()
+            {
+                return Ok(());
+            }
+            self.increase_capacity(pin.node, Some(pagelist::IncreaseCapacity::GraphemeBytes))?;
+        }
+        Err(pagelist::IncreaseCapacityError::OutOfMemory)
+    }
+
+    /// Install the inline layout on the cursor cell.
+    pub(crate) fn set_text_block_layout(&mut self, block: crate::terminal::text_sizing::TextBlock) {
+        let pin = self.cursor_pin();
+        let rac = self.pages.pin_row_and_cell(pin);
+        // SAFETY: `rac.cell` belongs to the cursor page.
+        unsafe { (*rac.cell).set_text_block(block) };
+    }
+
+    /// Mark the cursor cell as row `dy` and column `dx` of the drawn piece.
+    pub(crate) fn set_text_block_cell_offset(&mut self, dx: u16, dy: u16) {
+        let pin = self.cursor_pin();
+        let rac = self.pages.pin_row_and_cell(pin);
+        // SAFETY: `rac.cell` belongs to the cursor page.
+        unsafe { (*rac.cell).set_text_block_offset(dx, dy) };
+    }
+
+    /// Whether the block cell at `pin` holds exactly the given character.
+    pub(super) fn text_block_cell_matches(
+        &mut self,
+        pin: Pin,
+        layout: crate::terminal::text_sizing::TextBlock,
+        x: u16,
+        y: u16,
+        _part: Option<crate::terminal::text_sizing::BlockPart>,
+        cps: &[u32],
+    ) -> bool {
+        let Some(info) = self.pages.text_block_cell_info(pin) else {
+            return false;
+        };
+        // The part rectangle is not part of a cell's identity: the same cells
+        // of the same character match whether they were drawn complete or as
+        // parts, which is what lets rows be redrawn individually.
+        info.layout.same_cell_params(layout)
+            && info.x == x
+            && info.y == y
+            && self.text_block_text(pin, &info) == (cps[0], cps[1..].to_vec())
+    }
+
+    /// The user-visible text (first codepoint and tail) of a block cell.
+    pub(super) fn text_block_text(
+        &mut self,
+        _pin: Pin,
+        info: &pagelist::TextBlockCellInfo,
+    ) -> (u32, Vec<u32>) {
+        // The text payload lives at the storage anchor, which may be on a
+        // different row from a continuation or part cell.
+        let anchor = info.anchor;
+        let cell = {
+            let page = self.pages.page(anchor.node);
+            page.get_cells_at(usize::from(anchor.y))[usize::from(anchor.x)]
+        };
+        let mut tail = Vec::new();
+        if cell.has_grapheme() {
+            let page = self.pages.page(anchor.node);
+            let ptr = page
+                .get_row_and_cell(usize::from(anchor.x), usize::from(anchor.y))
+                .cell;
+            // SAFETY: the pointer belongs to this page.
+            if let Some(cps) = unsafe { page.lookup_grapheme(ptr) } {
+                tail.extend_from_slice(cps);
+            }
+        }
+        (cell.codepoint(), tail)
+    }
+
+    /// Remove the whole OSC 66 character that has a cell at `x` in `pin`'s row.
+    ///
+    /// All visible parts of the character are removed, including contiguous
+    /// pieces drawn by separate escape codes. Cells are replaced with spaces
+    /// when `replace_spaces` is set, matching Kitty's overwrite rules.
+    pub(super) fn nuke_text_block_at(
+        &mut self,
+        pin: Pin,
+        x: usize,
+        replace_spaces: bool,
+        protected: bool,
+    ) {
+        let mut target = pin;
+        target.x = x as CellCountInt;
+        let Some(info) = self.pages.text_block_cell_info(target) else {
+            return;
+        };
+        let reference = self.text_block_text(target, &info);
+        let cols = self.pages.node_cols(pin.node);
+        if x >= cols {
+            return;
+        }
+        let layout = info.layout;
+        let width = usize::from(layout.columns());
+        let height = usize::from(layout.scale);
+        let click_x = usize::from(info.x);
+        let click_y = usize::from(info.y);
+        let blank = if replace_spaces {
+            Cell::init(u32::from(' '))
         } else {
-            cell.text_block().map(|_| (pin, cell))
+            self.blank_cell()
+        };
+
+        // Resolve every cell before clearing anything: continuation cells
+        // need their storage anchor to still exist.
+        let mut targets = Vec::new();
+        for by in 0..height {
+            let row_pin = if by >= click_y {
+                self.pages.pin_down(pin, by - click_y)
+            } else {
+                self.pages.pin_up(pin, click_y - by)
+            };
+            let Some(row_pin) = row_pin else {
+                continue;
+            };
+            for bx in 0..width {
+                let column = (usize::from(pin.x) + bx) as isize - click_x as isize;
+                if column < 0 {
+                    continue;
+                }
+                let mut cell_pin = row_pin;
+                cell_pin.x = column as CellCountInt;
+                if usize::from(cell_pin.x) >= self.pages.node_cols(cell_pin.node) {
+                    continue;
+                }
+                let cell = {
+                    let page = self.pages.page(cell_pin.node);
+                    page.get_cells_at(usize::from(cell_pin.y))[usize::from(cell_pin.x)]
+                };
+                if !cell.is_text_block() || (protected && cell.is_protected()) {
+                    continue;
+                }
+                let Some(other) = self.pages.text_block_cell_info(cell_pin) else {
+                    continue;
+                };
+                if !other.layout.same_cell_params(layout)
+                    || other.x != bx as u16
+                    || other.y != by as u16
+                {
+                    continue;
+                }
+                let matches = if other.anchor.eql(info.anchor) {
+                    true
+                } else {
+                    self.text_block_text(cell_pin, &other) == reference
+                };
+                if matches {
+                    targets.push(cell_pin);
+                }
+            }
+        }
+
+        for cell_pin in targets {
+            let page = self.pages.page(cell_pin.node);
+            let row = page.get_row(usize::from(cell_pin.y));
+            // SAFETY: the cell is inside the pinned row.
+            unsafe {
+                page.clear_cells(
+                    row,
+                    usize::from(cell_pin.x),
+                    usize::from(cell_pin.x) + 1,
+                    blank,
+                )
+            };
+            self.pages.pin_mark_dirty(cell_pin);
         }
     }
 
@@ -1400,48 +1576,120 @@ impl Screen {
         end: usize,
         protected: bool,
     ) {
-        if !self.pages.pin_cells(pin, CellSubset::All)[start..end]
-            .iter()
-            .any(|cell| cell.is_text_block())
+        let cols = self.pages.node_cols(pin.node);
+        let end = end.min(cols);
+        if start >= end
+            || !self.pages.pin_cells(pin, CellSubset::All)[start..end]
+                .iter()
+                .any(|cell| cell.is_text_block())
         {
             return;
         }
-        let blank = self.blank_cell();
         for x in start..end {
             pin.x = x as CellCountInt;
             let cell = self.pages.pin_cells(pin, CellSubset::All)[x];
             if !cell.is_text_block() || (protected && cell.is_protected()) {
                 continue;
             }
-            let Some((anchor, base)) = self.text_block_anchor(pin, cell) else {
-                // The anchor may have been pruned from the head of history.
-                let page = self.pages.page(pin.node);
-                let row = page.get_row(usize::from(pin.y));
-                // SAFETY: x is inside the pinned row.
-                unsafe { page.clear_cells(row, x, x + 1, blank) };
-                self.pages.pin_mark_dirty(pin);
+            self.nuke_text_block_at(pin, x, false, protected);
+        }
+    }
+
+    /// Remove multiline text blocks intersecting a span of one row.
+    pub(super) fn nuke_multiline_text_blocks_in_span(
+        &mut self,
+        pin: Pin,
+        start: usize,
+        end: usize,
+        protected: bool,
+    ) {
+        let end = end.min(self.pages.node_cols(pin.node));
+        let mut x = start;
+        while x < end {
+            let mut target = pin;
+            target.x = x as CellCountInt;
+            let Some(info) = self.pages.text_block_cell_info(target) else {
+                x += 1;
                 continue;
             };
-            let block = base.text_block().expect("text block anchor");
-            let left = usize::from(anchor.x);
-            for dy in 0..u16::from(block.scale) {
-                let Some(row_pin) = self.pages.pin_down(anchor, usize::from(dy)) else {
-                    break;
-                };
-                let page = self.pages.page(row_pin.node);
-                let row = page.get_row(usize::from(row_pin.y));
-                let end = (left + usize::from(block.columns())).min(usize::from(page.size.cols));
-                for column in left..end {
-                    let matches = (dy == 0 && column == left)
-                        || page.get_cells_at(usize::from(row_pin.y))[column].text_block_offset()
-                            == Some(((column - left) as u16, dy));
-                    if matches {
-                        // SAFETY: column is inside the pinned row.
-                        unsafe { page.clear_cells(row, column, column + 1, blank) };
-                    }
-                }
-                self.pages.pin_mark_dirty(row_pin);
+            if info.layout.scale > 1 {
+                self.nuke_text_block_at(target, x, false, protected);
             }
+            x += 1;
+        }
+    }
+
+    /// Remove a single-line block split by an edit at a column boundary.
+    ///
+    /// `left` selects the boundary before the edited span, otherwise the
+    /// boundary after it.
+    pub(super) fn nuke_split_text_block_at(
+        &mut self,
+        pin: Pin,
+        x: usize,
+        left: bool,
+        protected: bool,
+    ) {
+        let mut target = pin;
+        target.x = x as CellCountInt;
+        let Some(info) = self.pages.text_block_cell_info(target) else {
+            return;
+        };
+        if info.layout.scale != 1 {
+            return;
+        }
+        let split = if left {
+            info.x != 0
+        } else {
+            info.x + 1 < info.layout.columns()
+        };
+        if split {
+            self.nuke_text_block_at(target, x, false, protected);
+        }
+    }
+
+    /// Remove single-line blocks that no longer fit in a row after an edit.
+    pub(super) fn nuke_incomplete_text_blocks(
+        &mut self,
+        pin: Pin,
+        start: usize,
+        end: usize,
+        protected: bool,
+    ) {
+        let end = end.min(self.pages.node_cols(pin.node));
+        let mut x = start;
+        while x < end {
+            let mut target = pin;
+            target.x = x as CellCountInt;
+            let Some(info) = self.pages.text_block_cell_info(target) else {
+                x += 1;
+                continue;
+            };
+            if info.layout.scale == 1 {
+                let origin = x.saturating_sub(usize::from(info.x));
+                let block_end = origin + usize::from(info.layout.columns());
+                let out_of_range = origin < start || block_end > end;
+                // A cell whose first columns are missing is a fragment, but a
+                // continuation of the character anchored just to its left is
+                // not.
+                let orphan = info.x != 0
+                    && (x == 0
+                        || !self
+                            .pages
+                            .text_block_cell_info(Pin {
+                                x: (x - 1) as CellCountInt,
+                                ..target
+                            })
+                            .is_some_and(|prev| {
+                                prev.layout.same_cell_params(info.layout)
+                                    && prev.x + 1 == info.x
+                                    && prev.y == info.y
+                            }));
+                if out_of_range || orphan {
+                    self.nuke_text_block_at(target, x, false, protected);
+                }
+            }
+            x += 1;
         }
     }
 
@@ -1449,49 +1697,48 @@ impl Screen {
     pub(super) fn text_block_skip(&mut self, pin: Pin, width: usize) -> Option<CellCountInt> {
         let start = usize::from(pin.x);
         let end = (start + width).min(self.pages.node_cols(pin.node));
-        if !self.pages.pin_cells(pin, CellSubset::All)[start..end]
-            .iter()
-            .any(|cell| cell.text_block_offset().is_some_and(|(_, dy)| dy > 0))
-        {
-            return None;
-        }
         for x in start..end {
-            let cell = self.pages.pin_cells(pin, CellSubset::All)[x];
-            if let Some((_, dy)) = cell.text_block_offset()
-                && dy > 0
-            {
-                let target = Pin {
-                    x: x as CellCountInt,
-                    ..pin
-                };
-                if let Some((anchor, base)) = self.text_block_anchor(target, cell) {
-                    return Some(
-                        anchor.x + base.text_block().expect("text block anchor").columns(),
-                    );
-                }
+            let mut target = pin;
+            target.x = x as CellCountInt;
+            let Some(info) = self.pages.text_block_cell_info(target) else {
+                continue;
+            };
+            if info.y > 0 {
+                let span = self.pages.text_block_span(pin, x as CellCountInt)?;
+                return Some(span.columns.end);
             }
         }
         None
     }
 
-    /// Clear a block spanning a horizontal row-movement boundary. Whole
-    /// blocks on either side can move with their row headers.
+    /// Clear a block spanning a horizontal row-movement boundary.
     pub(super) fn split_text_block_rows(&mut self, mut lower: Pin) {
         let cols = self.pages.node_cols(lower.node);
-        if !self
-            .pages
-            .pin_cells(lower, CellSubset::All)
-            .iter()
-            .any(|cell| cell.text_block_offset().is_some_and(|(_, dy)| dy > 0))
-        {
-            return;
-        }
-        for x in 0..cols {
-            let cell = self.pages.pin_cells(lower, CellSubset::All)[x];
-            if cell.text_block_offset().is_some_and(|(_, dy)| dy > 0) {
-                lower.x = x as CellCountInt;
-                self.clear_text_blocks(lower, x, x + 1, false);
+        let mut x = 0usize;
+        while x < cols {
+            lower.x = x as CellCountInt;
+            let Some(info) = self.pages.text_block_cell_info(lower) else {
+                x += 1;
+                continue;
+            };
+            if info.y > 0 {
+                let mut above = lower;
+                above.y -= 1;
+                let continues = self.pages.text_block_cell_info(above).is_some_and(|other| {
+                    other.y + 1 == info.y
+                        && other.x == info.x
+                        && other.layout.same_cell_params(info.layout)
+                        && (other.anchor.eql(info.anchor)
+                            || self.text_block_text(above, &other)
+                                == self.text_block_text(lower, &info))
+                });
+                if continues {
+                    self.nuke_text_block_at(lower, x, false, false);
+                    x += 1;
+                    continue;
+                }
             }
+            x += 1;
         }
     }
 
@@ -1501,6 +1748,16 @@ impl Screen {
     /// grapheme, style reference, and hyperlink are released before the new
     /// value is written, keeping the page-local side tables in sync.
     fn write_cell(&mut self, cp: u32, wide: Wide) {
+        self.write_cell_impl(cp, wide, true);
+    }
+
+    /// Write a codepoint while optionally preserving the other cells of a text
+    /// block that already occupies this cell (redrawing the same part).
+    pub(crate) fn write_text_block_cell(&mut self, cp: u32, preserve_block: bool) {
+        self.write_cell_impl(cp, Wide::Narrow, !preserve_block);
+    }
+
+    fn write_cell_impl(&mut self, cp: u32, wide: Wide, clear_block: bool) {
         let pin = self.cursor_pin();
         let cols = self.pages.node_cols(pin.node);
         let x = usize::from(pin.x);
@@ -1508,9 +1765,13 @@ impl Screen {
 
         let rac = self.pages.pin_row_and_cell(pin);
         // SAFETY: `rac.cell` belongs to the cursor page.
-        let old = unsafe { *rac.cell };
-        if old.is_text_block() {
+        let mut old = unsafe { *rac.cell };
+        if clear_block && old.is_text_block() {
             self.clear_text_blocks(pin, x, x + 1, false);
+            // Clearing released the block's managed memory; reload the now
+            // empty cell so the cleanup below does not release it again.
+            // SAFETY: `rac.cell` still points at the same live cursor cell.
+            old = unsafe { *rac.cell };
         }
         let old_wide = old.wide();
         if old_wide != wide {
@@ -1962,6 +2223,18 @@ impl Screen {
                                     self.clear_cursor_grapheme();
                                     self.write_cell(0, Wide::SpacerHead);
                                     self.print_wrap()?;
+                                    // Skip lower rows of multiline characters
+                                    // on the new line before re-writing the
+                                    // widened glyph.
+                                    while let Some(next) =
+                                        self.text_block_skip(self.cursor_pin(), 2)
+                                    {
+                                        if usize::from(next) + 2 <= usize::from(right_limit) {
+                                            self.cursor_horizontal_absolute(next);
+                                        } else {
+                                            self.print_wrap()?;
+                                        }
+                                    }
 
                                     // Re-derive the destination from the
                                     // cursor: the wrap may have replaced a
@@ -2149,6 +2422,16 @@ impl Screen {
                     // SAFETY: `rac.row` belongs to the cursor page.
                     unsafe { (*rac.row).set_wrap_continuation(true) };
                     self.apply_wrap_semantic(pin);
+                    // The new line can contain lower rows of multiline
+                    // characters. Move past them (possibly wrapping again)
+                    // before placing the wide glyph, as Kitty does.
+                    while let Some(next) = self.text_block_skip(self.cursor_pin(), 2) {
+                        if usize::from(next) + 2 <= usize::from(right_limit) {
+                            self.cursor_horizontal_absolute(next);
+                        } else {
+                            self.print_wrap()?;
+                        }
+                    }
                 }
 
                 self.write_cell(mapped, Wide::Wide);
@@ -2909,7 +3192,6 @@ impl Screen {
     fn clear_text_blocks_before_shrink(&mut self, opts: Resize) {
         let top = self.pages.get_top_left(Tag::Screen);
         let mut rows = self.pages.pin_row_iterator(top, Direction::RightDown, None);
-        let new_cols = usize::from(opts.cols);
         while let Some(pin) = rows.next(&self.pages) {
             let width = self.pages.node_cols(pin.node);
             if !self
@@ -2924,17 +3206,15 @@ impl Screen {
                 let Some(block) = self.pages.pin_cells(pin, CellSubset::All)[x].text_block() else {
                     continue;
                 };
-                let splits_row = new_cols < width
-                    && (x + usize::from(block.columns()) > new_cols
-                        || (opts.reflow
-                            && (0..usize::from(block.scale)).any(|dy| {
-                                self.pages.pin_down(pin, dy).is_some_and(|row| {
-                                    self.pages.pin_cells(row, CellSubset::All)[new_cols..]
-                                        .iter()
-                                        .any(|cell| !cell.is_empty())
-                                })
-                            })));
-                if u16::from(block.scale) > opts.rows || splits_row {
+                // Reflow can move a block that still fits to another row. A
+                // non-reflow shrink that cuts the block horizontally discards
+                // it, as does any block larger than the new screen.
+                let cut_by_shrink =
+                    !opts.reflow && x + usize::from(block.columns()) > usize::from(opts.cols);
+                if cut_by_shrink
+                    || usize::from(block.columns()) > usize::from(opts.cols)
+                    || u16::from(block.scale) > opts.rows
+                {
                     self.clear_text_blocks(pin, x, x + 1, false);
                 }
             }

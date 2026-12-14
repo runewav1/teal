@@ -452,6 +452,42 @@ impl Pin {
     }
 }
 
+/// Resolved geometry for one cell of an OSC 66 text block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextBlockCellInfo {
+    /// The cell that stores the text for this character. For a part cell this
+    /// is the cell itself, since parts are self-contained.
+    pub anchor: Pin,
+    /// The raw cell at `anchor`.
+    pub anchor_cell: PageCell,
+    /// Layout of the complete block.
+    pub layout: crate::terminal::text_sizing::TextBlock,
+    /// This cell's column and row in the complete block.
+    pub x: u16,
+    pub y: u16,
+    /// The part this cell belongs to, if it was drawn with `x`/`y`/`c`/`r`.
+    pub part: Option<crate::terminal::text_sizing::BlockPart>,
+    /// True when the cell carries its own metadata and text.
+    pub self_contained: bool,
+}
+
+/// A contiguous run of visible cells belonging to one text block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBlockSpan {
+    /// Screen columns in the row that show part of the block.
+    pub columns: std::ops::Range<CellCountInt>,
+    /// Position of the first cell in `columns` within the complete block.
+    pub offset: (u16, u16),
+    /// Layout of the complete block.
+    pub layout: crate::terminal::text_sizing::TextBlock,
+    /// The cell that stores the raw text for the character.
+    pub anchor: Pin,
+    /// Raw cell at `anchor`, for style and managed-memory lookups.
+    pub raw_anchor: PageCell,
+    /// The user grapheme tail stored at `anchor` (metadata stripped).
+    pub grapheme: Vec<u32>,
+}
+
 /// Which subset of a row's cells a pin query returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellSubset {
@@ -2209,6 +2245,199 @@ impl PageList {
             current = self.node(id).next;
         }
         false
+    }
+
+    /// Resolve the OSC 66 cell at `pin` to its complete block geometry.
+    ///
+    /// This is the common resolver used by rendering and editing. It hides
+    /// whether the cell is a complete-block anchor, a continuation, or a
+    /// self-describing part cell.
+    pub fn text_block_cell_info(&mut self, pin: Pin) -> Option<TextBlockCellInfo> {
+        let cols = self.node_cols(pin.node);
+        if usize::from(pin.x) >= cols {
+            return None;
+        }
+        let cell = {
+            let page = self.page(pin.node);
+            page.get_cells_at(usize::from(pin.y))[usize::from(pin.x)]
+        };
+        if !cell.is_text_block() {
+            return None;
+        }
+
+        if let Some(meta) = {
+            let page = self.page(pin.node);
+            let cell_ptr = page
+                .get_row_and_cell(usize::from(pin.x), usize::from(pin.y))
+                .cell;
+            // SAFETY: the pointer belongs to this page.
+            unsafe { page.lookup_text_block_meta(cell_ptr) }
+        } {
+            // Every part cell stores its own bounded text payload and
+            // geometry, so rows or columns can be split away from the original
+            // piece anchor without losing the character.
+            return Some(TextBlockCellInfo {
+                anchor: pin,
+                anchor_cell: cell,
+                layout: meta.layout,
+                x: u16::from(meta.x),
+                y: u16::from(meta.y),
+                part: Some(meta.part),
+                self_contained: true,
+            });
+        }
+
+        if let Some(layout) = cell.text_block() {
+            return Some(TextBlockCellInfo {
+                anchor: pin,
+                anchor_cell: cell,
+                layout,
+                x: 0,
+                y: 0,
+                part: None,
+                self_contained: false,
+            });
+        }
+
+        let (dx, dy) = cell.text_block_offset()?;
+        if dx > pin.x {
+            return None;
+        }
+        let mut anchor = self.pin_up(pin, usize::from(dy))?;
+        anchor.x = pin.x - dx;
+        let anchor_cell = {
+            let page = self.page(anchor.node);
+            page.get_cells_at(usize::from(anchor.y))[usize::from(anchor.x)]
+        };
+        let layout = anchor_cell.text_block()?;
+        if dx >= layout.columns() || dy > u16::from(layout.scale) {
+            return None;
+        }
+        Some(TextBlockCellInfo {
+            anchor,
+            anchor_cell,
+            layout,
+            x: dx,
+            y: dy,
+            part: None,
+            self_contained: false,
+        })
+    }
+
+    /// The contiguous visible cells of the text block at `x` in `pin`'s row.
+    ///
+    /// `offset` is the cell's position in the complete block, not an offset
+    /// from the storage anchor, so parts and re-anchored cells resolve the
+    /// same way as complete blocks.
+    pub fn text_block_span(&mut self, pin: Pin, x: CellCountInt) -> Option<TextBlockSpan> {
+        let mut start = pin;
+        start.x = x;
+        let info = self.text_block_cell_info(start)?;
+
+        let text_of = |list: &mut Self, _p: Pin, info: &TextBlockCellInfo| -> Vec<u32> {
+            let mut text = Vec::new();
+            let anchor = info.anchor;
+            let page = list.page(anchor.node);
+            let cell = page.get_cells_at(usize::from(anchor.y))[usize::from(anchor.x)];
+            text.push(cell.codepoint());
+            if cell.has_grapheme() {
+                let ptr = page
+                    .get_row_and_cell(usize::from(anchor.x), usize::from(anchor.y))
+                    .cell;
+                // SAFETY: the pointer belongs to this page.
+                if let Some(tail) = unsafe { page.lookup_grapheme(ptr) } {
+                    text.extend_from_slice(tail);
+                }
+            }
+            text
+        };
+
+        let reference_text = text_of(self, start, &info);
+        let same_run = |list: &mut Self, p: Pin, candidate: &TextBlockCellInfo| -> bool {
+            if !candidate.layout.same_cell_params(info.layout) || candidate.y != info.y {
+                return false;
+            }
+            if candidate.anchor.eql(info.anchor) {
+                return true;
+            }
+            // Separately drawn pieces form one character when their text and
+            // layout match; their part rectangles may differ.
+            text_of(list, p, candidate) == reference_text
+        };
+
+        let mut columns = x..x + 1;
+        let mut expected = info.x;
+        let mut left = usize::from(x);
+        while left > 0 && expected > 0 {
+            let mut p = pin;
+            p.x = (left - 1) as CellCountInt;
+            let Some(candidate) = self.text_block_cell_info(p) else {
+                break;
+            };
+            if candidate.x + 1 != expected || !same_run(self, p, &candidate) {
+                break;
+            }
+            expected = candidate.x;
+            left -= 1;
+            columns.start = left as CellCountInt;
+        }
+
+        let mut expected = info.x + 1;
+        let mut right = usize::from(x) + 1;
+        let cols = self.node_cols(pin.node);
+        while right < cols && expected < info.layout.columns() {
+            let mut p = pin;
+            p.x = right as CellCountInt;
+            let Some(candidate) = self.text_block_cell_info(p) else {
+                break;
+            };
+            if candidate.x != expected || !same_run(self, p, &candidate) {
+                break;
+            }
+            expected += 1;
+            right += 1;
+            columns.end = right as CellCountInt;
+        }
+
+        let (anchor, anchor_cell, grapheme) = if info.self_contained {
+            let mut text = Vec::new();
+            let anchor = info.anchor;
+            let page = self.page(anchor.node);
+            let cell = page.get_cells_at(usize::from(anchor.y))[usize::from(anchor.x)];
+            if cell.has_grapheme() {
+                let ptr = page
+                    .get_row_and_cell(usize::from(anchor.x), usize::from(anchor.y))
+                    .cell;
+                // SAFETY: the pointer belongs to this page.
+                if let Some(tail) = unsafe { page.lookup_grapheme(ptr) } {
+                    text.extend_from_slice(tail);
+                }
+            }
+            (anchor, cell, text)
+        } else {
+            let page = self.page(info.anchor.node);
+            let cell = info.anchor_cell;
+            let mut text = Vec::new();
+            if cell.has_grapheme() {
+                let ptr = page
+                    .get_row_and_cell(usize::from(info.anchor.x), usize::from(info.anchor.y))
+                    .cell;
+                // SAFETY: the pointer belongs to this page.
+                if let Some(tail) = unsafe { page.lookup_grapheme(ptr) } {
+                    text.extend_from_slice(tail);
+                }
+            }
+            (info.anchor, cell, text)
+        };
+
+        Some(TextBlockSpan {
+            columns,
+            offset: (info.x, info.y),
+            layout: info.layout,
+            anchor,
+            raw_anchor: anchor_cell,
+            grapheme,
+        })
     }
 
     /// Move a pin down `n` rows, or return null at the end.
@@ -5113,7 +5342,7 @@ impl ReflowCursor {
         }
 
         if cell.has_grapheme() {
-            let cps = unsafe { (*src_page).lookup_grapheme(cell) }
+            let cps = unsafe { (*src_page).lookup_grapheme_raw(cell) }
                 .expect("missing grapheme data")
                 .to_vec();
 

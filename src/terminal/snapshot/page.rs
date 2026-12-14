@@ -190,7 +190,9 @@ pub fn encode_payload(page: &Page, out: &mut Vec<u8>) -> Result<()> {
         hyperlink::encode(&value, out)?;
     }
 
-    grid::encode(page, out)
+    grid::encode(page, out)?;
+    grid::encode_text_blocks(page, out);
+    Ok(())
 }
 
 /// One decoded PAGE record and the capacity a destination must provide.
@@ -311,6 +313,9 @@ fn decode_payload_body(reader: &mut io::Reader<'_>, page: &mut Page, header: Hea
 
     // Rows and cells.
     grid::decode(page, reader, &style_remap, &hyperlink_remap)?;
+    if !reader.is_empty() {
+        grid::decode_text_blocks(page, reader)?;
+    }
 
     // Surrender the temporary table references. Each accepted entry took one
     // reference through `add`/`insert_hyperlink`; cells took their own.
