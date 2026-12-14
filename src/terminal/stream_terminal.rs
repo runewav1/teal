@@ -685,12 +685,8 @@ impl Handler {
             Action::ResetMode(mode) => self.set_mode(mode, false),
             Action::SaveMode(mode) => self.terminal_mut().modes.save(mode),
             Action::RestoreMode(mode) => {
-                let prev = self.terminal().modes.get(mode);
-                let value = self.terminal_mut().modes.restore(mode);
-                if mode == modes::Mode::SynchronizedOutput {
-                    self.terminal_mut().modes.set(mode, prev);
-                }
-                self.set_mode(mode, value);
+                let saved = self.terminal().modes.saved.get(mode);
+                self.set_mode(mode, saved);
             }
 
             Action::TopAndBottomMargin(value) => self.terminal_mut().set_top_and_bottom_margin(
@@ -903,6 +899,23 @@ impl Handler {
     }
 
     fn set_mode(&mut self, mode: modes::Mode, enabled: bool) {
+        if let Some(event) = mode.mouse_event() {
+            // Like xterm, resetting any tracking mode turns off tracking.
+            self.terminal_mut()
+                .set_mouse_event(if enabled { event } else { mouse::Event::None });
+            return;
+        }
+
+        if let Some(format) = mode.mouse_format() {
+            let terminal = self.terminal_mut();
+            if enabled {
+                terminal.set_mouse_format(format);
+            } else if terminal.flags.mouse_format == format {
+                terminal.set_mouse_format(mouse::Format::X10);
+            }
+            return;
+        }
+
         if mode == modes::Mode::SynchronizedOutput {
             if self.terminal().modes.get(mode) == enabled {
                 return;
@@ -973,74 +986,8 @@ impl Handler {
                 }
             }
 
-            modes::Mode::InBandSizeReports => {
-                if enabled {
-                    self.report_mode_2048();
-                }
-            }
-            modes::Mode::ReportVisibility => {
-                if enabled {
-                    self.send_visibility_report();
-                }
-            }
-
-            modes::Mode::MouseEventX10 => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::X10
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventNormal => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Normal
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventButton => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Button
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventAny => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Any
-                } else {
-                    mouse::Event::None
-                };
-            }
-
-            modes::Mode::MouseFormatUtf8 => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Utf8
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatSgr => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Sgr
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatUrxvt => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Urxvt
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatSgrPixels => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::SgrPixels
-                } else {
-                    mouse::Format::X10
-                };
-            }
+            modes::Mode::InBandSizeReports if enabled => self.report_mode_2048(),
+            modes::Mode::ReportVisibility if enabled => self.send_visibility_report(),
 
             _ => {}
         }
@@ -3103,6 +3050,70 @@ mod tests {
         assert!(!mode(&t, modes::Mode::Wraparound));
         s.next_slice(b"\x1b[?7h");
         assert!(mode(&t, modes::Mode::Wraparound));
+    }
+
+    #[test]
+    fn mouse_tracking_modes_share_one_group() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        s.next_slice(b"\x1b[?1002h\x1b[?1003h\x1b[?1002$p\x1b[?1003$p");
+        expect_write("\x1b[?1002;2$y\x1b[?1003;1$y");
+        assert_eq!(mouse::Event::Any, t.flags.mouse_event);
+        take_writes();
+
+        // Resetting a different tracking mode still clears the group.
+        s.next_slice_with(b"\x1b[?1000l\x1b[?1003$p\x1b[?1000$p", &mut t);
+        expect_write("\x1b[?1003;2$y\x1b[?1000;2$y");
+        assert_eq!(mouse::Event::None, t.flags.mouse_event);
+        for m in modes::MOUSE_EVENT_MODES {
+            assert!(!mode(&t, m));
+        }
+    }
+
+    #[test]
+    fn mouse_format_modes_only_reset_the_active_encoding() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        s.next_slice(b"\x1b[?1005h\x1b[?1016h\x1b[?1005$p\x1b[?1016$p");
+        expect_write("\x1b[?1005;2$y\x1b[?1016;1$y");
+        take_writes();
+
+        s.next_slice(b"\x1b[?1005l\x1b[?1005$p\x1b[?1016$p");
+        expect_write("\x1b[?1005;2$y\x1b[?1016;1$y");
+        assert_eq!(mouse::Format::SgrPixels, t.flags.mouse_format);
+        take_writes();
+
+        s.next_slice_with(b"\x1b[?1016l\x1b[?1016$p", &mut t);
+        expect_write("\x1b[?1016;2$y");
+        assert_eq!(mouse::Format::X10, t.flags.mouse_format);
+        for m in modes::MOUSE_FORMAT_MODES {
+            assert!(!mode(&t, m));
+        }
+    }
+
+    #[test]
+    fn mouse_mode_save_and_restore_keep_group_consistent() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+
+        s.next_slice(b"\x1b[?1003;1006h\x1b[?1003;1006s\x1b[?9;1005h\x1b[?1003;1006r");
+        assert_eq!(mouse::Event::Any, t.flags.mouse_event);
+        assert!(mode(&t, modes::Mode::MouseEventAny));
+        assert!(!mode(&t, modes::Mode::MouseEventX10));
+        assert_eq!(mouse::Format::Sgr, t.flags.mouse_format);
+        assert!(mode(&t, modes::Mode::MouseFormatSgr));
+        assert!(!mode(&t, modes::Mode::MouseFormatUtf8));
+
+        s.next_slice_with(b"\x1bc", &mut t);
+        assert_eq!(mouse::Event::None, t.flags.mouse_event);
+        assert_eq!(mouse::Format::X10, t.flags.mouse_format);
+        assert!(!mode(&t, modes::Mode::MouseEventAny));
+        assert!(!mode(&t, modes::Mode::MouseFormatSgr));
     }
 
     #[test]

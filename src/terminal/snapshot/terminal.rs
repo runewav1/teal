@@ -760,8 +760,9 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
     result.modes.default = header.default_modes;
     result.flags.shell_redraws_prompt = header.shell_redraw;
     result.flags.modify_other_keys_2 = header.modify_other_keys_2;
-    result.flags.mouse_event = header.mouse_event;
-    result.flags.mouse_format = header.mouse_format;
+    // Older snapshots could disagree. Keep the selectors used for input.
+    result.set_mouse_event(header.mouse_event);
+    result.set_mouse_format(header.mouse_format);
     result.flags.mouse_shift_capture = header.mouse_shift_capture;
     result.flags.password_input = header.password_input;
     result.mouse_shape = header.mouse_shape;
@@ -781,6 +782,7 @@ fn native_scrollback_limit(present: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::modes;
     use crate::terminal::snapshot::fixture;
 
     fn test_header() -> Header {
@@ -1112,8 +1114,8 @@ mod tests {
         };
         terminal.flags.shell_redraws_prompt = semantic_prompt::Redraw::Last;
         terminal.flags.modify_other_keys_2 = true;
-        terminal.flags.mouse_event = mouse::Event::Button;
-        terminal.flags.mouse_format = mouse::Format::Sgr;
+        terminal.set_mouse_event(mouse::Event::Button);
+        terminal.set_mouse_format(mouse::Format::Sgr);
         terminal.flags.mouse_shift_capture = MouseShiftCapture::True;
         terminal.flags.password_input = true;
         terminal.mouse_shape = mouse::Shape::Pointer;
@@ -1182,6 +1184,43 @@ mod tests {
         assert!(restored.tabstops.get(9));
         assert_eq!(Some(&b"file:///tmp/native"[..]), restored.get_pwd());
         assert_eq!(Some(&b"native title"[..]), restored.get_title());
+    }
+
+    #[test]
+    fn terminal_record_normalizes_mouse_bits_to_effective_flags() {
+        for (event, format) in [
+            (mouse::Event::Any, mouse::Format::SgrPixels),
+            (mouse::Event::None, mouse::Format::X10),
+        ] {
+            let mut terminal = Terminal::init(TerminalOptions::default()).unwrap();
+            terminal.flags.mouse_event = event;
+            terminal.flags.mouse_format = format;
+            terminal.modes.set(Mode::MouseEventNormal, true);
+            terminal.modes.set(Mode::MouseFormatUtf8, true);
+
+            let mut destination = Vec::new();
+            let mut stream = record::Writer::new(&mut destination);
+            encode(&terminal, &mut stream).unwrap();
+            drop(stream);
+            let mut reader = record::Reader::new(&destination);
+            let header = reader.next_header().unwrap();
+            let restored = decode(header, reader.payload()).unwrap();
+
+            assert_eq!(event, restored.flags.mouse_event);
+            assert_eq!(format, restored.flags.mouse_format);
+            for mode in modes::MOUSE_EVENT_MODES {
+                assert_eq!(
+                    mode == Mode::MouseEventAny && event == mouse::Event::Any,
+                    restored.modes.get(mode)
+                );
+            }
+            for mode in modes::MOUSE_FORMAT_MODES {
+                assert_eq!(
+                    mode == Mode::MouseFormatSgrPixels && format == mouse::Format::SgrPixels,
+                    restored.modes.get(mode)
+                );
+            }
+        }
     }
 
     #[test]
