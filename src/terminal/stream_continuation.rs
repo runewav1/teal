@@ -122,10 +122,10 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
     if c1_restart {
         return Err(ValidateError::NonCanonicalContinuation);
     }
-    let replay_start = if scanner.parser.state != State::Ground {
-        find_vt_replay_start(bytes)
-    } else {
-        find_utf8_replay_start(bytes)
+    let replay_start = match scanner.parser.state {
+        State::DcsEscape | State::OscEscape | State::ApcEscape => find_string_replay_start(bytes),
+        State::Ground => find_utf8_replay_start(bytes),
+        _ => find_vt_replay_start(bytes),
     };
     if replay_start != Some(0) {
         return Err(ValidateError::NonCanonicalContinuation);
@@ -148,6 +148,9 @@ pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
 pub enum Pending {
     Vt,
     Utf8,
+    /// A string is waiting for the byte after ESC to decide whether it
+    /// completes ST. Replay needs the entire pending string.
+    StringTerminator,
 }
 
 /// Retains the input needed to reconstruct unfinished Stream parser state.
@@ -166,13 +169,13 @@ pub enum Pending {
 ///     feed, and otherwise extends the suffix with this whole feed because
 ///     the unfinished state began in an earlier one.
 ///
-/// The saved bytes always begin at the last ESC or UTF-8 lead byte. Finding
-/// those only takes a quick search of each feed, so the tracker adds almost
-/// no cost to normal input processing.
+/// The saved bytes begin at the last ESC or UTF-8 lead byte. While waiting
+/// for the backslash of ST, replay starts at the string introducer instead.
 ///
 /// If the suffix exceeds `max_bytes`, or retaining it fails, [`Tracker::is_broken`]
 /// is set until a later feed ends at ground (`reset`) or contains a new
-/// replay start (`append`), both of which need nothing that was lost.
+/// replay start (`append`). A replacement of pending ST also recovers because
+/// only the trailing ESC is needed from the discarded string.
 ///
 /// Replay semantics are guaranteed for the standard TerminalStream handler.
 /// Custom handlers, including handlers that intercept raw actions, are
@@ -182,6 +185,8 @@ pub struct Tracker {
     max_bytes: usize,
     bytes: Vec<u8>,
     broken: bool,
+    /// The previous append ended at the ESC of a pending string terminator.
+    pending_string_terminator: bool,
 }
 
 impl Tracker {
@@ -195,6 +200,7 @@ impl Tracker {
             max_bytes,
             bytes: Vec::new(),
             broken: false,
+            pending_string_terminator: false,
         };
         // This reservation is only an optimization. Allocation failure is not
         // recoverable in Rust, so a later append cannot mark us broken because
@@ -219,6 +225,7 @@ impl Tracker {
     pub fn reset(&mut self) {
         self.broken = false;
         self.bytes.clear();
+        self.pending_string_terminator = false;
     }
 
     /// True if the retained suffix was lost and cannot be written.
@@ -243,11 +250,19 @@ impl Tracker {
         let start = match pending {
             Pending::Vt => find_vt_replay_start(input),
             Pending::Utf8 => find_utf8_replay_start(input),
+            Pending::StringTerminator => find_string_replay_start(input),
         };
         match start {
             Some(start) => self.replace(&input[start..]),
+            None if pending == Pending::Vt && self.pending_string_terminator => {
+                // The previous feed's ESC now introduces the replacement.
+                // Retain just that byte, even if the old string hit the cap.
+                self.replace(b"\x1b");
+                self.extend(input);
+            }
             None => self.extend(input),
         }
+        self.pending_string_terminator = pending == Pending::StringTerminator;
     }
 
     /// Replace the continuation suffix with one that has a new replay start.
@@ -369,6 +384,17 @@ impl Tracker {
 /// must be appended to the continuation bytes already retained.
 pub fn find_vt_replay_start(input: &[u8]) -> Option<usize> {
     crate::simd::last_escape(input)
+}
+
+/// Find where replay must begin when a control string ends with ESC and waits
+/// for `\`.
+///
+/// The trailing ESC is part of the pending string, so look for the preceding
+/// ESC instead. A `None` result means this feed extends the earlier suffix.
+fn find_string_replay_start(input: &[u8]) -> Option<usize> {
+    let pending = input.len().checked_sub(1)?;
+    debug_assert_eq!(Some(&0x1B), input.get(pending));
+    find_vt_replay_start(&input[..pending])
 }
 
 /// Find where replay must begin when a feed ends inside a UTF-8 codepoint.
@@ -606,14 +632,34 @@ mod tests {
         assert_eq!(Effect::Uncommitted, apc.next(0x1B));
         assert_eq!(Effect::Uncommitted, apc.next(b'_'));
         assert_eq!(Effect::Uncommitted, apc.next(b'G'));
-        assert_eq!(Effect::Committed, apc.next(0x1B));
+        // ESC only starts ST; the payload remains pending for replay.
+        assert_eq!(Effect::Uncommitted, apc.next(0x1B));
+        assert_eq!(apc.parser.state, State::ApcEscape);
+        assert_eq!(Effect::Committed, apc.next(b'\\'));
+        assert!(apc.ground());
 
         let mut dcs = BoundaryScanner::new();
         assert_eq!(Effect::Uncommitted, dcs.next(0x1B));
         assert_eq!(Effect::Uncommitted, dcs.next(b'P'));
         assert_eq!(Effect::Uncommitted, dcs.next(b'q'));
         assert_eq!(Effect::Uncommitted, dcs.next(b'x'));
-        assert_eq!(Effect::Committed, dcs.next(0x1B));
+        // ESC only starts ST; the command remains pending for replay.
+        assert_eq!(Effect::Uncommitted, dcs.next(0x1B));
+        assert_eq!(dcs.parser.state, State::DcsEscape);
+        assert_eq!(Effect::Committed, dcs.next(b'\\'));
+        assert!(dcs.ground());
+
+        let mut osc = BoundaryScanner::new();
+        assert_eq!(Effect::Uncommitted, osc.next(0x1B));
+        assert_eq!(Effect::Uncommitted, osc.next(b']'));
+        assert_eq!(Effect::Uncommitted, osc.next(b'2'));
+        assert_eq!(Effect::Uncommitted, osc.next(b';'));
+        assert_eq!(Effect::Uncommitted, osc.next(b't'));
+        // ESC only starts ST; the title remains pending for replay.
+        assert_eq!(Effect::Uncommitted, osc.next(0x1B));
+        assert_eq!(osc.parser.state, State::OscEscape);
+        assert_eq!(Effect::Committed, osc.next(b'\\'));
+        assert!(osc.ground());
     }
 
     #[test]
@@ -656,6 +702,18 @@ mod tests {
                 assert_eq!(Some(idx), find_vt_replay_start(&buf));
             }
         }
+    }
+
+    #[test]
+    fn find_string_replay_start_skips_the_pending_esc() {
+        assert_eq!(None, find_string_replay_start(b""));
+        assert_eq!(None, find_string_replay_start(b"\x1b"));
+        assert_eq!(Some(0), find_string_replay_start(b"\x1bP$qm\x1b"));
+        assert_eq!(Some(4), find_string_replay_start(b"text\x1b]2;t\x1b"));
+        assert_eq!(
+            Some(12),
+            find_string_replay_start(b"text\x1b]0;a\x1b\\x\x1b]2;t\x1b")
+        );
     }
 
     #[test]

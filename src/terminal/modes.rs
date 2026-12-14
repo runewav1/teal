@@ -33,6 +33,22 @@
 
 use std::fmt;
 
+use crate::terminal::mouse;
+
+pub(super) const MOUSE_EVENT_MODES: [Mode; 4] = [
+    Mode::MouseEventX10,
+    Mode::MouseEventNormal,
+    Mode::MouseEventButton,
+    Mode::MouseEventAny,
+];
+
+pub(super) const MOUSE_FORMAT_MODES: [Mode; 4] = [
+    Mode::MouseFormatUtf8,
+    Mode::MouseFormatSgr,
+    Mode::MouseFormatUrxvt,
+    Mode::MouseFormatSgrPixels,
+];
+
 /// A struct that maintains the state of all the settable modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModeState {
@@ -326,6 +342,26 @@ impl Mode {
             2033 => Self::ReportVisibility,
             2048 => Self::InBandSizeReports,
             5522 => Self::KittyPasteEvents,
+            _ => return None,
+        })
+    }
+
+    pub(super) const fn mouse_event(self) -> Option<mouse::Event> {
+        Some(match self {
+            Self::MouseEventX10 => mouse::Event::X10,
+            Self::MouseEventNormal => mouse::Event::Normal,
+            Self::MouseEventButton => mouse::Event::Button,
+            Self::MouseEventAny => mouse::Event::Any,
+            _ => return None,
+        })
+    }
+
+    pub(super) const fn mouse_format(self) -> Option<mouse::Format> {
+        Some(match self {
+            Self::MouseFormatUtf8 => mouse::Format::Utf8,
+            Self::MouseFormatSgr => mouse::Format::Sgr,
+            Self::MouseFormatUrxvt => mouse::Format::Urxvt,
+            Self::MouseFormatSgrPixels => mouse::Format::SgrPixels,
             _ => return None,
         })
     }

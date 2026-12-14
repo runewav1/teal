@@ -70,6 +70,7 @@ pub fn install(handler: &mut Handler, config: &Config) {
     handler.effects.enquiry = Some(on_enquiry);
     handler.effects.clipboard_read = Some(on_clipboard_read);
     handler.effects.clipboard_write = Some(on_clipboard_write);
+    handler.effects.clipboard_write_allowed = Some(clipboard_write_allowed);
     apply_config(handler, config);
 }
 
@@ -181,6 +182,14 @@ fn permitted(
             .as_ref()
             .and_then(|host| host.downcast_ref::<SessionHost>())
             .is_some_and(|host| access(host) == ClipboardAccess::Allow)
+}
+
+/// Whether OSC 52 writes are currently permitted.
+///
+/// XTGETTCAP uses this to decide whether to advertise `Ms`. It shares
+/// [`permitted`] with the write callback so the policy has one authority.
+fn clipboard_write_allowed(handler: &Handler) -> bool {
+    permitted(handler, |host| host.clipboard_write, false)
 }
 
 fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
@@ -311,6 +320,7 @@ mod tests {
         let mut config = Config::default();
         install(&mut handler, &config);
         assert!(permitted(&handler, |host| host.clipboard_write, false));
+        assert!(clipboard_write_allowed(&handler));
         assert!(!permitted(&handler, |host| host.clipboard_read, false));
 
         config.terminal.clipboard_read = ClipboardAccess::Allow;
@@ -318,6 +328,7 @@ mod tests {
         apply_config(&mut handler, &config);
         assert!(permitted(&handler, |host| host.clipboard_read, false));
         assert!(!permitted(&handler, |host| host.clipboard_write, false));
+        assert!(!clipboard_write_allowed(&handler));
     }
 
     #[cfg(windows)]

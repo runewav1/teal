@@ -976,6 +976,26 @@ fn generate() -> Table {
         );
     }
 
+    // ESC after a payload starts either ST or a replacement escape sequence.
+    // Match Escape for the replacement byte and consume `\` as part of ST.
+    for (string, escape) in [
+        (State::DcsPassthrough, State::DcsEscape),
+        (State::OscString, State::OscEscape),
+        (State::SosPmApcString, State::ApcEscape),
+    ] {
+        for transitions in &mut table {
+            transitions[escape as usize] = transitions[State::Escape as usize];
+        }
+        single(&mut table, 0x1B, string, escape, TransitionAction::None);
+        single(
+            &mut table,
+            b'\\',
+            escape,
+            State::Ground,
+            TransitionAction::None,
+        );
+    }
+
     table
 }
 
@@ -1012,7 +1032,7 @@ mod tests {
     #[test]
     fn dcs_passthrough_esc_can_and_sub_still_exit() {
         let esc = table()[0x1B][DcsPassthrough as usize];
-        assert_eq!(State::Escape, esc.state);
+        assert_eq!(State::DcsEscape, esc.state);
 
         let can = table()[0x18][DcsPassthrough as usize];
         assert_eq!(State::Ground, can.state);

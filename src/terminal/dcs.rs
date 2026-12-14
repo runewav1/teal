@@ -24,6 +24,10 @@
 //! - [`XtgetTcap::keys`] returns a restartable [`Keys`] iterator rather than
 //!   mutating an index inside the command, so the upstream key sequence is
 //!   preserved without shadowing [`Iterator::next`].
+//! - A command is dispatched only after a complete ST. Ghostty's parser emits
+//!   `dcs_unhook` on every exit from `dcs_passthrough`, so CAN, SUB, or a
+//!   replacement ESC also finalize the command. This port treats those exits
+//!   as cancellation and discards the buffered command instead.
 
 use super::modes::Mode;
 use super::parser;
@@ -78,16 +82,26 @@ impl Handler {
     /// Returns a command if the byte completes one. This port has no tmux
     /// control mode, so it always returns [`None`].
     pub fn put(&mut self, byte: u8) -> Option<Command> {
-        if self.try_put(byte).is_err() {
+        self.put_slice(std::slice::from_ref(&byte));
+        None
+    }
+
+    /// Handle a run of DCS data bytes.
+    ///
+    /// This is equivalent to calling [`Handler::put`] for every byte in order,
+    /// including discarding the command as soon as it would exceed its limit.
+    pub fn put_slice(&mut self, bytes: &[u8]) {
+        if self.try_put_slice(bytes).is_err() {
             // On error, discard our state and ignore the rest of the command.
             self.discard();
             self.state = State::Ignore;
         }
-
-        None
     }
 
-    /// Handle the end of a DCS command.
+    /// Handle the completed end of a DCS command (ST).
+    ///
+    /// The stream must call this only when a full ST ended the string. Use
+    /// [`Handler::discard`] for CAN, SUB, or a replacement ESC.
     pub fn unhook(&mut self) -> Option<Command> {
         // Some commands transfer memory ownership into the returned command
         // (XTGETTCAP here), so the state is replaced rather than deinitialized
@@ -153,29 +167,34 @@ impl Handler {
         }
     }
 
-    fn try_put(&mut self, byte: u8) -> Result<(), PutError> {
+    fn try_put_slice(&mut self, bytes: &[u8]) -> Result<(), PutError> {
         match &mut self.state {
             State::Inactive | State::Ignore => {}
             State::XtgetTcap(list) => {
-                if list.len() >= self.max_bytes {
+                if bytes.len() > self.max_bytes.saturating_sub(list.len()) {
                     return Err(PutError);
                 }
-                list.push(byte);
+                list.extend_from_slice(bytes);
             }
             State::Decrqss { data, len } => {
                 let index = usize::from(*len);
-                if index >= data.len() {
+                if bytes.len() > data.len() - index {
                     return Err(PutError);
                 }
-                data[index] = byte;
-                *len += 1;
+                data[index..index + bytes.len()].copy_from_slice(bytes);
+                *len += bytes.len() as u8;
             }
         }
 
         Ok(())
     }
 
-    fn discard(&mut self) {
+    /// Abandon the current command without dispatching it.
+    ///
+    /// The stream calls this when CAN, SUB, or a replacement ESC ends a DCS
+    /// string. Only [`Handler::unhook`] after a complete ST may return a
+    /// command.
+    pub(crate) fn discard(&mut self) {
         // Dropping the old state releases any buffered XTGETTCAP bytes.
         self.state = State::Inactive;
     }

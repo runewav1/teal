@@ -214,6 +214,10 @@ pub struct Effects {
     /// The program wrote to a clipboard.
     pub clipboard_write: Option<for<'a> fn(&mut Handler, clipboard::Write<'a>)>,
 
+    /// Optional live policy for advertising OSC 52 writes (`Ms`).
+    /// A clipboard write effect must also be installed.
+    pub clipboard_write_allowed: Option<fn(&Handler) -> bool>,
+
     /// The program requested clipboard contents.
     pub clipboard_read: Option<for<'a> fn(&mut Handler, clipboard::Read<'a>)>,
 
@@ -246,6 +250,7 @@ impl Effects {
         reset: None,
         resize_window: None,
         clipboard_write: None,
+        clipboard_write_allowed: None,
         clipboard_read: None,
         xtversion: None,
         render_hold: None,
@@ -685,12 +690,8 @@ impl Handler {
             Action::ResetMode(mode) => self.set_mode(mode, false),
             Action::SaveMode(mode) => self.terminal_mut().modes.save(mode),
             Action::RestoreMode(mode) => {
-                let prev = self.terminal().modes.get(mode);
-                let value = self.terminal_mut().modes.restore(mode);
-                if mode == modes::Mode::SynchronizedOutput {
-                    self.terminal_mut().modes.set(mode, prev);
-                }
-                self.set_mode(mode, value);
+                let saved = self.terminal().modes.saved.get(mode);
+                self.set_mode(mode, saved);
             }
 
             Action::TopAndBottomMargin(value) => self.terminal_mut().set_top_and_bottom_margin(
@@ -865,7 +866,7 @@ impl Handler {
 
             Action::DcsHook(value) => self.dcs_hook(&value),
             Action::DcsPut(byte) => self.dcs_put(byte),
-            Action::DcsUnhook => self.dcs_unhook(),
+            Action::DcsUnhook(completed) => self.dcs_unhook(completed),
 
             Action::TitlePush(index) => self.terminal_mut().push_title(index, true),
             Action::TitlePushIcon(index) => self.terminal_mut().push_title(index, false),
@@ -903,6 +904,23 @@ impl Handler {
     }
 
     fn set_mode(&mut self, mode: modes::Mode, enabled: bool) {
+        if let Some(event) = mode.mouse_event() {
+            // Like xterm, resetting any tracking mode turns off tracking.
+            self.terminal_mut()
+                .set_mouse_event(if enabled { event } else { mouse::Event::None });
+            return;
+        }
+
+        if let Some(format) = mode.mouse_format() {
+            let terminal = self.terminal_mut();
+            if enabled {
+                terminal.set_mouse_format(format);
+            } else if terminal.flags.mouse_format == format {
+                terminal.set_mouse_format(mouse::Format::X10);
+            }
+            return;
+        }
+
         if mode == modes::Mode::SynchronizedOutput {
             if self.terminal().modes.get(mode) == enabled {
                 return;
@@ -973,74 +991,8 @@ impl Handler {
                 }
             }
 
-            modes::Mode::InBandSizeReports => {
-                if enabled {
-                    self.report_mode_2048();
-                }
-            }
-            modes::Mode::ReportVisibility => {
-                if enabled {
-                    self.send_visibility_report();
-                }
-            }
-
-            modes::Mode::MouseEventX10 => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::X10
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventNormal => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Normal
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventButton => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Button
-                } else {
-                    mouse::Event::None
-                };
-            }
-            modes::Mode::MouseEventAny => {
-                self.terminal_mut().flags.mouse_event = if enabled {
-                    mouse::Event::Any
-                } else {
-                    mouse::Event::None
-                };
-            }
-
-            modes::Mode::MouseFormatUtf8 => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Utf8
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatSgr => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Sgr
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatUrxvt => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::Urxvt
-                } else {
-                    mouse::Format::X10
-                };
-            }
-            modes::Mode::MouseFormatSgrPixels => {
-                self.terminal_mut().flags.mouse_format = if enabled {
-                    mouse::Format::SgrPixels
-                } else {
-                    mouse::Format::X10
-                };
-            }
+            modes::Mode::InBandSizeReports if enabled => self.report_mode_2048(),
+            modes::Mode::ReportVisibility if enabled => self.send_visibility_report(),
 
             _ => {}
         }
@@ -1286,7 +1238,7 @@ impl Handler {
             return;
         }
         let version = if version.is_empty() {
-            b"libghostty".as_slice()
+            concat!("Teal ", env!("CARGO_PKG_VERSION")).as_bytes()
         } else {
             version.as_slice()
         };
@@ -2154,15 +2106,18 @@ impl Handler {
     // -----------------------------------------------------------------
 
     fn apc_end(&mut self, terminated: bool) {
+        // Aborted strings are discarded before parsing so their contents can
+        // never produce a reply or terminal effect.
+        if !terminated {
+            self.apc_handler.cancel();
+            return;
+        }
+
         let Some(result) = self.apc_handler.end() else {
             return;
         };
         // Rely on ownership for cleanup; calling `Command::deinit` here would
         // clear an unknown capture before it is reported.
-
-        if !terminated {
-            return;
-        }
 
         match result {
             apc::Command::Unknown(unknown) => {
@@ -2216,8 +2171,13 @@ impl Handler {
         }
     }
 
-    fn dcs_unhook(&mut self) {
-        let command = self.dcs_handler.unhook();
+    fn dcs_unhook(&mut self, completed: bool) {
+        let command = if completed {
+            self.dcs_handler.unhook()
+        } else {
+            self.dcs_handler.discard();
+            None
+        };
         if let Some(command) = command {
             self.dcs_command(&command);
         }
@@ -2241,12 +2201,23 @@ impl Handler {
                         self.write_terminfo_name();
                         continue;
                     }
-                    if let Some(response) = terminfo::GHOSTTY.xtgettcap_response(key) {
+                    if key == b"4D73" && !self.clipboard_write_advertised() {
+                        continue;
+                    }
+                    if let Some(response) = terminfo::TEAL.xtgettcap_response(key) {
                         self.write_pty(&response);
                     }
                 }
             }
         }
+    }
+
+    fn clipboard_write_advertised(&self) -> bool {
+        self.effects.clipboard_write.is_some()
+            && self
+                .effects
+                .clipboard_write_allowed
+                .is_none_or(|allowed| allowed(self))
     }
 
     fn write_terminfo_name(&mut self) {
@@ -2313,6 +2284,10 @@ impl stream::Handler for Handler {
 
     fn apc_put_slice(&mut self, bytes: &[u8]) {
         self.apc_handler.feed_slice(bytes);
+    }
+
+    fn dcs_put_slice(&mut self, bytes: &[u8]) {
+        self.dcs_handler.put_slice(bytes);
     }
 }
 
@@ -2534,6 +2509,18 @@ mod tests {
             handler,
             allocator: true,
             continuation_max_bytes: None,
+            osc_unknown_max_bytes: 0,
+        })
+    }
+
+    fn tracked_stream_with(t: &mut Terminal, configure: impl FnOnce(&mut Handler)) -> Stream {
+        // SAFETY: `t` outlives the returned stream at every call site.
+        let mut handler = unsafe { Handler::new(t) };
+        configure(&mut handler);
+        init(stream::Options {
+            handler,
+            allocator: true,
+            continuation_max_bytes: Some(1024),
             osc_unknown_max_bytes: 0,
         })
     }
@@ -3082,6 +3069,70 @@ mod tests {
     }
 
     #[test]
+    fn mouse_tracking_modes_share_one_group() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        s.next_slice(b"\x1b[?1002h\x1b[?1003h\x1b[?1002$p\x1b[?1003$p");
+        expect_write("\x1b[?1002;2$y\x1b[?1003;1$y");
+        assert_eq!(mouse::Event::Any, t.flags.mouse_event);
+        take_writes();
+
+        // Resetting a different tracking mode still clears the group.
+        s.next_slice_with(b"\x1b[?1000l\x1b[?1003$p\x1b[?1000$p", &mut t);
+        expect_write("\x1b[?1003;2$y\x1b[?1000;2$y");
+        assert_eq!(mouse::Event::None, t.flags.mouse_event);
+        for m in modes::MOUSE_EVENT_MODES {
+            assert!(!mode(&t, m));
+        }
+    }
+
+    #[test]
+    fn mouse_format_modes_only_reset_the_active_encoding() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        s.next_slice(b"\x1b[?1005h\x1b[?1016h\x1b[?1005$p\x1b[?1016$p");
+        expect_write("\x1b[?1005;2$y\x1b[?1016;1$y");
+        take_writes();
+
+        s.next_slice(b"\x1b[?1005l\x1b[?1005$p\x1b[?1016$p");
+        expect_write("\x1b[?1005;2$y\x1b[?1016;1$y");
+        assert_eq!(mouse::Format::SgrPixels, t.flags.mouse_format);
+        take_writes();
+
+        s.next_slice_with(b"\x1b[?1016l\x1b[?1016$p", &mut t);
+        expect_write("\x1b[?1016;2$y");
+        assert_eq!(mouse::Format::X10, t.flags.mouse_format);
+        for m in modes::MOUSE_FORMAT_MODES {
+            assert!(!mode(&t, m));
+        }
+    }
+
+    #[test]
+    fn mouse_mode_save_and_restore_keep_group_consistent() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |_| {});
+
+        s.next_slice(b"\x1b[?1003;1006h\x1b[?1003;1006s\x1b[?9;1005h\x1b[?1003;1006r");
+        assert_eq!(mouse::Event::Any, t.flags.mouse_event);
+        assert!(mode(&t, modes::Mode::MouseEventAny));
+        assert!(!mode(&t, modes::Mode::MouseEventX10));
+        assert_eq!(mouse::Format::Sgr, t.flags.mouse_format);
+        assert!(mode(&t, modes::Mode::MouseFormatSgr));
+        assert!(!mode(&t, modes::Mode::MouseFormatUtf8));
+
+        s.next_slice_with(b"\x1bc", &mut t);
+        assert_eq!(mouse::Event::None, t.flags.mouse_event);
+        assert_eq!(mouse::Format::X10, t.flags.mouse_format);
+        assert!(!mode(&t, modes::Mode::MouseEventAny));
+        assert!(!mode(&t, modes::Mode::MouseFormatSgr));
+    }
+
+    #[test]
     fn scrolling_regions() {
         reset();
         let mut t = terminal(80, 24);
@@ -3250,6 +3301,70 @@ mod tests {
     }
 
     #[test]
+    fn xtgettcap_suppresses_unimplemented_extensions() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // Su;Smol;Smulx;hs;mc5i;Rmol: reply to both supported keys in order.
+        s.next_slice(b"\x1bP+q5375;536D6F6C;536D756C78;6873;6D633569;526D6F6C\x1b\\");
+        expect_write("\x1bP1+r536D6F6C=1B5B35336D\x1b\\\x1bP1+r526D6F6C=1B5B35356D\x1b\\");
+    }
+
+    #[test]
+    fn xtgettcap_advertises_ms_only_with_a_permitted_write_path() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // No host write effect: no advertisement.
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // A bare sink without a policy callback may advertise.
+        s.handler.effects.clipboard_write = Some(clipboard_write);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        expect_write("\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\");
+        take_writes();
+
+        // The host policy callback can deny it even though the sink exists.
+        s.handler.effects.clipboard_write_allowed = Some(|_| false);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // And allow it again when the configuration changes.
+        s.handler.effects.clipboard_write_allowed = Some(|_| true);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        expect_write("\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\");
+    }
+
+    #[test]
+    fn xtgettcap_limit_is_bulk_and_recovers_after_overflow() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // Exactly at the limit: both keys are answered.
+        s.handler.dcs_handler.max_bytes = 9;
+        s.next_slice(b"\x1bP+q436F;436F\x1b\\");
+        expect_write("\x1bP1+r436F=323536\x1b\\\x1bP1+r436F=323536\x1b\\");
+        take_writes();
+
+        // One byte over: discard the whole command, including any prior run.
+        for split in [0, 4, 8, 13] {
+            let input = b"\x1bP+q436F;436F;\x1b\\";
+            s.next_slice(&input[..split]);
+            s.next_slice(&input[split..]);
+            assert_eq!(0, cap(|c| c.write_count), "split {split}");
+            assert!(s.ground());
+        }
+
+        // The handler recovers for the next request.
+        s.next_slice(b"\x1bP+q436F\x1b\\");
+        expect_write("\x1bP1+r436F=323536\x1b\\");
+    }
+
+    #[test]
     fn xtgettcap_without_write_effect_is_ignored() {
         reset();
         let mut t = terminal(80, 24);
@@ -3309,6 +3424,198 @@ mod tests {
         s.deinit();
     }
 
+    /// Feed a DCS request and assert its exact reply, using the same request
+    /// and response as the other DECRQSS tests.
+    const DCS_REQUEST: &[u8] = b"\x1bP$qm\x1b\\";
+    const DCS_RESPONSE: &str = "\x1bP1$r0m\x1b\\";
+
+    #[test]
+    fn dcs_reply_requires_complete_st() {
+        // Same chunk and every split, including between ESC and `\`.
+        for split in 0..=DCS_REQUEST.len() {
+            reset();
+            let mut t = terminal(80, 24);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&DCS_REQUEST[..split]);
+            if split < DCS_REQUEST.len() {
+                assert_eq!(0, writes().len(), "split {split}");
+                s.next_slice(&DCS_REQUEST[split..]);
+            }
+            expect_write(DCS_RESPONSE);
+            assert_eq!(1, cap(|c| c.write_count), "split {split}");
+        }
+
+        // Single-byte feeds.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        let (&last, prefix) = DCS_REQUEST.split_last().unwrap();
+        for &byte in prefix {
+            s.next(byte);
+        }
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next(last);
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+
+        // A DCS-end boundary stops on the ESC of ST. The reply still waits
+        // for the `\` in the next feed.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        let stop = s
+            .next_slice_until(
+                DCS_REQUEST,
+                stream::BoundarySet::single(stream::Boundary::DcsEnd),
+            )
+            .unwrap();
+        assert_eq!(DCS_REQUEST.len() - 1, stop.consumed);
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next_slice(b"\\");
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
+    #[test]
+    fn dcs_cancel_does_not_reply() {
+        for cancelled in [b"\x1bP$qm\x18", b"\x1bP$qm\x1a"] {
+            for split in 0..cancelled.len() {
+                reset();
+                let mut t = terminal(80, 24);
+                let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+                s.next_slice(&cancelled[..split]);
+                s.next_slice(&cancelled[split..]);
+                assert_eq!(0, cap(|c| c.write_count), "{cancelled:?}, split {split}");
+                assert!(s.ground());
+                s.next_slice(DCS_REQUEST);
+                expect_write(DCS_RESPONSE);
+                assert_eq!(1, cap(|c| c.write_count));
+            }
+        }
+    }
+
+    #[test]
+    fn dcs_bare_esc_does_not_reply() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // A bare ESC ends the feed but is only the first byte of ST.
+        s.next_slice(b"\x1bP$qm");
+        s.next(0x1B);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The next byte aborts the DCS and replaces it with a CSI. The CSI
+        // still works and later requests reply normally.
+        s.next_slice(b"[1mB");
+        assert_eq!(0, cap(|c| c.write_count));
+        s.next_slice(b"\x1b[0m");
+        s.next_slice(DCS_REQUEST);
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+
+        // The replacement can also arrive in the same feed.
+        take_writes();
+        s.next_slice(b"\x1bP$qm\x1b[1mC");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert_eq!("BC", plain(&mut t));
+
+        // Per-byte feeds take the scalar path through the same decision.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        for &byte in b"\x1bP$qm\x1b[1m" {
+            s.next(byte);
+        }
+        assert_eq!(0, cap(|c| c.write_count));
+    }
+
+    #[test]
+    fn dcs_c1_st_is_payload_inside_passthrough() {
+        // 8-bit ST is not a DCS terminator here, matching the parser table's
+        // UTF-8-safe treatment of high bytes. It must not be taken as ST.
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1bP+q436F\x9c");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert_eq!(
+            crate::terminal::parser::State::DcsPassthrough,
+            s.parser.state
+        );
+
+        // The 0x9C became part of the XTGETTCAP key, so the complete ST below
+        // ends an unknown request without a reply.
+        s.next_slice(b"\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+        assert!(s.ground());
+    }
+
+    #[test]
+    fn dcs_continuation_keeps_command_pending_until_st() {
+        reset();
+        let mut source_terminal = terminal(80, 24);
+        let mut source = tracked_stream_with(&mut source_terminal, |_| {});
+        // Keep the DCS prefix when a later feed ends at the ESC of ST.
+        source.next_slice(b"\x1bP$q");
+        source.next_slice(b"m\x1b");
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(b"\x1bP$qm\x1b", continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(80, 24);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The restored pending state is canonical and still waits for `\`.
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        restored.next_slice(b"\\");
+        expect_write(DCS_RESPONSE);
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
+    #[test]
+    fn osc_continuation_keeps_command_pending_until_st() {
+        reset();
+        let mut source_terminal = terminal(10, 10);
+        let mut source = tracked_stream_with(&mut source_terminal, |_| {});
+        source.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        source.next_slice(b"\x1b]4;2;?\x1b");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(b"\x1b]4;2;?\x1b", continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(10, 10);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // The restored pending state is canonical and still waits for `\`.
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+        assert_eq!(0, cap(|c| c.write_count));
+
+        restored.next_slice(b"\\");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x1b\\");
+        assert_eq!(1, cap(|c| c.write_count));
+    }
+
     #[test]
     fn decaln_screen_alignment() {
         reset();
@@ -3354,6 +3661,56 @@ mod tests {
         s.next_slice(b"\x1b_25a1;r;cp=e0a0;AAAAAAAAAAAAAA==\x1b\\");
         expect_write("\x1b_25a1;r;cp=e0a0;status=0\x1b\\");
         assert!(t.glyph_glossary.contains(0xE0A0));
+    }
+
+    #[test]
+    fn only_apc_introducers_reach_apc_handlers() {
+        const REPLY: &str = "\x1b_25a1;s;fmt=glyf\x1b\\";
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x1b_25a1;s\x1b\\", true),
+            (b"\x1bX25a1;s\x1b\\", false),
+            (b"\x1b^25a1;s\x1b\\", false),
+            (b"\x1b[1\x9f25a1;s\x9c", true),
+            (b"\x1b[1\x9825a1;s\x9c", false),
+            (b"\x1b[1\x9e25a1;s\x9c", false),
+        ];
+
+        for &(input, expect_reply) in cases {
+            for split in 0..=input.len() {
+                reset();
+                let mut t = terminal(80, 24);
+                let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+                s.next_slice(&input[..split]);
+                s.next_slice(&input[split..]);
+                if expect_reply {
+                    expect_write(REPLY);
+                } else {
+                    assert!(writes().is_empty(), "input {input:?} split {split}");
+                }
+                assert!(s.ground(), "input {input:?} split {split}");
+            }
+
+            reset();
+            let mut t = terminal(80, 24);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            for &byte in input {
+                s.next(byte);
+            }
+            if expect_reply {
+                expect_write(REPLY);
+            } else {
+                assert!(writes().is_empty(), "input {input:?} scalar");
+            }
+            assert!(s.ground(), "input {input:?} scalar");
+        }
+
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1b_25a1;s\x18\x1b^25a1;s\x1b\\\x1bX25a1;s\x9c\x1b_25a1;s\x1b\\");
+        expect_write(REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
     }
 
     #[test]
@@ -5111,6 +5468,81 @@ mod tests {
     }
 
     #[test]
+    fn window_title_waits_for_complete_osc_st() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+
+        // ESC alone leaves the title pending, including across feeds.
+        s.next_slice(b"\x1b]2;pending\x1b");
+        assert!(t.get_title().is_none());
+        assert_eq!(0, cap(|c| c.title));
+        assert_eq!(s.parser.state, crate::terminal::parser::State::OscEscape);
+
+        // A replacement escape cancels it and still runs normally.
+        s.next_slice_with(b"[1mX", &mut t);
+        assert!(t.get_title().is_none());
+        assert_eq!(0, cap(|c| c.title));
+        assert_eq!("X", plain(&mut t));
+
+        // Complete ST commits after the second byte.
+        s.next_slice_with(b"\x1b]2;done\x1b", &mut t);
+        assert!(t.get_title().is_none());
+        s.next_slice_with(b"\\", &mut t);
+        assert_eq!(Some(b"done".as_slice()), t.get_title());
+        assert_eq!(1, cap(|c| c.title));
+    }
+
+    #[test]
+    fn osc_esc_and_bel_completion_replies_are_exact() {
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1b]4;2;rgb:12/34/56\x1b\\");
+        assert!(writes().is_empty());
+
+        // The query is not answered until the `\` after ESC arrives.
+        s.next_slice(b"\x1b]4;2;?\x1b");
+        assert!(writes().is_empty());
+        s.next_slice(b"\\");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x1b\\");
+        take_writes();
+
+        // BEL completes immediately and replies with BEL.
+        s.next_slice(b"\x1b]4;2;?\x07");
+        expect_write("\x1b]4;2;rgb:1212/3434/5656\x07");
+    }
+
+    #[test]
+    fn osc_replacement_and_cancel_do_not_reply_or_set_title() {
+        for ending in [b"\x1b[1m".as_slice(), b"\x1b\x1b[1m", b"\x18", b"\x1a"] {
+            reset();
+            let mut t = terminal(10, 10);
+            let mut s = stream_with(&mut t, |h| {
+                h.effects.write_pty = Some(write_pty);
+                h.effects.title_changed = Some(title_changed);
+            });
+            s.next_slice(b"\x1b]2;bad");
+            s.next_slice(ending);
+            s.next_slice(b"\x1b]4;2;?");
+            s.next_slice(ending);
+            assert!(t.get_title().is_none(), "ending {ending:?}");
+            assert_eq!(0, cap(|c| c.title), "ending {ending:?}");
+            assert!(writes().is_empty(), "ending {ending:?}");
+            assert!(s.ground(), "ending {ending:?}");
+        }
+
+        // Cancellation does not poison the next OSC.
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.title_changed = Some(title_changed));
+        s.next_slice(b"\x1b]2;bad\x1b[1m");
+        s.next_slice(b"\x1b]2;good\x1b\\");
+        assert_eq!(Some(b"good".as_slice()), t.get_title());
+        assert_eq!(1, cap(|c| c.title));
+    }
+
+    #[test]
     fn title_push_pop_nested_titles() {
         reset();
         let mut t = terminal(80, 24);
@@ -5318,7 +5750,7 @@ mod tests {
         let mut t = terminal(80, 24);
         let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
         s.next_slice(b"\x1b[>0q");
-        expect_write("\x1bP>|libghostty\x1b\\");
+        expect_write(concat!("\x1bP>|Teal ", env!("CARGO_PKG_VERSION"), "\x1b\\"));
     }
 
     #[test]
@@ -5345,7 +5777,7 @@ mod tests {
             h.effects.xtversion = Some(xtversion);
         });
         s.next_slice(b"\x1b[>0q");
-        expect_write("\x1bP>|libghostty\x1b\\");
+        expect_write(concat!("\x1bP>|Teal ", env!("CARGO_PKG_VERSION"), "\x1b\\"));
     }
 
     fn expect_size_report(sequence: &[u8], expected: &str) {
@@ -5747,13 +6179,100 @@ mod tests {
 
     // ---- Kitty graphics via APC -----------------------------------------
 
+    const KITTY_TRANSMIT: &[u8] = b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\";
+    const KITTY_REPLY: &str = "\x1b_Gi=1;OK\x1b\\";
+
     #[test]
-    fn kitty_graphics_apc_response() {
+    fn kitty_graphics_apc_reply_requires_complete_st() {
+        // Every split, including between ESC and `\`.
+        for split in 0..=KITTY_TRANSMIT.len() {
+            reset();
+            let mut t = terminal(10, 10);
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&KITTY_TRANSMIT[..split]);
+            if split < KITTY_TRANSMIT.len() {
+                assert!(writes().is_empty(), "split {split}");
+                assert!(
+                    t.screens.active().kitty_images.image_by_id(1).is_none(),
+                    "split {split}"
+                );
+                s.next_slice_with(&KITTY_TRANSMIT[split..], &mut t);
+            }
+            expect_write(KITTY_REPLY);
+            assert_eq!(1, cap(|c| c.write_count), "split {split}");
+            assert!(
+                t.screens.active().kitty_images.image_by_id(1).is_some(),
+                "split {split}"
+            );
+        }
+
+        // Per-byte feeds.
         reset();
         let mut t = terminal(10, 10);
         let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
-        s.next_slice(b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\");
-        expect_write("\x1b_Gi=1;OK\x1b\\");
+        let (&last, prefix) = KITTY_TRANSMIT.split_last().unwrap();
+        for &byte in prefix {
+            s.next(byte);
+        }
+        assert!(writes().is_empty());
+        s.next(last);
+        expect_write(KITTY_REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
+        assert!(t.screens.active().kitty_images.image_by_id(1).is_some());
+    }
+
+    #[test]
+    fn kitty_graphics_apc_continuation_replays_pending_command_once() {
+        reset();
+        let mut source_terminal = terminal(10, 10);
+        let mut source = tracked_stream_with(&mut source_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        let stop = source
+            .next_slice_until(
+                KITTY_TRANSMIT,
+                stream::BoundarySet::single(stream::Boundary::ApcEnd),
+            )
+            .unwrap();
+        assert_eq!(KITTY_TRANSMIT.len() - 1, stop.consumed);
+        assert_eq!(stream::EndReason::StEsc, stop.end.unwrap().reason);
+        assert!(writes().is_empty());
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(&KITTY_TRANSMIT[..stop.consumed], continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored_terminal = terminal(10, 10);
+        let mut restored = tracked_stream_with(&mut restored_terminal, |h| {
+            h.effects.write_pty = Some(write_pty)
+        });
+        restored.next_slice(&continuation);
+        assert_eq!(0, cap(|c| c.write_count));
+        assert!(
+            restored_terminal
+                .screens
+                .active()
+                .kitty_images
+                .image_by_id(1)
+                .is_none()
+        );
+
+        let mut reexport = Vec::new();
+        restored.write_continuation(&mut reexport).unwrap();
+        assert_eq!(continuation, reexport);
+
+        restored.next_slice_with(b"\\", &mut restored_terminal);
+        expect_write(KITTY_REPLY);
+        assert_eq!(1, cap(|c| c.write_count));
+        assert!(
+            restored_terminal
+                .screens
+                .active()
+                .kitty_images
+                .image_by_id(1)
+                .is_some()
+        );
     }
 
     #[test]
@@ -5761,7 +6280,7 @@ mod tests {
         reset();
         let mut t = terminal(10, 10);
         let mut s = stream_with(&mut t, |_| {});
-        s.next_slice(b"\x1b_Ga=t,t=d,f=24,i=1,s=1,v=2,c=10,r=1;////////\x1b\\");
+        s.next_slice(KITTY_TRANSMIT);
         let image = t
             .screens
             .active()
@@ -5773,14 +6292,50 @@ mod tests {
 
     #[test]
     fn kitty_graphics_apc_cancelled_or_aborted_is_discarded() {
-        for ending in [b"\x18".as_slice(), b"\x1a", b"\x9b"] {
+        for ending in [
+            b"\x18".as_slice(),
+            b"\x1a",
+            b"\x1b\x18",
+            b"\x1b\x1a",
+            b"\x1b\x9c",
+            b"\x9b2;3HX",
+            b"\x1b[2;3HX",
+            b"\x1b\x1b[2;3HX",
+        ] {
             reset();
             let mut t = terminal(10, 10);
-            let mut s = stream_with(&mut t, |_| {});
-            s.next_slice(b"\x1b_Ga=t,f=24,s=1,v=1,i=7;AAAA");
-            s.next_slice(ending);
-            assert!(t.screens.active().kitty_images.image_by_id(7).is_none());
+            let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+            s.next_slice(&KITTY_TRANSMIT[..KITTY_TRANSMIT.len() - 2]);
+            for &byte in ending {
+                s.next(byte);
+            }
+            assert!(s.ground(), "ending {ending:?}");
+            assert!(writes().is_empty(), "ending {ending:?}");
+            assert!(
+                t.screens.active().kitty_images.image_by_id(1).is_none(),
+                "ending {ending:?}"
+            );
+            if ending.ends_with(b"HX") {
+                let cursor = &t.screens.active().cursor;
+                assert_eq!((3, 1), (cursor.x, cursor.y), "ending {ending:?}");
+            }
+
+            s.next_slice_with(KITTY_TRANSMIT, &mut t);
+            expect_write(KITTY_REPLY);
+            assert_eq!(1, cap(|c| c.write_count));
         }
+    }
+
+    #[test]
+    fn kitty_graphics_apc_raw_c1_st_is_a_complete_terminator() {
+        // Raw C1 ST keeps completing an APC payload directly.
+        reset();
+        let mut t = terminal(10, 10);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(&KITTY_TRANSMIT[..KITTY_TRANSMIT.len() - 2]);
+        s.next_slice(b"\x9c");
+        expect_write(KITTY_REPLY);
+        assert!(t.screens.active().kitty_images.image_by_id(1).is_some());
     }
 
     // ---- Continuation ----------------------------------------------------

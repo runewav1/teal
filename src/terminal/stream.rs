@@ -20,10 +20,12 @@
 //!   by [`Handler::vt_raw`] (default: not intercepted) and
 //!   [`Handler::print_ascii`] (default: per-codepoint prints). Rust cannot
 //!   detect whether a handler overrides `vt_raw` at compile time, so the bulk
-//!   APC and OSC paths are always used; a raw-action handler sees scalar
-//!   actions for everything the bulk paths do not dispatch directly, and sees
-//!   APC/OSC payloads through `apc_put_slice`/the OSC parser rather than as
-//!   raw `apc_put`/`osc_put` parser actions.
+//!   APC, DCS, and OSC paths are always used; a raw-action handler sees scalar
+//!   actions for everything the bulk paths do not dispatch directly. The
+//!   default `dcs_put_slice` still offers every `DcsPut` to `vt_raw` before
+//!   `dcs_put`, but APC payloads arrive through `apc_put_slice` and OSC
+//!   payloads through the OSC parser rather than as raw
+//!   `apc_put`/`osc_put` parser actions.
 //! - Actions own their variable-length payloads so handlers can retain them.
 //!   Handlers can opt in to borrowing CSI parameters for the duration of
 //!   dispatch.
@@ -132,7 +134,9 @@ pub enum Action {
     KittyKeyboardSetNot(KittyKeyboardFlags),
     DcsHook(parser::DCS),
     DcsPut(u8),
-    DcsUnhook,
+    /// The DCS string ended. `true` means a complete ST completed it and its
+    /// command may be dispatched; `false` means it was aborted.
+    DcsUnhook(bool),
     ApcStart,
     ApcEnd(ApcEnd),
     ApcPut(u8),
@@ -251,7 +255,7 @@ impl Action {
             Self::KittyKeyboardSetNot(_) => ActionKey::KittyKeyboardSetNot,
             Self::DcsHook(_) => ActionKey::DcsHook,
             Self::DcsPut(_) => ActionKey::DcsPut,
-            Self::DcsUnhook => ActionKey::DcsUnhook,
+            Self::DcsUnhook(_) => ActionKey::DcsUnhook,
             Self::ApcStart => ActionKey::ApcStart,
             Self::ApcEnd(_) => ActionKey::ApcEnd,
             Self::ApcPut(_) => ActionKey::ApcPut,
@@ -442,9 +446,9 @@ pub struct ApcPutSlice {
 /// Sent when an APC string ends, for any reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApcEnd {
-    /// True when the string terminator ended the APC. False when the
-    /// APC was cancelled or aborted, in which case its contents
-    /// should be discarded.
+    /// True when a complete terminator ended the APC: `ESC \` or a raw 0x9C
+    /// during the payload. False when the APC was cancelled or aborted, in
+    /// which case its contents should be discarded.
     pub terminated: bool,
 }
 
@@ -656,8 +660,24 @@ pub trait Handler {
         self.vt(Action::DcsPut(byte));
     }
 
-    fn dcs_unhook(&mut self) {
-        self.vt(Action::DcsUnhook);
+    /// Receive a run of DCS payload bytes.
+    ///
+    /// The default preserves the byte-at-a-time path: it offers each
+    /// [`parser::Action::DcsPut`] to [`Handler::vt_raw`] first and only then
+    /// forwards non-intercepted bytes to [`Handler::dcs_put`]. Handlers that
+    /// collect payloads can override this to process the run in bulk.
+    fn dcs_put_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let action = parser::Action::DcsPut(byte);
+            if self.vt_raw(&action) {
+                continue;
+            }
+            self.dcs_put(byte);
+        }
+    }
+
+    fn dcs_unhook(&mut self, completed: bool) {
+        self.vt(Action::DcsUnhook(completed));
     }
 
     fn apc_start(&mut self) {
@@ -685,9 +705,12 @@ pub enum Boundary {
     /// The stream is not inside any escape sequence or partial UTF-8
     /// character. Ground is a state, not an event.
     Ground,
-    /// The byte that started an APC, SOS, or PM string.
+    /// The byte that started an APC, SOS, or PM string. Only APC strings
+    /// dispatch APC actions; this boundary also reports the shared SOS/PM
+    /// parser state.
     ApcStart,
-    /// The byte that ended an APC, SOS, or PM string.
+    /// The byte that ended an APC, SOS, or PM string. Only APC strings
+    /// dispatch APC actions.
     ApcEnd,
     /// The byte that started a DCS string.
     DcsStart,
@@ -948,10 +971,10 @@ impl<H: Handler> Stream<H> {
             return;
         }
         let ground = self.ground();
-        let pending = if self.parser.state != State::Ground {
-            Pending::Vt
-        } else {
-            Pending::Utf8
+        let pending = match self.parser.state {
+            State::DcsEscape | State::OscEscape | State::ApcEscape => Pending::StringTerminator,
+            State::Ground => Pending::Utf8,
+            _ => Pending::Vt,
         };
         let tracker = self.continuation.as_mut().expect("checked above");
         if ground {
@@ -1111,11 +1134,11 @@ impl<H: Handler> Stream<H> {
             if self.handler.vt_raw(&action) {
                 continue;
             }
-            self.dispatch(action, c);
+            self.dispatch(action);
         }
     }
 
-    fn dispatch(&mut self, action: parser::Action, c: u8) {
+    fn dispatch(&mut self, action: parser::Action) {
         match action {
             parser::Action::Print(p) => self.print(p),
             parser::Action::Execute(code) => self.execute(code),
@@ -1124,12 +1147,10 @@ impl<H: Handler> Stream<H> {
             parser::Action::OscDispatch(cmd) => self.handler.osc_dispatch(&cmd),
             parser::Action::DcsHook(dcs) => self.handler.dcs_hook(&dcs),
             parser::Action::DcsPut(code) => self.handler.dcs_put(code),
-            parser::Action::DcsUnhook => self.handler.dcs_unhook(),
+            parser::Action::DcsUnhook(completed) => self.handler.dcs_unhook(completed),
             parser::Action::ApcStart => self.handler.apc_start(),
             parser::Action::ApcPut(code) => self.handler.apc_put(code),
-            parser::Action::ApcEnd => {
-                self.handler.apc_end(c == 0x1B || c == 0x9C);
-            }
+            parser::Action::ApcEnd(terminated) => self.handler.apc_end(terminated),
         }
     }
 
@@ -1250,30 +1271,19 @@ impl<H: Handler> Stream<H> {
                 continue;
             }
 
-            // Bulk APC payload.
+            // Bulk APC payload. SOS and PM share this parser state but their
+            // contents are ignored rather than fed to the APC handler. ESC,
+            // CAN, SUB, and C1 bytes are left to the parser so they can wait
+            // for a complete ST or abort the string.
             if self.parser.state == State::SosPmApcString {
+                let apc = self.parser.in_apc_string();
                 let end = offset + crate::simd::apc_payload_run(&input[offset..]);
                 if end > offset {
-                    self.handler.apc_put_slice(&input[offset..end]);
+                    if apc {
+                        self.handler.apc_put_slice(&input[offset..end]);
+                    }
                     offset = end;
                     continue;
-                }
-
-                match c {
-                    0x1B => {
-                        self.parser.clear();
-                        self.parser.state = State::Escape;
-                        self.handler.apc_end(true);
-                        offset += 1;
-                        continue;
-                    }
-                    0x9C => {
-                        self.parser.state = State::Ground;
-                        self.handler.apc_end(true);
-                        offset += 1;
-                        continue;
-                    }
-                    _ => {}
                 }
             }
 
@@ -1286,32 +1296,40 @@ impl<H: Handler> Stream<H> {
                     continue;
                 }
 
-                match c {
-                    0x1B => {
-                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x1B)).cloned() {
-                            self.handler.osc_dispatch(&cmd);
-                        }
-                        self.parser.clear();
-                        self.parser.state = State::Escape;
-                        offset += 1;
-                        continue;
+                // BEL terminates the string directly. ESC is left to the
+                // parser below so it can hold the command until the next byte
+                // completes or replaces ST.
+                if c == 0x07 {
+                    if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
+                        self.handler.osc_dispatch(&cmd);
                     }
-                    0x07 => {
-                        if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
-                            self.handler.osc_dispatch(&cmd);
-                        }
-                        self.parser.state = State::Ground;
-                        offset += 1;
-                        continue;
-                    }
-                    _ => {}
+                    self.parser.state = State::Ground;
+                    offset += 1;
+                    continue;
                 }
             }
 
-            self.next_non_utf8(c);
+            if self.parser.state == State::DcsPassthrough {
+                offset += self.consume_dcs_payload(&input[offset..]);
+                if offset == input.len() {
+                    break;
+                }
+            }
+
+            self.next_non_utf8(input[offset]);
             offset += 1;
         }
         offset
+    }
+
+    /// Consume payload only, leaving DEL and string boundaries to the parser.
+    #[cold]
+    fn consume_dcs_payload(&mut self, input: &[u8]) -> usize {
+        let end = crate::simd::dcs_payload_run(input);
+        if end != 0 {
+            self.handler.dcs_put_slice(&input[..end]);
+        }
+        end
     }
 
     fn print(&mut self, c: u32) {
@@ -2263,6 +2281,63 @@ mod tests {
     }
 
     #[test]
+    fn bulk_dcs_payload_matches_bytewise_actions() {
+        // Every payload byte that does not exit DCS: C0 (except CAN/SUB),
+        // DEL (ignored by the parser), printable ASCII, and high bytes.
+        let mut payload = Vec::new();
+        for byte in 0u8..=u8::MAX {
+            if !matches!(byte, 0x18 | 0x1A | 0x1B) {
+                payload.push(byte);
+            }
+        }
+
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1bP+q");
+        input.extend_from_slice(&payload);
+        input.extend_from_slice(b"\x1b\\");
+        input.extend_from_slice(b"X");
+
+        let make_stream = || Stream::init(Options::new(Recorder::default()));
+        let mut scalar = make_stream();
+        for &byte in &input {
+            scalar.next(byte);
+        }
+
+        for width in [1, 2, 15, 16, 17, 31, 32, 33, 64, input.len()] {
+            let mut bulk = make_stream();
+            for chunk in input.chunks(width) {
+                bulk.next_slice(chunk);
+            }
+            assert_eq!(
+                bulk.handler.actions, scalar.handler.actions,
+                "width {width}"
+            );
+            assert_eq!(bulk.ground(), scalar.ground(), "width {width}");
+        }
+    }
+
+    #[test]
+    fn bulk_dcs_payload_stops_at_every_exit() {
+        for exit in [b"\x18x".as_slice(), b"\x1ax", b"\x1b[1mX", b"\x1b\\X"] {
+            let mut input = Vec::new();
+            input.extend_from_slice(b"\x1bP+q");
+            input.extend(std::iter::repeat_n(b'a', 64));
+            input.extend_from_slice(exit);
+
+            let make_stream = || Stream::init(Options::new(Recorder::default()));
+            let mut scalar = make_stream();
+            for &byte in &input {
+                scalar.next(byte);
+            }
+            let mut bulk = make_stream();
+            bulk.next_slice(&input);
+
+            assert_eq!(bulk.handler.actions, scalar.handler.actions, "{exit:?}");
+            assert_eq!(bulk.ground(), scalar.ground(), "{exit:?}");
+        }
+    }
+
+    #[test]
     fn bulk_utf8_matches_bytewise_actions_and_continuation() {
         let mut input = "é你好😀abc\u{009b}שלום".repeat(23).into_bytes();
         input.extend_from_slice(b"\xe0\x80\xed\xa0\x80\xf4\x90\x80\x80\xc2\x1b[31m");
@@ -2503,6 +2578,58 @@ mod tests {
         stream.next_slice(b"\x1b[4:3;");
         stream.next_slice(b"31m");
         assert!(stream.handler.0);
+    }
+
+    #[test]
+    fn bulk_dcs_default_slice_preserves_raw_suppression_and_order() {
+        #[derive(Default)]
+        struct RawDcs {
+            raw: Vec<u8>,
+            put: Vec<u8>,
+        }
+
+        impl Handler for RawDcs {
+            fn vt_raw(&mut self, action: &parser::Action) -> bool {
+                let parser::Action::DcsPut(byte) = action else {
+                    return false;
+                };
+                self.raw.push(*byte);
+                byte % 3 == 0
+            }
+
+            fn dcs_put(&mut self, byte: u8) {
+                self.put.push(byte);
+            }
+        }
+
+        let mut payload = Vec::new();
+        for byte in 0u8..=u8::MAX {
+            if !matches!(byte, 0x18 | 0x1A | 0x1B) {
+                payload.push(byte);
+            }
+        }
+        let mut input = b"\x1bP+q".to_vec();
+        input.extend_from_slice(&payload);
+        input.extend_from_slice(b"\x1b\\");
+
+        let make_stream = || Stream::new(Options::new(RawDcs::default()));
+        let mut scalar = make_stream();
+        for &byte in &input {
+            scalar.next(byte);
+        }
+        let mut bulk = make_stream();
+        bulk.next_slice(&input);
+
+        assert_eq!(scalar.handler.raw, bulk.handler.raw);
+        assert_eq!(scalar.handler.put, bulk.handler.put);
+        let expected_raw: Vec<u8> = payload.iter().copied().filter(|&b| b != 0x7F).collect();
+        assert_eq!(expected_raw, bulk.handler.raw);
+        let expected_put: Vec<u8> = expected_raw
+            .iter()
+            .copied()
+            .filter(|b| b % 3 != 0)
+            .collect();
+        assert_eq!(expected_put, bulk.handler.put);
     }
 
     #[test]
@@ -2954,6 +3081,9 @@ mod tests {
             b"\x1b]52;c;aGVsbG8=\x1a".to_vec(),
             b"\x1b]0;ab\x9ccd\x07".to_vec(),
             b"\x1b]0;a title\x07x".to_vec(),
+            b"\x1b]0;pending\x1b".to_vec(),
+            b"\x1b]0;replaced\x1b[1mX".to_vec(),
+            b"\x1b]0;replaced\x1b\x1b[1mX".to_vec(),
             b"\x1b]2;another title\x1b\\\x1b]0;t2\x07".to_vec(),
             b"\x1b]5522;type=write;aGVsbG8=\x1b\\".to_vec(),
             b"\x1b]999;junk\x07".to_vec(),
@@ -2972,6 +3102,17 @@ mod tests {
 
             let whole = run_alloc(&case);
             assert_eq!(reference, whole.handler.actions, "case {case:?}");
+
+            let mut scalar = Stream::init(Options {
+                handler: Recorder::default(),
+                allocator: true,
+                continuation_max_bytes: None,
+                osc_unknown_max_bytes: 0,
+            });
+            for &byte in &case {
+                scalar.next(byte);
+            }
+            assert_eq!(reference, scalar.handler.actions, "case {case:?} scalar");
 
             for split in 0..=case.len() {
                 let mut s = Stream::init(Options {
@@ -3401,7 +3542,7 @@ mod tests {
                     self.apc_buf.clear();
                     self.committed += 1;
                 }
-                Action::DcsUnhook => {
+                Action::DcsUnhook(_) => {
                     self.dcs_active = false;
                     self.committed += 1;
                 }
@@ -3429,7 +3570,15 @@ mod tests {
             (b"text\x1b[12;", b"\x1b[12;"),
             (b"text\x1b[1\x07;2", b"\x1b[1;2"),
             (b"text\x1b]2;hello", b"\x1b]2;hello"),
+            (b"text\x1b]2;pending\x1b", b"\x1b]2;pending\x1b"),
+            (b"text\x1b[1\x9d2;pending\x1b", b"\x1b]2;pending\x1b"),
             (b"text\x1b_Gabc", b"\x1b_Gabc"),
+            (b"text\x1b_Gabc\x1b", b"\x1b_Gabc\x1b"),
+            (b"text\x1b[1\x9fGabc\x1b", b"\x1b_Gabc\x1b"),
+            (b"text\x1bXabc", b"\x1bXabc"),
+            (b"text\x1b^abc", b"\x1b^abc"),
+            (b"text\x1b[1\x98abc", b"\x1bXabc"),
+            (b"text\x1b[1\x9Eabc", b"\x1b^abc"),
             (b"text\x1bP+qabc", b"\x1bP+qabc"),
             (b"text\xE0\xA0\xF0", b"\xF0"),
             (b"text\x1b[12\x1b", b"\x1b"),
@@ -3462,6 +3611,9 @@ mod tests {
             (b"\x1bP:", State::DcsIgnore),
             (b"\x1b]2;title", State::OscString),
             (b"\x1b_Gpayload", State::SosPmApcString),
+            (b"\x1b_Gpayload\x1b", State::ApcEscape),
+            (b"\x1bXpayload", State::SosPmApcString),
+            (b"\x1b^payload", State::SosPmApcString),
         ];
 
         for (input, state) in cases {
@@ -3539,6 +3691,61 @@ mod tests {
         assert_eq!(source.handler.committed, restored.handler.committed);
         assert!(!source.handler.apc_active);
         assert!(!restored.handler.apc_active);
+    }
+
+    #[test]
+    fn continuation_after_osc_end_boundary_keeps_string() {
+        // Stopping on the ESC of ST must retain the whole OSC so the command
+        // can still complete after continuation replay.
+        let mut source = continuation_stream(1024);
+        let input = b"\x1b]2;title\x1b";
+        let stop = source
+            .next_slice_until(input, BoundarySet::single(Boundary::OscEnd))
+            .unwrap();
+        assert_eq!(input.len(), stop.consumed);
+
+        let mut continuation = Vec::new();
+        source.write_continuation(&mut continuation).unwrap();
+        assert_eq!(input, continuation.as_slice());
+        crate::terminal::stream_continuation::validate(&continuation).unwrap();
+
+        let mut restored = continuation_stream(1024);
+        restored.next_slice(&continuation);
+        assert_eq!(0, restored.handler.committed);
+        restored.next_slice(b"\\");
+        assert_eq!(1, restored.handler.committed);
+        assert!(restored.ground());
+    }
+
+    #[test]
+    fn continuation_after_pending_string_esc_replaced_by_c0_is_bare_esc() {
+        // A feed can end at the ESC of a pending DCS, OSC, or APC. If the next
+        // feed only executes a C0 in Escape, the pending string must be
+        // replaced by a canonical bare ESC, not replayed.
+        for (pending, cap) in [
+            (b"\x1bP$qm\x1b".as_slice(), 1024),
+            (b"\x1b]2;title\x1b", 1024),
+            (b"\x1b_Gabc\x1b", 1024),
+            (b"\x1b_Gabc\x1b", 4),
+        ] {
+            let mut source = continuation_stream(cap);
+            source.next_slice(pending);
+            let mut continuation = Vec::new();
+            let saved = source.write_continuation(&mut continuation);
+            if pending.len() > cap {
+                assert_eq!(Err(ContinuationError::Unavailable), saved);
+            } else {
+                saved.unwrap();
+                assert_eq!(pending, continuation);
+                continuation.clear();
+            }
+            source.next_slice(b"\x07");
+            assert_eq!(State::Escape, source.parser.state);
+
+            source.write_continuation(&mut continuation).unwrap();
+            assert_eq!(b"\x1b", continuation.as_slice(), "pending {pending:?}");
+            crate::terminal::stream_continuation::validate(&continuation).unwrap();
+        }
     }
 
     #[test]
@@ -3644,9 +3851,16 @@ mod tests {
             b"bad \xE0\xA0\xF0\x9F\x98\x84 utf8",
             b"\x1b[1\x07;2mstyled\x1b[0m",
             b"\x1b]2;window title\x1b\\text",
+            b"\x1b]2;replaced\x1b[1mtext",
+            b"\x1b]2;cancel\x18text",
+            b"\x1b]2;sub\x1atext",
             b"\x1bP$qm\x1b\\text",
             b"\x1b_Ga=q;payload\x1b\\text",
             b"\x1b_25a1;s\x1b\\text",
+            b"\x1bX25a1;s\x1b\\text",
+            b"\x1b^25a1;s\x1b\\text",
+            b"\x1b[1\x9825a1;s\x9c\x1b[31m",
+            b"\x1b[1\x9e25a1;s\x9c\x1b[31m",
             b"\x1b]2;first\x1b\\\x1b_Gsecond",
             b"\x1b[12\x9D2;title\x1b\\text",
             b"\x1b[12\x18text\x1b[1\x1Atext",
@@ -3839,7 +4053,7 @@ mod boundary_tests {
                 Action::Print(_) => self.prints += 1,
                 Action::PrintSlice(s) => self.prints += s.cps.len(),
                 Action::DcsHook(_) => self.dcs_hooks += 1,
-                Action::DcsUnhook => self.dcs_unhooks += 1,
+                Action::DcsUnhook(_) => self.dcs_unhooks += 1,
                 Action::WindowTitle(_) => self.titles += 1,
                 Action::ClipboardContents(_) => self.clipboards += 1,
                 _ => {}
@@ -3896,7 +4110,7 @@ mod boundary_tests {
             },
             0x1B => StringExit {
                 reason: Some(EndReason::StEsc),
-                state: State::Escape,
+                state: State::ApcEscape,
             },
             0x9C => StringExit {
                 reason: Some(EndReason::StC1),
@@ -3955,10 +4169,22 @@ mod boundary_tests {
                 assert_eq!(StringKind::Apc, end.kind);
                 assert_eq!(reason, end.reason);
                 assert_eq!(c, end.byte);
-                assert_eq!(1, s.handler.ended);
-                let terminated =
-                    matches!(reason, EndReason::StEsc | EndReason::StC1 | EndReason::Bel);
-                assert_eq!(Some(terminated), s.handler.last_terminated);
+                match reason {
+                    // ESC only starts ST; the following byte decides whether
+                    // the APC completes or is replaced.
+                    EndReason::StEsc => {
+                        assert_eq!(0, s.handler.ended);
+                        assert_eq!(None, s.handler.last_terminated);
+                    }
+                    EndReason::StC1 => {
+                        assert_eq!(1, s.handler.ended);
+                        assert_eq!(Some(true), s.handler.last_terminated);
+                    }
+                    _ => {
+                        assert_eq!(1, s.handler.ended);
+                        assert_eq!(Some(false), s.handler.last_terminated);
+                    }
+                }
             } else {
                 assert!(stop.is_none(), "byte {c:#x}");
                 assert_eq!(0, s.handler.ended);
@@ -3974,26 +4200,34 @@ mod boundary_tests {
 
     #[test]
     fn next_slice_until_apc_st_esc_leaves_next_byte() {
+        // Complete ST: the boundary stops on ESC and dispatch waits for `\`.
         let mut s = bs();
         s.next_slice(b"\x1b_Gab");
         let stop = s.next_slice_until(b"\x1b\\x", apc_end_set()).unwrap();
         assert_eq!(1, stop.consumed);
         assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-        assert_eq!(State::Escape, s.parser.state);
+        assert_eq!(State::ApcEscape, s.parser.state);
+        assert_eq!(0, s.handler.ended);
         assert!(s.next_slice_until(b"\\x", apc_end_set()).is_none());
         assert!(s.ground());
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(Some(true), s.handler.last_terminated);
         assert_eq!(1, s.handler.prints);
         assert_eq!(b"Gab", s.handler.buf.as_slice());
 
+        // A replacement ESC sequence cancels the pending APC and starts a
+        // new CSI in the next feed.
         let mut s = bs();
         s.next_slice(b"\x1b_Gab");
         let stop = s.next_slice_until(b"\x1b[1mx", apc_end_set()).unwrap();
         assert_eq!(1, stop.consumed);
         assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-        assert_eq!(1, s.handler.ended);
-        assert_eq!(Some(true), s.handler.last_terminated);
+        assert_eq!(State::ApcEscape, s.parser.state);
+        assert_eq!(0, s.handler.ended);
         assert!(s.next_slice_until(b"[1mx", apc_end_set()).is_none());
         assert!(s.ground());
+        assert_eq!(1, s.handler.ended);
+        assert_eq!(Some(false), s.handler.last_terminated);
         assert_eq!(1, s.handler.prints);
     }
 
@@ -4011,7 +4245,8 @@ mod boundary_tests {
             assert_eq!(Introducer::Esc, start.introducer);
             assert_eq!(final_, start.byte);
             assert_eq!(State::SosPmApcString, s.parser.state);
-            assert_eq!(1, s.handler.started);
+            // The boundary API covers SOS and PM, but only APC reaches handlers.
+            assert_eq!(usize::from(final_ == b'_'), s.handler.started);
             assert!(s.handler.buf.is_empty());
         }
 
@@ -4037,6 +4272,7 @@ mod boundary_tests {
                 assert_eq!(Introducer::C1, start.introducer);
                 assert_eq!(c1, start.byte);
                 assert_eq!(State::SosPmApcString, s.parser.state);
+                assert_eq!(usize::from(c1 == 0x9F), s.handler.started);
             }
         }
     }
@@ -4053,7 +4289,7 @@ mod boundary_tests {
             },
             0x1B => StringExit {
                 reason: Some(EndReason::StEsc),
-                state: State::Escape,
+                state: State::OscEscape,
             },
             _ => StringExit {
                 reason: None,
@@ -4082,8 +4318,12 @@ mod boundary_tests {
                 assert_eq!(StringKind::Osc, end.kind);
                 assert_eq!(reason, end.reason);
                 assert_eq!(c, end.byte);
-                if matches!(reason, EndReason::Bel | EndReason::StEsc) {
+                if matches!(reason, EndReason::Bel) {
                     assert_eq!(1, s.handler.titles);
+                } else {
+                    // ESC only starts ST; the next byte decides whether the
+                    // command completes or is replaced.
+                    assert_eq!(0, s.handler.titles);
                 }
             } else {
                 assert!(stop.is_none());
@@ -4109,18 +4349,32 @@ mod boundary_tests {
 
     #[test]
     fn next_slice_until_osc_st_esc_leaves_next_byte() {
-        for input in [&b"\x1b\\x"[..], &b"\x1b[1mx"[..]] {
-            let mut s = bs();
-            s.next_slice(b"\x1b]2;ab");
-            let stop = s.next_slice_until(input, osc_end_set()).unwrap();
-            assert_eq!(1, stop.consumed);
-            assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
-            assert_eq!(State::Escape, s.parser.state);
-            assert!(s.next_slice_until(&input[1..], osc_end_set()).is_none());
-            assert!(s.ground());
-            assert_eq!(1, s.handler.titles);
-            assert_eq!(1, s.handler.prints);
-        }
+        // Complete ST: the boundary stops on ESC and dispatch waits for `\`.
+        let mut s = bs();
+        s.next_slice(b"\x1b]2;ab");
+        let stop = s.next_slice_until(b"\x1b\\x", osc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(State::OscEscape, s.parser.state);
+        assert_eq!(0, s.handler.titles);
+        assert!(s.next_slice_until(b"\\x", osc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(1, s.handler.titles);
+        assert_eq!(1, s.handler.prints);
+
+        // A replacement ESC sequence cancels the pending title and starts a
+        // new CSI in the next feed.
+        let mut s = bs();
+        s.next_slice(b"\x1b]2;ab");
+        let stop = s.next_slice_until(b"\x1b[1mx", osc_end_set()).unwrap();
+        assert_eq!(1, stop.consumed);
+        assert_eq!(EndReason::StEsc, stop.end.unwrap().reason);
+        assert_eq!(State::OscEscape, s.parser.state);
+        assert_eq!(0, s.handler.titles);
+        assert!(s.next_slice_until(b"[1mx", osc_end_set()).is_none());
+        assert!(s.ground());
+        assert_eq!(0, s.handler.titles);
+        assert_eq!(1, s.handler.prints);
     }
 
     struct DcsExit {
@@ -4144,7 +4398,11 @@ mod boundary_tests {
             },
             0x1B => DcsExit {
                 reason: Some(EndReason::StEsc),
-                state: Some(State::Escape),
+                state: Some(if state == State::DcsPassthrough {
+                    State::DcsEscape
+                } else {
+                    State::Escape
+                }),
             },
             0x9C => {
                 if header {
@@ -4250,7 +4508,12 @@ mod boundary_tests {
                     assert_eq!(c, end.byte);
                     let hooked = usize::from(*entry_state == State::DcsPassthrough);
                     assert_eq!(hooked, s.handler.dcs_hooks);
-                    assert_eq!(hooked, s.handler.dcs_unhooks);
+                    // ESC only starts ST here; the following byte decides.
+                    // CAN and SUB abort immediately and discard the command.
+                    let aborted = usize::from(
+                        *entry_state == State::DcsPassthrough && matches!(c, 0x18 | 0x1A),
+                    );
+                    assert_eq!(aborted, s.handler.dcs_unhooks);
                 } else {
                     assert!(stop.is_none());
                     assert_eq!(0, s.handler.dcs_unhooks);

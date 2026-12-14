@@ -8,10 +8,11 @@
 //! reused from [`crate::terminal::kitty::graphics_command`].
 //!
 //! [`Handler`] is the APC command dispatcher. Its start/feed/end methods are
-//! meant to be called from a terminal stream's APC start, put, and end
-//! handling, respectively. It recognizes Kitty graphics commands (identified
-//! by a leading `G`) and Glyph Protocol commands (identified by `25a1;`), and
-//! can optionally retain unrecognized APC payloads.
+//! meant to be called from a terminal stream's APC start, put, and successful
+//! end handling, respectively; use [`Handler::cancel`] when a string is
+//! aborted. It recognizes Kitty graphics commands (identified by a leading
+//! `G`) and Glyph Protocol commands (identified by `25a1;`), and can
+//! optionally retain unrecognized APC payloads.
 //!
 //! # Divergence from Ghostty
 //!
@@ -85,6 +86,11 @@ impl Handler {
     /// dropped; this method is retained for parity and leaves the handler
     /// inactive.
     pub fn deinit(&mut self) {
+        self.cancel();
+    }
+
+    /// Drop the pending APC without finalizing it.
+    pub fn cancel(&mut self) {
         self.state.deinit();
     }
 
@@ -313,10 +319,11 @@ impl Handler {
         }
     }
 
-    /// Complete the current APC.
+    /// Complete the current APC after a successful terminator.
     ///
     /// Returns the parsed command, the retained unknown payload, or `None` for
-    /// ignored and malformed sequences. The handler is left inactive.
+    /// ignored and malformed sequences. The handler is left inactive. Use
+    /// [`Handler::cancel`] instead when the string was aborted.
     pub fn end(&mut self) -> Option<Command> {
         let state = mem::replace(&mut self.state, State::Inactive);
         match state {

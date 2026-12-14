@@ -42,8 +42,8 @@ pub const MAX_PARAMS: usize = 24;
 
 /// The state of the VT parser state machine.
 ///
-/// The order matches Ghostty's `Parser.State`; [`crate::terminal::parse_table`]
-/// indexes the transition table by these values.
+/// The first states match Ghostty's `Parser.State`; the transition table
+/// indexes by these values.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
@@ -61,11 +61,17 @@ pub enum State {
     DcsIgnore = 11,
     OscString = 12,
     SosPmApcString = 13,
+    /// ESC after a DCS payload; the next byte completes ST or replaces it.
+    DcsEscape = 14,
+    /// ESC after an OSC payload; the next byte completes ST or replaces it.
+    OscEscape = 15,
+    /// ESC after an APC payload; the next byte completes ST or replaces it.
+    ApcEscape = 16,
 }
 
 impl State {
     /// Every state, in table order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Ground,
         Self::Escape,
         Self::EscapeIntermediate,
@@ -80,6 +86,9 @@ impl State {
         Self::DcsIgnore,
         Self::OscString,
         Self::SosPmApcString,
+        Self::DcsEscape,
+        Self::OscEscape,
+        Self::ApcEscape,
     ];
 
     /// Convert a table index to a state.
@@ -180,12 +189,17 @@ pub enum Action {
     /// DCS-related events.
     DcsHook(DCS),
     DcsPut(u8),
-    DcsUnhook,
+    /// The DCS string ended. The payload is `true` only for a complete ST;
+    /// CAN, SUB, and a replacement ESC end the string without one.
+    DcsUnhook(bool),
 
     /// APC data.
     ApcStart,
     ApcPut(u8),
-    ApcEnd,
+    /// The APC string ended. The payload is `true` only when `ESC \` or a raw
+    /// 0x9C during the payload completed it; CAN, SUB, and a replacement ESC
+    /// end the string with `false`.
+    ApcEnd(bool),
 }
 
 impl Action {
@@ -199,10 +213,10 @@ impl Action {
             Self::OscDispatch(_) => Tag::OscDispatch,
             Self::DcsHook(_) => Tag::DcsHook,
             Self::DcsPut(_) => Tag::DcsPut,
-            Self::DcsUnhook => Tag::DcsUnhook,
+            Self::DcsUnhook(_) => Tag::DcsUnhook,
             Self::ApcStart => Tag::ApcStart,
             Self::ApcPut(_) => Tag::ApcPut,
-            Self::ApcEnd => Tag::ApcEnd,
+            Self::ApcEnd(_) => Tag::ApcEnd,
         }
     }
 }
@@ -284,6 +298,9 @@ pub struct Parser {
     param_acc: u16,
     param_acc_idx: u8,
 
+    /// Valid in the shared SOS/PM/APC state; only APC dispatches actions.
+    apc_string: bool,
+
     /// Parser for OSC sequences.
     pub osc_parser: osc::Parser,
 }
@@ -306,6 +323,7 @@ impl Parser {
             params_idx: 0,
             param_acc: 0,
             param_acc_idx: 0,
+            apc_string: false,
             osc_parser: osc::Parser::new(),
         }
     }
@@ -337,14 +355,13 @@ impl Parser {
         dispatch_csi: impl FnOnce(CsiRef<'_>) -> bool,
     ) -> [Option<Action>; 3] {
         let effect = parse_table::table()[usize::from(c)][self.state as usize];
-        let next_state = effect.state;
         let action = effect.action;
 
         // CSI dispatch always transitions from a CSI state to Ground, with
         // no entry or exit actions to deliver around it.
         if action == TransitionAction::CsiDispatch {
-            debug_assert_eq!(next_state, State::Ground);
-            self.state = next_state;
+            debug_assert_eq!(effect.state, State::Ground);
+            self.state = State::Ground;
             let action = self.finish_csi(c).and_then(|csi| {
                 (!dispatch_csi(csi)).then(|| {
                     Action::CsiDispatch(CSI {
@@ -358,6 +375,13 @@ impl Parser {
             return [None, action, None];
         }
 
+        // Only APC has a command to hold for ST. ESC after an ignored PM or
+        // SOS leaves an ordinary escape, just as it did before.
+        let next_state = match effect.state {
+            State::ApcEscape if !self.apc_string => State::Escape,
+            state => state,
+        };
+
         // When going from one state to another, the actions take place in
         // this order:
         //
@@ -368,13 +392,28 @@ impl Parser {
             None
         } else {
             match self.state {
-                State::OscString => self
+                State::OscString if next_state != State::OscEscape => self
                     .osc_parser
                     .end(Some(c))
                     .cloned()
                     .map(Action::OscDispatch),
-                State::DcsPassthrough => Some(Action::DcsUnhook),
-                State::SosPmApcString => Some(Action::ApcEnd),
+                State::OscEscape if c == b'\\' => self
+                    .osc_parser
+                    .end(Some(0x1B))
+                    .cloned()
+                    .map(Action::OscDispatch),
+                State::OscEscape => {
+                    self.osc_parser.reset();
+                    None
+                }
+                State::DcsPassthrough if next_state != State::DcsEscape => {
+                    Some(Action::DcsUnhook(false))
+                }
+                State::DcsEscape => Some(Action::DcsUnhook(c == b'\\')),
+                State::SosPmApcString if next_state != State::ApcEscape => {
+                    self.apc_string.then_some(Action::ApcEnd(c == 0x9C))
+                }
+                State::ApcEscape => Some(Action::ApcEnd(c == b'\\')),
                 _ => None,
             }
         };
@@ -385,7 +424,12 @@ impl Parser {
             None
         } else {
             match next_state {
-                State::Escape | State::DcsEntry | State::CsiEntry => {
+                State::Escape
+                | State::DcsEscape
+                | State::OscEscape
+                | State::ApcEscape
+                | State::DcsEntry
+                | State::CsiEntry => {
                     self.clear();
                     None
                 }
@@ -412,7 +456,12 @@ impl Parser {
                         }))
                     }
                 }
-                State::SosPmApcString => Some(Action::ApcStart),
+                State::SosPmApcString => {
+                    // The shared state is entered by ESC X, ^, _ or the C1
+                    // forms 0x98, 0x9E, 0x9F. Only APC has a handler.
+                    self.apc_string = c == b'_' || c == 0x9F;
+                    self.apc_string.then_some(Action::ApcStart)
+                }
                 _ => None,
             }
         };
@@ -511,8 +560,14 @@ impl Parser {
                 final_: c,
             })),
             TransitionAction::Put => Some(Action::DcsPut(c)),
-            TransitionAction::ApcPut => Some(Action::ApcPut(c)),
+            TransitionAction::ApcPut => self.apc_string.then_some(Action::ApcPut(c)),
         }
+    }
+
+    /// Whether the payload in the shared SOS/PM/APC state belongs to APC.
+    pub(crate) fn in_apc_string(&self) -> bool {
+        debug_assert_eq!(self.state, State::SosPmApcString);
+        self.apc_string
     }
 
     /// Clear the current sequence state.
@@ -585,6 +640,55 @@ mod tests {
             assert!(a[0].is_none());
             assert!(matches!(a[1], Some(Action::Execute(_))));
             assert!(a[2].is_none());
+        }
+    }
+
+    #[test]
+    fn only_apc_dispatches_apc_actions() {
+        let apc_expected = [
+            Action::ApcStart,
+            Action::ApcPut(b'a'),
+            Action::ApcPut(b'b'),
+            Action::ApcEnd(true),
+        ];
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x1b_ab\x1b\\", true),
+            (b"\x1bXab\x1b\\", false),
+            (b"\x1b^ab\x1b\\", false),
+            (b"\x1b[1\x9fab\x1b\\", true),
+            (b"\x1b[1\x9fab\x9c", true),
+            (b"\x1b[1\x98ab\x9c", false),
+            (b"\x1b[1\x9eab\x9c", false),
+        ];
+
+        for &(input, is_apc) in cases {
+            let mut p = Parser::new();
+            let mut actions = Vec::new();
+            for &c in input {
+                actions.extend(p.next(c).into_iter().flatten());
+            }
+            let apc_actions: Vec<_> = actions
+                .into_iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        Action::ApcStart | Action::ApcPut(_) | Action::ApcEnd(_)
+                    )
+                })
+                .collect();
+            let expected: &[Action] = if is_apc { &apc_expected } else { &[] };
+            assert_eq!(expected, apc_actions.as_slice(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn esc_after_pm_or_sos_is_an_ordinary_escape() {
+        for &introducer in b"X^" {
+            let mut p = Parser::new();
+            for byte in [0x1B, introducer, b'x', 0x1B] {
+                assert_no_actions(&p.next(byte));
+            }
+            assert_eq!(State::Escape, p.state);
         }
     }
 
@@ -950,8 +1054,12 @@ mod tests {
         let _ = p.next(b'b');
         let _ = p.next(b'c');
 
+        // ESC is only the first byte of ST. The command stays pending.
         let a = p.next(0x1B);
-        let _ = p.next(b'\\');
+        assert_eq!(State::OscEscape, p.state);
+        assert!(a.iter().all(Option::is_none));
+
+        let a = p.next(b'\\');
         assert_eq!(p.state, State::Ground);
         assert!(a[1].is_none());
         assert!(a[2].is_none());
@@ -962,6 +1070,91 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn osc_replacement_escape_cancels_pending_command() {
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;abc" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        assert_eq!(State::OscEscape, p.state);
+
+        // `[` replaces the pending ST with a CSI and never dispatches the
+        // title. The CSI itself still works.
+        let a = p.next(b'[');
+        assert_eq!(State::CsiEntry, p.state);
+        assert!(a.iter().all(Option::is_none));
+        assert_no_actions(&p.next(b'1'));
+        let a = p.next(b'm');
+        assert!(matches!(a[1], Some(Action::CsiDispatch(_))));
+
+        // A second ESC also replaces the pending ST.
+        for &c in b"\x1b]0;def" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        let a = p.next(0x1B);
+        assert_eq!(State::Escape, p.state);
+        assert!(a.iter().all(Option::is_none));
+        assert_no_actions(&p.next(b'['));
+    }
+
+    #[test]
+    fn osc_can_sub_and_bel_end_distinctly() {
+        for (terminator, dispatched) in [(0x07, true), (0x18, false), (0x1A, false)] {
+            let mut p = Parser::new();
+            for &c in b"\x1b]0;abc" {
+                assert_no_actions(&p.next(c));
+            }
+            let a = p.next(terminator);
+            assert_eq!(State::Ground, p.state);
+            if dispatched {
+                assert!(matches!(
+                    a[0],
+                    Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { .. }))
+                ));
+            } else {
+                assert!(
+                    !a.iter()
+                        .flatten()
+                        .any(|action| matches!(action, Action::OscDispatch(_)))
+                );
+                assert!(matches!(a[1], Some(Action::Execute(c)) if c == terminator));
+            }
+        }
+    }
+
+    #[test]
+    fn osc_pending_st_requires_ascii_backslash() {
+        // A raw C1 ST is OSC payload data here, matching the existing parser
+        // policy. After ESC it is a replacement control, not the second byte
+        // of `ESC \`, so it cancels the pending command like Windows Terminal
+        // and the DCS path.
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;abc" {
+            assert_no_actions(&p.next(c));
+        }
+        assert_no_actions(&p.next(0x1B));
+        let a = p.next(0x9C);
+        assert_eq!(State::Ground, p.state);
+        assert!(
+            !a.iter()
+                .flatten()
+                .any(|action| matches!(action, Action::OscDispatch(_)))
+        );
+
+        // Inside the payload, 0x9C remains data and the title completes at BEL.
+        let mut p = Parser::new();
+        for &c in b"\x1b]0;a\x9cb" {
+            assert_no_actions(&p.next(c));
+        }
+        let a = p.next(0x07);
+        assert!(matches!(
+            &a[0],
+            Some(Action::OscDispatch(osc::Command::ChangeWindowTitle { title })) if title == b"a\x9cb"
+        ));
     }
 
     // https://github.com/darrenstarr/VtNetCore/pull/14
@@ -1158,6 +1351,55 @@ mod tests {
                 assert_eq!(hook.final_, b'p');
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    fn start_decrqss(p: &mut Parser) {
+        for &c in b"\x1bP$" {
+            assert_no_actions(&p.next(c));
+        }
+        let a = p.next(b'q');
+        assert!(matches!(a[2], Some(Action::DcsHook(_))));
+    }
+
+    #[test]
+    fn dcs_st_requires_both_esc_and_backslash() {
+        let mut p = Parser::new();
+        start_decrqss(&mut p);
+
+        // ESC alone leaves the DCS command pending.
+        assert_no_actions(&p.next(0x1B));
+        assert_eq!(State::DcsEscape, p.state);
+
+        let a = p.next(b'\\');
+        assert_eq!(State::Ground, p.state);
+        assert!(matches!(a, [Some(Action::DcsUnhook(true)), None, None]));
+    }
+
+    #[test]
+    fn dcs_replacement_sequence_aborts_pending_st() {
+        let mut p = Parser::new();
+        start_decrqss(&mut p);
+        assert_no_actions(&p.next(0x1B));
+
+        let a = p.next(b'[');
+        assert_eq!(State::CsiEntry, p.state);
+        assert!(matches!(a[0], Some(Action::DcsUnhook(false))));
+        assert!(a[1].is_none());
+        assert!(a[2].is_none());
+    }
+
+    #[test]
+    fn dcs_can_and_sub_abort_without_st() {
+        for terminator in [0x18, 0x1A] {
+            let mut p = Parser::new();
+            start_decrqss(&mut p);
+
+            let a = p.next(terminator);
+            assert_eq!(State::Ground, p.state);
+            assert!(matches!(a[0], Some(Action::DcsUnhook(false))));
+            assert!(matches!(a[1], Some(Action::Execute(c)) if c == terminator));
+            assert!(a[2].is_none());
         }
     }
 

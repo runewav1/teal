@@ -601,6 +601,8 @@ impl Terminal {
             cursor_positioned_by_client: 0,
         };
         result.flags.xt_checksum = opts.default_xt_checksum;
+        result.set_mouse_event(mouse::Event::None);
+        result.set_mouse_format(mouse::Format::X10);
         result.set_cursor_style(ansi::CursorStyle::Default);
         Ok(result)
     }
@@ -3132,6 +3134,22 @@ impl Terminal {
         resp
     }
 
+    /// Set the tracking selector and the corresponding reportable mode bits.
+    pub(super) fn set_mouse_event(&mut self, event: mouse::Event) {
+        self.flags.mouse_event = event;
+        for mode in super::modes::MOUSE_EVENT_MODES {
+            self.modes.set(mode, mode.mouse_event() == Some(event));
+        }
+    }
+
+    /// Set the coordinate encoding and the corresponding reportable mode bits.
+    pub(super) fn set_mouse_format(&mut self, format: mouse::Format) {
+        self.flags.mouse_format = format;
+        for mode in super::modes::MOUSE_FORMAT_MODES {
+            self.modes.set(mode, mode.mouse_format() == Some(format));
+        }
+    }
+
     /// Set the Kitty graphics storage limit for all screens.
     pub fn set_kitty_graphics_size_limit(&mut self, limit: usize) {
         for key in [Key::Primary, Key::Alternate] {
@@ -3575,6 +3593,8 @@ impl Terminal {
             ..Flags::default()
         };
         self.modes.reset();
+        self.set_mouse_event(mouse::Event::None);
+        self.set_mouse_format(mouse::Format::X10);
         self.tabstops.reset(TABSTOP_INTERVAL);
         self.previous_char = None;
         self.pwd.clear();
