@@ -98,7 +98,7 @@ impl Source {
         }
 
         for cap in self.capabilities {
-            if hex_encode(cap.name.as_bytes()) != key_upper {
+            if !hex_eq(cap.name.as_bytes(), &key_upper) {
                 continue;
             }
 
@@ -128,15 +128,33 @@ pub const GHOSTTY: Source = Source {
     capabilities: &CAPABILITIES,
 };
 
+/// Uppercase hex digits used by XTGETTCAP encoding.
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// Encode bytes as uppercase hex.
 fn hex_encode(bytes: &[u8]) -> Vec<u8> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)]);
-        out.push(HEX[usize::from(b & 0x0F)]);
+        out.push(HEX_UPPER[usize::from(b >> 4)]);
+        out.push(HEX_UPPER[usize::from(b & 0x0F)]);
     }
     out
+}
+
+/// Return whether `hex` is exactly the uppercase hex encoding of `bytes`.
+///
+/// This is the allocation-free equivalent of `hex_encode(bytes) == hex`, used
+/// for the per-capability lookup so a request does not allocate once per
+/// capability.
+fn hex_eq(bytes: &[u8], hex: &[u8]) -> bool {
+    if hex.len() != bytes.len() * 2 {
+        return false;
+    }
+
+    bytes.iter().enumerate().all(|(i, &b)| {
+        hex[i * 2] == HEX_UPPER[usize::from(b >> 4)]
+            && hex[i * 2 + 1] == HEX_UPPER[usize::from(b & 0x0F)]
+    })
 }
 
 /// Encode one XTGETTCAP response.
