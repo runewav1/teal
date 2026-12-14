@@ -17,7 +17,7 @@ pub mod cell_glyph;
 /// Terminal grid padding color policy.
 pub mod padding;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod text_sizing;
 
 // The trail compares floating-point decays directly to mirror Kitty; the

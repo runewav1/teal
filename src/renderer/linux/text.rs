@@ -15,13 +15,14 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, ShapedRun};
+use crate::renderer::text_sizing::{BlockPaint, QuadKind, alignment, cell_shaped_runs, draw_row};
 use crate::renderer::{CellColor, ColorConfig, PaneFrame, SurfaceRect};
 use crate::terminal::color::{CellColorOverride, RGB};
 use crate::terminal::cursor;
 use crate::terminal::page::{Cell as PageCell, ContentTag, Wide};
 use crate::terminal::render::{Dirty, RenderCell, RenderState};
 use crate::terminal::style::{Fg, Style};
-use crate::terminal::text_sizing::{FractionalSize, HAlign, VAlign};
+use crate::terminal::text_sizing::FractionalSize;
 
 /// One instance describes one screen-aligned quad. The layout matches the
 /// DX12 backend exactly so the shaders and geometry math stay comparable.
@@ -515,17 +516,17 @@ fn fill_pane_geometry(
     );
 
     let cursor = CursorState::new(state, colors, [cell_width, cell_height], focused);
-    // A block cursor changes glyph colors. Refresh both affected rows when it
-    // moves or changes appearance, even if their cells are clean.
-    let cursor_rows = if geometry.cursor != cursor {
-        [geometry.cursor, cursor]
-            .map(|cursor| cursor.filter(CursorState::is_block).map(|cursor| cursor.y))
+    // A block cursor changes glyph colors. Refresh its old and new rows when
+    // it moves or changes appearance, even if their cells are clean.
+    let changed_cursors = if geometry.cursor != cursor {
+        [geometry.cursor, cursor].map(|cursor| cursor.filter(CursorState::is_block))
     } else {
         [None; 2]
     };
 
     let bg_cells = Arc::make_mut(&mut geometry.bg_cells);
     let mut ligature_run = cache.terminal_ligatures().then(CellGlyphRun::default);
+    let mut block_paint = Vec::new();
     for (y, row) in state
         .row_data
         .iter()
@@ -534,7 +535,13 @@ fn fill_pane_geometry(
         .enumerate()
     {
         let y = y as u32;
-        if !all_rows && !row.dirty && !cursor_rows.contains(&Some(y)) {
+        if !all_rows
+            && !row.dirty
+            && !changed_cursors
+                .iter()
+                .flatten()
+                .any(|cursor| cursor.covers_row(y))
+        {
             continue;
         }
         let row_top = y as f32 * cell_height;
@@ -550,9 +557,12 @@ fn fill_pane_geometry(
         let mut has_background = false;
         let cursor_block_row = cursor
             .as_ref()
-            .is_some_and(|cursor| cursor.is_block() && cursor.y == y);
+            .is_some_and(|cursor| cursor.is_block() && cursor.covers_row(y));
         let plain_row = row.selection.is_none() && !cursor_block_row;
         let plain_fg = rgba(state.colors.foreground, 255);
+        if !row.text_blocks.is_empty() {
+            block_paint.resize(cols, BlockPaint::default());
+        }
 
         for (x, cell) in row.cells().enumerate().take(cols) {
             let x_u = x as u32;
@@ -562,8 +572,8 @@ fn fill_pane_geometry(
             if wide == Wide::SpacerTail {
                 continue;
             }
-            let text_block = cell.raw.text_block();
-            let fractional_size = if cell.raw.is_text_block() {
+            let is_text_block = cell.raw.is_text_block();
+            let fractional_size = if is_text_block {
                 None
             } else {
                 cell.raw.fractional_size()
@@ -576,7 +586,7 @@ fn fill_pane_geometry(
             let codepoint = cell.raw.codepoint();
             let plain = plain_row
                 && !link
-                && !cell.raw.is_text_block()
+                && !is_text_block
                 && fractional_size.is_none()
                 && cell.style == Style::DEFAULT
                 && !matches!(
@@ -605,7 +615,8 @@ fn fill_pane_geometry(
             let selected = row
                 .selection
                 .map(|selection| x_u >= u32::from(selection[0]) && x_u <= u32::from(selection[1]))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || (is_text_block && row.text_block_selected(x as u16));
 
             // Plain cells dominate real screens. Their default fg/bg skip two
             // style color resolutions per cell.
@@ -673,32 +684,29 @@ fn fill_pane_geometry(
             };
             let block_alpha = (block_opacity * 255.0).round() as u16;
 
-            if wide == Wide::SpacerHead
-                || cell.style.invisible()
-                || cell.raw.text_block_offset().is_some()
-            {
+            if is_text_block {
+                if !row.text_blocks.is_empty() {
+                    block_paint[x] = BlockPaint {
+                        style: cell.style,
+                        color: fg,
+                        underline_color: cell
+                            .style
+                            .resolved_underline_color(&state.colors.palette)
+                            .map_or(fg, |color| rgba(color, alpha)),
+                        link,
+                    };
+                }
+                if let Some(run) = ligature_run.as_mut() {
+                    run.flush(cache, [cell_width, baseline], &mut items);
+                }
+                continue;
+            }
+            if wide == Wide::SpacerHead || cell.style.invisible() {
                 continue;
             }
 
             let cell_origin_x = x_u as f32 * cell_width;
             let cell_width_px = cell_width * width_cells as f32;
-
-            if let Some(block) = text_block {
-                if let Some(run) = ligature_run.as_mut() {
-                    run.flush(cache, [cell_width, baseline], &mut items);
-                }
-                push_text_block(
-                    cache,
-                    &cell,
-                    block,
-                    [cell_origin_x, row_top],
-                    [cell_width, cell_height],
-                    baseline,
-                    fg,
-                    &mut items,
-                );
-                continue;
-            }
 
             if link || cell.style.underline() != crate::terminal::sgr::Underline::None {
                 let color = cell
@@ -854,6 +862,34 @@ fn fill_pane_geometry(
         }
         if let Some(run) = &mut ligature_run {
             run.flush(cache, [cell_width, baseline], &mut items);
+        }
+        if !row.text_blocks.is_empty() {
+            draw_row(
+                cache,
+                &row.text_blocks,
+                &block_paint,
+                [cell_width, cell_height],
+                row_top,
+                |quad| {
+                    let (layer, kind) = match quad.kind {
+                        QuadKind::Glyph(kind, page) => {
+                            (Layer::Text, BatchKind::Atlas { kind, page })
+                        }
+                        QuadKind::Decoration => (Layer::Background, BatchKind::Solid),
+                        QuadKind::Strike => (Layer::Overlay, BatchKind::Solid),
+                    };
+                    items.push((
+                        layer,
+                        kind,
+                        Instance {
+                            position: quad.position,
+                            size: quad.size,
+                            uv: quad.uv,
+                            color: quad.color,
+                        },
+                    ));
+                },
+            );
         }
 
         geometry.bg_row_count =
@@ -1244,81 +1280,6 @@ fn push_simple_glyph(
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_text_block(
-    cache: &mut GlyphCache,
-    cell: &RenderCell<'_>,
-    block: crate::terminal::text_sizing::TextBlock,
-    origin: [f32; 2],
-    cell_size: [f32; 2],
-    baseline: f32,
-    color: [u8; 4],
-    items: &mut Vec<(Layer, BatchKind, Instance)>,
-) {
-    let bold = cell.style.bold();
-    let factor = f32::from(block.scale);
-    let fraction = block.fraction.map_or(1.0, FractionalSize::factor);
-    let base_size = cache.stack().size_px();
-    // Use at most one additional atlas size for each integer scale. The
-    // fraction only changes geometry, so it cannot multiply the cache keys.
-    let raster_scale = if base_size * factor <= crate::font::PAGE_SIZE as f32 / 4.0 {
-        factor
-    } else {
-        1.0
-    };
-    let mut runs = cell_shaped_runs(cache, cell);
-    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-        glyph.x_advance *= raster_scale;
-        glyph.x_offset *= raster_scale;
-        glyph.y_offset *= raster_scale;
-    }
-    let advance: f32 = runs
-        .iter()
-        .flat_map(|run| &run.glyphs)
-        .map(|glyph| glyph.x_advance)
-        .sum();
-    let start = items.len();
-    position_glyph_runs(
-        |face, id| cache.glyph_at_size(face, id, bold, base_size * raster_scale),
-        &runs,
-        [origin[0], origin[1] + (baseline - origin[1]) * raster_scale],
-        None,
-        color,
-        |kind, instance| items.push((Layer::Text, kind, instance)),
-    );
-
-    let size = [
-        cell_size[0] * f32::from(block.columns()),
-        cell_size[1] * factor,
-    ];
-    let scale = factor * fraction / raster_scale;
-    let glyphs = &mut items[start..];
-    let left = glyphs
-        .iter()
-        .fold(origin[0], |left, (_, _, glyph)| left.min(glyph.position[0]));
-    let right = glyphs
-        .iter()
-        .fold(origin[0] + advance, |right, (_, _, glyph)| {
-            right.max(glyph.position[0] + glyph.size[0])
-        });
-    let scale_x = scale.min(size[0] / (right - left).max(1.0));
-    let mut offset = [0.0, 0.0];
-    if let Some(alignment) = block.fraction {
-        let align = text_alignment(alignment);
-        offset = [
-            (size[0] * (1.0 - fraction)).min((size[0] - (right - left) * scale_x).max(0.0))
-                * align[0],
-            size[1] * (1.0 - fraction) * align[1],
-        ];
-    }
-    transform_glyphs(
-        glyphs,
-        [left, origin[1]],
-        [origin[0] + offset[0], origin[1] + offset[1]],
-        [scale_x, scale],
-    );
-}
-
 /// Scale glyph quads about the top-left of their grid allocation. Grid
 /// backgrounds, selection, and cursor geometry remain at the original size.
 fn scale_cell_glyphs(
@@ -1328,26 +1289,12 @@ fn scale_cell_glyphs(
     size: FractionalSize,
 ) {
     let scale = size.factor();
-    let align = text_alignment(size);
+    let align = alignment(size);
     let target = [
         origin[0] + cell[0] * (1.0 - scale) * align[0],
         origin[1] + cell[1] * (1.0 - scale) * align[1],
     ];
     transform_glyphs(items, origin, target, [scale; 2]);
-}
-
-fn text_alignment(size: FractionalSize) -> [f32; 2] {
-    let horizontal = match size.halign {
-        HAlign::Left => 0.0,
-        HAlign::Right => 1.0,
-        HAlign::Center => 0.5,
-    };
-    let vertical = match size.valign {
-        VAlign::Top => 0.0,
-        VAlign::Bottom => 1.0,
-        VAlign::Center => 0.5,
-    };
-    [horizontal, vertical]
 }
 
 fn transform_glyphs(
@@ -1424,57 +1371,6 @@ fn position_glyph_runs<'a>(
     }
 }
 
-fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) -> Vec<ShapedRun> {
-    let bold = cell.style.bold();
-    let codepoint = cell.raw.codepoint();
-    if cell.grapheme.is_empty() {
-        let Some(ch) = char::from_u32(codepoint) else {
-            return Vec::new();
-        };
-        if ch == '\0' || ch == ' ' {
-            return Vec::new();
-        }
-        if !cache.has_terminal_features()
-            && let Some(run) = cache.shape_simple_style(ch, bold)
-        {
-            return vec![run];
-        }
-        let mut tmp = [0u8; 4];
-        let text = ch.encode_utf8(&mut tmp);
-        return cache.shape_terminal(text, bold);
-    }
-
-    let text = cell_text(cell);
-    if text.is_empty() || text == " " {
-        return Vec::new();
-    }
-    if !cache.has_terminal_features()
-        && bold
-        && text.chars().count() == 1
-        && let Some(ch) = text.chars().next()
-        && let Some(run) = cache.shape_simple_style(ch, true)
-    {
-        return vec![run];
-    }
-    cache.shape_terminal(&text, bold)
-}
-
-fn cell_text(cell: &RenderCell<'_>) -> String {
-    let mut text = String::new();
-    let codepoint = cell.raw.codepoint();
-    if codepoint != 0
-        && let Some(ch) = char::from_u32(codepoint)
-    {
-        text.push(ch);
-    }
-    for codepoint in cell.grapheme {
-        if let Some(ch) = char::from_u32(*codepoint) {
-            text.push(ch);
-        }
-    }
-    text
-}
-
 fn builder_index(builders: &mut Vec<BatchBuilder>, layer: Layer, kind: BatchKind) -> usize {
     match builders
         .iter()
@@ -1499,9 +1395,8 @@ const UNDERLINE_THICKNESS: f32 = 2.0;
 
 #[derive(Clone, Copy, PartialEq)]
 struct CursorState {
-    x: u32,
-    y: u32,
-    width_cells: u32,
+    /// Visible cells covered by the cursor: left, top, right, bottom.
+    bounds: [u16; 4],
     style: cursor::Style,
     color: [u8; 4],
     text_color: Option<CellColor>,
@@ -1550,10 +1445,14 @@ impl CursorState {
         } else {
             None
         };
+        let bounds = state.cursor.text_block.unwrap_or([
+            x,
+            viewport.y,
+            x.saturating_add(width_cells),
+            viewport.y.saturating_add(1),
+        ]);
         Some(Self {
-            x: u32::from(x),
-            y: u32::from(viewport.y),
-            width_cells,
+            bounds,
             style,
             color: rgba(color, unit_alpha(colors.cursor_opacity)),
             text_color,
@@ -1566,22 +1465,35 @@ impl CursorState {
         self.style == cursor::Style::Block
     }
 
-    const fn covers(&self, x: u32, y: u32) -> bool {
-        y == self.y && x >= self.x && x < self.x + self.width_cells
+    fn covers_row(&self, y: u32) -> bool {
+        (u32::from(self.bounds[1])..u32::from(self.bounds[3])).contains(&y)
+    }
+
+    fn covers(&self, x: u32, y: u32) -> bool {
+        self.covers_row(y) && (u32::from(self.bounds[0])..u32::from(self.bounds[2])).contains(&x)
+    }
+
+    fn grid_rect(&self) -> [f32; 4] {
+        let [left, top, right, bottom] = self.bounds.map(f32::from);
+        [
+            left * self.cell_width,
+            top * self.cell_height,
+            right * self.cell_width,
+            bottom * self.cell_height,
+        ]
     }
 
     /// The bounding rectangle of what [`Self::push_items`] draws.
     fn drawn(self) -> DrawnCursor {
-        let x = self.x as f32 * self.cell_width;
-        let y = self.y as f32 * self.cell_height;
-        let width = self.cell_width * self.width_cells as f32;
-        let height = self.cell_height;
+        let [x, y, right, bottom] = self.grid_rect();
+        let width = right - x;
+        let height = bottom - y;
         let rect = match self.style {
-            cursor::Style::Block | cursor::Style::BlockHollow => [x, y, x + width, y + height],
-            cursor::Style::Bar => [x, y, x + BAR_WIDTH.min(width), y + height],
+            cursor::Style::Block | cursor::Style::BlockHollow => [x, y, right, bottom],
+            cursor::Style::Bar => [x, y, x + BAR_WIDTH.min(width), bottom],
             cursor::Style::Underline => {
                 let thickness = UNDERLINE_THICKNESS.min(height);
-                [x, y + height - thickness, x + width, y + height]
+                [x, bottom - thickness, right, bottom]
             }
         };
         DrawnCursor {
@@ -1591,10 +1503,9 @@ impl CursorState {
     }
 
     fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {
-        let x = self.x as f32 * self.cell_width;
-        let y = self.y as f32 * self.cell_height;
-        let width = self.cell_width * self.width_cells as f32;
-        let height = self.cell_height;
+        let [x, y, right, bottom] = self.grid_rect();
+        let width = right - x;
+        let height = bottom - y;
 
         match self.style {
             cursor::Style::Block => {
@@ -1696,6 +1607,83 @@ mod tests {
         let mut state = RenderState::new();
         state.update(&mut terminal);
         state
+    }
+
+    #[test]
+    fn osc_text_sizing_clips_and_follows_the_visible_rows() {
+        let mut terminal = Terminal::init(Options {
+            cols: 12,
+            rows: 4,
+            ..Options::default()
+        })
+        .unwrap();
+        // SAFETY: the terminal stays alive; the stream rebinds it for each feed.
+        let mut stream = unsafe { terminal.vt_stream() };
+        stream.next_slice_with(
+            b"\x1b[1;2H\x1b]66;s=3:w=1;M\x07\x1b[2;8H\x1b]66;s=3:w=1:x=1:y=1:c=1:r=1;M\x1b\\",
+            &mut terminal,
+        );
+        let mut state = RenderState::new();
+        let mut cache = GlyphCache::new(FontStack::load(None, 16.0).unwrap());
+        let colors = ColorConfig::default();
+        let mut build = |state: &RenderState, focused| {
+            build_pane_geometry(
+                &mut cache,
+                state,
+                &colors,
+                focused,
+                &mut Vec::new(),
+                1.0,
+                false,
+            )
+            .unwrap()
+        };
+        state.update(&mut terminal);
+        let original = build(&state, false);
+        let [w, h] = original.cell_size;
+        assert_eq!(original.rows[1].items.len(), 2);
+        // The part repeats the second column of the full glyph's second row,
+        // moved to its own cell.
+        let full = original.rows[1].items[0].2;
+        let mut expected = full;
+        assert!(crate::renderer::text_sizing::clip_quad(
+            &mut expected.position,
+            &mut expected.size,
+            &mut expected.uv,
+            [2.0 * w, h, 3.0 * w, 2.0 * h]
+        ));
+        expected.position[0] += 5.0 * w;
+        let partial = original.rows[1]
+            .items
+            .iter()
+            .map(|item| item.2)
+            .find(|instance| instance.position[0] > 6.0 * w)
+            .expect("partial glyph");
+        assert_eq!(partial.position, expected.position);
+        assert_eq!(partial.size, expected.size);
+        for (a, b) in partial.uv.into_iter().zip(expected.uv) {
+            assert!((a - b).abs() <= f32::EPSILON);
+        }
+        assert!(partial.size[0] < full.size[0]);
+
+        // Scrolling the anchor row away keeps the lower rows at the same look.
+        stream.next_slice_with(b"\x1b[4;1H\n\x1b[1;2H", &mut terminal);
+        state.update(&mut terminal);
+        let scrolled = build(&state, false);
+        for (before, after) in original.rows[1..3].iter().zip(&scrolled.rows[..2]) {
+            assert_eq!(before.items.len(), after.items.len());
+            for ((_, _, old), (_, _, new)) in before.items.iter().zip(&after.items) {
+                assert_eq!(new.position, [old.position[0], old.position[1] - h]);
+                assert_eq!(new.size, old.size);
+                assert_eq!(new.uv, old.uv);
+            }
+        }
+
+        state.cursor.visual_style = cursor::Style::Block;
+        assert_eq!(
+            build(&state, true).cursor.unwrap().drawn().rect,
+            [w, 0.0, 4.0 * w, 2.0 * h]
+        );
     }
 
     #[test]
