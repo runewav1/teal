@@ -874,6 +874,9 @@ pub enum ContinuationError {
     Unavailable,
 }
 
+/// Codepoints decoded into one stack buffer before a bulk print dispatch.
+const UTF8_BATCH: usize = 256;
+
 /// A stream of terminal control characters.
 pub struct Stream<H: Handler> {
     pub handler: H,
@@ -1229,31 +1232,63 @@ impl<H: Handler> Stream<H> {
     /// Decode complete UTF-8 text up to a C0 byte. Leave any invalid or
     /// incomplete suffix to the streaming decoder so error recovery and
     /// continuation tracking are identical to byte-at-a-time input.
+    ///
+    /// Decoded codepoints are handed to the handler in runs. That keeps the
+    /// per-codepoint parser dispatch out of mixed text and lets terminal
+    /// handlers write narrow runs in bulk. C1 controls decoded from UTF-8 are
+    /// dropped here, matching [`Self::handle_codepoint`].
     fn consume_utf8_run(&mut self, input: &[u8]) -> usize {
         if input.len() < 16 || !crate::simd::simd_enabled() {
             return 0;
         }
-        // Bound the scan so a stream of invalid lead bytes cannot make each
-        // scalar recovery rescan the remainder of a large feed.
-        let input = &input[..input.len().min(256)];
         let run = &input[..crate::simd::osc_payload_run(input)];
         let text = match std::str::from_utf8(run) {
             Ok(text) => text,
             Err(error) => std::str::from_utf8(&run[..error.valid_up_to()])
                 .expect("valid_up_to always ends on a UTF-8 boundary"),
         };
-        let mut chars = text.chars();
-        loop {
-            let remaining = chars.as_str();
-            let Some(ch) = chars.next() else { break };
-            if ch.is_ascii() {
-                let bytes = remaining.as_bytes();
-                let count = 1 + crate::simd::printable_ascii_run(&bytes[1..]);
-                self.handler.print_ascii(&bytes[..count]);
-                chars = remaining[count..].chars();
-            } else {
-                self.handle_codepoint(u32::from(ch));
+        if text.is_empty() {
+            return 0;
+        }
+
+        // Printable ASCII stays in byte form and goes through the dedicated
+        // ASCII printer; non-ASCII codepoints are accumulated into runs. This
+        // keeps sparse text (an accent in an ASCII line) on the cheap ASCII
+        // path while still batching runs of CJK, emoji, or Cyrillic.
+        let bytes = text.as_bytes();
+        let mut cps = [0u32; UTF8_BATCH];
+        let mut len = 0;
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if bytes[offset] < 0x80 {
+                if len > 0 {
+                    self.handler.print_slice(&cps[..len]);
+                    len = 0;
+                }
+                let run = crate::simd::printable_ascii_run(&bytes[offset..]);
+                debug_assert!(run > 0, "text run contains an ASCII C0 control");
+                self.handler.print_ascii(&bytes[offset..offset + run]);
+                offset += run;
+                continue;
             }
+
+            let ch = text[offset..].chars().next().expect("valid UTF-8");
+            offset += ch.len_utf8();
+            let cp = u32::from(ch);
+            // C1 controls decoded from UTF-8 are ignored, matching xterm.
+            // C0 cannot appear here because the byte scan stopped before it.
+            if (0x80..=0x9F).contains(&cp) {
+                continue;
+            }
+            cps[len] = cp;
+            len += 1;
+            if len == cps.len() {
+                self.handler.print_slice(&cps);
+                len = 0;
+            }
+        }
+        if len > 0 {
+            self.handler.print_slice(&cps[..len]);
         }
         text.len()
     }

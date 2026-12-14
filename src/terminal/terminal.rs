@@ -18,10 +18,11 @@
 //! - The pwd and title are plain byte vectors. Upstream keeps a trailing NUL
 //!   sentinel; [`Terminal::get_pwd`] and [`Terminal::get_title`] return borrowed
 //!   byte slices instead of sentinel-terminated slices.
-//! - The optimized SIMD `printSlice` batching is not reproduced. The public
-//!   entry points are semantically identical to calling [`Terminal::print`] for
-//!   each codepoint, which is the documented contract upstream and what the
-//!   differential tests exercise.
+//! - [`Terminal::print_slice`] batches runs of codepoints that `Screen` would
+//!   write as one narrow cell each and falls back to [`Terminal::print`] for
+//!   every other codepoint. The public entry points stay semantically
+//!   identical to printing one codepoint at a time, which the differential
+//!   tests exercise.
 //! - `xt_checksum` uses the concurrently ported [`super::xt_checksum`] types.
 //!   [`Terminal::rect_xt_checksum`] resolves the request against the active
 //!   screen and honors origin mode.
@@ -549,6 +550,32 @@ fn is_printable_ascii(cp: u32) -> bool {
     (0x20..=0x7E).contains(&cp)
 }
 
+/// Whether a codepoint may join a bulk narrow-cell run.
+///
+/// The batched writer bypasses the per-cell width and grapheme handling in
+/// `Screen::print_with_options`, so a codepoint is only eligible when that
+/// path would write exactly one narrow cell with no clustering:
+///
+/// - printable ASCII is always one narrow cell;
+/// - any other codepoint must have terminal width one, and
+/// - with grapheme clustering enabled, only codepoints at or below `0xFF`
+///   skip the clustering branch (`Terminal::print` only clusters above that).
+///
+/// The Kitty placeholder is excluded because `print` records its cursor
+/// position after writing; a bulk run cannot do that per cell.
+fn is_batchable_narrow(cp: u32, grapheme_cluster: bool) -> bool {
+    if is_printable_ascii(cp) {
+        return true;
+    }
+    if cp > 0x10FFFF || cp == kitty::graphics::PLACEHOLDER {
+        return false;
+    }
+    if grapheme_cluster && cp > 0xFF {
+        return false;
+    }
+    screen::codepoint_width(cp) == 1
+}
+
 impl Terminal {
     /// Initialize a terminal.
     pub fn init(opts: Options) -> Result<Self, InitError> {
@@ -840,13 +867,15 @@ impl Terminal {
             return Ok(());
         }
 
-        // Batch prefixes of printable ASCII. Anything else (non-ASCII,
-        // controls, insert mode is already excluded) goes through `print`,
-        // which is the reference implementation for every edge case.
+        // Batch runs that `Screen` would write as one narrow cell each.
+        // Anything else (wide or zero-width codepoints, grapheme clusters,
+        // the Kitty placeholder, insert mode) goes through `print`, which is
+        // the reference implementation for every edge case.
+        let grapheme_cluster = self.modes.get(Mode::GraphemeCluster);
         let mut i = 0;
         while i < cps.len() {
             let start = i;
-            while i < cps.len() && is_printable_ascii(cps[i]) {
+            while i < cps.len() && is_batchable_narrow(cps[i], grapheme_cluster) {
                 i += 1;
             }
 
