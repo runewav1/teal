@@ -875,6 +875,7 @@ fn fill_pane_geometry(
                         QuadKind::Glyph(kind, page) => {
                             (Layer::Text, BatchKind::Atlas { kind, page })
                         }
+                        QuadKind::Cell => (Layer::Text, BatchKind::Solid),
                         QuadKind::Decoration => (Layer::Background, BatchKind::Solid),
                         QuadKind::Strike => (Layer::Overlay, BatchKind::Solid),
                     };
