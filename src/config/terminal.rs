@@ -428,7 +428,7 @@ impl Default for TerminalConfig {
             vt_window_resize_allowed: false,
             vt_xt_checksum_report: false,
             vt_xt_checksum_extension: XtChecksumExtension::default(),
-            term: "xterm-ghostty".to_owned(),
+            term: crate::terminal::terminfo::DEFAULT_TERM.to_owned(),
             enquiry_response: String::new(),
         }
     }
@@ -441,7 +441,7 @@ impl TerminalConfig {
 
         // Prevent setting TERM to an empty string.
         if self.term.is_empty() {
-            self.term = "xterm-ghostty".to_owned();
+            self.term = crate::terminal::terminfo::DEFAULT_TERM.to_owned();
         }
     }
 }

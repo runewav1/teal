@@ -37,6 +37,7 @@ use crate::terminal::terminal::{
     CellSizePx, Colors as TerminalColors, Options as TerminalOptions, Resize as TerminalResize,
     ScrollViewport, Terminal,
 };
+use crate::terminal::terminfo::DEFAULT_TERM;
 use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
 
@@ -313,9 +314,7 @@ impl Session {
             })
             .map_err(|err| anyhow!("failed to size the terminal: {err:?}"))?;
 
-        let terminfo_name = builder
-            .get_env("TERM")
-            .map(|term| term.to_string_lossy().into_owned().into_bytes());
+        let terminfo_name = terminfo_name(&builder);
         let program = builder
             .get_argv()
             .first()
@@ -1346,13 +1345,8 @@ const fn xt_checksum_flags(extension: XtChecksumExtension) -> xt_checksum::Flags
     }
 }
 
-/// `TERM` used when the configured `term` is Ghostty's default. Teal does not
-/// ship the `xterm-ghostty` terminfo entry, so advertising it would break
-/// curses programs, WSL, and ssh sessions that cannot find it.
-const DEFAULT_TERM: &str = "xterm-256color";
-
-/// Ghostty's default `term`, replaced by [`DEFAULT_TERM`].
-const GHOSTTY_TERM: &str = "xterm-ghostty";
+/// Default used by old Teal configs. Keep resolving it to the portable entry.
+const LEGACY_TERM: &str = "xterm-ghostty";
 
 /// Build the child process from the configuration. Prefer the `-e` tail,
 /// else `initial-command` for the first surface, else `command`, else the platform default
@@ -1385,6 +1379,13 @@ fn launch_command(
     configure_command(builder, config, cwd_override)
 }
 
+/// The final launch `TERM` bytes answered for XTGETTCAP `TN`.
+fn terminfo_name(builder: &CommandBuilder) -> Option<Vec<u8>> {
+    builder
+        .get_env("TERM")
+        .map(|term| term.to_string_lossy().into_owned().into_bytes())
+}
+
 fn configure_command(
     mut builder: CommandBuilder,
     config: &Config,
@@ -1397,7 +1398,7 @@ fn configure_command(
     }
 
     let term = match config.terminal.term.as_str() {
-        "" | GHOSTTY_TERM => DEFAULT_TERM,
+        "" | LEGACY_TERM => DEFAULT_TERM,
         term => term,
     };
     builder.env("TERM", term);
@@ -1700,6 +1701,27 @@ mod tests {
         assert_eq!(term(&config).as_deref(), Some(DEFAULT_TERM));
         config.terminal.term = "xterm-kitty".to_owned();
         assert_eq!(term(&config).as_deref(), Some("xterm-kitty"));
+    }
+
+    #[test]
+    fn terminfo_name_uses_the_final_launch_environment() {
+        let mut config = Config::default();
+        let name = |config: &Config| terminfo_name(&launch_command(config, None, None));
+
+        assert_eq!(name(&config).as_deref(), Some(DEFAULT_TERM.as_bytes()));
+
+        config.terminal.term = LEGACY_TERM.to_owned();
+        assert_eq!(name(&config).as_deref(), Some(DEFAULT_TERM.as_bytes()));
+
+        config.terminal.term = "xterm-kitty".to_owned();
+        assert_eq!(name(&config).as_deref(), Some(b"xterm-kitty".as_slice()));
+
+        // An explicit environment entry is applied after the configured term.
+        config.app.env.parse("TERM=screen-256color").unwrap();
+        assert_eq!(
+            name(&config).as_deref(),
+            Some(b"screen-256color".as_slice())
+        );
     }
 
     #[test]

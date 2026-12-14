@@ -10,10 +10,19 @@
 //! new crate-level module.
 //!
 //! Ghostty builds the XTGETTCAP lookup as a comptime `StaticStringMap`. This
-//! port stores the same capability list and computes the response on demand.
-//! Values are identical, including the distinction between parameterized
-//! strings (returned in terminfo source form) and non-parameterized strings
-//! (with `\E` and `^X` translated).
+//! port stores the capability list and computes the response on demand.
+//! Values follow Ghostty's encoding, including the distinction between
+//! parameterized strings (returned in terminfo source form) and
+//! non-parameterized strings (with terminfo escapes translated).
+//!
+//! Teal omits the Ghostty capabilities it does not implement:
+//!
+//! - `hs` (status line): Teal accepts DECSASD but drops status-line output.
+//! - `mc5i` (printer): media-copy printer control is not implemented.
+//! - `Su` and `Smulx`: the renderer draws only solid underlines, so colored
+//!   underline support does not imply styled underlines. `Setulc` remains
+//!   advertised because underline colors are rendered, as do `Smol`/`Rmol`
+//!   for overlines.
 
 /// A terminfo source entry.
 #[derive(Debug, Clone, Copy)]
@@ -122,8 +131,11 @@ impl Source {
     }
 }
 
-/// Ghostty's terminfo entry.
-pub const GHOSTTY: Source = Source {
+/// Portable TERM default; Teal does not require a custom terminfo entry.
+pub const DEFAULT_TERM: &str = "xterm-256color";
+
+/// Teal's queryable capabilities, adapted from Ghostty's terminfo entry.
+pub const TEAL: Source = Source {
     names: &NAMES,
     capabilities: &CAPABILITIES,
 };
@@ -178,34 +190,68 @@ fn decode_value(value: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'E') {
-            out.push(0x1B);
-            i += 2;
-            continue;
-        }
+        match bytes[i] {
+            b'\\' => {
+                let Some(&next) = bytes.get(i + 1) else {
+                    out.push(b'\\');
+                    break;
+                };
 
-        if bytes[i] == b'^'
-            && let Some(&next) = bytes.get(i + 1)
-        {
-            let decoded = if next == b'?' {
-                0x7F
-            } else {
-                next.wrapping_sub(64)
-            };
-            out.push(decoded);
-            i += 2;
-            continue;
-        }
+                match next {
+                    b'E' | b'e' => out.push(0x1B),
+                    b'n' | b'l' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b's' => out.push(b' '),
+                    b'^' | b'\\' | b',' | b':' => out.push(next),
+                    b'0'..=b'7' => {
+                        let mut byte = 0u8;
+                        let mut digits = 0;
+                        while digits < 3 {
+                            let Some(&digit @ b'0'..=b'7') = bytes.get(i + 1 + digits) else {
+                                break;
+                            };
+                            byte = byte.wrapping_mul(8).wrapping_add(digit - b'0');
+                            digits += 1;
+                        }
 
-        out.push(bytes[i]);
-        i += 1;
+                        // Terminfo represents NUL as 0x80 in compiled strings.
+                        out.push(if byte == 0 { 0x80 } else { byte });
+                        i += 1 + digits;
+                        continue;
+                    }
+                    _ => {
+                        // Keep unknown escapes intact rather than dropping data.
+                        out.push(b'\\');
+                        out.push(next);
+                    }
+                }
+
+                i += 2;
+            }
+            b'^' => {
+                if let Some(&next) = bytes.get(i + 1) {
+                    out.push(if next == b'?' { 0x7F } else { next & 0x1F });
+                    i += 2;
+                } else {
+                    out.push(b'^');
+                    i += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
     }
     out
 }
 
-pub const NAMES: [&str; 3] = ["xterm-ghostty", "ghostty", "Ghostty terminal emulator"];
+pub const NAMES: [&str; 2] = [DEFAULT_TERM, "Teal terminal emulator"];
 
-pub const CAPABILITIES: [Capability; 270] = [
+pub const CAPABILITIES: [Capability; 266] = [
     Capability {
         name: "am",
         value: Value::Boolean,
@@ -219,15 +265,7 @@ pub const CAPABILITIES: [Capability; 270] = [
         value: Value::Boolean,
     },
     Capability {
-        name: "hs",
-        value: Value::Boolean,
-    },
-    Capability {
         name: "km",
-        value: Value::Boolean,
-    },
-    Capability {
-        name: "mc5i",
         value: Value::Boolean,
     },
     Capability {
@@ -252,10 +290,6 @@ pub const CAPABILITIES: [Capability; 270] = [
     },
     Capability {
         name: "Tc",
-        value: Value::Boolean,
-    },
-    Capability {
-        name: "Su",
         value: Value::Boolean,
     },
     Capability {
@@ -291,10 +325,6 @@ pub const CAPABILITIES: [Capability; 270] = [
         value: Value::String(
             "++\\,\\,--..00``aaffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~",
         ),
-    },
-    Capability {
-        name: "Smulx",
-        value: Value::String("\\E[4:%p1%dm"),
     },
     Capability {
         name: "Smol",
@@ -1350,6 +1380,79 @@ mod tests {
         assert_eq!(
             Some(b"\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\".to_vec()),
             response(src, "Smulx")
+        );
+    }
+
+    #[test]
+    fn xtgettcap_unescapes_nonparameterized_values() {
+        // Real table entries that use terminfo source escapes rather than
+        // parameter substitutions.
+        assert_eq!(
+            Some(b"\x1bP1+r6372=0D\x1b\\".to_vec()),
+            response(TEAL, "cr")
+        );
+        assert_eq!(
+            Some(b"\x1bP1+r696E64=0A\x1b\\".to_vec()),
+            response(TEAL, "ind")
+        );
+        assert_eq!(
+            Some(b"\x1bP1+r6F63=1B5D31303407\x1b\\".to_vec()),
+            response(TEAL, "oc")
+        );
+        assert_eq!(
+            Some(b"\x1bP1+r64736C=1B5D323B07\x1b\\".to_vec()),
+            response(TEAL, "dsl")
+        );
+        assert_eq!(
+            Some(encode_response(
+                &hex_encode(b"rv"),
+                b"\x1b\\[[0-9]+;[0-9]+;[0-9]+c"
+            )),
+            response(TEAL, "rv")
+        );
+        assert_eq!(
+            Some(encode_response(
+                &hex_encode(b"xr"),
+                b"\x1bP>\\|[ -~]+a\x1b\\"
+            )),
+            response(TEAL, "xr")
+        );
+        assert_eq!(
+            Some(encode_response(
+                &hex_encode(b"acsc"),
+                b"++,,--..00``aaffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~"
+            )),
+            response(TEAL, "acsc")
+        );
+    }
+
+    #[test]
+    fn decodes_terminfo_source_escapes() {
+        assert_eq!(decode_value("\\E\\e"), b"\x1b\x1b");
+        assert_eq!(decode_value("\\n\\l"), b"\n\n");
+        assert_eq!(decode_value("\\r\\t\\b\\f\\s"), b"\r\t\x08\x0c ");
+        assert_eq!(decode_value("\\^"), b"^");
+        assert_eq!(decode_value("\\\\"), b"\\");
+        assert_eq!(decode_value("\\,"), b",");
+        assert_eq!(decode_value("\\:"), b":");
+        assert_eq!(decode_value("\\007"), b"\x07");
+        assert_eq!(decode_value("^?"), b"\x7f");
+        assert_eq!(decode_value("^A"), b"\x01");
+        assert_eq!(decode_value("\\0"), b"\x80");
+    }
+
+    #[test]
+    fn xtgettcap_parameterized_values_keep_source_form() {
+        assert_eq!(
+            Some(encode_response(
+                &hex_encode(b"Ms"),
+                b"\\E]52;%p1%s;%p2%s\\007"
+            )),
+            response(TEAL, "Ms")
+        );
+        assert_eq!(
+            Some(encode_response(&hex_encode(b"Ss"), b"\\E[%p1%d q")),
+            response(TEAL, "Ss")
         );
     }
 

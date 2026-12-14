@@ -214,6 +214,10 @@ pub struct Effects {
     /// The program wrote to a clipboard.
     pub clipboard_write: Option<for<'a> fn(&mut Handler, clipboard::Write<'a>)>,
 
+    /// Optional live policy for advertising OSC 52 writes (`Ms`).
+    /// A clipboard write effect must also be installed.
+    pub clipboard_write_allowed: Option<fn(&Handler) -> bool>,
+
     /// The program requested clipboard contents.
     pub clipboard_read: Option<for<'a> fn(&mut Handler, clipboard::Read<'a>)>,
 
@@ -246,6 +250,7 @@ impl Effects {
         reset: None,
         resize_window: None,
         clipboard_write: None,
+        clipboard_write_allowed: None,
         clipboard_read: None,
         xtversion: None,
         render_hold: None,
@@ -1233,7 +1238,7 @@ impl Handler {
             return;
         }
         let version = if version.is_empty() {
-            b"libghostty".as_slice()
+            concat!("Teal ", env!("CARGO_PKG_VERSION")).as_bytes()
         } else {
             version.as_slice()
         };
@@ -2196,12 +2201,23 @@ impl Handler {
                         self.write_terminfo_name();
                         continue;
                     }
-                    if let Some(response) = terminfo::GHOSTTY.xtgettcap_response(key) {
+                    if key == b"4D73" && !self.clipboard_write_advertised() {
+                        continue;
+                    }
+                    if let Some(response) = terminfo::TEAL.xtgettcap_response(key) {
                         self.write_pty(&response);
                     }
                 }
             }
         }
+    }
+
+    fn clipboard_write_advertised(&self) -> bool {
+        self.effects.clipboard_write.is_some()
+            && self
+                .effects
+                .clipboard_write_allowed
+                .is_none_or(|allowed| allowed(self))
     }
 
     fn write_terminfo_name(&mut self) {
@@ -3282,6 +3298,44 @@ mod tests {
         s.next_slice(b"\x1bP+q5A5A\x1b\\");
         assert_eq!(0, cap(|c| c.write_count));
         assert!(!s.handler.semantic_failure);
+    }
+
+    #[test]
+    fn xtgettcap_suppresses_unimplemented_extensions() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // Su;Smol;Smulx;hs;mc5i;Rmol: reply to both supported keys in order.
+        s.next_slice(b"\x1bP+q5375;536D6F6C;536D756C78;6873;6D633569;526D6F6C\x1b\\");
+        expect_write("\x1bP1+r536D6F6C=1B5B35336D\x1b\\\x1bP1+r526D6F6C=1B5B35356D\x1b\\");
+    }
+
+    #[test]
+    fn xtgettcap_advertises_ms_only_with_a_permitted_write_path() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+
+        // No host write effect: no advertisement.
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // A bare sink without a policy callback may advertise.
+        s.handler.effects.clipboard_write = Some(clipboard_write);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        expect_write("\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\");
+        take_writes();
+
+        // The host policy callback can deny it even though the sink exists.
+        s.handler.effects.clipboard_write_allowed = Some(|_| false);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        assert_eq!(0, cap(|c| c.write_count));
+
+        // And allow it again when the configuration changes.
+        s.handler.effects.clipboard_write_allowed = Some(|_| true);
+        s.next_slice(b"\x1bP+q4D73\x1b\\");
+        expect_write("\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\");
     }
 
     #[test]
@@ -5696,7 +5750,7 @@ mod tests {
         let mut t = terminal(80, 24);
         let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
         s.next_slice(b"\x1b[>0q");
-        expect_write("\x1bP>|libghostty\x1b\\");
+        expect_write(concat!("\x1bP>|Teal ", env!("CARGO_PKG_VERSION"), "\x1b\\"));
     }
 
     #[test]
@@ -5723,7 +5777,7 @@ mod tests {
             h.effects.xtversion = Some(xtversion);
         });
         s.next_slice(b"\x1b[>0q");
-        expect_write("\x1bP>|libghostty\x1b\\");
+        expect_write(concat!("\x1bP>|Teal ", env!("CARGO_PKG_VERSION"), "\x1b\\"));
     }
 
     fn expect_size_report(sequence: &[u8], expected: &str) {
