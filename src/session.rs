@@ -58,6 +58,25 @@ pub enum SessionEvent {
     Error(String),
 }
 
+#[derive(Clone)]
+enum SessionEvents {
+    Window(EventLoopProxy<SessionEvent>),
+    Headless(std::sync::mpsc::Sender<SessionEvent>),
+}
+
+impl SessionEvents {
+    fn send_event(&self, event: SessionEvent) {
+        match self {
+            Self::Window(proxy) => {
+                let _ = proxy.send_event(event);
+            }
+            Self::Headless(sender) => {
+                let _ = sender.send(event);
+            }
+        }
+    }
+}
+
 /// A terminal session and its child process.
 pub struct Session {
     pub(crate) program: std::ffi::OsString,
@@ -128,7 +147,7 @@ impl Session {
             rows,
             cell_width,
             cell_height,
-            proxy,
+            SessionEvents::Window(proxy),
             TerminalOptions {
                 kitty_image_loading_limits: kitty_image_loading_limits(),
                 ..Default::default()
@@ -220,9 +239,30 @@ impl Session {
             rows,
             cell_width,
             cell_height,
-            proxy,
+            SessionEvents::Window(proxy),
             terminal_options(config),
             launch_command(config, command, cwd),
+            Some(config),
+        )
+    }
+
+    /// Spawn a configured PTY without creating a window or a GUI event loop.
+    /// The owner drains the session on `Wakeup` and handles child exit on `Closed`.
+    pub fn spawn_headless(
+        cols: u16,
+        rows: u16,
+        events: std::sync::mpsc::Sender<SessionEvent>,
+        config: &Config,
+        command: Option<&[String]>,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            cols,
+            rows,
+            1,
+            1,
+            SessionEvents::Headless(events),
+            terminal_options(config),
+            launch_command(config, command, None),
             Some(config),
         )
     }
@@ -241,7 +281,7 @@ impl Session {
             rows,
             cell_width,
             cell_height,
-            proxy,
+            SessionEvents::Window(proxy),
             terminal_options(config),
             configure_command(builder, config, cwd),
             Some(config),
@@ -267,7 +307,7 @@ impl Session {
             rows,
             cell_width,
             cell_height,
-            proxy,
+            SessionEvents::Window(proxy),
             terminal_options(config),
             builder,
             Some(config),
@@ -282,7 +322,7 @@ impl Session {
         rows: u16,
         cell_width: u32,
         cell_height: u32,
-        proxy: EventLoopProxy<SessionEvent>,
+        proxy: SessionEvents,
         mut options: TerminalOptions,
         builder: CommandBuilder,
         config: Option<&Config>,
@@ -343,7 +383,7 @@ impl Session {
         let wake_proxy = proxy.clone();
         let wake = move || {
             if !wake_pending.swap(true, Ordering::SeqCst) {
-                let _ = wake_proxy.send_event(SessionEvent::Wakeup);
+                wake_proxy.send_event(SessionEvent::Wakeup);
             }
         };
         let io = IoThread::spawn(pty_writer, pty.resize_handle(), wake.clone())
@@ -1541,7 +1581,7 @@ fn cursor_blink(config: &Config) -> Option<bool> {
 /// ConPTY keeps its output pipe open after the child exits, so the PTY reader
 /// cannot signal the exit.
 #[cfg(windows)]
-fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
+fn watch_child_exit(pid: u32, proxy: SessionEvents) {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
         INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -1556,7 +1596,7 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
         let _ = CloseHandle(handle);
     }
     if waited == WAIT_OBJECT_0 {
-        let _ = proxy.send_event(SessionEvent::Closed);
+        proxy.send_event(SessionEvent::Closed);
     }
 }
 
@@ -1569,7 +1609,7 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
 /// instead, without reaping it, and let the reader remain a second source of
 /// [`SessionEvent::Closed`] for clean exits.
 #[cfg(unix)]
-fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
+fn watch_child_exit(pid: u32, proxy: SessionEvents) {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         // SAFETY: `info` is a valid, zeroed `siginfo_t` owned by this thread,
@@ -1589,7 +1629,7 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
         };
         if result == 0 {
             debug_assert_eq!(siginfo_pid(&info), pid);
-            let _ = proxy.send_event(SessionEvent::Closed);
+            proxy.send_event(SessionEvent::Closed);
             return;
         }
         match io::Error::last_os_error().raw_os_error() {
@@ -1598,7 +1638,7 @@ fn watch_child_exit(pid: u32, proxy: EventLoopProxy<SessionEvent>) {
                 // The child was already reaped elsewhere, for example by the
                 // pane exit check after a reader EOF. Its exit is still
                 // known, and the window tolerates a duplicate `Closed`.
-                let _ = proxy.send_event(SessionEvent::Closed);
+                proxy.send_event(SessionEvent::Closed);
                 return;
             }
             _ => return,
@@ -1622,7 +1662,7 @@ fn read_pty(
     mut reader: Box<dyn Read + Send>,
     termio: Weak<Mutex<Termio>>,
     wake: impl Fn(),
-    proxy: EventLoopProxy<SessionEvent>,
+    proxy: SessionEvents,
 ) {
     let mut buffer = [0u8; 8192];
     loop {
@@ -1644,17 +1684,54 @@ fn read_pty(
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {
-                let _ = proxy.send_event(SessionEvent::Error(err.to_string()));
+                proxy.send_event(SessionEvent::Error(err.to_string()));
                 break;
             }
         }
     }
-    let _ = proxy.send_event(SessionEvent::Closed);
+    proxy.send_event(SessionEvent::Closed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_session_parses_output_and_observes_exit() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let command = [
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"printf '\033]0;headless-ready\007'; read -r line"#.into(),
+        ];
+        let mut session =
+            Session::spawn_headless(80, 24, sender, &Config::default(), Some(&command)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("headless terminal did not publish its title");
+            assert!(matches!(event, SessionEvent::Wakeup), "{event:?}");
+            session.drain();
+            if session.title().as_deref() == Some("headless-ready") {
+                break;
+            }
+        }
+        session.write_input(b"exit\n").unwrap();
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("headless terminal did not report child exit");
+            match event {
+                SessionEvent::Closed => break,
+                SessionEvent::Wakeup => {
+                    session.drain();
+                }
+                _ => panic!("unexpected session event: {event:?}"),
+            }
+        }
+    }
 
     #[test]
     fn splits_windows_command_lines() {
