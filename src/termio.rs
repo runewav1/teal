@@ -112,6 +112,26 @@ impl Termio {
         options.continuation_max_bytes = track_continuation.then_some(ATTACH_CONTINUATION_LIMIT);
         let stream = stream_terminal::Stream::new(options);
 
+        Self::from_stream(stream, terminal, writer, config)
+    }
+
+    pub(crate) fn from_viewer(
+        viewer: crate::attachment::ViewerTerminal,
+        writer: IoWriter,
+        config: &Config,
+    ) -> Self {
+        let (mut stream, mut terminal) = viewer.into_parts();
+        stream.handler_mut().rebind_terminal(&mut terminal);
+        effects::install_viewer(stream.handler_mut());
+        Self::from_stream(stream, terminal, writer, Some(config))
+    }
+
+    fn from_stream(
+        stream: stream_terminal::Stream,
+        terminal: Box<Terminal>,
+        writer: IoWriter,
+        config: Option<&Config>,
+    ) -> Self {
         Self {
             stream,
             terminal,
@@ -161,6 +181,12 @@ impl Termio {
         self.rebind_handler();
         self.stream.handler.resize(size)?;
         self.publish_update(|| TerminalUpdate::Resize(size));
+        Ok(())
+    }
+
+    pub(crate) fn resize_viewer(&mut self, size: Resize) -> Result<(), ResizeError> {
+        self.resize(size)?;
+        self.dirty = true;
         Ok(())
     }
 

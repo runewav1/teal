@@ -208,10 +208,12 @@ diagnostics through the CLI."
         }
         Action::Ssh => {
             "\
-Usage: teal +ssh [options]
+Usage: teal +ssh HOST
 
-Not implemented yet. Teal has no SSH integration or remote terminfo
-installation."
+Open a window attached to a running Teal daemon over system SSH.
+HOST is an SSH alias or user@hostname. The target must have teal on its
+SSH command path and a running daemon with bridge support.
+Closing the window disconnects the viewer and leaves the remote shell running."
         }
         Action::SshCache => {
             "\

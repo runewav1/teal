@@ -377,7 +377,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+    pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>, claim_resident: bool) -> Result<Self> {
         let proxy = SessionEvents::Window(proxy);
         let action_name = action_address(std::process::id());
         let action_pipe = create_pipe(&action_name)?;
@@ -387,7 +387,8 @@ impl Server {
         // A second GUI instance still has per-PID control, but the already
         // running resident keeps the well-known endpoint.
         let resident_name = user_address("control");
-        if let Ok(resident_pipe) = create_pipe(&resident_name)
+        if claim_resident
+            && let Ok(resident_pipe) = create_pipe(&resident_name)
             && let Ok(listener) = Listener::start(resident_pipe, resident_name, proxy)
         {
             listeners.push(listener);

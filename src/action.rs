@@ -171,9 +171,10 @@ pub(crate) fn can_perform(
         | Action::ResetFontSize
         | Action::SetFontSize(_) => renderer && window && workspace.is_some(),
 
-        Action::Reset
-        | Action::ClearScreen
-        | Action::SelectAll
+        Action::Reset | Action::ClearScreen => {
+            workspace.is_some_and(|workspace| !workspace.focused().is_remote_viewer())
+        }
+        Action::SelectAll
         | Action::ScrollToTop
         | Action::ScrollToBottom
         | Action::ScrollToRow(_)

@@ -319,7 +319,11 @@ pub fn run_with_config(config: Config) -> Result<()> {
 /// The first element of `command` is the program; the rest are arguments. When
 /// absent, the platform default shell is spawned.
 pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> Result<()> {
-    run_event_loop(build_event_loop()?, config, command)
+    run_event_loop(build_event_loop()?, config, command, None)
+}
+
+pub(crate) fn run_ssh(host: &str) -> Result<()> {
+    run_event_loop(build_event_loop()?, Config::load(), None, Some(host))
 }
 
 /// Load the GUI configuration while setting up the native event loop.
@@ -335,7 +339,7 @@ pub fn run_with_config_args(args: &[String], command: Option<Vec<String>>) -> Re
             .map_err(|_| anyhow::anyhow!("configuration loader panicked"))?;
         Ok::<_, anyhow::Error>((event_loop?, config))
     })?;
-    run_event_loop(event_loop, config, command)
+    run_event_loop(event_loop, config, command, None)
 }
 
 fn build_event_loop() -> Result<EventLoop<SessionEvent>> {
@@ -351,6 +355,7 @@ fn run_event_loop(
     event_loop: EventLoop<SessionEvent>,
     config: Config,
     command: Option<Vec<String>>,
+    ssh_host: Option<&str>,
 ) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
@@ -359,7 +364,7 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let control = match crate::control::Server::start(proxy.clone()) {
+    let control = match crate::control::Server::start(proxy.clone(), ssh_host.is_none()) {
         Ok(server) => Some(server),
         Err(err) => {
             eprintln!("teal: could not start CLI control: {err}");
@@ -367,11 +372,12 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
-    app.can_detach = control.is_some();
+    app.ssh_host = ssh_host.map(str::to_owned);
+    app.can_detach = control.is_some() && ssh_host.is_none();
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
-    Ok(())
+    app.startup_error.map_or(Ok(()), Err)
 }
 
 struct LinkHover {
@@ -427,6 +433,8 @@ struct App {
     config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
+    ssh_host: Option<String>,
+    startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
@@ -555,6 +563,8 @@ impl App {
             config_watch,
             config_reload_at,
             initial_command,
+            ssh_host: None,
+            startup_error: None,
             proxy,
             modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
@@ -2627,10 +2637,14 @@ impl App {
                     .grid_size();
                     let config = &self.config;
                     let command = self.initial_command.as_deref();
+                    let ssh_host = self.ssh_host.as_deref();
                     let proxy = self.proxy.clone();
                     std::thread::Builder::new()
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
+                            if let Some(host) = ssh_host {
+                                return Session::attach_ssh(host, proxy, config);
+                            }
                             Session::spawn_with_config_command(
                                 cols, rows, cell.0, cell.1, proxy, config, command,
                             )
@@ -2735,7 +2749,11 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(err) = self.open_window(event_loop) {
-            eprintln!("teal: startup failed: {err:#}");
+            if self.ssh_host.is_some() {
+                self.startup_error = Some(err);
+            } else {
+                eprintln!("teal: startup failed: {err:#}");
+            }
             if self.workspace.is_none() {
                 event_loop.exit();
             }

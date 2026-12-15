@@ -306,7 +306,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+    pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>, claim_resident: bool) -> Result<Self> {
         let proxy = SessionEvents::Window(proxy);
         let dir = runtime_dir_path()?;
         ensure_private_dir(&dir)?;
@@ -327,6 +327,12 @@ impl Server {
         )?];
 
         let mut resident_lock = None;
+        if !claim_resident {
+            return Ok(Self {
+                _workers: workers,
+                _resident_lock: resident_lock,
+            });
+        }
         let lock_path = dir.join("resident.lock");
         match try_lock_resident(&lock_path) {
             Ok(Some(lock)) => {

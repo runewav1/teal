@@ -23,7 +23,10 @@ impl Server {
         anyhow::bail!("Teal daemon control is unsupported on this platform")
     }
 
-    pub(crate) fn start(_proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+    pub(crate) fn start(
+        _proxy: EventLoopProxy<SessionEvent>,
+        _claim_resident: bool,
+    ) -> Result<Self> {
         bail!("live control is not supported on this platform")
     }
 }

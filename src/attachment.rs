@@ -93,6 +93,10 @@ impl ViewerTerminal {
     pub fn update_render_state(&mut self, state: &mut crate::terminal::render::RenderState) {
         state.update(&mut self.terminal);
     }
+
+    pub(crate) fn into_parts(self) -> (stream_terminal::Stream, Box<Terminal>) {
+        (self.stream, self.terminal)
+    }
 }
 
 /// A request from the controlling viewer.

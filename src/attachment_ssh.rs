@@ -2,6 +2,7 @@
 
 use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -102,6 +103,10 @@ impl Input {
     pub fn resize(&mut self, size: Resize) -> std::io::Result<()> {
         attachment::write_request(&mut self.0, ViewerRequest::Resize(size))
     }
+
+    pub(crate) fn into_sink(self) -> SshSink {
+        SshSink(Arc::new(Mutex::new(self)))
+    }
 }
 
 impl Write for Input {
@@ -121,5 +126,34 @@ pub struct Updates(BufReader<ChildStdout>);
 impl Updates {
     pub fn read(&mut self) -> std::io::Result<Option<TerminalUpdate>> {
         attachment::read_update(&mut self.0)
+    }
+}
+
+/// Both handles are used by the same IO worker.
+#[derive(Clone)]
+pub(crate) struct SshSink(Arc<Mutex<Input>>);
+
+impl Write for SshSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap().flush()
+    }
+}
+
+impl crate::io_thread::ResizeSink for SshSink {
+    fn resize(&self, size: crate::pty::PtySize) -> Result<()> {
+        use crate::terminal::terminal::CellSizePx;
+        self.0.lock().unwrap().resize(Resize {
+            rows: size.rows,
+            cols: size.cols,
+            cell_size_px: Some(CellSizePx {
+                width: u32::from((size.pixel_width / size.cols).max(1)),
+                height: u32::from((size.pixel_height / size.rows).max(1)),
+            }),
+        })?;
+        Ok(())
     }
 }

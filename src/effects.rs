@@ -145,6 +145,13 @@ pub fn install_render_hold(handler: &mut Handler) {
     handler.effects.render_hold = Some(on_render_hold);
 }
 
+/// Effects that belong to the viewer rather than the PTY owner.
+pub(crate) fn install_viewer(handler: &mut Handler) {
+    install_render_hold(handler);
+    handler.effects.bell = Some(on_bell);
+    handler.effects.title_changed = Some(on_title_changed);
+}
+
 fn on_render_hold(handler: &mut Handler, held: bool) {
     // Without a host, the event has nowhere to go; the session installs a host
     // through `install`, and this fallback simply drops the hold.

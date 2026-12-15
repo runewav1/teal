@@ -17,7 +17,7 @@
 //!   upstream emits when stdout is not a TTY.
 //! - Live action control uses the GUI's private local IPC endpoint on Windows
 //!   (named pipe) and Unix (runtime-directory socket).
-//! - SSH integration, crash reporting and renderer diagnostic commands remain
+//! - SSH terminfo management, crash reporting and renderer diagnostic commands remain
 //!   stubs.
 //! - `+edit-config` uses the OS default opener when `$VISUAL`/`$EDITOR` is
 //!   unset. Upstream always requires an editor on Unix and rejects Windows.
@@ -63,7 +63,7 @@ pub enum Action {
     ListActions,
     /// Run a binding action in a running window.
     Exec,
-    /// Wrap `ssh` to configure terminal integration on a remote host.
+    /// Attach a GUI to a remote Teal daemon over system SSH.
     Ssh,
     /// Manage the SSH terminfo cache.
     SshCache,
@@ -182,8 +182,15 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Ssh
-        | Action::SshCache
+        Action::Ssh => {
+            let args = args::command_args(args);
+            let [host] = args.as_slice() else {
+                anyhow::bail!("usage: teal +ssh HOST");
+            };
+            crate::app::run_ssh(host)?;
+            Ok(0)
+        }
+        Action::SshCache
         | Action::ShowFace
         | Action::CrashReport
         | Action::NewWindow

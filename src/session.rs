@@ -6,7 +6,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -112,10 +112,10 @@ pub struct Session {
     /// Background threads use it to coalesce work into one
     /// application wakeup.
     wakeup_pending: Arc<AtomicBool>,
-    // `pty` is declared before `io` so dropping the session kills the child
+    // `backend` drops before `io` so the child or transport closes first
     // and closes the pipe before the IO thread is joined. A write blocked in
     // the platform pipe then returns instead of stalling shutdown.
-    pty: Pty,
+    backend: SessionBackend,
     io: IoThread,
     pub(crate) action: Option<crate::user_actions::Running>,
     cell_width: u32,
@@ -150,6 +150,14 @@ pub struct Session {
     is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
+}
+
+enum SessionBackend {
+    Local(Pty),
+    Remote {
+        _process: crate::attachment_ssh::Process,
+        closed: Arc<AtomicU8>,
+    },
 }
 
 impl Session {
@@ -323,7 +331,7 @@ impl Session {
             "terminal viewer is no longer attached"
         );
         match request {
-            crate::attachment::ViewerRequest::Input(bytes) => self.write_input(&bytes)?,
+            crate::attachment::ViewerRequest::Input(bytes) => self.io.writer().write_raw(&bytes)?,
             crate::attachment::ViewerRequest::Resize(size) => match size.cell_size_px {
                 Some(cell) => {
                     self.resize_with_cell_size(size.cols, size.rows, cell.width, cell.height)?
@@ -451,14 +459,7 @@ impl Session {
         // Timer events and parsed batches wake the winit loop; the pending
         // flag coalesces a burst into a single wakeup until the application
         // drains the batch.
-        let wakeup_pending = Arc::new(AtomicBool::new(false));
-        let wake_pending = Arc::clone(&wakeup_pending);
-        let wake_proxy = proxy.clone();
-        let wake = move || {
-            if !wake_pending.swap(true, Ordering::SeqCst) {
-                wake_proxy.send_event(SessionEvent::Wakeup);
-            }
-        };
+        let (wakeup_pending, wake) = session_wakeup(proxy.clone());
         let io = IoThread::spawn(pty_writer, pty.resize_handle(), wake.clone())
             .context("failed to start the terminal IO thread")?;
 
@@ -507,13 +508,102 @@ impl Session {
             return Err(err);
         }
 
-        Ok(Self {
+        Ok(Self::from_parts(
+            SessionBackend::Local(pty),
+            program,
+            render_state,
+            termio,
+            wakeup_pending,
+            io,
+            (cols, rows, cell_width, cell_height),
+            spawn_cwd,
+            paste_path_syntax,
+        ))
+    }
+
+    pub(crate) fn attach_ssh(
+        host: &str,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+    ) -> Result<Self> {
+        let crate::attachment_ssh::Connection {
+            process,
+            input,
+            updates,
+            snapshot,
+        } = crate::attachment_ssh::Connection::open(host)?;
+        let mut viewer = crate::attachment::ViewerTerminal::restore(&snapshot)?;
+        let terminal = viewer.terminal();
+        let (cols, rows) = (terminal.cols, terminal.rows);
+        let cell_width = (terminal.width_px / u32::from(cols)).max(1);
+        let cell_height = (terminal.height_px / u32::from(rows)).max(1);
+        let proxy = SessionEvents::Window(proxy);
+        let (wakeup_pending, wake) = session_wakeup(proxy.clone());
+        let sink = input.into_sink();
+        let io = IoThread::spawn(Box::new(sink.clone()), sink, wake.clone())
+            .context("failed to start SSH terminal IO")?;
+        let mut render_state = RenderState::new();
+        render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
+        viewer.update_render_state(&mut render_state);
+        let termio = Arc::new(Mutex::new(Termio::from_viewer(viewer, io.writer(), config)));
+        io.install_termio(Arc::clone(&termio))
+            .context("failed to attach SSH terminal IO")?;
+        if termio::lock(&termio)
+            .terminal()
+            .modes
+            .get(Mode::SynchronizedOutput)
+        {
+            let _ = io.writer().start_synchronized_output();
+        }
+        let closed = Arc::new(AtomicU8::new(0));
+        let reader_closed = Arc::clone(&closed);
+        let reader_termio = Arc::downgrade(&termio);
+        std::thread::Builder::new()
+            .name("teal-ssh-reader".into())
+            .spawn(move || {
+                read_attachment(updates, reader_termio, wake, proxy, reader_closed);
+            })
+            .context("failed to start SSH attachment reader")?;
+
+        Ok(Self::from_parts(
+            SessionBackend::Remote {
+                _process: process,
+                closed,
+            },
+            host.into(),
+            render_state,
+            termio,
+            wakeup_pending,
+            io,
+            (cols, rows, cell_width, cell_height),
+            None,
+            crate::input::clipboard::PathSyntax::Posix,
+        ))
+    }
+
+    pub(crate) fn is_remote_viewer(&self) -> bool {
+        matches!(self.backend, SessionBackend::Remote { .. })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        backend: SessionBackend,
+        program: std::ffi::OsString,
+        render_state: RenderState,
+        termio: Arc<Mutex<Termio>>,
+        wakeup_pending: Arc<AtomicBool>,
+        io: IoThread,
+        (cols, rows, cell_width, cell_height): (u16, u16, u32, u32),
+        spawn_cwd: Option<PathBuf>,
+        paste_path_syntax: crate::input::clipboard::PathSyntax,
+    ) -> Self {
+        Self {
             action: None,
             program,
             render_state,
             termio,
             wakeup_pending,
-            pty,
+            backend,
             io,
             cell_width,
             cell_height,
@@ -535,7 +625,7 @@ impl Session {
             is_config_editor: false,
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
-        })
+        }
     }
 
     /// When the child process was started.
@@ -1003,7 +1093,7 @@ impl Session {
         {
             return Ok(());
         }
-        {
+        if !self.is_remote_viewer() {
             let handle = Arc::clone(&self.termio);
             let mut termio = termio::lock(&handle);
             termio
@@ -1024,8 +1114,8 @@ impl Session {
             self.update_render_state_locked(&mut termio);
             termio.clear_dirty();
         }
-        // Resize the child through the IO thread, which coalesces bursts. The
-        // terminal grid above is already resized so rendering stays in step.
+        // The IO thread coalesces bursts. A viewer waits for the owner's
+        // ordered resize update before changing its replica.
         self.io
             .writer()
             .resize(PtySize {
@@ -1049,6 +1139,10 @@ impl Session {
         self.render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
+        if self.is_remote_viewer() {
+            self.update_render_state_locked(&mut termio);
+            return;
+        }
         termio.apply_config(config);
         let terminal = termio.terminal_mut();
         let mut colors = terminal_colors(config);
@@ -1087,6 +1181,9 @@ impl Session {
 
     /// Full terminal reset (RIS).
     pub fn reset(&mut self) {
+        if self.is_remote_viewer() {
+            return;
+        }
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         termio.terminal_mut().full_reset();
@@ -1099,6 +1196,9 @@ impl Session {
 
     /// Clear the viewport and the primary screen's scrollback.
     pub fn clear_screen(&mut self) {
+        if self.is_remote_viewer() {
+            return;
+        }
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
         termio
@@ -1380,7 +1480,13 @@ impl Session {
 
     /// Poll whether the child process has exited.
     pub fn try_wait(&mut self) -> io::Result<Option<crate::pty::ExitStatus>> {
-        self.pty.try_wait()
+        match &mut self.backend {
+            SessionBackend::Local(pty) => pty.try_wait(),
+            SessionBackend::Remote { closed, .. } => Ok(closed
+                .load(Ordering::Acquire)
+                .checked_sub(1)
+                .map(|code| crate::pty::ExitStatus::with_exit_code(u32::from(code)))),
+        }
     }
 }
 
@@ -1738,6 +1844,48 @@ fn siginfo_pid(info: &libc::siginfo_t) -> u32 {
 }
 
 pub(crate) const PTY_READ_SIZE: usize = 8192;
+
+fn session_wakeup(proxy: SessionEvents) -> (Arc<AtomicBool>, impl Fn() + Clone) {
+    let pending = Arc::new(AtomicBool::new(false));
+    let thread_pending = Arc::clone(&pending);
+    let wake = move || {
+        if !thread_pending.swap(true, Ordering::SeqCst) {
+            proxy.send_event(SessionEvent::Wakeup);
+        }
+    };
+    (pending, wake)
+}
+
+fn read_attachment(
+    mut updates: crate::attachment_ssh::Updates,
+    termio: Weak<Mutex<Termio>>,
+    wake: impl Fn(),
+    events: SessionEvents,
+    closed: Arc<AtomicU8>,
+) {
+    let result = (|| -> Result<()> {
+        while let Some(update) = updates.read()? {
+            let Some(termio) = termio.upgrade() else {
+                break;
+            };
+            let mut termio = termio::lock(&termio);
+            match update {
+                TerminalUpdate::Output(bytes) => termio.feed(&bytes),
+                TerminalUpdate::Resize(size) => termio
+                    .resize_viewer(size)
+                    .map_err(|error| anyhow!("invalid SSH terminal resize: {error:?}"))?,
+            }
+            drop(termio);
+            wake();
+        }
+        Ok(())
+    })();
+    closed.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+    if let Err(error) = result {
+        events.send_event(SessionEvent::Error(error.to_string()));
+    }
+    events.send_event(SessionEvent::Closed);
+}
 
 fn read_pty(
     mut reader: Box<dyn Read + Send>,
