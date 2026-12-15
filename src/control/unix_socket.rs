@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
-use crate::attachment::{self, OwnerRequest};
+use crate::attachment::{self, OwnerRequest, PtyId};
 use crate::session::{SessionEvent, SessionEvents};
 
 const ATTACH: &str = "attach-v1";
@@ -409,12 +409,14 @@ fn accept_loop(
 fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
-    if daemon && command == ATTACH {
+    let attach_id = command.strip_prefix("attach-v1\n");
+    if daemon && (command == ATTACH || attach_id.is_some()) {
+        let id = attach_id.map(str::parse::<PtyId>).transpose()?;
         let events = proxy.clone();
         std::thread::Builder::new()
             .name("teal-attach".into())
             .spawn(move || {
-                let _ = serve_attachment(stream, events);
+                let _ = serve_attachment(stream, events, id);
             })?;
         return Ok(());
     }
@@ -424,13 +426,17 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<
     Ok(())
 }
 
-fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()> {
+fn serve_attachment(
+    mut stream: UnixStream,
+    events: SessionEvents,
+    id: Option<PtyId>,
+) -> Result<()> {
     let (reply, response) = mpsc::channel();
     ensure!(
-        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach(reply))),
+        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach { id, reply })),
         "daemon is closing"
     );
-    let attached = match response.recv_timeout(TIMEOUT)? {
+    let (id, attached) = match response.recv_timeout(TIMEOUT)? {
         Ok(attached) => attached,
         Err(error) => {
             write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
@@ -448,6 +454,7 @@ fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()>
                 while let Ok(Some(request)) = attachment::read_request(&mut reader) {
                     let (reply, response) = mpsc::channel();
                     if !reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
+                        id,
                         viewer: viewer.clone(),
                         request,
                         reply,
@@ -456,7 +463,10 @@ fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()>
                         break;
                     }
                 }
-                reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Detach(viewer)));
+                reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
+                    id,
+                    viewer,
+                }));
             });
             let result = attachment::send(&mut stream, &attached.snapshot, attached.updates);
             let _ = stream.shutdown(Shutdown::Both);
@@ -464,13 +474,14 @@ fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()>
         })?;
         Ok(())
     })();
-    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach(
-        attached.viewer,
-    )));
+    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
+        id,
+        viewer: attached.viewer,
+    }));
     result
 }
 
-pub(crate) fn bridge_daemon() -> Result<()> {
+pub(crate) fn bridge_daemon(id: Option<PtyId>) -> Result<()> {
     const NOT_RUNNING: &str = "Teal daemon is not running; run `teal +daemon start` on this host";
     let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
     let mut stream = match UnixStream::connect(dir.join("daemon.sock")) {
@@ -486,7 +497,8 @@ pub(crate) fn bridge_daemon() -> Result<()> {
         Err(err) => return Err(err).context("cannot connect to the Teal daemon"),
     };
     configure_stream(&stream)?;
-    write_frame(&mut stream, ATTACH.as_bytes())?;
+    let command = id.map_or_else(|| ATTACH.to_owned(), |id| format!("{ATTACH}\n{id}"));
+    write_frame(&mut stream, command.as_bytes())?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;
     let mut writer = stream.try_clone()?;

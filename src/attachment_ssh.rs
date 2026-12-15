@@ -21,8 +21,8 @@ pub struct Connection {
 impl Connection {
     /// Start OpenSSH and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
-    pub fn open(host: &str) -> Result<Self> {
-        Self::open_command(attachment::ssh_command(host)?)
+    pub fn open(host: &str, id: Option<attachment::PtyId>) -> Result<Self> {
+        Self::open_command(attachment::ssh_command(host, id)?)
             .with_context(|| format!("could not attach to the Teal daemon on {host}"))
     }
 

@@ -322,8 +322,8 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     run_event_loop(build_event_loop()?, config, command, None)
 }
 
-pub(crate) fn run_ssh(host: &str) -> Result<()> {
-    run_event_loop(build_event_loop()?, Config::load(), None, Some(host))
+pub(crate) fn run_ssh(host: &str, id: Option<crate::attachment::PtyId>) -> Result<()> {
+    run_event_loop(build_event_loop()?, Config::load(), None, Some((host, id)))
 }
 
 /// Load the GUI configuration while setting up the native event loop.
@@ -355,7 +355,7 @@ fn run_event_loop(
     event_loop: EventLoop<SessionEvent>,
     config: Config,
     command: Option<Vec<String>>,
-    ssh_host: Option<&str>,
+    ssh_target: Option<(&str, Option<crate::attachment::PtyId>)>,
 ) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
@@ -364,7 +364,7 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let control = match crate::control::Server::start(proxy.clone(), ssh_host.is_none()) {
+    let control = match crate::control::Server::start(proxy.clone(), ssh_target.is_none()) {
         Ok(server) => Some(server),
         Err(err) => {
             eprintln!("teal: could not start CLI control: {err}");
@@ -372,8 +372,8 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
-    app.ssh_host = ssh_host.map(str::to_owned);
-    app.can_detach = control.is_some() && ssh_host.is_none();
+    app.ssh_target = ssh_target.map(|(host, id)| (host.to_owned(), id));
+    app.can_detach = control.is_some() && ssh_target.is_none();
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -433,7 +433,7 @@ struct App {
     config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
-    ssh_host: Option<String>,
+    ssh_target: Option<(String, Option<crate::attachment::PtyId>)>,
     startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
@@ -563,7 +563,7 @@ impl App {
             config_watch,
             config_reload_at,
             initial_command,
-            ssh_host: None,
+            ssh_target: None,
             startup_error: None,
             proxy,
             modifiers: ModifiersState::empty(),
@@ -1720,8 +1720,10 @@ impl App {
             _ => {}
         }
         if let Some(target) = command.strip_prefix("attach-ssh\n") {
-            let (token, host) = target.split_once('\n').context("missing SSH target")?;
-            self.attach_ssh_in_pane(token.parse()?, host)?;
+            let (token, target) = target.split_once('\n').context("missing SSH target")?;
+            let (host, id) = target.split_once('\n').unwrap_or((target, ""));
+            let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
+            self.attach_ssh_in_pane(token.parse()?, host, id)?;
             return Ok(String::new());
         }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
@@ -1754,7 +1756,12 @@ impl App {
         Ok(String::new())
     }
 
-    fn attach_ssh_in_pane(&mut self, token: u64, host: &str) -> Result<()> {
+    fn attach_ssh_in_pane(
+        &mut self,
+        token: u64,
+        host: &str,
+        id: Option<crate::attachment::PtyId>,
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.awaiting_close && token != 0,
             "Teal cannot attach in this pane"
@@ -1772,8 +1779,8 @@ impl App {
             .name("teal-ssh-attach".into())
             .spawn(move || {
                 let (sender, result) = std::sync::mpsc::channel();
-                let _ =
-                    sender.send(Session::attach_ssh(&host, proxy.clone(), &config).map(Box::new));
+                let _ = sender
+                    .send(Session::attach_ssh(&host, id, proxy.clone(), &config).map(Box::new));
                 let _ = proxy.send_event(SessionEvent::SshAttached { token, result });
             })
             .context("failed to start the SSH attachment worker")?;
@@ -2717,13 +2724,13 @@ impl App {
                     .grid_size();
                     let config = &self.config;
                     let command = self.initial_command.as_deref();
-                    let ssh_host = self.ssh_host.as_deref();
+                    let ssh_target = self.ssh_target.as_ref();
                     let proxy = self.proxy.clone();
                     std::thread::Builder::new()
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
-                            if let Some(host) = ssh_host {
-                                return Session::attach_ssh(host, proxy, config);
+                            if let Some((host, id)) = ssh_target {
+                                return Session::attach_ssh(host, *id, proxy, config);
                             }
                             Session::spawn_with_config_command(
                                 cols, rows, cell.0, cell.1, proxy, config, command,
@@ -2829,7 +2836,7 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(err) = self.open_window(event_loop) {
-            if self.ssh_host.is_some() {
+            if self.ssh_target.is_some() {
                 self.startup_error = Some(err);
             } else {
                 eprintln!("teal: startup failed: {err:#}");
@@ -2908,6 +2915,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
+            SessionEvent::DaemonPane(_, _) => {}
             SessionEvent::SshAttached { token, result } => {
                 if let Ok(result) = result.try_recv() {
                     self.finish_ssh_attach(token, result);

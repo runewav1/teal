@@ -1,15 +1,18 @@
 //! Lifecycle commands for the local headless PTY owner.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::attachment::PtyId;
 use crate::config::Config;
 use crate::control::{self, Server};
-use crate::session::{Session, SessionEvent, SessionEvents};
+use crate::session::{DaemonPaneEvent, Session, SessionEvent, SessionEvents};
 
 const READY: &str = "ready\n";
 
@@ -26,17 +29,55 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["stop"] => {
             control::request_daemon("stop")?.context("Teal daemon is not running")?;
         }
+        ["new"] => println!("{}", daemon_request("new")?),
+        ["list"] => list()?,
+        ["rename", id, name] => {
+            let id = id.parse::<PtyId>()?;
+            validate_name(name)?;
+            daemon_request(&format!("rename\n{id}\n{name}"))?;
+        }
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
-        ["bridge"] => control::bridge_daemon()?,
-        ["connect", host] => return connect(host),
-        _ => bail!("usage: teal +daemon <start|status|stop|connect HOST>"),
+        ["bridge"] => control::bridge_daemon(None)?,
+        #[cfg(unix)]
+        ["bridge", "--id", id] => control::bridge_daemon(Some(id.parse()?))?,
+        ["connect", host] => return connect(host, None),
+        ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
+        _ => bail!(
+            "usage: teal +daemon <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>"
+        ),
     }
     Ok(0)
 }
 
-fn connect(host: &str) -> Result<u8> {
-    let mut ssh = crate::attachment::ssh_command(host)?;
+fn daemon_request(command: &str) -> Result<String> {
+    control::request_daemon(command)?.context("Teal daemon is not running")
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && name.len() <= 96 && !name.chars().any(char::is_control),
+        "a PTY name must contain 1–96 bytes and no control characters"
+    );
+    Ok(())
+}
+
+fn list() -> Result<()> {
+    let mut cursor = String::new();
+    loop {
+        let page = daemon_request(&format!("list\n{cursor}"))?;
+        let (next, rows) = page.split_once('\n').context("invalid PTY list reply")?;
+        print!("{rows}");
+        if next.is_empty() {
+            break;
+        }
+        cursor = next.to_owned();
+    }
+    Ok(())
+}
+
+fn connect(host: &str, id: Option<PtyId>) -> Result<u8> {
+    let mut ssh = crate::attachment::ssh_command(host, id)?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
     #[cfg(unix)]
@@ -141,12 +182,17 @@ fn start() -> Result<()> {
 
 fn run_child() -> Result<()> {
     let (sender, receiver) = mpsc::channel();
+    let config = Config::load();
+    let mut panes = BTreeMap::new();
     let startup = (|| -> Result<_> {
-        let server = Server::start_daemon(SessionEvents::Headless(sender.clone()))?;
-        let session = Session::spawn_headless(80, 24, sender, &Config::load(), None)?;
-        Ok((server, session))
+        let server = Server::start_daemon(SessionEvents::Headless {
+            sender: sender.clone(),
+            id: None,
+        })?;
+        new_pane(&mut panes, &sender, &config)?;
+        Ok(server)
     })();
-    let (_server, mut session) = match startup {
+    let _server = match startup {
         Ok(startup) => startup,
         Err(error) => {
             println!("Teal daemon startup failed: {error:#}");
@@ -161,36 +207,64 @@ fn run_child() -> Result<()> {
     let pid = std::process::id();
     for event in receiver {
         match event {
-            SessionEvent::Wakeup => {
-                session.drain();
-            }
-            SessionEvent::Closed => break,
+            SessionEvent::DaemonPane(id, event) => match event {
+                DaemonPaneEvent::Wakeup => {
+                    if let Some(pane) = panes.get_mut(&id) {
+                        pane.session.drain();
+                    }
+                }
+                DaemonPaneEvent::Closed => {
+                    panes.remove(&id);
+                }
+                DaemonPaneEvent::Error(error) => eprintln!("teal: PTY {id}: {error}"),
+            },
             #[cfg(unix)]
             SessionEvent::Attachment(request) => {
                 use crate::attachment::OwnerRequest;
                 match request {
-                    OwnerRequest::Attach(reply) => {
-                        if let Err(mpsc::SendError(Ok(attached))) = reply.send(session.attach()) {
-                            session.detach_viewer(&attached.viewer);
+                    OwnerRequest::Attach { id, reply } => {
+                        let result = select_pane(&panes, id).and_then(|id| {
+                            panes
+                                .get_mut(&id)
+                                .unwrap()
+                                .session
+                                .attach()
+                                .map(|attached| (id, attached))
+                        });
+                        if let Err(mpsc::SendError(Ok((id, attached)))) = reply.send(result) {
+                            panes
+                                .get_mut(&id)
+                                .unwrap()
+                                .session
+                                .detach_viewer(&attached.viewer);
                         }
                     }
                     OwnerRequest::Control {
+                        id,
                         viewer,
                         request,
                         reply,
                     } => {
-                        let _ = reply.send(session.apply_viewer_request(&viewer, request));
+                        let result = panes
+                            .get_mut(&id)
+                            .context("the remote PTY has exited")
+                            .and_then(|pane| pane.session.apply_viewer_request(&viewer, request));
+                        let _ = reply.send(result);
                     }
-                    OwnerRequest::Detach(viewer) => session.detach_viewer(&viewer),
+                    OwnerRequest::Detach { id, viewer } => {
+                        if let Some(pane) = panes.get_mut(&id) {
+                            pane.session.detach_viewer(&viewer);
+                        }
+                    }
                 }
             }
-            SessionEvent::Error(error) => bail!("{error}"),
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
                 let stop = request.command == "stop";
                 let result = match request.command.as_str() {
                     "status" => Ok(format!("Teal daemon running (PID {pid})")),
                     "stop" => Ok(String::new()),
-                    _ => Err(anyhow::anyhow!("unknown daemon request")),
+                    "new" => new_pane(&mut panes, &sender, &config).map(|id| id.to_string()),
+                    _ => pane_command(&mut panes, &request.command),
                 };
                 if request.reply.send(result).is_ok() && stop {
                     break;
@@ -200,4 +274,85 @@ fn run_child() -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct DaemonPane {
+    name: String,
+    session: Session,
+}
+
+fn new_pane(
+    panes: &mut BTreeMap<PtyId, DaemonPane>,
+    events: &mpsc::Sender<SessionEvent>,
+    config: &Config,
+) -> Result<PtyId> {
+    let id = loop {
+        let id = PtyId::generate()?;
+        if !panes.contains_key(&id) {
+            break id;
+        }
+    };
+    let session = Session::spawn_headless_with_id(80, 24, events.clone(), config, None, Some(id))?;
+    panes.insert(
+        id,
+        DaemonPane {
+            name: String::new(),
+            session,
+        },
+    );
+    Ok(id)
+}
+
+#[cfg(unix)]
+fn select_pane(panes: &BTreeMap<PtyId, DaemonPane>, id: Option<PtyId>) -> Result<PtyId> {
+    if let Some(id) = id {
+        anyhow::ensure!(panes.contains_key(&id), "no running PTY with ID {id}");
+        return Ok(id);
+    }
+    match panes.len() {
+        0 => bail!("the daemon has no running PTYs; run `teal +daemon new` on the target"),
+        1 => Ok(*panes.first_key_value().unwrap().0),
+        _ => bail!(
+            "multiple PTYs are running; list them with `teal +daemon list` on the target and specify --id"
+        ),
+    }
+}
+
+fn pane_command(panes: &mut BTreeMap<PtyId, DaemonPane>, command: &str) -> Result<String> {
+    if let Some(cursor) = command.strip_prefix("list\n") {
+        let lower = if cursor.is_empty() {
+            Unbounded
+        } else {
+            Excluded(cursor.parse::<PtyId>()?)
+        };
+        // Keep each reply under the private control protocol's frame limit.
+        const PAGE_SIZE: usize = 100;
+        let mut page = panes.range((lower, Unbounded)).peekable();
+        let mut rows = String::new();
+        let mut last = None;
+        for (id, pane) in page.by_ref().take(PAGE_SIZE) {
+            use std::fmt::Write as _;
+            let _ = writeln!(rows, "{id}\t{}", pane.name);
+            last = Some(id);
+        }
+        let next = if page.peek().is_some() {
+            last.unwrap().to_string()
+        } else {
+            String::new()
+        };
+        return Ok(format!("{next}\n{rows}"));
+    }
+    if let Some(rename) = command.strip_prefix("rename\n") {
+        let (id, name) = rename
+            .split_once('\n')
+            .context("expected PTY ID and name")?;
+        validate_name(name)?;
+        let id = id.parse::<PtyId>()?;
+        panes
+            .get_mut(&id)
+            .with_context(|| format!("no running PTY with ID {id}"))?
+            .name = name.to_owned();
+        return Ok(String::new());
+    }
+    bail!("unknown daemon request")
 }

@@ -60,9 +60,18 @@ pub enum SessionEvent {
     /// A local bridge requested access to a headless session.
     #[cfg(unix)]
     Attachment(crate::attachment::OwnerRequest),
+    /// A daemon-owned PTY produced output or exited.
+    DaemonPane(crate::attachment::PtyId, DaemonPaneEvent),
     /// The PTY reader reached EOF.
     Closed,
     /// The PTY reader failed.
+    Error(String),
+}
+
+#[derive(Debug)]
+pub enum DaemonPaneEvent {
+    Wakeup,
+    Closed,
     Error(String),
 }
 
@@ -95,14 +104,29 @@ pub struct AttachedTerminal {
 #[derive(Clone)]
 pub(crate) enum SessionEvents {
     Window(EventLoopProxy<SessionEvent>),
-    Headless(std::sync::mpsc::Sender<SessionEvent>),
+    Headless {
+        sender: std::sync::mpsc::Sender<SessionEvent>,
+        id: Option<crate::attachment::PtyId>,
+    },
 }
 
 impl SessionEvents {
     pub(crate) fn send_event(&self, event: SessionEvent) -> bool {
         match self {
             Self::Window(proxy) => proxy.send_event(event).is_ok(),
-            Self::Headless(sender) => sender.send(event).is_ok(),
+            Self::Headless { sender, id: None } => sender.send(event).is_ok(),
+            Self::Headless {
+                sender,
+                id: Some(id),
+            } => {
+                let event = match event {
+                    SessionEvent::Wakeup => DaemonPaneEvent::Wakeup,
+                    SessionEvent::Closed => DaemonPaneEvent::Closed,
+                    SessionEvent::Error(error) => DaemonPaneEvent::Error(error),
+                    _ => return false,
+                };
+                sender.send(SessionEvent::DaemonPane(*id, event)).is_ok()
+            }
         }
     }
 }
@@ -299,12 +323,23 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
     ) -> Result<Self> {
+        Self::spawn_headless_with_id(cols, rows, events, config, command, None)
+    }
+
+    pub(crate) fn spawn_headless_with_id(
+        cols: u16,
+        rows: u16,
+        events: std::sync::mpsc::Sender<SessionEvent>,
+        config: &Config,
+        command: Option<&[String]>,
+        id: Option<crate::attachment::PtyId>,
+    ) -> Result<Self> {
         Self::spawn_inner(
             cols,
             rows,
             1,
             1,
-            SessionEvents::Headless(events),
+            SessionEvents::Headless { sender: events, id },
             terminal_options(config),
             launch_command(config, command, None),
             Some(config),
@@ -486,7 +521,7 @@ impl Session {
             io.writer(),
             terminfo_name,
             config,
-            matches!(proxy, SessionEvents::Headless(_)),
+            matches!(proxy, SessionEvents::Headless { .. }),
         );
         let termio = Arc::new(Mutex::new(termio));
         let start_threads = || -> Result<()> {
@@ -538,6 +573,7 @@ impl Session {
 
     pub(crate) fn attach_ssh(
         host: &str,
+        id: Option<crate::attachment::PtyId>,
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
     ) -> Result<Self> {
@@ -546,7 +582,7 @@ impl Session {
             input,
             updates,
             snapshot,
-        } = crate::attachment_ssh::Connection::open(host)?;
+        } = crate::attachment_ssh::Connection::open(host, id)?;
         let mut viewer = crate::attachment::ViewerTerminal::restore(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);

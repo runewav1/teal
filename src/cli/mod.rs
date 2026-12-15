@@ -184,14 +184,18 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ValidateConfig => validate_config::run(args),
         Action::Ssh => {
             let args = args::command_args(args);
-            let [host] = args.as_slice() else {
-                anyhow::bail!("usage: teal +ssh HOST");
+            let (host, id): (&str, Option<crate::attachment::PtyId>) = match args.as_slice() {
+                [host] => (host, None),
+                [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
+                [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
+                _ => anyhow::bail!("usage: teal +ssh HOST [--id ID]"),
             };
             if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
                 let token: u64 = token.parse()?;
-                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}"))?;
+                let id = id.map(|id| id.to_string()).unwrap_or_default();
+                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}\n{id}"))?;
             } else {
-                crate::app::run_ssh(host)?;
+                crate::app::run_ssh(host, id)?;
             }
             Ok(0)
         }

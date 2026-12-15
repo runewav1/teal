@@ -16,8 +16,39 @@ const VERSION: &[u8; 8] = b"TEALATT1";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 
+/// An opaque PTY identifier scoped to a daemon on a particular host/account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PtyId(u64);
+
+impl PtyId {
+    pub(crate) fn generate() -> anyhow::Result<Self> {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("failed to generate a PTY ID: {error}"))?;
+        Ok(Self(u64::from_le_bytes(bytes)))
+    }
+}
+
+impl std::fmt::Display for PtyId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+impl std::str::FromStr for PtyId {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected a hexadecimal PTY ID"
+        );
+        Ok(Self(u64::from_str_radix(value, 16)?))
+    }
+}
+
 /// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
-pub(crate) fn ssh_command(host: &str) -> anyhow::Result<Command> {
+pub(crate) fn ssh_command(host: &str, id: Option<PtyId>) -> anyhow::Result<Command> {
     anyhow::ensure!(
         !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
         "expected an SSH host alias or user@host"
@@ -33,6 +64,9 @@ pub(crate) fn ssh_command(host: &str) -> anyhow::Result<Command> {
         "+daemon",
         "bridge",
     ]);
+    if let Some(id) = id {
+        ssh.args(["--id", &id.to_string()]);
+    }
     Ok(ssh)
 }
 
@@ -112,13 +146,20 @@ pub enum ViewerRequest<'a> {
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
-    Attach(std::sync::mpsc::Sender<anyhow::Result<crate::session::AttachedTerminal>>),
+    Attach {
+        id: Option<PtyId>,
+        reply: std::sync::mpsc::Sender<anyhow::Result<(PtyId, crate::session::AttachedTerminal)>>,
+    },
     Control {
+        id: PtyId,
         viewer: crate::session::Viewer,
         request: ViewerRequest<'static>,
         reply: std::sync::mpsc::Sender<anyhow::Result<()>>,
     },
-    Detach(crate::session::Viewer),
+    Detach {
+        id: PtyId,
+        viewer: crate::session::Viewer,
+    },
 }
 
 /// Write a viewer request. Split large input into independently bounded frames.
