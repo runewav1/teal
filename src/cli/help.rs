@@ -210,7 +210,9 @@ diagnostics through the CLI."
             "\
 Usage: teal +ssh HOST
 
-Open a window attached to a running Teal daemon over system SSH.
+Attach to a running Teal daemon over system SSH. From a Teal pane, this
+attaches in that pane; closing the connection returns to the local shell.
+From outside Teal, this opens a standalone window.
 HOST is an SSH alias or user@hostname. The target must have teal on its
 SSH command path and a running daemon with bridge support.
 Closing the window disconnects the viewer and leaves the remote shell running."

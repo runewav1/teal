@@ -611,6 +611,12 @@ impl Context<'_> {
         let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
+        if workspace.focused_mut().take_ssh_viewer().is_some() {
+            workspace.focused_mut().apply_config(self.config);
+            workspace.focused_mut().drain();
+            self.layout_changed = true;
+            return;
+        }
         let id = workspace.focused_id();
         let snapshot = self
             .animate_closing

@@ -187,7 +187,12 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
             let [host] = args.as_slice() else {
                 anyhow::bail!("usage: teal +ssh HOST");
             };
-            crate::app::run_ssh(host)?;
+            if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
+                let token: u64 = token.parse()?;
+                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}"))?;
+            } else {
+                crate::app::run_ssh(host)?;
+            }
             Ok(0)
         }
         Action::SshCache

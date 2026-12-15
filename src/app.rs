@@ -1677,6 +1677,7 @@ impl App {
         }
         if layout_changed {
             self.start_layout_motion(tab_before, &[], closed_panes);
+            self.refresh_title();
         }
         if let Some(zoom) = zoomed.filter(|zoom| Some(*zoom) != self.pending_font_zoom) {
             self.start_font_motion(zoom);
@@ -1718,6 +1719,11 @@ impl App {
             }
             _ => {}
         }
+        if let Some(target) = command.strip_prefix("attach-ssh\n") {
+            let (token, host) = target.split_once('\n').context("missing SSH target")?;
+            self.attach_ssh_in_pane(token.parse()?, host)?;
+            return Ok(String::new());
+        }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
         anyhow::ensure!(
             !self.awaiting_close && workspace.tab_count() != 0,
@@ -1746,6 +1752,64 @@ impl App {
         self.execute_actions(event_loop, &[action], true, false)
             .context("action is no longer available")?;
         Ok(String::new())
+    }
+
+    fn attach_ssh_in_pane(&mut self, token: u64, host: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.awaiting_close && token != 0,
+            "Teal cannot attach in this pane"
+        );
+        let workspace = self.workspace.as_mut().context("Teal is not ready")?;
+        let (_, session) = workspace
+            .sessions_mut()
+            .find(|(_, session)| session.token == token)
+            .context("the invoking pane is no longer available")?;
+        anyhow::ensure!(!session.ssh_pending, "this pane is already connecting");
+        let proxy = self.proxy.clone();
+        let config = self.config.clone();
+        let host = host.to_owned();
+        std::thread::Builder::new()
+            .name("teal-ssh-attach".into())
+            .spawn(move || {
+                let (sender, result) = std::sync::mpsc::channel();
+                let _ =
+                    sender.send(Session::attach_ssh(&host, proxy.clone(), &config).map(Box::new));
+                let _ = proxy.send_event(SessionEvent::SshAttached { token, result });
+            })
+            .context("failed to start the SSH attachment worker")?;
+        session.ssh_pending = true;
+        Ok(())
+    }
+
+    fn finish_ssh_attach(&mut self, token: u64, result: Result<Box<Session>>) {
+        let Some(workspace) = self.workspace.as_mut().filter(|_| !self.awaiting_close) else {
+            return;
+        };
+        let Some((id, session)) = workspace
+            .sessions_mut()
+            .find(|(_, session)| session.token == token)
+        else {
+            return;
+        };
+        session.ssh_pending = false;
+        let mut remote = match result {
+            Ok(remote) => remote,
+            Err(err) => {
+                eprintln!("teal: SSH attach failed: {err:#}");
+                return;
+            }
+        };
+        if remote.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        session.show_ssh(remote);
+        self.reset_selection_gesture(Some(id));
+        self.apply_layout();
+        self.drain_session_wakeups();
+        self.refresh_title();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     fn action_content_bounds(&self) -> Option<RectPx> {
@@ -2403,6 +2467,22 @@ impl App {
         };
 
         let focused_before = workspace.focused_id();
+        let mut restored = false;
+        for (_, session) in workspace.sessions_mut() {
+            if session.try_wait().ok().flatten().is_some() && session.take_ssh_viewer().is_some() {
+                session.apply_config(&self.config);
+                session.drain();
+                restored = true;
+            }
+        }
+        if restored {
+            self.apply_layout();
+            self.refresh_title();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        let workspace = self.workspace.as_mut().expect("workspace still exists");
         let exited: Vec<_> = workspace
             .sessions_mut()
             .filter_map(|(id, session)| {
@@ -2828,6 +2908,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
+            SessionEvent::SshAttached { token, result } => {
+                if let Ok(result) = result.try_recv() {
+                    self.finish_ssh_attach(token, result);
+                }
+            }
             #[cfg(unix)]
             SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {

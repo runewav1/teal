@@ -6,7 +6,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
 
 /// Event sent from the session's background threads to the application loop.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SessionEvent {
     /// A source used by the application's configuration changed on disk.
     ConfigChanged,
@@ -50,6 +50,11 @@ pub enum SessionEvent {
     Wakeup,
     /// The pane launcher has delivered a completed session.
     Spawned,
+    /// A connection requested from an existing pane has completed.
+    SshAttached {
+        token: u64,
+        result: std::sync::mpsc::Receiver<Result<Box<Session>>>,
+    },
     /// A command-line client requested an action or the live action list.
     Control(crate::control::Request),
     /// A local bridge requested access to a headless session.
@@ -104,6 +109,9 @@ impl SessionEvents {
 
 /// A terminal session and its child process.
 pub struct Session {
+    pub(crate) token: u64,
+    pub(crate) ssh_pending: bool,
+    ssh_parent: Option<Box<Session>>,
     pub(crate) program: std::ffi::OsString,
     render_state: RenderState,
     /// Parser and terminal state, shared with the reader and IO threads.
@@ -159,6 +167,9 @@ enum SessionBackend {
         closed: Arc<AtomicU8>,
     },
 }
+
+pub(crate) const PANE_TOKEN_ENV: &str = "TEAL_PANE_TOKEN";
+static NEXT_PANE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     /// Spawn the default shell in a PTY of the given grid dimensions.
@@ -405,7 +416,7 @@ impl Session {
         cell_height: u32,
         proxy: SessionEvents,
         mut options: TerminalOptions,
-        builder: CommandBuilder,
+        mut builder: CommandBuilder,
         config: Option<&Config>,
     ) -> Result<Self> {
         let cols = cols.max(1);
@@ -441,6 +452,8 @@ impl Session {
             .cloned()
             .unwrap_or_else(|| builder.get_shell().into());
         let spawn_cwd = builder.get_cwd().map(PathBuf::from);
+        let token = NEXT_PANE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        builder.env(PANE_TOKEN_ENV, token.to_string());
         let mut pty = Pty::spawn(
             builder,
             PtySize {
@@ -508,7 +521,7 @@ impl Session {
             return Err(err);
         }
 
-        Ok(Self::from_parts(
+        let mut session = Self::from_parts(
             SessionBackend::Local(pty),
             program,
             render_state,
@@ -518,7 +531,9 @@ impl Session {
             (cols, rows, cell_width, cell_height),
             spawn_cwd,
             paste_path_syntax,
-        ))
+        );
+        session.token = token;
+        Ok(session)
     }
 
     pub(crate) fn attach_ssh(
@@ -598,6 +613,9 @@ impl Session {
         paste_path_syntax: crate::input::clipboard::PathSyntax,
     ) -> Self {
         Self {
+            token: 0,
+            ssh_pending: false,
+            ssh_parent: None,
             action: None,
             program,
             render_state,
@@ -626,6 +644,22 @@ impl Session {
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
         }
+    }
+
+    pub(crate) fn show_ssh(&mut self, mut remote: Box<Self>) {
+        remote.render_generation = self.render_generation.wrapping_add(1);
+        remote.viewport_generation = self.viewport_generation.wrapping_add(1);
+        std::mem::swap(self, remote.as_mut());
+        self.ssh_parent = Some(remote);
+    }
+
+    /// Restore the shell that launched SSH, returning the remote viewer to drop.
+    pub(crate) fn take_ssh_viewer(&mut self) -> Option<Box<Self>> {
+        let mut parent = self.ssh_parent.take()?;
+        parent.render_generation = self.render_generation.wrapping_add(1);
+        parent.viewport_generation = self.viewport_generation.wrapping_add(1);
+        std::mem::swap(self, parent.as_mut());
+        Some(parent)
     }
 
     /// When the child process was started.
