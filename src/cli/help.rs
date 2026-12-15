@@ -245,10 +245,13 @@ Teal's quick terminal is not implemented yet."
         }
         Action::Daemon => {
             "\
-Usage: teal +daemon <start|status|stop>
+Usage: teal +daemon <start|status|stop|connect HOST>
 
 Start, inspect, or stop a local headless Teal process.
-Stopping the daemon ends its shell."
+Stopping the daemon ends its shell.
+
+Connect opens the binary attachment protocol on stdin/stdout over system SSH.
+The target must have teal on its PATH and a running daemon with bridge support."
         }
         Action::Quit => {
             "\

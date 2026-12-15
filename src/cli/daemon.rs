@@ -29,9 +29,43 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
         ["bridge"] => control::bridge_daemon()?,
-        _ => bail!("usage: teal +daemon <start|status|stop>"),
+        ["connect", host] => return connect(host),
+        _ => bail!("usage: teal +daemon <start|status|stop|connect HOST>"),
     }
     Ok(0)
+}
+
+fn connect(host: &str) -> Result<u8> {
+    anyhow::ensure!(
+        !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
+        "expected an SSH host alias or user@host"
+    );
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-T",
+        "-o",
+        "RemoteCommand=none",
+        "--",
+        host,
+        "teal",
+        "+daemon",
+        "bridge",
+    ]);
+    // On Unix, replace the launcher so signals and exit status go directly to
+    // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(ssh.exec()).context("failed to launch system ssh")
+    }
+    #[cfg(not(unix))]
+    {
+        let status = ssh.status().context("failed to run system ssh")?;
+        Ok(status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1))
+    }
 }
 
 fn start() -> Result<()> {
