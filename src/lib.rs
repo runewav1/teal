@@ -10,6 +10,7 @@
 pub mod action;
 pub mod app;
 pub mod attachment;
+pub mod attachment_ssh;
 pub mod cli;
 pub mod config;
 mod control;

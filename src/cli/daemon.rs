@@ -36,21 +36,7 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
 }
 
 fn connect(host: &str) -> Result<u8> {
-    anyhow::ensure!(
-        !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
-        "expected an SSH host alias or user@host"
-    );
-    let mut ssh = Command::new("ssh");
-    ssh.args([
-        "-T",
-        "-o",
-        "RemoteCommand=none",
-        "--",
-        host,
-        "teal",
-        "+daemon",
-        "bridge",
-    ]);
+    let mut ssh = crate::attachment::ssh_command(host)?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
     #[cfg(unix)]

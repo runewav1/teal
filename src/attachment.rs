@@ -5,6 +5,7 @@
 //! sends input bytes and resize requests. EOF ends the attachment, not the PTY.
 
 use std::io::{self, Read, Write};
+use std::process::Command;
 use std::sync::mpsc::Receiver;
 
 use crate::session::TerminalUpdate;
@@ -14,6 +15,26 @@ use crate::terminal::{snapshot, stream, stream_terminal};
 const VERSION: &[u8; 8] = b"TEALATT1";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
+
+/// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
+pub(crate) fn ssh_command(host: &str) -> anyhow::Result<Command> {
+    anyhow::ensure!(
+        !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
+        "expected an SSH host alias or user@host"
+    );
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-T",
+        "-o",
+        "RemoteCommand=none",
+        "--",
+        host,
+        "teal",
+        "+daemon",
+        "bridge",
+    ]);
+    Ok(ssh)
+}
 
 /// Read-only replica of the daemon's terminal for presentation and input
 /// encoding. Only the daemon's parser has a PTY reply hook.

@@ -1,0 +1,125 @@
+//! OpenSSH transport for an interactive attachment.
+
+use std::io::{BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+
+use anyhow::{Context, Result};
+
+use crate::attachment::{self, ViewerRequest};
+use crate::session::TerminalUpdate;
+use crate::terminal::terminal::Resize;
+
+/// One OpenSSH process and the two halves of its attachment stream.
+pub struct Connection {
+    pub process: Process,
+    pub input: Input,
+    pub updates: Updates,
+    pub snapshot: Vec<u8>,
+}
+
+impl Connection {
+    /// Start OpenSSH and wait for the remote terminal snapshot. Call on a
+    /// worker: authentication and snapshot receipt can block.
+    pub fn open(host: &str) -> Result<Self> {
+        Self::open_command(attachment::ssh_command(host)?)
+            .with_context(|| format!("could not attach to the Teal daemon on {host}"))
+    }
+
+    fn open_command(mut command: std::process::Command) -> Result<Self> {
+        let mut process = Process(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("failed to start system ssh")?,
+        );
+        let input = Input(process.0.stdin.take().expect("ssh stdin is piped"));
+        let mut updates = Updates(BufReader::new(
+            process.0.stdout.take().expect("ssh stdout is piped"),
+        ));
+        let snapshot = attachment::read_snapshot(&mut updates.0)
+            .context("failed to read the terminal snapshot")?;
+        Ok(Self {
+            process,
+            input,
+            updates,
+            snapshot,
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subprocess_attachment_exchanges_frames_and_closes_on_drop() {
+        let mut command = std::process::Command::new("/bin/sh");
+        // Stand in for SSH: send a snapshot, then echo the binary input
+        // frames unchanged so either direction can be decoded by the test.
+        command.args(["-c", r"printf 'TEALATT1\001\000\000\000s'; exec cat"]);
+        let Connection {
+            process,
+            mut input,
+            mut updates,
+            snapshot,
+        } = Connection::open_command(command).unwrap();
+        assert_eq!(snapshot, b"s");
+        input.write_all(b"hello").unwrap();
+        assert!(matches!(
+            updates.read().unwrap(),
+            Some(TerminalUpdate::Output(bytes)) if &*bytes == b"hello"
+        ));
+        let size = Resize {
+            cols: 100,
+            rows: 30,
+            cell_size_px: None,
+        };
+        input.resize(size).unwrap();
+        assert!(matches!(
+            updates.read().unwrap(),
+            Some(TerminalUpdate::Resize(actual)) if actual == size
+        ));
+        drop(process);
+        assert!(updates.read().unwrap().is_none());
+    }
+}
+
+/// Dropping the attachment closes the local SSH process, not the remote PTY.
+pub struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The write half, owned by the same worker for input and resize requests.
+pub struct Input(ChildStdin);
+
+impl Input {
+    pub fn resize(&mut self, size: Resize) -> std::io::Result<()> {
+        attachment::write_request(&mut self.0, ViewerRequest::Resize(size))
+    }
+}
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        attachment::write_request(&mut self.0, ViewerRequest::Input(bytes.into()))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The read half. EOF means the viewer is disconnected.
+pub struct Updates(BufReader<ChildStdout>);
+
+impl Updates {
+    pub fn read(&mut self) -> std::io::Result<Option<TerminalUpdate>> {
+        attachment::read_update(&mut self.0)
+    }
+}
