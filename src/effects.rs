@@ -100,6 +100,15 @@ pub fn take_events(handler: &mut Handler) -> Vec<HostEvent> {
         .unwrap_or_default()
 }
 
+/// Whether any host effects are waiting to be drained.
+pub fn has_events(handler: &Handler) -> bool {
+    handler
+        .host
+        .as_ref()
+        .and_then(|host| host.downcast_ref::<SessionHost>())
+        .is_some_and(|host| !host.events.is_empty())
+}
+
 fn host_mut(handler: &mut Handler) -> Option<&mut SessionHost> {
     handler.host.as_mut()?.downcast_mut::<SessionHost>()
 }

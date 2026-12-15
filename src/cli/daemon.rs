@@ -212,7 +212,7 @@ fn run_child() -> Result<()> {
             SessionEvent::DaemonPane(id, event) => match event {
                 DaemonPaneEvent::Wakeup => {
                     if let Some(pane) = panes.get_mut(&id) {
-                        pane.session.drain();
+                        pane.session.drain_headless();
                     }
                 }
                 DaemonPaneEvent::Closed => {

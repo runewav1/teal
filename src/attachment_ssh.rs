@@ -50,7 +50,8 @@ impl Connection {
                 .context("failed to start system ssh")?,
         );
         let input = Input(process.0.stdin.take().expect("ssh stdin is piped"));
-        let mut updates = Updates(BufReader::new(
+        let mut updates = Updates(BufReader::with_capacity(
+            64 * 1024,
             process.0.stdout.take().expect("ssh stdout is piped"),
         ));
         anyhow::ensure!(

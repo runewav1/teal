@@ -14,9 +14,9 @@
 //! - Ghostty's `Termio` also owns the backend process and the reader. Teal's
 //!   session owns the process and runs PTY reads and writes on separate threads.
 
-use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
 
+use crate::attachment::queue::UpdateSender;
 use crate::config::Config;
 use crate::effects::{self, HostEvent};
 use crate::input::clipboard::{self, PasteOffer};
@@ -51,7 +51,7 @@ pub(crate) struct Termio {
     terminal: Box<Terminal>,
     /// Set when bytes were parsed since the last render-state update.
     dirty: bool,
-    updates: Option<(Viewer, SyncSender<TerminalUpdate>)>,
+    updates: Option<(Viewer, UpdateSender)>,
     writer: IoWriter,
     scrollback_compression: bool,
     compression_started_at: Option<u64>,
@@ -190,23 +190,29 @@ impl Termio {
         Ok(())
     }
 
-    pub(crate) fn set_updates(&mut self, viewer: Viewer, sender: SyncSender<TerminalUpdate>) {
+    pub(crate) fn set_updates(&mut self, viewer: Viewer, sender: UpdateSender) {
         self.updates = Some((viewer, sender));
     }
 
     pub(crate) fn has_viewer(&self, viewer: &Viewer) -> bool {
         self.updates
             .as_ref()
-            .is_some_and(|(current, _)| current.same_as(viewer))
+            .is_some_and(|(current, sender)| current.same_as(viewer) && sender.is_connected())
     }
 
     #[cfg(unix)]
     pub(crate) fn has_active_viewer(&self) -> bool {
-        self.updates.is_some()
+        self.updates
+            .as_ref()
+            .is_some_and(|(_, sender)| sender.is_connected())
     }
 
     pub(crate) fn detach_viewer(&mut self, viewer: &Viewer) {
-        if self.has_viewer(viewer) {
+        if self
+            .updates
+            .as_ref()
+            .is_some_and(|(current, _)| current.same_as(viewer))
+        {
             self.updates = None;
         }
     }
@@ -232,7 +238,7 @@ impl Termio {
 
     fn publish_update(&mut self, update: impl FnOnce() -> TerminalUpdate) {
         if let Some((_, sender)) = &self.updates
-            && sender.try_send(update()).is_err()
+            && !sender.push(update)
         {
             self.updates = None;
         }
@@ -294,6 +300,10 @@ impl Termio {
     /// Move handler effects into the host queue.
     pub(crate) fn take_events(&mut self) -> Vec<HostEvent> {
         effects::take_events(&mut self.stream.handler)
+    }
+
+    pub(crate) fn has_host_events(&self) -> bool {
+        effects::has_events(&self.stream.handler)
     }
 
     /// Apply handler-side configuration after a reload.
@@ -372,4 +382,21 @@ impl Termio {
 /// same tradeoff Ghostty makes for a failing terminal thread.
 pub(crate) fn lock(termio: &Mutex<Termio>) -> std::sync::MutexGuard<'_, Termio> {
     termio.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait for room before acquiring the terminal for a sequenced update. The
+/// lock stays free during backpressure, so detach and snapshot can still run.
+pub(crate) fn lock_for_update(termio: &Mutex<Termio>) -> std::sync::MutexGuard<'_, Termio> {
+    loop {
+        let guard = lock(termio);
+        let Some(wait) = guard
+            .updates
+            .as_ref()
+            .and_then(|(_, sender)| sender.backpressure())
+        else {
+            return guard;
+        };
+        drop(guard);
+        wait.wait();
+    }
 }

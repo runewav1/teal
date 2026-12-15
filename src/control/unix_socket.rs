@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::attachment::{self, OwnerRequest, Selection};
 use crate::session::{SessionEvent, SessionEvents};
 
 const ATTACH: &str = "attach-v1";
+const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const MAX_ACTION_SOCKET: &str = "action-v1-4294967295.sock";
 // Stay below the shortest common `sun_path` limit (104 bytes on macOS),
@@ -442,7 +443,7 @@ fn serve_attachment(
         })),
         "daemon is closing"
     );
-    let (id, attached) = match response.recv_timeout(TIMEOUT)? {
+    let (id, attached) = match response.recv_timeout(ATTACH_TIMEOUT)? {
         Ok(attached) => attached,
         Err(error) => {
             write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
@@ -450,9 +451,14 @@ fn serve_attachment(
         }
     };
     let result = (|| -> Result<()> {
+        // The control handshake has short socket timeouts; a viewer stream is
+        // long-lived and relies on backpressure and socket closure instead.
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         write_frame(&mut stream, b"ok\n")?;
         let mut reader = stream.try_clone()?;
         reader.set_read_timeout(None)?;
+        reader.set_write_timeout(None)?;
         let reader_events = events.clone();
         let viewer = attached.viewer.clone();
         std::thread::scope(|scope| {
@@ -464,11 +470,12 @@ fn serve_attachment(
                         viewer: viewer.clone(),
                         request,
                         reply,
-                    })) || !matches!(response.recv_timeout(TIMEOUT), Ok(Ok(())))
+                    })) || !matches!(response.recv(), Ok(Ok(())))
                     {
                         break;
                     }
                 }
+                let _ = reader.shutdown(Shutdown::Both);
                 reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
                     id,
                     viewer,
@@ -503,6 +510,7 @@ pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
         Err(err) => return Err(err).context("cannot connect to the Teal daemon"),
     };
     configure_stream(&stream)?;
+    stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;
     let command = match selection {
         Selection::Existing(None) => ATTACH.to_owned(),
         Selection::Existing(Some(id)) => format!("{ATTACH}\n{id}"),
@@ -511,6 +519,7 @@ pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
     write_frame(&mut stream, command.as_bytes())?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
     let mut writer = stream.try_clone()?;
     std::thread::Builder::new()
         .name("teal-bridge-input".into())
@@ -518,15 +527,14 @@ pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
             let _ = io::copy(&mut io::stdin().lock(), &mut writer);
             let _ = writer.shutdown(Shutdown::Write);
         })?;
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
-    let mut buffer = [0; 8192];
+    // The attachment is binary. Skip Rust stdout's line buffering here.
+    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let mut buffer = [0; 64 * 1024];
     loop {
         let count = stream.read(&mut buffer)?;
         if count == 0 {
             return Ok(());
         }
         stdout.write_all(&buffer[..count])?;
-        stdout.flush()?;
     }
 }

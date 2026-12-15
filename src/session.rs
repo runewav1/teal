@@ -98,7 +98,7 @@ impl Viewer {
 pub struct AttachedTerminal {
     pub viewer: Viewer,
     pub snapshot: Vec<u8>,
-    pub updates: std::sync::mpsc::Receiver<TerminalUpdate>,
+    pub updates: crate::attachment::UpdateReceiver,
 }
 
 #[derive(Clone)]
@@ -349,11 +349,11 @@ impl Session {
     /// Capture a headless terminal and subscribe to the updates after that cut.
     /// A successful attach replaces any existing observer.
     ///
-    /// A receiver that falls behind is disconnected; it must establish a new
-    /// baseline before using another subscription.
+    /// A receiver that falls behind applies bounded backpressure to the PTY.
     pub fn attach(&mut self) -> Result<AttachedTerminal> {
-        // With 8 KiB PTY reads, queued output is bounded to 256 KiB.
-        let (sender, receiver) = std::sync::mpsc::sync_channel(32);
+        // Bounded to a couple MiB so bursts absorb without letting a stalled
+        // viewer grow memory or hold the terminal lock.
+        let (sender, receiver) = crate::attachment::queue::channel(64);
         let mut termio = termio::lock(&self.termio);
         let snapshot = termio.attach_snapshot()?;
         let viewer = Viewer(Arc::new(()));
@@ -946,8 +946,14 @@ impl Session {
     /// Process `bytes` as if the child had written them, for host messages
     /// such as "Process exited".
     pub fn feed_output(&mut self, bytes: &[u8]) {
-        self.lock_termio().feed(bytes);
+        termio::lock_for_update(&self.termio).feed(bytes);
         let _ = self.drain();
+    }
+
+    /// Service owner IO and effects without rebuilding a renderer viewport.
+    pub(crate) fn drain_headless(&mut self) {
+        let _ = self.drain_events(false);
+        self.events.clear();
     }
 
     /// Consume IO-thread events. Returns whether terminal state changed.
@@ -1170,7 +1176,7 @@ impl Session {
         }
         if !self.is_remote_viewer() {
             let handle = Arc::clone(&self.termio);
-            let mut termio = termio::lock(&handle);
+            let mut termio = termio::lock_for_update(&handle);
             termio
                 .resize(TerminalResize {
                     cols,
@@ -1918,7 +1924,7 @@ fn siginfo_pid(info: &libc::siginfo_t) -> u32 {
     u32::try_from(pid).unwrap_or_default()
 }
 
-pub(crate) const PTY_READ_SIZE: usize = 8192;
+pub(crate) const PTY_READ_SIZE: usize = 32 * 1024;
 
 fn session_wakeup(proxy: SessionEvents) -> (Arc<AtomicBool>, impl Fn() + Clone) {
     let pending = Arc::new(AtomicBool::new(false));
@@ -1969,6 +1975,7 @@ fn read_pty(
     proxy: SessionEvents,
 ) {
     let mut buffer = [0u8; PTY_READ_SIZE];
+    let headless = matches!(proxy, SessionEvents::Headless { .. });
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -1983,8 +1990,15 @@ fn read_pty(
                 };
                 // Finish parsing each read before asking the PTY for more.
                 // The pipe applies backpressure without a userspace queue.
-                termio::lock(&termio).feed(&buffer[..count]);
-                wake();
+                let mut guard = termio::lock_for_update(&termio);
+                guard.feed(&buffer[..count]);
+                // A headless owner parses on this thread. Only host effects
+                // and IO timers need the owner loop; ordinary output does not.
+                let wake_needed = !headless || guard.has_host_events();
+                drop(guard);
+                if wake_needed {
+                    wake();
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => {
@@ -2014,7 +2028,9 @@ mod tests {
         use crate::attachment::ViewerRequest;
 
         let AttachedTerminal {
-            viewer, updates, ..
+            viewer,
+            mut updates,
+            ..
         } = session.attach().unwrap();
         let size = TerminalResize {
             cols: 81,
@@ -2027,7 +2043,7 @@ mod tests {
         session
             .apply_viewer_request(&viewer, ViewerRequest::Resize(size))
             .unwrap();
-        assert!(matches!(updates.try_recv(), Ok(TerminalUpdate::Resize(actual)) if actual == size));
+        assert!(matches!(updates.next(), Some(TerminalUpdate::Resize(actual)) if actual == size));
         session
             .apply_viewer_request(&viewer, ViewerRequest::Input(b"start\n"[..].into()))
             .unwrap();
@@ -2049,7 +2065,7 @@ mod tests {
             .any(|bytes| bytes == title_sequence)
         {
             match updates
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .next()
                 .expect("viewer did not receive the raw title sequence")
             {
                 TerminalUpdate::Output(bytes) => output.extend_from_slice(&bytes),
@@ -2103,7 +2119,9 @@ mod tests {
         replica.update_render_state(&mut state);
         assert_eq!((state.cols, state.rows), (90, 24));
         let AttachedTerminal {
-            viewer, updates, ..
+            viewer,
+            mut updates,
+            ..
         } = session.attach().unwrap();
         session.detach_viewer(&current);
         assert!(
@@ -2112,19 +2130,24 @@ mod tests {
                 .is_none()
         );
         writer.join().unwrap().unwrap();
-        {
-            let mut terminal = termio::lock(&session.termio);
+        let terminal = Arc::clone(&session.termio);
+        let producer = std::thread::spawn(move || {
             for _ in 0..33 {
-                terminal.feed(b"x");
+                termio::lock_for_update(&terminal).feed(b"x");
             }
-            terminal.feed(b"\x1b]0;still-parsing\x07");
+            termio::lock_for_update(&terminal).feed(b"\x1b]0;still-parsing\x07");
+        });
+        for _ in 0..33 {
+            assert!(
+                matches!(updates.next(), Some(TerminalUpdate::Output(bytes)) if &*bytes == b"x")
+            );
         }
+        assert!(
+            matches!(updates.next(), Some(TerminalUpdate::Output(bytes)) if &*bytes == b"\x1b]0;still-parsing\x07")
+        );
+        producer.join().unwrap();
         assert_eq!(session.title().as_deref(), Some("still-parsing"));
-        assert_eq!(updates.try_iter().count(), 32);
-        assert!(matches!(
-            updates.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        ));
+        drop(updates);
         assert!(
             session
                 .apply_viewer_request(&viewer, ViewerRequest::Resize(size))

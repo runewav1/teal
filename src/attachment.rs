@@ -4,13 +4,15 @@
 //! by ordered output and resize frames. In the reverse direction, the viewer
 //! sends input bytes and resize requests. EOF ends the attachment, not the PTY.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::process::Command;
-use std::sync::mpsc::Receiver;
 
 use crate::session::TerminalUpdate;
 use crate::terminal::terminal::{CellSizePx, Resize, Terminal};
 use crate::terminal::{snapshot, stream, stream_terminal};
+
+pub(crate) mod queue;
+pub use queue::UpdateReceiver;
 
 const VERSION: &[u8; 8] = b"TEALATT1";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
@@ -199,7 +201,7 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<ViewerRequest<'
 pub fn send(
     mut writer: impl Write,
     snapshot: &[u8],
-    updates: Receiver<TerminalUpdate>,
+    updates: impl IntoIterator<Item = TerminalUpdate>,
 ) -> io::Result<()> {
     check_size(snapshot.len(), MAX_SNAPSHOT)?;
     writer.write_all(VERSION)?;
@@ -219,8 +221,18 @@ pub fn send(
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     check_size(bytes.len(), MAX_OUTPUT)?;
     let [low, high] = (bytes.len() as u16).to_le_bytes();
-    writer.write_all(&[0, low, high])?;
-    writer.write_all(bytes)
+    let header = [0, low, high];
+    let mut slices = [IoSlice::new(&header), IoSlice::new(bytes)];
+    let mut remaining = &mut slices[..];
+    while !remaining.is_empty() {
+        match writer.write_vectored(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
@@ -324,6 +336,30 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_output_survives_partial_writes() {
+        struct ShortWriter(Vec<u8>);
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = bytes.len().min(17);
+                self.0.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let payload: Vec<u8> = (0..MAX_OUTPUT).map(|i| (i * 31) as u8).collect();
+        let mut writer = ShortWriter(Vec::new());
+        write_bytes(&mut writer, &payload).unwrap();
+        let mut reader = writer.0.as_slice();
+        let Some(TerminalUpdate::Output(decoded)) = read_update(&mut reader).unwrap() else {
+            panic!("expected output");
+        };
+        assert_eq!(&*decoded, payload);
+        assert!(read_update(&mut reader).unwrap().is_none());
+    }
 
     #[test]
     fn viewer_requests_preserve_input_across_frame_boundaries() {
