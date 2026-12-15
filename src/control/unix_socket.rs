@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
-use crate::attachment::{self, OwnerRequest, PtyId};
+use crate::attachment::{self, OwnerRequest, Selection};
 use crate::session::{SessionEvent, SessionEvents};
 
 const ATTACH: &str = "attach-v1";
@@ -411,12 +411,15 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<
     let command = read_frame(&mut stream, MAX_REQUEST)?;
     let attach_id = command.strip_prefix("attach-v1\n");
     if daemon && (command == ATTACH || attach_id.is_some()) {
-        let id = attach_id.map(str::parse::<PtyId>).transpose()?;
+        let selection = match attach_id {
+            Some("new-if-busy") => Selection::NewIfBusy,
+            id => Selection::Existing(id.map(str::parse).transpose()?),
+        };
         let events = proxy.clone();
         std::thread::Builder::new()
             .name("teal-attach".into())
             .spawn(move || {
-                let _ = serve_attachment(stream, events, id);
+                let _ = serve_attachment(stream, events, selection);
             })?;
         return Ok(());
     }
@@ -429,11 +432,14 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<
 fn serve_attachment(
     mut stream: UnixStream,
     events: SessionEvents,
-    id: Option<PtyId>,
+    selection: Selection,
 ) -> Result<()> {
     let (reply, response) = mpsc::channel();
     ensure!(
-        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach { id, reply })),
+        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
+            selection,
+            reply
+        })),
         "daemon is closing"
     );
     let (id, attached) = match response.recv_timeout(TIMEOUT)? {
@@ -481,7 +487,7 @@ fn serve_attachment(
     result
 }
 
-pub(crate) fn bridge_daemon(id: Option<PtyId>) -> Result<()> {
+pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
     const NOT_RUNNING: &str = "Teal daemon is not running; run `teal +daemon start` on this host";
     let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
     let mut stream = match UnixStream::connect(dir.join("daemon.sock")) {
@@ -497,7 +503,11 @@ pub(crate) fn bridge_daemon(id: Option<PtyId>) -> Result<()> {
         Err(err) => return Err(err).context("cannot connect to the Teal daemon"),
     };
     configure_stream(&stream)?;
-    let command = id.map_or_else(|| ATTACH.to_owned(), |id| format!("{ATTACH}\n{id}"));
+    let command = match selection {
+        Selection::Existing(None) => ATTACH.to_owned(),
+        Selection::Existing(Some(id)) => format!("{ATTACH}\n{id}"),
+        Selection::NewIfBusy => format!("{ATTACH}\nnew-if-busy"),
+    };
     write_frame(&mut stream, command.as_bytes())?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;

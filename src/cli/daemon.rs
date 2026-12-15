@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::attachment::PtyId;
+use crate::attachment::{PtyId, Selection};
 use crate::config::Config;
 use crate::control::{self, Server};
 use crate::session::{DaemonPaneEvent, Session, SessionEvent, SessionEvents};
@@ -38,9 +38,11 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
-        ["bridge"] => control::bridge_daemon(None)?,
+        ["bridge"] => control::bridge_daemon(Selection::Existing(None))?,
         #[cfg(unix)]
-        ["bridge", "--id", id] => control::bridge_daemon(Some(id.parse()?))?,
+        ["bridge", "--id", id] => control::bridge_daemon(Selection::Existing(Some(id.parse()?)))?,
+        #[cfg(unix)]
+        ["bridge", "--new-if-busy"] => control::bridge_daemon(Selection::NewIfBusy)?,
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
         _ => bail!(
@@ -77,7 +79,7 @@ fn list() -> Result<()> {
 }
 
 fn connect(host: &str, id: Option<PtyId>) -> Result<u8> {
-    let mut ssh = crate::attachment::ssh_command(host, id)?;
+    let mut ssh = crate::attachment::ssh_command(host, Selection::Existing(id))?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
     #[cfg(unix)]
@@ -222,21 +224,33 @@ fn run_child() -> Result<()> {
             SessionEvent::Attachment(request) => {
                 use crate::attachment::OwnerRequest;
                 match request {
-                    OwnerRequest::Attach { id, reply } => {
-                        let result = select_pane(&panes, id).and_then(|id| {
-                            panes
-                                .get_mut(&id)
-                                .unwrap()
-                                .session
-                                .attach()
-                                .map(|attached| (id, attached))
+                    OwnerRequest::Attach { selection, reply } => {
+                        let create = matches!(selection, Selection::NewIfBusy)
+                            && panes.values().any(|pane| pane.session.has_viewer());
+                        let id = match selection {
+                            Selection::Existing(id) => select_pane(&panes, id),
+                            Selection::NewIfBusy if create => {
+                                new_pane(&mut panes, &sender, &config)
+                            }
+                            Selection::NewIfBusy => select_pane(&panes, None),
+                        };
+                        let result = id.and_then(|id| {
+                            let result = panes.get_mut(&id).unwrap().session.attach();
+                            if result.is_err() && create {
+                                panes.remove(&id);
+                            }
+                            result.map(|attached| (id, attached))
                         });
                         if let Err(mpsc::SendError(Ok((id, attached)))) = reply.send(result) {
-                            panes
-                                .get_mut(&id)
-                                .unwrap()
-                                .session
-                                .detach_viewer(&attached.viewer);
+                            if create {
+                                panes.remove(&id);
+                            } else {
+                                panes
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .session
+                                    .detach_viewer(&attached.viewer);
+                            }
                         }
                     }
                     OwnerRequest::Control {

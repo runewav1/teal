@@ -365,6 +365,11 @@ impl Session {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn has_viewer(&self) -> bool {
+        termio::lock(&self.termio).has_active_viewer()
+    }
+
     /// Apply input or a resize from the current viewer. Requests from a
     /// disconnected or replaced viewer are rejected before reaching the PTY.
     pub fn apply_viewer_request(

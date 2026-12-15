@@ -22,7 +22,10 @@ impl Connection {
     /// Start OpenSSH and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::PtyId>) -> Result<Self> {
-        Self::open_command(attachment::ssh_command(host, id)?)
+        let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
+            attachment::Selection::Existing(Some(id))
+        });
+        Self::open_command(attachment::ssh_command(host, selection)?)
             .with_context(|| format!("could not attach to the Teal daemon on {host}"))
     }
 

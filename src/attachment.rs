@@ -47,8 +47,14 @@ impl std::str::FromStr for PtyId {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Selection {
+    Existing(Option<PtyId>),
+    NewIfBusy,
+}
+
 /// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
-pub(crate) fn ssh_command(host: &str, id: Option<PtyId>) -> anyhow::Result<Command> {
+pub(crate) fn ssh_command(host: &str, selection: Selection) -> anyhow::Result<Command> {
     anyhow::ensure!(
         !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
         "expected an SSH host alias or user@host"
@@ -64,8 +70,14 @@ pub(crate) fn ssh_command(host: &str, id: Option<PtyId>) -> anyhow::Result<Comma
         "+daemon",
         "bridge",
     ]);
-    if let Some(id) = id {
-        ssh.args(["--id", &id.to_string()]);
+    match selection {
+        Selection::Existing(Some(id)) => {
+            ssh.args(["--id", &id.to_string()]);
+        }
+        Selection::Existing(None) => {}
+        Selection::NewIfBusy => {
+            ssh.arg("--new-if-busy");
+        }
     }
     Ok(ssh)
 }
@@ -147,7 +159,7 @@ pub enum ViewerRequest<'a> {
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
     Attach {
-        id: Option<PtyId>,
+        selection: Selection,
         reply: std::sync::mpsc::Sender<anyhow::Result<(PtyId, crate::session::AttachedTerminal)>>,
     },
     Control {

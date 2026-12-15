@@ -215,7 +215,8 @@ attaches in that pane; closing the connection returns to the local shell.
 From outside Teal, this opens a standalone window.
 HOST is an SSH alias or user@hostname. The target must have teal on its
 SSH command path and a running daemon with bridge support.
-Use --id to select a PTY when the target daemon has multiple PTYs.
+Without --id, an active connection to the target makes Teal start a new PTY.
+Use --id to reattach to a specific PTY.
 Closing the window disconnects the viewer and leaves the remote shell running."
         }
         Action::SshCache => {

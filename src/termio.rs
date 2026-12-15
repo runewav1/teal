@@ -200,6 +200,11 @@ impl Termio {
             .is_some_and(|(current, _)| current.same_as(viewer))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn has_active_viewer(&self) -> bool {
+        self.updates.is_some()
+    }
+
     pub(crate) fn detach_viewer(&mut self, viewer: &Viewer) {
         if self.has_viewer(viewer) {
             self.updates = None;
