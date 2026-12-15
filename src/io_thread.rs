@@ -689,6 +689,7 @@ mod tests {
             io.writer(),
             None,
             Some(&crate::config::Config::default()),
+            false,
         );
 
         termio.feed(b"\x1b[");
@@ -709,7 +710,7 @@ mod tests {
         )
         .unwrap();
         let terminal = Terminal::init(Options::default()).unwrap();
-        let mut termio = Termio::new(Box::new(terminal), io.writer(), None, None);
+        let mut termio = Termio::new(Box::new(terminal), io.writer(), None, None, false);
         termio.feed(b"\x1b[?2048h");
         for cell in [
             CellSizePx {

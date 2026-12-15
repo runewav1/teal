@@ -28,10 +28,13 @@ use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, M
 use crate::terminal::paste;
 use crate::terminal::screen_set::Key;
 use crate::terminal::size_report;
+use crate::terminal::snapshot;
 use crate::terminal::stream;
 use crate::terminal::stream_terminal;
 use crate::terminal::sys::{RandomIo, RandomSecureError};
 use crate::terminal::terminal::{Resize, ResizeError, Terminal};
+
+pub(crate) const ATTACH_CONTINUATION_LIMIT: usize = 64 * 1024;
 
 struct ClipboardEntropy;
 
@@ -74,6 +77,7 @@ impl Termio {
         writer: IoWriter,
         terminfo_name: Option<Vec<u8>>,
         config: Option<&Config>,
+        track_continuation: bool,
     ) -> Self {
         // SAFETY: the terminal is boxed and stays at this address inside
         // `Termio` for as long as the handler and stream exist.
@@ -105,6 +109,7 @@ impl Termio {
         }
         let mut options = stream::Options::new(handler);
         options.allocator = true;
+        options.continuation_max_bytes = track_continuation.then_some(ATTACH_CONTINUATION_LIMIT);
         let stream = stream_terminal::Stream::new(options);
 
         Self {
@@ -161,6 +166,25 @@ impl Termio {
 
     pub(crate) fn set_updates(&mut self, sender: SyncSender<TerminalUpdate>) {
         self.updates = Some(sender);
+    }
+
+    pub(crate) fn attach_snapshot(&mut self) -> anyhow::Result<Vec<u8>> {
+        let mut suffix = Vec::new();
+        self.stream
+            .write_continuation(&mut suffix)
+            .map_err(|error| {
+                anyhow::anyhow!("terminal continuation unavailable for attach: {error:?}")
+            })?;
+        let mut bytes = Vec::new();
+        snapshot::encode(
+            &mut bytes,
+            &mut self.terminal,
+            snapshot::EncodeOptions {
+                continuation: snapshot::Continuation::Bytes(suffix),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("failed to encode terminal snapshot: {error:?}"))?;
+        Ok(bytes)
     }
 
     fn publish_update(&mut self, update: impl FnOnce() -> TerminalUpdate) {

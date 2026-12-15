@@ -272,16 +272,18 @@ impl Session {
         )
     }
 
-    /// Observe subsequent PTY output and resizes. This replaces any existing
-    /// observer and does not send the current terminal state.
+    /// Capture a headless terminal and subscribe to the updates after that cut.
+    /// A successful attach replaces any existing observer.
     ///
     /// A receiver that falls behind is disconnected; it must establish a new
     /// baseline before using another subscription.
-    pub fn subscribe_updates(&self) -> std::sync::mpsc::Receiver<TerminalUpdate> {
+    pub fn attach(&self) -> Result<(Vec<u8>, std::sync::mpsc::Receiver<TerminalUpdate>)> {
         // With 8 KiB PTY reads, queued output is bounded to 256 KiB.
         let (sender, receiver) = std::sync::mpsc::sync_channel(32);
-        termio::lock(&self.termio).set_updates(sender);
-        receiver
+        let mut termio = termio::lock(&self.termio);
+        let snapshot = termio.attach_snapshot()?;
+        termio.set_updates(sender);
+        Ok((snapshot, receiver))
     }
 
     #[cfg(windows)]
@@ -411,7 +413,13 @@ impl Session {
             u16::from(config.is_some_and(|config| config.mouse.pixel_scroll_enabled()));
         render_state.update(&mut terminal);
 
-        let termio = Termio::new(terminal, io.writer(), terminfo_name, config);
+        let termio = Termio::new(
+            terminal,
+            io.writer(),
+            terminfo_name,
+            config,
+            matches!(proxy, SessionEvents::Headless(_)),
+        );
         let termio = Arc::new(Mutex::new(termio));
         let start_threads = || -> Result<()> {
             io.install_termio(Arc::clone(&termio))
@@ -1724,7 +1732,7 @@ mod tests {
         ];
         let mut session =
             Session::spawn_headless(80, 24, sender, &Config::default(), Some(&command)).unwrap();
-        let updates = session.subscribe_updates();
+        let (_, updates) = session.attach().unwrap();
         let size = TerminalResize {
             cols: 81,
             rows: 24,
@@ -1759,7 +1767,37 @@ mod tests {
             }
         }
 
-        let updates = session.subscribe_updates();
+        termio::lock(&session.termio).feed(b"\x1b]0;resumed");
+        let (snapshot, updates) = session.attach().unwrap();
+        let mut restored = crate::terminal::snapshot::decode_exact(
+            &snapshot,
+            crate::terminal::snapshot::DecodeOptions {
+                max_continuation_bytes: termio::ATTACH_CONTINUATION_LIMIT,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.continuation.bytes(), b"\x1b]0;resumed");
+        let mut terminal = restored.to_owned();
+        assert_eq!(terminal.get_title(), Some(&b"headless-ready"[..]));
+        // SAFETY: `terminal` stays in place until `stream` has been dropped.
+        let mut stream = crate::terminal::stream_terminal::Stream::new(
+            crate::terminal::stream::Options::new(unsafe { terminal.vt_handler() }),
+        );
+        stream.next_slice_with(restored.continuation.bytes(), &mut terminal);
+        termio::lock(&session.termio).feed(b"-title\x07");
+        let TerminalUpdate::Output(bytes) = updates.try_recv().unwrap() else {
+            panic!("expected output after the snapshot");
+        };
+        stream.next_slice_with(&bytes, &mut terminal);
+        assert_eq!(terminal.get_title(), Some(&b"resumed-title"[..]));
+        assert_eq!(session.title().as_deref(), Some("resumed-title"));
+        assert!(matches!(
+            updates.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let (_, updates) = session.attach().unwrap();
         {
             let mut terminal = termio::lock(&session.termio);
             for _ in 0..33 {
