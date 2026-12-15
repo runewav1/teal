@@ -95,6 +95,29 @@ const fn key_index(key: ScreenKey) -> usize {
 
 /// Encode one complete terminal snapshot into `out`.
 pub fn encode(out: &mut Vec<u8>, terminal: &mut Terminal, options: EncodeOptions) -> Result<()> {
+    encode_split(out, terminal, options).map(|_| ())
+}
+
+/// Encode a complete snapshot and return the byte offset through READY.
+///
+/// Everything before the offset is the renderable terminal state; the bytes
+/// after it are image payloads, scrollback history, and FINISH.
+pub fn encode_split(
+    out: &mut Vec<u8>,
+    terminal: &mut Terminal,
+    options: EncodeOptions,
+) -> Result<usize> {
+    encode_split_with(out, terminal, options, |_| {})
+}
+
+/// Like [`encode_split`], delivering a copy of the READY prefix before history
+/// is encoded so a viewer can display it while history is still being built.
+pub fn encode_split_with(
+    out: &mut Vec<u8>,
+    terminal: &mut Terminal,
+    options: EncodeOptions,
+    mut on_ready: impl FnMut(Vec<u8>),
+) -> Result<usize> {
     // Continuation errors must not emit even the envelope.
     continuation::validate(&options.continuation)?;
 
@@ -124,6 +147,8 @@ pub fn encode(out: &mut Vec<u8>, terminal: &mut Terminal, options: EncodeOptions
 
     continuation::encode(&options.continuation, &mut stream)?;
     checkpoint::encode(CheckpointKind::Ready, &mut stream)?;
+    let ready_len = stream.writer().len();
+    on_ready(stream.writer()[..ready_len].to_vec());
 
     let active = terminal.screens.active_key();
     let other = match active {
@@ -153,7 +178,7 @@ pub fn encode(out: &mut Vec<u8>, terminal: &mut Terminal, options: EncodeOptions
     }
 
     checkpoint::encode(CheckpointKind::Finish, &mut stream)?;
-    Ok(())
+    Ok(ready_len)
 }
 
 /// One record consumed by [`Decoder::next`].
@@ -235,24 +260,11 @@ impl<'a> Decoder<'a> {
         self.ready_impl(options)
     }
 
-    fn take_header(&mut self) -> Result<Header> {
-        let State::History(state) = &mut self.state else {
-            return Err(Error::DecoderNotReady);
-        };
-        if let Some(err) = state.pending_error {
-            return Err(err);
-        }
-        if let Some(header) = state.pending_header.take() {
-            return Ok(header);
-        }
-        self.reader.next_header()
-    }
-
     /// Decode one history page or image payload.
     ///
     /// Returns `Ok(None)` once FINISH is validated.
     pub fn next(&mut self, terminal: &mut Terminal) -> Result<Option<Progress>> {
-        let State::History(_) = &self.state else {
+        let State::History(state) = &mut self.state else {
             return match self.state {
                 State::Start => Err(Error::DecoderNotReady),
                 State::Failed => Err(Error::DecoderFailed),
@@ -261,67 +273,97 @@ impl<'a> Decoder<'a> {
             };
         };
 
-        let result = self.next_inner(terminal);
-        if result.is_err() {
-            self.state = State::Failed;
+        let result = state.next(&mut self.reader, terminal);
+        match &result {
+            Ok(None) => self.state = State::Finished,
+            Err(_) => self.state = State::Failed,
+            Ok(Some(_)) => {}
         }
         result
     }
+}
 
-    fn next_inner(&mut self, terminal: &mut Terminal) -> Result<Option<Progress>> {
+impl HistoryState {
+    fn from_terminal(terminal: &Terminal, options: DecodeOptions) -> Self {
+        let mut generations = [None; 2];
+        let mut kitty_generations = [None; 2];
+        let mut pending = 0;
+        for key in [ScreenKey::Primary, ScreenKey::Alternate] {
+            let Some(screen) = terminal.screens.get(key) else {
+                continue;
+            };
+            generations[key_index(key)] = Some(terminal.screens.generation(key));
+            kitty_generations[key_index(key)] = Some(screen.kitty_images.generation);
+            pending += 1;
+        }
+        Self {
+            generations,
+            routed: [false; 2],
+            pending,
+            current: None,
+            cols: terminal.cols,
+            page_options: history::DecodeOptions {
+                compress: options.compress_history,
+            },
+            kitty_generations,
+            pending_header: None,
+            pending_error: None,
+        }
+    }
+
+    fn take_header(&mut self, reader: &mut record::Reader<'_>) -> Result<Header> {
+        if let Some(err) = self.pending_error {
+            return Err(err);
+        }
+        if let Some(header) = self.pending_header.take() {
+            return Ok(header);
+        }
+        reader.next_header()
+    }
+
+    fn next(
+        &mut self,
+        reader: &mut record::Reader<'_>,
+        terminal: &mut Terminal,
+    ) -> Result<Option<Progress>> {
         loop {
-            let header = self.take_header()?;
-            let payload = self.reader.payload();
+            let header = self.take_header(reader)?;
+            let payload = reader.payload();
 
             if header.tag == Tag::KITTY_IMAGE_PAYLOAD {
-                return self.next_payload(terminal, header);
+                return self.next_payload(reader, terminal, header);
             }
 
-            let page_info = {
-                let State::History(state) = &mut self.state else {
-                    unreachable!()
-                };
-                if let Some(sequence) = &mut state.current {
-                    if sequence.remaining > 0 {
-                        Some(sequence.key)
-                    } else {
-                        state.current = None;
-                        None
-                    }
+            let page_info = if let Some(sequence) = &mut self.current {
+                if sequence.remaining > 0 {
+                    Some(sequence.key)
                 } else {
+                    self.current = None;
                     None
                 }
+            } else {
+                None
             };
             if let Some(key) = page_info {
-                return self.next_page(terminal, key, header, payload);
+                return self.next_page(reader, terminal, key, header, payload);
             }
 
-            let pending = {
-                let State::History(state) = &self.state else {
-                    unreachable!()
-                };
-                state.pending
-            };
-            if pending == 0 {
+            if self.pending == 0 {
                 checkpoint::decode(CheckpointKind::Finish, header, payload)?;
-                self.state = State::Finished;
                 return Ok(None);
             }
 
-            let State::History(state) = &mut self.state else {
-                unreachable!()
-            };
-            state.pending -= 1;
+            self.pending -= 1;
             let manifest = history::Decoder::init(header, payload)?;
             let key = manifest.header.key;
-            if state.generations[key_index(key)].is_none() {
+            if self.generations[key_index(key)].is_none() {
                 return Err(Error::UnexpectedHistoryKey);
             }
-            if state.routed[key_index(key)] {
+            if self.routed[key_index(key)] {
                 return Err(Error::DuplicateHistory);
             }
-            state.routed[key_index(key)] = true;
-            state.current = Some(Sequence {
+            self.routed[key_index(key)] = true;
+            self.current = Some(Sequence {
                 key,
                 remaining: manifest.header.page_count,
                 apply: true,
@@ -330,31 +372,29 @@ impl<'a> Decoder<'a> {
     }
 
     fn next_payload(
-        &mut self,
+        &self,
+        reader: &mut record::Reader<'_>,
         terminal: &mut Terminal,
         header: Header,
     ) -> Result<Option<Progress>> {
-        let State::History(state) = &self.state else {
-            unreachable!()
-        };
         let key = {
             // The payload record's key is part of its fixed header. Decode it
             // once to route the target; `decode_payload` reads it again, which
             // keeps the public codec self-contained.
-            let mut reader = super::io::Reader::new(self.reader.payload());
-            super::screen_key_from_code(reader.read_int::<u16>()?)
+            let mut payload_reader = super::io::Reader::new(reader.payload());
+            super::screen_key_from_code(payload_reader.read_int::<u16>()?)
                 .ok_or(Error::UnexpectedKittyKey)?
         };
-        if state.generations[key_index(key)].is_none() {
+        if self.generations[key_index(key)].is_none() {
             return Err(Error::UnexpectedKittyKey);
         }
 
         let target = {
             let generation_matches = terminal.screens.generation(key)
-                == state.generations[key_index(key)].unwrap_or(usize::MAX);
+                == self.generations[key_index(key)].unwrap_or(usize::MAX);
             match (
                 terminal.screens.get_mut(key),
-                state.kitty_generations[key_index(key)],
+                self.kitty_generations[key_index(key)],
             ) {
                 (Some(screen), Some(kitty_generation)) if generation_matches => {
                     Some((screen, kitty_generation))
@@ -362,7 +402,7 @@ impl<'a> Decoder<'a> {
                 _ => None,
             }
         };
-        let payload = kitty::decode_payload(&mut self.reader, header, target)?;
+        let payload = kitty::decode_payload(reader, header, target)?;
         Ok(Some(Progress::Image {
             key: payload.key,
             image_id: payload.image_id,
@@ -373,24 +413,22 @@ impl<'a> Decoder<'a> {
 
     fn next_page(
         &mut self,
+        reader: &mut record::Reader<'_>,
         terminal: &mut Terminal,
         key: ScreenKey,
         header: Header,
         payload: &[u8],
     ) -> Result<Option<Progress>> {
-        let State::History(state) = &mut self.state else {
-            unreachable!()
-        };
-        let sequence = state.current.as_mut().expect("current sequence");
+        let sequence = self.current.as_mut().expect("current sequence");
         let destination_exists = sequence.apply
-            && terminal.cols == state.cols
+            && terminal.cols == self.cols
             && terminal.screens.generation(key)
-                == state.generations[key_index(key)].unwrap_or(usize::MAX);
+                == self.generations[key_index(key)].unwrap_or(usize::MAX);
 
         sequence.remaining -= 1;
         let rows = if destination_exists {
             let screen = terminal.screens.get_mut(key).expect("declared screen");
-            match history::decode_page(&mut self.reader, header, screen, state.page_options) {
+            match history::decode_page(reader, header, screen, self.page_options) {
                 Ok(rows) => rows,
                 Err(Error::MaxSizeExceeded | Error::MaxLinesExceeded) => {
                     sequence.apply = false;
@@ -410,10 +448,10 @@ impl<'a> Decoder<'a> {
             remaining: sequence.remaining,
         };
 
-        let following = match self.reader.next_header() {
+        let following = match reader.next_header() {
             Ok(header) => header,
             Err(err) => {
-                state.pending_error = Some(err);
+                self.pending_error = Some(err);
                 return Ok(Some(progress));
             }
         };
@@ -424,15 +462,15 @@ impl<'a> Decoder<'a> {
                     .get_mut(key)
                     .map(|screen| kitty::PageTarget {
                         page: screen.pages.first().expect("restored page"),
-                        ready_generation: state.kitty_generations[key_index(key)].unwrap_or(0),
+                        ready_generation: self.kitty_generations[key_index(key)].unwrap_or(0),
                         screen,
                     })
             } else {
                 None
             };
-            kitty::decode_page_placements(&mut self.reader, following, key, target)?;
+            kitty::decode_page_placements(reader, following, key, target)?;
         } else {
-            state.pending_header = Some(following);
+            self.pending_header = Some(following);
         }
         Ok(Some(progress))
     }
@@ -449,6 +487,23 @@ pub fn decode(source: &[u8], options: DecodeOptions) -> Result<Decoded> {
 /// Restore one snapshot and require FINISH to be followed by end-of-input.
 pub fn decode_exact(source: &[u8], options: DecodeOptions) -> Result<Decoded> {
     decode_impl(source, options, true)
+}
+
+/// Apply the bytes after READY to a terminal restored with [`Decoder::ready`].
+///
+/// The source must end at FINISH with no trailing bytes.
+pub fn decode_history(
+    source: &[u8],
+    terminal: &mut Terminal,
+    options: DecodeOptions,
+) -> Result<()> {
+    let mut reader = record::Reader::new(source);
+    let mut state = HistoryState::from_terminal(terminal, options);
+    while state.next(&mut reader, terminal)?.is_some() {}
+    if reader.position() != source.len() {
+        return Err(Error::TrailingData);
+    }
+    Ok(())
 }
 
 fn decode_impl(source: &[u8], options: DecodeOptions, exact: bool) -> Result<Decoded> {
@@ -1297,6 +1352,36 @@ mod tests {
         assert!(decoder.next(&mut restored).unwrap().is_none());
         assert!(decoder.next(&mut restored).unwrap().is_none());
         assert_eq!(&transport[reference.len()..], b"pty");
+    }
+
+    #[test]
+    fn split_snapshot_restores_history_after_ready() {
+        let mut terminal = test_history_terminal(2);
+        let mut encoded = Vec::new();
+        let ready_len = encode_split(&mut encoded, &mut terminal, test_encode_options()).unwrap();
+        assert!(ready_len > 0 && ready_len < encoded.len());
+
+        let mut ready_decoder = Decoder::init(&encoded[..ready_len]);
+        let mut decoded = ready_decoder.ready(test_decode_options()).unwrap();
+        let mut restored = decoded.to_owned();
+        decode_history(&encoded[ready_len..], &mut restored, test_decode_options()).unwrap();
+
+        let mut full_decoded = decode_exact(&encoded, test_decode_options()).unwrap();
+        let mut expected = full_decoded.to_owned();
+        let expected_total = expected
+            .screens
+            .get_mut(ScreenKey::Primary)
+            .unwrap()
+            .pages
+            .scrollbar()
+            .total;
+        let restored_primary = restored.screens.get_mut(ScreenKey::Primary).unwrap();
+        assert_eq!(restored_primary.pages.scrollbar().total, expected_total);
+        assert_eq!(u32::from('A'), top_left_codepoint(restored_primary));
+        assert_eq!(
+            encode_terminal(&mut restored, test_encode_options()),
+            encode_terminal(&mut expected, test_encode_options())
+        );
     }
 
     #[test]

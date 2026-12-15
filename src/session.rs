@@ -98,6 +98,7 @@ impl Viewer {
 pub struct AttachedTerminal {
     pub viewer: Viewer,
     pub snapshot: Vec<u8>,
+    pub ready_len: usize,
     pub updates: crate::attachment::UpdateReceiver,
 }
 
@@ -351,16 +352,23 @@ impl Session {
     ///
     /// A receiver that falls behind applies bounded backpressure to the PTY.
     pub fn attach(&mut self) -> Result<AttachedTerminal> {
+        self.attach_with_ready(|_| {})
+    }
+
+    /// Capture a snapshot and subscription, delivering the renderable prefix
+    /// as soon as it is encoded while history continues to be built.
+    pub fn attach_with_ready(&mut self, on_ready: impl FnMut(Vec<u8>)) -> Result<AttachedTerminal> {
         // Bounded to a couple MiB so bursts absorb without letting a stalled
         // viewer grow memory or hold the terminal lock.
         let (sender, receiver) = crate::attachment::queue::channel(64);
         let mut termio = termio::lock(&self.termio);
-        let snapshot = termio.attach_snapshot()?;
+        let snapshot = termio.attach_snapshot_with(on_ready)?;
         let viewer = Viewer(Arc::new(()));
         termio.set_updates(viewer.clone(), sender);
         Ok(AttachedTerminal {
             viewer,
-            snapshot,
+            snapshot: snapshot.bytes,
+            ready_len: snapshot.ready_len,
             updates: receiver,
         })
     }
@@ -588,7 +596,7 @@ impl Session {
             updates,
             snapshot,
         } = crate::attachment_ssh::Connection::open(host, id)?;
-        let mut viewer = crate::attachment::ViewerTerminal::restore(&snapshot)?;
+        let mut viewer = crate::attachment::ViewerTerminal::restore_ready(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);
         let cell_width = (terminal.width_px / u32::from(cols)).max(1);
@@ -1945,11 +1953,18 @@ fn read_attachment(
     closed: Arc<AtomicU8>,
 ) {
     let result = (|| -> Result<()> {
+        let history = updates.read_history()?;
+        if let Some(handle) = termio.upgrade() {
+            termio::lock(&handle).apply_history(&history)?;
+            wake();
+        } else {
+            return Ok(());
+        }
         while let Some(update) = updates.read()? {
-            let Some(termio) = termio.upgrade() else {
+            let Some(handle) = termio.upgrade() else {
                 break;
             };
-            let mut termio = termio::lock(&termio);
+            let mut termio = termio::lock(&handle);
             match update {
                 TerminalUpdate::Output(bytes) => termio.feed(&bytes),
                 TerminalUpdate::Resize(size) => termio
@@ -2077,6 +2092,7 @@ mod tests {
         let AttachedTerminal {
             viewer: current,
             snapshot,
+            ready_len,
             updates,
         } = session.attach().unwrap();
         assert!(
@@ -2089,10 +2105,13 @@ mod tests {
         let timeout = Some(std::time::Duration::from_secs(5));
         server.set_write_timeout(timeout).unwrap();
         viewer_stream.set_read_timeout(timeout).unwrap();
-        let writer =
-            std::thread::spawn(move || crate::attachment::send(server, &snapshot, updates));
-        let snapshot = crate::attachment::read_snapshot(&mut viewer_stream).unwrap();
-        let mut replica = crate::attachment::ViewerTerminal::restore(&snapshot).unwrap();
+        let writer = std::thread::spawn(move || {
+            crate::attachment::send(server, &snapshot, ready_len, updates)
+        });
+        let ready = crate::attachment::read_snapshot_prefix(&mut viewer_stream).unwrap();
+        let history = crate::attachment::read_snapshot_history(&mut viewer_stream).unwrap();
+        let mut replica = crate::attachment::ViewerTerminal::restore_ready(&ready).unwrap();
+        replica.apply_history(&history).unwrap();
         assert_eq!(replica.terminal().get_title(), Some(&b"headless-ready"[..]));
         termio::lock(&session.termio).feed(b"-title\x07");
         replica

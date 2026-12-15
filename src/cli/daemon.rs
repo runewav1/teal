@@ -222,9 +222,12 @@ fn run_child() -> Result<()> {
             },
             #[cfg(unix)]
             SessionEvent::Attachment(request) => {
-                use crate::attachment::OwnerRequest;
+                use crate::attachment::{AttachProgress, OwnerRequest};
                 match request {
-                    OwnerRequest::Attach { selection, reply } => {
+                    OwnerRequest::Attach {
+                        selection,
+                        progress,
+                    } => {
                         let create = matches!(selection, Selection::NewIfBusy)
                             && (panes.is_empty()
                                 || panes.values().any(|pane| pane.session.has_viewer()));
@@ -236,21 +239,36 @@ fn run_child() -> Result<()> {
                             Selection::NewIfBusy => select_pane(&panes, None),
                         };
                         let result = id.and_then(|id| {
-                            let result = panes.get_mut(&id).unwrap().session.attach();
+                            let ready = progress.clone();
+                            let mut on_ready = move |bytes| {
+                                let _ = ready.send(AttachProgress::Ready(bytes));
+                            };
+                            let result = panes
+                                .get_mut(&id)
+                                .unwrap()
+                                .session
+                                .attach_with_ready(&mut on_ready);
                             if result.is_err() && create {
                                 panes.remove(&id);
                             }
                             result.map(|attached| (id, attached))
                         });
-                        if let Err(mpsc::SendError(Ok((id, attached)))) = reply.send(result) {
-                            if create {
-                                panes.remove(&id);
-                            } else {
-                                panes
-                                    .get_mut(&id)
-                                    .unwrap()
-                                    .session
-                                    .detach_viewer(&attached.viewer);
+                        match result {
+                            Ok((id, attached)) => {
+                                if let Err(mpsc::SendError(AttachProgress::Done(Ok((
+                                    id,
+                                    attached,
+                                ))))) = progress.send(AttachProgress::Done(Ok((id, attached))))
+                                {
+                                    if create {
+                                        panes.remove(&id);
+                                    } else if let Some(pane) = panes.get_mut(&id) {
+                                        pane.session.detach_viewer(&attached.viewer);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let _ = progress.send(AttachProgress::Done(Err(error)));
                             }
                         }
                     }

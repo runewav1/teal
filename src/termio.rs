@@ -190,6 +190,21 @@ impl Termio {
         Ok(())
     }
 
+    pub(crate) fn apply_history(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        snapshot::decode_history(
+            bytes,
+            &mut self.terminal,
+            snapshot::DecodeOptions {
+                compress_history: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("failed to restore terminal history: {error:?}"))?;
+        self.rebind_handler();
+        self.dirty = true;
+        Ok(())
+    }
+
     pub(crate) fn set_updates(&mut self, viewer: Viewer, sender: UpdateSender) {
         self.updates = Some((viewer, sender));
     }
@@ -217,7 +232,10 @@ impl Termio {
         }
     }
 
-    pub(crate) fn attach_snapshot(&mut self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn attach_snapshot_with(
+        &mut self,
+        on_ready: impl FnMut(Vec<u8>),
+    ) -> anyhow::Result<crate::attachment::EncodedSnapshot> {
         let mut suffix = Vec::new();
         self.stream
             .write_continuation(&mut suffix)
@@ -225,15 +243,16 @@ impl Termio {
                 anyhow::anyhow!("terminal continuation unavailable for attach: {error:?}")
             })?;
         let mut bytes = Vec::new();
-        snapshot::encode(
+        let ready_len = snapshot::encode_split_with(
             &mut bytes,
             &mut self.terminal,
             snapshot::EncodeOptions {
                 continuation: snapshot::Continuation::Bytes(suffix),
             },
+            on_ready,
         )
         .map_err(|error| anyhow::anyhow!("failed to encode terminal snapshot: {error:?}"))?;
-        Ok(bytes)
+        Ok(crate::attachment::EncodedSnapshot { bytes, ready_len })
     }
 
     fn publish_update(&mut self, update: impl FnOnce() -> TerminalUpdate) {

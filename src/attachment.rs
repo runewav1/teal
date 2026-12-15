@@ -14,9 +14,15 @@ use crate::terminal::{snapshot, stream, stream_terminal};
 pub(crate) mod queue;
 pub use queue::UpdateReceiver;
 
-const VERSION: &[u8; 8] = b"TEALATT1";
+const VERSION: &[u8; 8] = b"TEALATT2";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
+
+/// One encoded snapshot, split at the READY record.
+pub struct EncodedSnapshot {
+    pub bytes: Vec<u8>,
+    pub ready_len: usize,
+}
 
 /// An opaque PTY identifier scoped to a daemon on a particular host/account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,26 +98,47 @@ pub struct ViewerTerminal {
     terminal: Box<Terminal>,
 }
 
+fn snapshot_decode_options() -> snapshot::DecodeOptions {
+    snapshot::DecodeOptions {
+        max_continuation_bytes: crate::termio::ATTACH_CONTINUATION_LIMIT,
+        compress_history: true,
+        ..Default::default()
+    }
+}
+
 impl ViewerTerminal {
-    /// Restore the snapshot and replay only its unfinished parser sequence.
-    pub fn restore(bytes: &[u8]) -> anyhow::Result<Self> {
-        let mut decoded = snapshot::decode_exact(
-            bytes,
-            snapshot::DecodeOptions {
-                max_continuation_bytes: crate::termio::ATTACH_CONTINUATION_LIMIT,
-                compress_history: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| anyhow::anyhow!("invalid terminal attachment snapshot: {error:?}"))?;
+    fn from_decoded(mut decoded: snapshot::Decoded) -> Self {
+        let continuation = decoded.continuation.bytes().to_vec();
         let mut terminal = Box::new(decoded.to_owned());
         // SAFETY: the terminal is boxed and outlives the stream.
         let handler = unsafe { terminal.vt_handler() };
         let mut options = stream::Options::new(handler);
         options.allocator = true;
         let mut stream = stream_terminal::Stream::new(options);
-        stream.next_slice_with(decoded.continuation.bytes(), &mut terminal);
-        Ok(Self { stream, terminal })
+        stream.next_slice_with(&continuation, &mut terminal);
+        Self { stream, terminal }
+    }
+
+    /// Restore the complete snapshot and replay its unfinished parser sequence.
+    pub fn restore(bytes: &[u8]) -> anyhow::Result<Self> {
+        let decoded = snapshot::decode_exact(bytes, snapshot_decode_options())
+            .map_err(|error| anyhow::anyhow!("invalid terminal attachment snapshot: {error:?}"))?;
+        Ok(Self::from_decoded(decoded))
+    }
+
+    /// Restore the renderable prefix through READY before scrollback arrives.
+    pub fn restore_ready(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut decoder = snapshot::Decoder::init(bytes);
+        let decoded = decoder
+            .ready(snapshot_decode_options())
+            .map_err(|error| anyhow::anyhow!("invalid terminal attachment snapshot: {error:?}"))?;
+        Ok(Self::from_decoded(decoded))
+    }
+
+    /// Apply the history payload that follows the READY prefix.
+    pub fn apply_history(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        snapshot::decode_history(bytes, &mut self.terminal, snapshot_decode_options())
+            .map_err(|error| anyhow::anyhow!("invalid terminal attachment history: {error:?}"))
     }
 
     /// Apply an update in the order it arrived from the owner.
@@ -156,13 +183,20 @@ pub enum ViewerRequest<'a> {
     Resize(Resize),
 }
 
+/// Progress of an attach request from the daemon's owner loop.
+#[cfg(unix)]
+pub enum AttachProgress {
+    Ready(Vec<u8>),
+    Done(anyhow::Result<(PtyId, crate::session::AttachedTerminal)>),
+}
+
 /// Requests delivered by the private bridge to the daemon's owner loop.
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
     Attach {
         selection: Selection,
-        reply: std::sync::mpsc::Sender<anyhow::Result<(PtyId, crate::session::AttachedTerminal)>>,
+        progress: std::sync::mpsc::Sender<AttachProgress>,
     },
     Control {
         id: PtyId,
@@ -198,16 +232,45 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<ViewerRequest<'
 }
 
 /// Send the snapshot and its updates until the viewer or subscription closes.
+///
+/// The snapshot is split at `ready_len`: renderable state first, then history.
 pub fn send(
     mut writer: impl Write,
     snapshot: &[u8],
+    ready_len: usize,
     updates: impl IntoIterator<Item = TerminalUpdate>,
 ) -> io::Result<()> {
     check_size(snapshot.len(), MAX_SNAPSHOT)?;
+    if ready_len == 0 || ready_len >= snapshot.len() {
+        return Err(invalid("invalid split terminal snapshot"));
+    }
+    write_snapshot_prefix(&mut writer, &snapshot[..ready_len])?;
+    write_snapshot_history(&mut writer, &snapshot[ready_len..])?;
+    send_updates(writer, updates)
+}
+
+/// Send the renderable prefix through READY.
+pub fn write_snapshot_prefix(writer: &mut impl Write, ready: &[u8]) -> io::Result<()> {
+    check_size(ready.len(), MAX_SNAPSHOT)?;
     writer.write_all(VERSION)?;
-    writer.write_all(&(snapshot.len() as u32).to_le_bytes())?;
-    writer.write_all(snapshot)?;
-    writer.flush()?;
+    writer.write_all(&(ready.len() as u32).to_le_bytes())?;
+    writer.write_all(ready)?;
+    writer.flush()
+}
+
+/// Send the scrollback history payload that follows the READY prefix.
+pub fn write_snapshot_history(writer: &mut impl Write, history: &[u8]) -> io::Result<()> {
+    check_size(history.len(), MAX_SNAPSHOT)?;
+    writer.write_all(&(history.len() as u32).to_le_bytes())?;
+    writer.write_all(history)?;
+    writer.flush()
+}
+
+/// Send ordered live output and resize updates.
+pub fn send_updates(
+    mut writer: impl Write,
+    updates: impl IntoIterator<Item = TerminalUpdate>,
+) -> io::Result<()> {
     for update in updates {
         match update {
             TerminalUpdate::Output(bytes) => write_bytes(&mut writer, &bytes)?,
@@ -249,13 +312,23 @@ fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
     writer.write_all(&frame)
 }
 
-/// Read the initial snapshot. Use the same reader for subsequent updates.
-pub fn read_snapshot(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+/// Read the renderable snapshot prefix through READY.
+///
+/// The history payload follows on the same stream; read it with
+/// [`read_snapshot_history`] before consuming updates.
+pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut version = [0; VERSION.len()];
     reader.read_exact(&mut version)?;
     if &version != VERSION {
         return Err(invalid("unsupported Teal attachment version"));
     }
+    let mut length = [0; 4];
+    reader.read_exact(&mut length)?;
+    read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)
+}
+
+/// Read the scrollback history payload that follows the READY prefix.
+pub fn read_snapshot_history(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
     read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)
@@ -406,9 +479,10 @@ mod tests {
         drop(sender);
 
         let mut bytes = Vec::new();
-        send(&mut bytes, b"snapshot", updates).unwrap();
+        send(&mut bytes, b"readyhistory", 5, updates).unwrap();
         let mut reader = bytes.as_slice();
-        assert_eq!(read_snapshot(&mut reader).unwrap(), b"snapshot");
+        assert_eq!(read_snapshot_prefix(&mut reader).unwrap(), b"ready");
+        assert_eq!(read_snapshot_history(&mut reader).unwrap(), b"history");
         assert!(
             matches!(read_update(&mut reader).unwrap(), Some(TerminalUpdate::Resize(value)) if value == size)
         );

@@ -112,7 +112,7 @@ mod codec;
 
 pub use codec::{
     Continuation, DecodeExactError, DecodeOptions, Decoded, Decoder, EncodeOptions, Progress,
-    decode, decode_exact, encode,
+    decode, decode_exact, decode_history, encode, encode_split, encode_split_with,
 };
 pub use record::Tag;
 

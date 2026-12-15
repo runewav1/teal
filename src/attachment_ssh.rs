@@ -62,7 +62,7 @@ impl Connection {
                 .is_empty(),
             "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +daemon status` on the target"
         );
-        let snapshot = attachment::read_snapshot(&mut updates.0)
+        let snapshot = attachment::read_snapshot_prefix(&mut updates.0)
             .context("failed to read the terminal snapshot")?;
         Ok(Self {
             process,
@@ -88,9 +88,12 @@ mod tests {
     #[test]
     fn subprocess_attachment_exchanges_frames_and_closes_on_drop() {
         let mut command = std::process::Command::new("/bin/sh");
-        // Stand in for SSH: send a snapshot, then echo the binary input
+        // Stand in for SSH: send a split snapshot, then echo the binary input
         // frames unchanged so either direction can be decoded by the test.
-        command.args(["-c", r"printf 'TEALATT1\001\000\000\000s'; exec cat"]);
+        command.args([
+            "-c",
+            r"printf 'TEALATT2\001\000\000\000s\001\000\000\000h'; exec cat",
+        ]);
         let Connection {
             process,
             mut input,
@@ -98,6 +101,7 @@ mod tests {
             snapshot,
         } = Connection::open_command(command).unwrap();
         assert_eq!(snapshot, b"s");
+        assert_eq!(updates.read_history().unwrap(), b"h");
         input.write_all(b"hello").unwrap();
         assert!(matches!(
             updates.read().unwrap(),
@@ -156,6 +160,11 @@ impl Write for Input {
 pub struct Updates(BufReader<ChildStdout>);
 
 impl Updates {
+    /// Read the history payload that follows the ready snapshot prefix.
+    pub fn read_history(&mut self) -> std::io::Result<Vec<u8>> {
+        attachment::read_snapshot_history(&mut self.0)
+    }
+
     pub fn read(&mut self) -> std::io::Result<Option<TerminalUpdate>> {
         attachment::read_update(&mut self.0)
     }

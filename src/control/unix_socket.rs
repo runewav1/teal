@@ -435,27 +435,96 @@ fn serve_attachment(
     events: SessionEvents,
     selection: Selection,
 ) -> Result<()> {
-    let (reply, response) = mpsc::channel();
+    use crate::attachment::AttachProgress;
+    let (progress, responses) = mpsc::channel();
     ensure!(
         events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
             selection,
-            reply
+            progress,
         })),
         "daemon is closing"
     );
-    let (id, attached) = match response.recv_timeout(ATTACH_TIMEOUT)? {
-        Ok(attached) => attached,
-        Err(error) => {
+    let first = responses.recv_timeout(ATTACH_TIMEOUT)?;
+    match first {
+        AttachProgress::Done(Err(error)) => {
             write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
             return Ok(());
         }
-    };
+        AttachProgress::Done(Ok((id, attached))) => {
+            // Fallback if no prefix event arrived separately.
+            let setup = (|| -> Result<()> {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                write_frame(&mut stream, b"ok\n")?;
+                if attached.ready_len == 0 || attached.ready_len >= attached.snapshot.len() {
+                    bail!("invalid split terminal snapshot");
+                }
+                attachment::write_snapshot_prefix(
+                    &mut stream,
+                    &attached.snapshot[..attached.ready_len],
+                )?;
+                attachment::write_snapshot_history(
+                    &mut stream,
+                    &attached.snapshot[attached.ready_len..],
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = setup {
+                detach_attachment(&events, id, attached.viewer);
+                return Err(error);
+            }
+            serve_attached(stream, events, id, attached)
+        }
+        AttachProgress::Ready(ready) => {
+            // The control handshake has short socket timeouts; a viewer stream
+            // is long-lived and relies on backpressure and socket closure.
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(None)?;
+            write_frame(&mut stream, b"ok\n")?;
+            attachment::write_snapshot_prefix(&mut stream, &ready)?;
+            let done = responses.recv().context("daemon closed during attach")?;
+            match done {
+                AttachProgress::Done(Ok((id, attached))) => {
+                    if attached.ready_len != ready.len() {
+                        detach_attachment(&events, id, attached.viewer);
+                        bail!("terminal snapshot prefix length mismatch");
+                    }
+                    if let Err(error) = attachment::write_snapshot_history(
+                        &mut stream,
+                        &attached.snapshot[attached.ready_len..],
+                    ) {
+                        detach_attachment(&events, id, attached.viewer);
+                        return Err(error.into());
+                    }
+                    serve_attached(stream, events, id, attached)
+                }
+                AttachProgress::Done(Err(error)) => {
+                    Err(error).context("failed to encode terminal history")
+                }
+                AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
+            }
+        }
+    }
+}
+
+fn detach_attachment(
+    events: &SessionEvents,
+    id: crate::attachment::PtyId,
+    viewer: crate::session::Viewer,
+) {
+    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
+        id,
+        viewer,
+    }));
+}
+
+fn serve_attached(
+    mut stream: UnixStream,
+    events: SessionEvents,
+    id: crate::attachment::PtyId,
+    attached: crate::session::AttachedTerminal,
+) -> Result<()> {
     let result = (|| -> Result<()> {
-        // The control handshake has short socket timeouts; a viewer stream is
-        // long-lived and relies on backpressure and socket closure instead.
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
-        write_frame(&mut stream, b"ok\n")?;
         let mut reader = stream.try_clone()?;
         reader.set_read_timeout(None)?;
         reader.set_write_timeout(None)?;
@@ -481,16 +550,13 @@ fn serve_attachment(
                     viewer,
                 }));
             });
-            let result = attachment::send(&mut stream, &attached.snapshot, attached.updates);
+            let result = attachment::send_updates(&mut stream, attached.updates);
             let _ = stream.shutdown(Shutdown::Both);
             result
         })?;
         Ok(())
     })();
-    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
-        id,
-        viewer: attached.viewer,
-    }));
+    detach_attachment(&events, id, attached.viewer);
     result
 }
 
