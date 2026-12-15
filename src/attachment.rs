@@ -8,11 +8,71 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc::Receiver;
 
 use crate::session::TerminalUpdate;
-use crate::terminal::terminal::{CellSizePx, Resize};
+use crate::terminal::terminal::{CellSizePx, Resize, Terminal};
+use crate::terminal::{snapshot, stream, stream_terminal};
 
 const VERSION: &[u8; 8] = b"TEALATT1";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
+
+/// Read-only replica of the daemon's terminal for presentation and input
+/// encoding. Only the daemon's parser has a PTY reply hook.
+pub struct ViewerTerminal {
+    // The handler points into the boxed terminal, so the stream drops first.
+    stream: stream_terminal::Stream,
+    terminal: Box<Terminal>,
+}
+
+impl ViewerTerminal {
+    /// Restore the snapshot and replay only its unfinished parser sequence.
+    pub fn restore(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut decoded = snapshot::decode_exact(
+            bytes,
+            snapshot::DecodeOptions {
+                max_continuation_bytes: crate::termio::ATTACH_CONTINUATION_LIMIT,
+                compress_history: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("invalid terminal attachment snapshot: {error:?}"))?;
+        let mut terminal = Box::new(decoded.to_owned());
+        // SAFETY: the terminal is boxed and outlives the stream.
+        let handler = unsafe { terminal.vt_handler() };
+        let mut options = stream::Options::new(handler);
+        options.allocator = true;
+        let mut stream = stream_terminal::Stream::new(options);
+        stream.next_slice_with(decoded.continuation.bytes(), &mut terminal);
+        Ok(Self { stream, terminal })
+    }
+
+    /// Apply an update in the order it arrived from the owner.
+    pub fn apply(&mut self, update: TerminalUpdate) -> anyhow::Result<()> {
+        match update {
+            TerminalUpdate::Output(bytes) => {
+                self.stream.next_slice_with(&bytes, &mut self.terminal);
+            }
+            TerminalUpdate::Resize(size) => {
+                self.stream
+                    .handler_mut()
+                    .rebind_terminal(&mut self.terminal);
+                self.stream.handler.resize(size).map_err(|error| {
+                    anyhow::anyhow!("invalid terminal attachment resize: {error:?}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Terminal state used to encode viewer input.
+    pub fn terminal(&self) -> &Terminal {
+        &self.terminal
+    }
+
+    /// Refresh a renderer's viewport from the replica.
+    pub fn update_render_state(&mut self, state: &mut crate::terminal::render::RenderState) {
+        state.update(&mut self.terminal);
+    }
+}
 
 /// A request from the controlling viewer.
 #[derive(Debug, Clone)]

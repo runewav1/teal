@@ -1853,31 +1853,32 @@ mod tests {
         let writer =
             std::thread::spawn(move || crate::attachment::send(server, &snapshot, updates));
         let snapshot = crate::attachment::read_snapshot(&mut viewer_stream).unwrap();
-        let mut restored = crate::terminal::snapshot::decode_exact(
-            &snapshot,
-            crate::terminal::snapshot::DecodeOptions {
-                max_continuation_bytes: termio::ATTACH_CONTINUATION_LIMIT,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(restored.continuation.bytes(), b"\x1b]0;resumed");
-        let mut terminal = restored.to_owned();
-        assert_eq!(terminal.get_title(), Some(&b"headless-ready"[..]));
-        // SAFETY: `terminal` stays in place until `stream` has been dropped.
-        let mut stream = crate::terminal::stream_terminal::Stream::new(
-            crate::terminal::stream::Options::new(unsafe { terminal.vt_handler() }),
-        );
-        stream.next_slice_with(restored.continuation.bytes(), &mut terminal);
+        let mut replica = crate::attachment::ViewerTerminal::restore(&snapshot).unwrap();
+        assert_eq!(replica.terminal().get_title(), Some(&b"headless-ready"[..]));
         termio::lock(&session.termio).feed(b"-title\x07");
-        let Some(TerminalUpdate::Output(bytes)) =
-            crate::attachment::read_update(&mut viewer_stream).unwrap()
-        else {
-            panic!("expected output after the snapshot");
-        };
-        stream.next_slice_with(&bytes, &mut terminal);
-        assert_eq!(terminal.get_title(), Some(&b"resumed-title"[..]));
+        replica
+            .apply(
+                crate::attachment::read_update(&mut viewer_stream)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(replica.terminal().get_title(), Some(&b"resumed-title"[..]));
         assert_eq!(session.title().as_deref(), Some("resumed-title"));
+        let resize = TerminalResize { cols: 90, ..size };
+        session
+            .apply_viewer_request(&current, ViewerRequest::Resize(resize))
+            .unwrap();
+        replica
+            .apply(
+                crate::attachment::read_update(&mut viewer_stream)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut state = RenderState::new();
+        replica.update_render_state(&mut state);
+        assert_eq!((state.cols, state.rows), (90, 24));
         let AttachedTerminal {
             viewer, updates, ..
         } = session.attach().unwrap();
