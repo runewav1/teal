@@ -9,6 +9,7 @@
 
 pub mod action;
 pub mod app;
+pub mod attachment;
 pub mod cli;
 pub mod config;
 mod control;

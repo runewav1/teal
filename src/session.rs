@@ -1683,13 +1683,15 @@ fn siginfo_pid(info: &libc::siginfo_t) -> u32 {
     u32::try_from(pid).unwrap_or_default()
 }
 
+pub(crate) const PTY_READ_SIZE: usize = 8192;
+
 fn read_pty(
     mut reader: Box<dyn Read + Send>,
     termio: Weak<Mutex<Termio>>,
     wake: impl Fn(),
     proxy: SessionEvents,
 ) {
-    let mut buffer = [0u8; 8192];
+    let mut buffer = [0u8; PTY_READ_SIZE];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -1769,6 +1771,13 @@ mod tests {
 
         termio::lock(&session.termio).feed(b"\x1b]0;resumed");
         let (snapshot, updates) = session.attach().unwrap();
+        let (server, mut viewer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(5));
+        server.set_write_timeout(timeout).unwrap();
+        viewer.set_read_timeout(timeout).unwrap();
+        let writer =
+            std::thread::spawn(move || crate::attachment::send(server, &snapshot, updates));
+        let snapshot = crate::attachment::read_snapshot(&mut viewer).unwrap();
         let mut restored = crate::terminal::snapshot::decode_exact(
             &snapshot,
             crate::terminal::snapshot::DecodeOptions {
@@ -1786,18 +1795,21 @@ mod tests {
         );
         stream.next_slice_with(restored.continuation.bytes(), &mut terminal);
         termio::lock(&session.termio).feed(b"-title\x07");
-        let TerminalUpdate::Output(bytes) = updates.try_recv().unwrap() else {
+        let Some(TerminalUpdate::Output(bytes)) =
+            crate::attachment::read_update(&mut viewer).unwrap()
+        else {
             panic!("expected output after the snapshot");
         };
         stream.next_slice_with(&bytes, &mut terminal);
         assert_eq!(terminal.get_title(), Some(&b"resumed-title"[..]));
         assert_eq!(session.title().as_deref(), Some("resumed-title"));
-        assert!(matches!(
-            updates.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-
         let (_, updates) = session.attach().unwrap();
+        assert!(
+            crate::attachment::read_update(&mut viewer)
+                .unwrap()
+                .is_none()
+        );
+        writer.join().unwrap().unwrap();
         {
             let mut terminal = termio::lock(&session.termio);
             for _ in 0..33 {

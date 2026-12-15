@@ -1,0 +1,241 @@
+//! Transport-independent streams for a daemon-owned terminal.
+//!
+//! An attachment starts with a version marker and the live snapshot, followed
+//! by ordered output and resize frames. In the reverse direction, the viewer
+//! sends input bytes and resize requests. EOF ends the attachment, not the PTY.
+
+use std::io::{self, Read, Write};
+use std::sync::mpsc::Receiver;
+
+use crate::session::TerminalUpdate;
+use crate::terminal::terminal::{CellSizePx, Resize};
+
+const VERSION: &[u8; 8] = b"TEALATT1";
+const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
+const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
+
+/// A request from the controlling viewer.
+#[derive(Debug)]
+pub enum ViewerRequest<'a> {
+    /// Terminal input bytes, already encoded by the viewer.
+    Input(std::borrow::Cow<'a, [u8]>),
+    /// Request a new terminal size.
+    Resize(Resize),
+}
+
+/// Write a viewer request. Split large input into independently bounded frames.
+pub fn write_request(mut writer: impl Write, request: ViewerRequest<'_>) -> io::Result<()> {
+    match request {
+        ViewerRequest::Input(bytes) => {
+            for chunk in bytes.chunks(MAX_OUTPUT) {
+                write_bytes(&mut writer, chunk)?;
+            }
+        }
+        ViewerRequest::Resize(size) => write_resize(&mut writer, size)?,
+    }
+    writer.flush()
+}
+
+/// Read the next viewer request, or `None` on an orderly disconnect.
+pub fn read_request(reader: &mut impl Read) -> io::Result<Option<ViewerRequest<'static>>> {
+    Ok(read_update(reader)?.map(|frame| match frame {
+        TerminalUpdate::Output(bytes) => ViewerRequest::Input(bytes.into_vec().into()),
+        TerminalUpdate::Resize(size) => ViewerRequest::Resize(size),
+    }))
+}
+
+/// Send the snapshot and its updates until the viewer or subscription closes.
+pub fn send(
+    mut writer: impl Write,
+    snapshot: &[u8],
+    updates: Receiver<TerminalUpdate>,
+) -> io::Result<()> {
+    check_size(snapshot.len(), MAX_SNAPSHOT)?;
+    writer.write_all(VERSION)?;
+    writer.write_all(&(snapshot.len() as u32).to_le_bytes())?;
+    writer.write_all(snapshot)?;
+    writer.flush()?;
+    for update in updates {
+        match update {
+            TerminalUpdate::Output(bytes) => write_bytes(&mut writer, &bytes)?,
+            TerminalUpdate::Resize(size) => write_resize(&mut writer, size)?,
+        }
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    check_size(bytes.len(), MAX_OUTPUT)?;
+    let [low, high] = (bytes.len() as u16).to_le_bytes();
+    writer.write_all(&[0, low, high])?;
+    writer.write_all(bytes)
+}
+
+fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
+    check_resize(size)?;
+    let mut frame = [0; 14];
+    frame[0] = 1;
+    frame[1..3].copy_from_slice(&size.cols.to_le_bytes());
+    frame[3..5].copy_from_slice(&size.rows.to_le_bytes());
+    if let Some(cell) = size.cell_size_px {
+        frame[5] = 1;
+        frame[6..10].copy_from_slice(&cell.width.to_le_bytes());
+        frame[10..14].copy_from_slice(&cell.height.to_le_bytes());
+    }
+    writer.write_all(&frame)
+}
+
+/// Read the initial snapshot. Use the same reader for subsequent updates.
+pub fn read_snapshot(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut version = [0; VERSION.len()];
+    reader.read_exact(&mut version)?;
+    if &version != VERSION {
+        return Err(invalid("unsupported Teal attachment version"));
+    }
+    let mut length = [0; 4];
+    reader.read_exact(&mut length)?;
+    read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)
+}
+
+/// Read one update, returning `None` on EOF between frames.
+pub fn read_update(reader: &mut impl Read) -> io::Result<Option<TerminalUpdate>> {
+    let mut tag = [0];
+    loop {
+        match reader.read(&mut tag) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let update = match tag[0] {
+        0 => {
+            let mut length = [0; 2];
+            reader.read_exact(&mut length)?;
+            let bytes = read_payload(reader, usize::from(u16::from_le_bytes(length)), MAX_OUTPUT)?;
+            TerminalUpdate::Output(bytes.into_boxed_slice())
+        }
+        1 => {
+            let mut frame = [0; 13];
+            reader.read_exact(&mut frame)?;
+            let cell_size_px = match frame[4] {
+                0 => None,
+                1 => Some(CellSizePx {
+                    width: u32::from_le_bytes(frame[5..9].try_into().unwrap()),
+                    height: u32::from_le_bytes(frame[9..13].try_into().unwrap()),
+                }),
+                _ => return Err(invalid("invalid resize pixel geometry flag")),
+            };
+            let size = Resize {
+                cols: u16::from_le_bytes([frame[0], frame[1]]),
+                rows: u16::from_le_bytes([frame[2], frame[3]]),
+                cell_size_px,
+            };
+            check_resize(size)?;
+            TerminalUpdate::Resize(size)
+        }
+        _ => return Err(invalid("unknown Teal attachment update")),
+    };
+    Ok(Some(update))
+}
+
+fn check_resize(size: Resize) -> io::Result<()> {
+    if size.cols == 0
+        || size.rows == 0
+        || size
+            .cell_size_px
+            .is_some_and(|cell| cell.width == 0 || cell.height == 0)
+    {
+        return Err(invalid("invalid Teal attachment resize"));
+    }
+    Ok(())
+}
+
+fn read_payload(reader: &mut impl Read, length: usize, max: usize) -> io::Result<Vec<u8>> {
+    check_size(length, max)?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check_size(length: usize, max: usize) -> io::Result<()> {
+    if length == 0 || length > max {
+        return Err(invalid("invalid Teal attachment payload length"));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_requests_preserve_input_across_frame_boundaries() {
+        let input: Vec<u8> = (0..MAX_OUTPUT + 19).map(|i| i as u8).collect();
+        let size = Resize {
+            cols: 120,
+            rows: 40,
+            cell_size_px: None,
+        };
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, ViewerRequest::Input(input.as_slice().into())).unwrap();
+        write_request(&mut bytes, ViewerRequest::Resize(size)).unwrap();
+        let mut reader = bytes.as_slice();
+        for expected in input.chunks(MAX_OUTPUT) {
+            assert!(matches!(
+                read_request(&mut reader).unwrap(),
+                Some(ViewerRequest::Input(bytes)) if bytes.as_ref() == expected
+            ));
+        }
+        assert!(matches!(
+            read_request(&mut reader).unwrap(),
+            Some(ViewerRequest::Resize(actual)) if actual == size
+        ));
+        assert!(read_request(&mut reader).unwrap().is_none());
+        assert!(write_request(&mut bytes, ViewerRequest::Resize(Resize::default())).is_err());
+    }
+
+    #[test]
+    fn snapshot_and_updates_round_trip_in_order() {
+        let (sender, updates) = std::sync::mpsc::channel();
+        let size = Resize {
+            cols: 80,
+            rows: 24,
+            cell_size_px: Some(CellSizePx {
+                width: 8,
+                height: 16,
+            }),
+        };
+        sender.send(TerminalUpdate::Resize(size)).unwrap();
+        let output = b"\x1b[31mhello\xff";
+        sender
+            .send(TerminalUpdate::Output(output[..].into()))
+            .unwrap();
+        drop(sender);
+
+        let mut bytes = Vec::new();
+        send(&mut bytes, b"snapshot", updates).unwrap();
+        let mut reader = bytes.as_slice();
+        assert_eq!(read_snapshot(&mut reader).unwrap(), b"snapshot");
+        assert!(
+            matches!(read_update(&mut reader).unwrap(), Some(TerminalUpdate::Resize(value)) if value == size)
+        );
+        assert!(
+            matches!(read_update(&mut reader).unwrap(), Some(TerminalUpdate::Output(value)) if &*value == output)
+        );
+        assert!(read_update(&mut reader).unwrap().is_none());
+        assert_eq!(
+            read_update(&mut &[0, 2, 0, b'x'][..]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        assert_eq!(
+            read_update(&mut &[0, 0xff, 0xff][..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+        );
+    }
+}
