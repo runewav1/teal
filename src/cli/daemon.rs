@@ -226,7 +226,8 @@ fn run_child() -> Result<()> {
                 match request {
                     OwnerRequest::Attach { selection, reply } => {
                         let create = matches!(selection, Selection::NewIfBusy)
-                            && panes.values().any(|pane| pane.session.has_viewer());
+                            && (panes.is_empty()
+                                || panes.values().any(|pane| pane.session.has_viewer()));
                         let id = match selection {
                             Selection::Existing(id) => select_pane(&panes, id),
                             Selection::NewIfBusy if create => {
