@@ -30,6 +30,18 @@ impl Connection {
     }
 
     fn open_command(mut command: std::process::Command) -> Result<Self> {
+        // An SSH viewer uses pipes. OpenSSH must not allocate a separate
+        // console window when the GUI itself was launched without a console.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Console::GetConsoleCP;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            // SAFETY: This only queries the calling process's console.
+            if unsafe { GetConsoleCP() } == 0 {
+                command.creation_flags(CREATE_NO_WINDOW.0);
+            }
+        }
         let mut process = Process(
             command
                 .stdin(Stdio::piped())
