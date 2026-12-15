@@ -27,6 +27,8 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             control::request_daemon("stop")?.context("Teal daemon is not running")?;
         }
         ["--run-child"] => run_child()?,
+        #[cfg(unix)]
+        ["bridge"] => control::bridge_daemon()?,
         _ => bail!("usage: teal +daemon <start|status|stop>"),
     }
     Ok(0)
@@ -143,6 +145,25 @@ fn run_child() -> Result<()> {
                 session.drain();
             }
             SessionEvent::Closed => break,
+            #[cfg(unix)]
+            SessionEvent::Attachment(request) => {
+                use crate::attachment::OwnerRequest;
+                match request {
+                    OwnerRequest::Attach(reply) => {
+                        if let Err(mpsc::SendError(Ok(attached))) = reply.send(session.attach()) {
+                            session.detach_viewer(&attached.viewer);
+                        }
+                    }
+                    OwnerRequest::Control {
+                        viewer,
+                        request,
+                        reply,
+                    } => {
+                        let _ = reply.send(session.apply_viewer_request(&viewer, request));
+                    }
+                    OwnerRequest::Detach(viewer) => session.detach_viewer(&viewer),
+                }
+            }
             SessionEvent::Error(error) => bail!("{error}"),
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
                 let stop = request.command == "stop";

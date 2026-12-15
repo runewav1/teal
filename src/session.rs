@@ -52,6 +52,9 @@ pub enum SessionEvent {
     Spawned,
     /// A command-line client requested an action or the live action list.
     Control(crate::control::Request),
+    /// A local bridge requested access to a headless session.
+    #[cfg(unix)]
+    Attachment(crate::attachment::OwnerRequest),
     /// The PTY reader reached EOF.
     Closed,
     /// The PTY reader failed.
@@ -68,7 +71,7 @@ pub enum TerminalUpdate {
 }
 
 /// Identifies the viewer currently allowed to control a headless session.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Viewer(Arc<()>);
 
 impl Viewer {

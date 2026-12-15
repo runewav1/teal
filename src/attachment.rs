@@ -15,12 +15,25 @@ const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 
 /// A request from the controlling viewer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ViewerRequest<'a> {
     /// Terminal input bytes, already encoded by the viewer.
     Input(std::borrow::Cow<'a, [u8]>),
     /// Request a new terminal size.
     Resize(Resize),
+}
+
+/// Requests delivered by the private bridge to the daemon's owner loop.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub enum OwnerRequest {
+    Attach(std::sync::mpsc::Sender<anyhow::Result<crate::session::AttachedTerminal>>),
+    Control {
+        viewer: crate::session::Viewer,
+        request: ViewerRequest<'static>,
+        reply: std::sync::mpsc::Sender<anyhow::Result<()>>,
+    },
+    Detach(crate::session::Viewer),
 }
 
 /// Write a viewer request. Split large input into independently bounded frames.

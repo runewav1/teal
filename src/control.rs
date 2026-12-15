@@ -105,6 +105,9 @@ mod unix_socket;
 #[cfg(unix)]
 pub(crate) use unix_socket::Server;
 
+#[cfg(unix)]
+pub(crate) use unix_socket::bridge_daemon;
+
 #[cfg(windows)]
 use windows_pipe as platform;
 

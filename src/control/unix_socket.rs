@@ -1,18 +1,23 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail, ensure};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
+use crate::attachment::{self, OwnerRequest};
 use crate::session::{SessionEvent, SessionEvents};
+
+const ATTACH: &str = "attach-v1";
 
 const MAX_ACTION_SOCKET: &str = "action-v1-4294967295.sock";
 // Stay below the shortest common `sun_path` limit (104 bytes on macOS),
@@ -259,9 +264,12 @@ impl Worker {
     ) -> Result<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
+        let daemon = socket_path
+            .file_name()
+            .is_some_and(|name| name == "daemon.sock");
         let worker = match std::thread::Builder::new()
             .name(thread_name.into())
-            .spawn(move || accept_loop(listener, stop, proxy))
+            .spawn(move || accept_loop(listener, stop, proxy, daemon))
         {
             Ok(worker) => worker,
             Err(err) => {
@@ -373,7 +381,12 @@ impl Server {
     }
 }
 
-fn accept_loop(listener: UnixListener, stopped: Arc<AtomicBool>, proxy: SessionEvents) {
+fn accept_loop(
+    listener: UnixListener,
+    stopped: Arc<AtomicBool>,
+    proxy: SessionEvents,
+    daemon: bool,
+) {
     while !stopped.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -383,15 +396,98 @@ fn accept_loop(listener: UnixListener, stopped: Arc<AtomicBool>, proxy: SessionE
         if stopped.load(Ordering::Acquire) {
             break;
         }
-        let _ = serve(stream, &proxy);
+        let _ = serve(stream, &proxy, daemon);
     }
 }
 
-fn serve(mut stream: UnixStream, proxy: &SessionEvents) -> Result<()> {
+fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
+    if daemon && command == ATTACH {
+        let events = proxy.clone();
+        std::thread::Builder::new()
+            .name("teal-attach".into())
+            .spawn(move || {
+                let _ = serve_attachment(stream, events);
+            })?;
+        return Ok(());
+    }
     let reply = dispatch(proxy, command)?;
     write_frame(&mut stream, reply.as_bytes())?;
     let _ = stream.flush();
     Ok(())
+}
+
+fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()> {
+    let (reply, response) = mpsc::channel();
+    ensure!(
+        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach(reply))),
+        "daemon is closing"
+    );
+    let attached = match response.recv_timeout(TIMEOUT)? {
+        Ok(attached) => attached,
+        Err(error) => {
+            write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
+            return Ok(());
+        }
+    };
+    let result = (|| -> Result<()> {
+        write_frame(&mut stream, b"ok\n")?;
+        let mut reader = stream.try_clone()?;
+        reader.set_read_timeout(None)?;
+        let reader_events = events.clone();
+        let viewer = attached.viewer.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                while let Ok(Some(request)) = attachment::read_request(&mut reader) {
+                    let (reply, response) = mpsc::channel();
+                    if !reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
+                        viewer: viewer.clone(),
+                        request,
+                        reply,
+                    })) || !matches!(response.recv_timeout(TIMEOUT), Ok(Ok(())))
+                    {
+                        break;
+                    }
+                }
+                reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Detach(viewer)));
+            });
+            let result = attachment::send(&mut stream, &attached.snapshot, attached.updates);
+            let _ = stream.shutdown(Shutdown::Both);
+            result
+        })?;
+        Ok(())
+    })();
+    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach(
+        attached.viewer,
+    )));
+    result
+}
+
+pub(crate) fn bridge_daemon() -> Result<()> {
+    let dir = existing_runtime_dir()?.context("Teal daemon is not running")?;
+    let mut stream = UnixStream::connect(dir.join("daemon.sock"))
+        .context("cannot connect to the Teal daemon")?;
+    configure_stream(&stream)?;
+    write_frame(&mut stream, ATTACH.as_bytes())?;
+    parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
+    stream.set_read_timeout(None)?;
+    let mut writer = stream.try_clone()?;
+    std::thread::Builder::new()
+        .name("teal-bridge-input".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut writer);
+            let _ = writer.shutdown(Shutdown::Write);
+        })?;
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    let mut buffer = [0; 8192];
+    loop {
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        stdout.write_all(&buffer[..count])?;
+        stdout.flush()?;
+    }
 }

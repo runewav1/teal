@@ -2810,6 +2810,8 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
+            #[cfg(unix)]
+            SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {
                 let result = if Instant::now() < request.expires_at {
                     self.control_command(event_loop, &request.command)
