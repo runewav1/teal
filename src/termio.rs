@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::effects::{self, HostEvent};
 use crate::input::clipboard::{self, PasteOffer};
 use crate::io_thread::IoWriter;
-use crate::session::TerminalUpdate;
+use crate::session::{TerminalUpdate, Viewer};
 use crate::terminal::mem::{self, DecommitMode};
 use crate::terminal::modes::Mode;
 use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
@@ -51,7 +51,7 @@ pub(crate) struct Termio {
     terminal: Box<Terminal>,
     /// Set when bytes were parsed since the last render-state update.
     dirty: bool,
-    updates: Option<SyncSender<TerminalUpdate>>,
+    updates: Option<(Viewer, SyncSender<TerminalUpdate>)>,
     writer: IoWriter,
     scrollback_compression: bool,
     compression_started_at: Option<u64>,
@@ -164,8 +164,20 @@ impl Termio {
         Ok(())
     }
 
-    pub(crate) fn set_updates(&mut self, sender: SyncSender<TerminalUpdate>) {
-        self.updates = Some(sender);
+    pub(crate) fn set_updates(&mut self, viewer: Viewer, sender: SyncSender<TerminalUpdate>) {
+        self.updates = Some((viewer, sender));
+    }
+
+    pub(crate) fn has_viewer(&self, viewer: &Viewer) -> bool {
+        self.updates
+            .as_ref()
+            .is_some_and(|(current, _)| current.same_as(viewer))
+    }
+
+    pub(crate) fn detach_viewer(&mut self, viewer: &Viewer) {
+        if self.has_viewer(viewer) {
+            self.updates = None;
+        }
     }
 
     pub(crate) fn attach_snapshot(&mut self) -> anyhow::Result<Vec<u8>> {
@@ -188,7 +200,7 @@ impl Termio {
     }
 
     fn publish_update(&mut self, update: impl FnOnce() -> TerminalUpdate) {
-        if let Some(sender) = &self.updates
+        if let Some((_, sender)) = &self.updates
             && sender.try_send(update()).is_err()
         {
             self.updates = None;

@@ -67,6 +67,23 @@ pub enum TerminalUpdate {
     Resize(TerminalResize),
 }
 
+/// Identifies the viewer currently allowed to control a headless session.
+#[derive(Clone)]
+pub struct Viewer(Arc<()>);
+
+impl Viewer {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Initial state and ordered updates for one viewer.
+pub struct AttachedTerminal {
+    pub viewer: Viewer,
+    pub snapshot: Vec<u8>,
+    pub updates: std::sync::mpsc::Receiver<TerminalUpdate>,
+}
+
 #[derive(Clone)]
 pub(crate) enum SessionEvents {
     Window(EventLoopProxy<SessionEvent>),
@@ -277,13 +294,47 @@ impl Session {
     ///
     /// A receiver that falls behind is disconnected; it must establish a new
     /// baseline before using another subscription.
-    pub fn attach(&self) -> Result<(Vec<u8>, std::sync::mpsc::Receiver<TerminalUpdate>)> {
+    pub fn attach(&mut self) -> Result<AttachedTerminal> {
         // With 8 KiB PTY reads, queued output is bounded to 256 KiB.
         let (sender, receiver) = std::sync::mpsc::sync_channel(32);
         let mut termio = termio::lock(&self.termio);
         let snapshot = termio.attach_snapshot()?;
-        termio.set_updates(sender);
-        Ok((snapshot, receiver))
+        let viewer = Viewer(Arc::new(()));
+        termio.set_updates(viewer.clone(), sender);
+        Ok(AttachedTerminal {
+            viewer,
+            snapshot,
+            updates: receiver,
+        })
+    }
+
+    /// Apply input or a resize from the current viewer. Requests from a
+    /// disconnected or replaced viewer are rejected before reaching the PTY.
+    pub fn apply_viewer_request(
+        &mut self,
+        viewer: &Viewer,
+        request: crate::attachment::ViewerRequest<'_>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            termio::lock(&self.termio).has_viewer(viewer),
+            "terminal viewer is no longer attached"
+        );
+        match request {
+            crate::attachment::ViewerRequest::Input(bytes) => self.write_input(&bytes)?,
+            crate::attachment::ViewerRequest::Resize(size) => match size.cell_size_px {
+                Some(cell) => {
+                    self.resize_with_cell_size(size.cols, size.rows, cell.width, cell.height)?
+                }
+                None => self.resize(size.cols, size.rows)?,
+            },
+        }
+        Ok(())
+    }
+
+    /// Release control without affecting the shell. A late detach from a
+    /// replaced viewer cannot release its replacement.
+    pub fn detach_viewer(&mut self, viewer: &Viewer) {
+        termio::lock(&self.termio).detach_viewer(viewer);
     }
 
     #[cfg(windows)]
@@ -1734,15 +1785,26 @@ mod tests {
         ];
         let mut session =
             Session::spawn_headless(80, 24, sender, &Config::default(), Some(&command)).unwrap();
-        let (_, updates) = session.attach().unwrap();
+        use crate::attachment::ViewerRequest;
+
+        let AttachedTerminal {
+            viewer, updates, ..
+        } = session.attach().unwrap();
         let size = TerminalResize {
             cols: 81,
             rows: 24,
-            cell_size_px: None,
+            cell_size_px: Some(CellSizePx {
+                width: 1,
+                height: 1,
+            }),
         };
-        termio::lock(&session.termio).resize(size).unwrap();
+        session
+            .apply_viewer_request(&viewer, ViewerRequest::Resize(size))
+            .unwrap();
         assert!(matches!(updates.try_recv(), Ok(TerminalUpdate::Resize(actual)) if actual == size));
-        session.write_input(b"start\n").unwrap();
+        session
+            .apply_viewer_request(&viewer, ViewerRequest::Input(b"start\n"[..].into()))
+            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let event = receiver
@@ -1770,14 +1832,24 @@ mod tests {
         }
 
         termio::lock(&session.termio).feed(b"\x1b]0;resumed");
-        let (snapshot, updates) = session.attach().unwrap();
-        let (server, mut viewer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let AttachedTerminal {
+            viewer: current,
+            snapshot,
+            updates,
+        } = session.attach().unwrap();
+        assert!(
+            session
+                .apply_viewer_request(&viewer, ViewerRequest::Resize(size))
+                .is_err()
+        );
+        session.detach_viewer(&viewer);
+        let (server, mut viewer_stream) = std::os::unix::net::UnixStream::pair().unwrap();
         let timeout = Some(std::time::Duration::from_secs(5));
         server.set_write_timeout(timeout).unwrap();
-        viewer.set_read_timeout(timeout).unwrap();
+        viewer_stream.set_read_timeout(timeout).unwrap();
         let writer =
             std::thread::spawn(move || crate::attachment::send(server, &snapshot, updates));
-        let snapshot = crate::attachment::read_snapshot(&mut viewer).unwrap();
+        let snapshot = crate::attachment::read_snapshot(&mut viewer_stream).unwrap();
         let mut restored = crate::terminal::snapshot::decode_exact(
             &snapshot,
             crate::terminal::snapshot::DecodeOptions {
@@ -1796,16 +1868,19 @@ mod tests {
         stream.next_slice_with(restored.continuation.bytes(), &mut terminal);
         termio::lock(&session.termio).feed(b"-title\x07");
         let Some(TerminalUpdate::Output(bytes)) =
-            crate::attachment::read_update(&mut viewer).unwrap()
+            crate::attachment::read_update(&mut viewer_stream).unwrap()
         else {
             panic!("expected output after the snapshot");
         };
         stream.next_slice_with(&bytes, &mut terminal);
         assert_eq!(terminal.get_title(), Some(&b"resumed-title"[..]));
         assert_eq!(session.title().as_deref(), Some("resumed-title"));
-        let (_, updates) = session.attach().unwrap();
+        let AttachedTerminal {
+            viewer, updates, ..
+        } = session.attach().unwrap();
+        session.detach_viewer(&current);
         assert!(
-            crate::attachment::read_update(&mut viewer)
+            crate::attachment::read_update(&mut viewer_stream)
                 .unwrap()
                 .is_none()
         );
@@ -1823,8 +1898,17 @@ mod tests {
             updates.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
+        assert!(
+            session
+                .apply_viewer_request(&viewer, ViewerRequest::Resize(size))
+                .is_err()
+        );
 
-        session.write_input(b"exit\n").unwrap();
+        let attached = session.attach().unwrap();
+        session
+            .apply_viewer_request(&attached.viewer, ViewerRequest::Input(b"exit\n"[..].into()))
+            .unwrap();
+        session.detach_viewer(&attached.viewer);
         loop {
             let event = receiver
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
