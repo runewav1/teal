@@ -9,10 +9,8 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::session::{SessionEvent, SessionEvents};
 use anyhow::{Context, Result, bail, ensure};
-use winit::event_loop::EventLoopProxy;
-
-use crate::session::SessionEvent;
 
 pub(crate) const MAX_REQUEST: usize = 4096;
 pub(crate) const MAX_REPLY: usize = 16 * 1024;
@@ -57,21 +55,26 @@ pub(crate) fn request_resident(command: &str) -> Result<Option<String>> {
     platform::request_resident(command)
 }
 
+pub(crate) fn request_daemon(command: &str) -> Result<Option<String>> {
+    platform::request_daemon(command)
+}
+
 fn environment_pid() -> Option<u32> {
     std::env::var(PID_ENV).ok()?.parse().ok()
 }
 
-/// Deliver a request to the GUI and format the framed reply.
-pub(super) fn dispatch(proxy: &EventLoopProxy<SessionEvent>, command: String) -> Result<String> {
+/// Deliver a request to the owner and format the framed reply.
+pub(super) fn dispatch(events: &SessionEvents, command: String) -> Result<String> {
     let (reply, response) = mpsc::channel();
     let expires_at = Instant::now() + TIMEOUT;
-    proxy
-        .send_event(SessionEvent::Control(Request {
+    ensure!(
+        events.send_event(SessionEvent::Control(Request {
             command,
             reply,
             expires_at,
-        }))
-        .map_err(|_| anyhow::anyhow!("Teal is closing"))?;
+        })),
+        "Teal is closing"
+    );
     let reply = match response.recv_timeout(TIMEOUT) {
         Ok(Ok(output)) => format!("ok\n{output}"),
         Ok(Err(err)) => format!("error\n{err}"),

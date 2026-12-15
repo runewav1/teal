@@ -58,21 +58,26 @@ pub enum SessionEvent {
     Error(String),
 }
 
+/// A change in the order it is applied to the authoritative terminal.
+#[derive(Debug)]
+pub enum TerminalUpdate {
+    /// Unmodified bytes read from the PTY.
+    Output(Box<[u8]>),
+    /// A size change applied by the owner.
+    Resize(TerminalResize),
+}
+
 #[derive(Clone)]
-enum SessionEvents {
+pub(crate) enum SessionEvents {
     Window(EventLoopProxy<SessionEvent>),
     Headless(std::sync::mpsc::Sender<SessionEvent>),
 }
 
 impl SessionEvents {
-    fn send_event(&self, event: SessionEvent) {
+    pub(crate) fn send_event(&self, event: SessionEvent) -> bool {
         match self {
-            Self::Window(proxy) => {
-                let _ = proxy.send_event(event);
-            }
-            Self::Headless(sender) => {
-                let _ = sender.send(event);
-            }
+            Self::Window(proxy) => proxy.send_event(event).is_ok(),
+            Self::Headless(sender) => sender.send(event).is_ok(),
         }
     }
 }
@@ -265,6 +270,18 @@ impl Session {
             launch_command(config, command, None),
             Some(config),
         )
+    }
+
+    /// Observe subsequent PTY output and resizes. This replaces any existing
+    /// observer and does not send the current terminal state.
+    ///
+    /// A receiver that falls behind is disconnected; it must establish a new
+    /// baseline before using another subscription.
+    pub fn subscribe_updates(&self) -> std::sync::mpsc::Receiver<TerminalUpdate> {
+        // With 8 KiB PTY reads, queued output is bounded to 256 KiB.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(32);
+        termio::lock(&self.termio).set_updates(sender);
+        receiver
     }
 
     #[cfg(windows)]
@@ -1703,10 +1720,19 @@ mod tests {
         let command = [
             "/bin/sh".into(),
             "-c".into(),
-            r#"printf '\033]0;headless-ready\007'; read -r line"#.into(),
+            r#"read -r line; printf '\033]0;headless-ready\007'; read -r line"#.into(),
         ];
         let mut session =
             Session::spawn_headless(80, 24, sender, &Config::default(), Some(&command)).unwrap();
+        let updates = session.subscribe_updates();
+        let size = TerminalResize {
+            cols: 81,
+            rows: 24,
+            cell_size_px: None,
+        };
+        termio::lock(&session.termio).resize(size).unwrap();
+        assert!(matches!(updates.try_recv(), Ok(TerminalUpdate::Resize(actual)) if actual == size));
+        session.write_input(b"start\n").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let event = receiver
@@ -1718,6 +1744,36 @@ mod tests {
                 break;
             }
         }
+        let title_sequence = b"\x1b]0;headless-ready\x07";
+        let mut output = Vec::new();
+        while !output
+            .windows(title_sequence.len())
+            .any(|bytes| bytes == title_sequence)
+        {
+            match updates
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("viewer did not receive the raw title sequence")
+            {
+                TerminalUpdate::Output(bytes) => output.extend_from_slice(&bytes),
+                TerminalUpdate::Resize(_) => panic!("unexpected resize"),
+            }
+        }
+
+        let updates = session.subscribe_updates();
+        {
+            let mut terminal = termio::lock(&session.termio);
+            for _ in 0..33 {
+                terminal.feed(b"x");
+            }
+            terminal.feed(b"\x1b]0;still-parsing\x07");
+        }
+        assert_eq!(session.title().as_deref(), Some("still-parsing"));
+        assert_eq!(updates.try_iter().count(), 32);
+        assert!(matches!(
+            updates.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+
         session.write_input(b"exit\n").unwrap();
         loop {
             let event = receiver

@@ -243,6 +243,13 @@ Usage: teal +toggle-quick-terminal
 
 Teal's quick terminal is not implemented yet."
         }
+        Action::Daemon => {
+            "\
+Usage: teal +daemon <start|status|stop>
+
+Start, inspect, or stop a local headless Teal process.
+Stopping the daemon ends its shell."
+        }
         Action::Quit => {
             "\
 Usage: teal +quit --no-persist [--pid=PID]

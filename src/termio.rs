@@ -14,12 +14,14 @@
 //! - Ghostty's `Termio` also owns the backend process and the reader. Teal's
 //!   session owns the process and runs PTY reads and writes on separate threads.
 
+use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
 
 use crate::config::Config;
 use crate::effects::{self, HostEvent};
 use crate::input::clipboard::{self, PasteOffer};
 use crate::io_thread::IoWriter;
+use crate::session::TerminalUpdate;
 use crate::terminal::mem::{self, DecommitMode};
 use crate::terminal::modes::Mode;
 use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
@@ -46,6 +48,7 @@ pub(crate) struct Termio {
     terminal: Box<Terminal>,
     /// Set when bytes were parsed since the last render-state update.
     dirty: bool,
+    updates: Option<SyncSender<TerminalUpdate>>,
     writer: IoWriter,
     scrollback_compression: bool,
     compression_started_at: Option<u64>,
@@ -108,6 +111,7 @@ impl Termio {
             stream,
             terminal,
             dirty: false,
+            updates: None,
             writer,
             scrollback_compression: config
                 .is_none_or(|config| config.terminal.scrollback_compression),
@@ -129,6 +133,9 @@ impl Termio {
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        // The viewer can consume this read while the host parses it. Both
+        // publication and parsing happen under the same lock as resize.
+        self.publish_update(|| TerminalUpdate::Output(bytes.into()));
         self.stream.next_slice_with(bytes, &mut self.terminal);
         self.dirty = true;
         if self.scrollback_compression && mem::can_reclaim(DecommitMode::Strict) {
@@ -147,7 +154,21 @@ impl Termio {
     /// of synchronized output follow the same path as other terminal effects.
     pub(crate) fn resize(&mut self, size: Resize) -> Result<(), ResizeError> {
         self.rebind_handler();
-        self.stream.handler.resize(size)
+        self.stream.handler.resize(size)?;
+        self.publish_update(|| TerminalUpdate::Resize(size));
+        Ok(())
+    }
+
+    pub(crate) fn set_updates(&mut self, sender: SyncSender<TerminalUpdate>) {
+        self.updates = Some(sender);
+    }
+
+    fn publish_update(&mut self, update: impl FnOnce() -> TerminalUpdate) {
+        if let Some(sender) = &self.updates
+            && sender.try_send(update()).is_err()
+        {
+            self.updates = None;
+        }
     }
 
     /// Whether parsed bytes have not reached the render state yet.

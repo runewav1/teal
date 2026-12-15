@@ -24,6 +24,7 @@
 
 pub mod args;
 
+mod daemon;
 mod edit_config;
 mod exec;
 mod explain_config;
@@ -86,6 +87,8 @@ pub enum Action {
     ToggleQuickTerminal,
     /// Exit the resident Teal process from the command line.
     Quit,
+    /// Start, inspect, or stop the local headless PTY owner.
+    Daemon,
 }
 
 impl Action {
@@ -111,6 +114,7 @@ impl Action {
         Self::NewTab,
         Self::ToggleQuickTerminal,
         Self::Quit,
+        Self::Daemon,
     ];
 
     /// The `+action` spelling without the leading `+`.
@@ -136,6 +140,7 @@ impl Action {
             Self::NewTab => "new-tab",
             Self::ToggleQuickTerminal => "toggle-quick-terminal",
             Self::Quit => "quit",
+            Self::Daemon => "daemon",
         }
     }
 
@@ -172,6 +177,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::Exec => exec::run(args),
         Action::NewTab => exec::new_tab(args),
         Action::Quit => quit::run(args),
+        Action::Daemon => daemon::run(args),
         Action::EditConfig => edit_config::run(args),
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),

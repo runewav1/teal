@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
-use crate::session::SessionEvent;
+use crate::session::{SessionEvent, SessionEvents};
 
 const MAX_ACTION_SOCKET: &str = "action-v1-4294967295.sock";
 // Stay below the shortest common `sun_path` limit (104 bytes on macOS),
@@ -216,10 +216,18 @@ pub(super) fn request_pid(pid: u32, command: &str) -> Result<String> {
 }
 
 pub(super) fn request_resident(command: &str) -> Result<Option<String>> {
+    request_named("resident.sock", command)
+}
+
+pub(super) fn request_daemon(command: &str) -> Result<Option<String>> {
+    request_named("daemon.sock", command)
+}
+
+fn request_named(name: &str, command: &str) -> Result<Option<String>> {
     let Some(dir) = existing_runtime_dir()? else {
         return Ok(None);
     };
-    let path = dir.join("resident.sock");
+    let path = dir.join(name);
     let mut stream = match UnixStream::connect(&path) {
         Ok(stream) => stream,
         Err(err)
@@ -245,7 +253,7 @@ struct Worker {
 impl Worker {
     fn spawn(
         listener: UnixListener,
-        proxy: EventLoopProxy<SessionEvent>,
+        proxy: SessionEvents,
         thread_name: &str,
         socket_path: PathBuf,
     ) -> Result<Self> {
@@ -291,6 +299,7 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+        let proxy = SessionEvents::Window(proxy);
         let dir = runtime_dir_path()?;
         ensure_private_dir(&dir)?;
 
@@ -344,13 +353,27 @@ impl Server {
             _resident_lock: resident_lock,
         })
     }
+
+    pub(crate) fn start_daemon(events: SessionEvents) -> Result<Self> {
+        let dir = runtime_dir_path()?;
+        ensure_private_dir(&dir)?;
+        let lock = try_lock_resident(&dir.join("daemon.lock"))?
+            .context("another Teal daemon owns the endpoint")?;
+        let path = dir.join("daemon.sock");
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let listener = bind_listener(&path)?;
+        Ok(Self {
+            _workers: vec![Worker::spawn(listener, events, "teal-daemon", path)?],
+            _resident_lock: Some(lock),
+        })
+    }
 }
 
-fn accept_loop(
-    listener: UnixListener,
-    stopped: Arc<AtomicBool>,
-    proxy: EventLoopProxy<SessionEvent>,
-) {
+fn accept_loop(listener: UnixListener, stopped: Arc<AtomicBool>, proxy: SessionEvents) {
     while !stopped.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -364,7 +387,7 @@ fn accept_loop(
     }
 }
 
-fn serve(mut stream: UnixStream, proxy: &EventLoopProxy<SessionEvent>) -> Result<()> {
+fn serve(mut stream: UnixStream, proxy: &SessionEvents) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
     let reply = dispatch(proxy, command)?;

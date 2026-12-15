@@ -30,13 +30,13 @@ use windows::core::{PCWSTR, w};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
-use crate::session::SessionEvent;
+use crate::session::{SessionEvent, SessionEvents};
 
 fn action_address(pid: u32) -> String {
     format!(r"\\.\pipe\teal-action-v1-{pid}")
 }
 
-fn resident_address() -> String {
+fn user_address(endpoint: &str) -> String {
     // Named pipes share one machine-wide namespace. Mixing a hash of the
     // per-user profile path into the name prevents one Windows user from
     // colliding with another user's resident endpoint; the owner-only DACL
@@ -50,7 +50,7 @@ fn resident_address() -> String {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!(r"\\.\pipe\teal-control-v1-{hash:016x}")
+    format!(r"\\.\pipe\teal-{endpoint}-v1-{hash:016x}")
 }
 
 fn open_pipe(address: &str) -> io::Result<File> {
@@ -278,7 +278,15 @@ pub(super) fn request_pid(pid: u32, command: &str) -> Result<String> {
 }
 
 pub(super) fn request_resident(command: &str) -> Result<Option<String>> {
-    let address = resident_address();
+    request_named("control", command)
+}
+
+pub(super) fn request_daemon(command: &str) -> Result<Option<String>> {
+    request_named("daemon", command)
+}
+
+fn request_named(endpoint: &str, command: &str) -> Result<Option<String>> {
+    let address = user_address(endpoint);
     let deadline = Instant::now() + TIMEOUT;
     let pipe = match connect_name(&address, deadline)
         .with_context(|| "cannot connect to the running Teal instance")?
@@ -334,7 +342,7 @@ struct Listener {
 }
 
 impl Listener {
-    fn start(pipe: File, address: String, proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+    fn start(pipe: File, address: String, proxy: SessionEvents) -> Result<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
         let thread_name = if address.contains("teal-control-") {
@@ -370,6 +378,7 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
+        let proxy = SessionEvents::Window(proxy);
         let action_name = action_address(std::process::id());
         let action_pipe = create_pipe(&action_name)?;
         let mut listeners = Vec::new();
@@ -377,7 +386,7 @@ impl Server {
 
         // A second GUI instance still has per-PID control, but the already
         // running resident keeps the well-known endpoint.
-        let resident_name = resident_address();
+        let resident_name = user_address("control");
         if let Ok(resident_pipe) = create_pipe(&resident_name)
             && let Ok(listener) = Listener::start(resident_pipe, resident_name, proxy)
         {
@@ -388,9 +397,17 @@ impl Server {
             _listeners: listeners,
         })
     }
+
+    pub(crate) fn start_daemon(events: SessionEvents) -> Result<Self> {
+        let address = user_address("daemon");
+        let pipe = create_pipe(&address).context("could not claim the Teal daemon endpoint")?;
+        Ok(Self {
+            _listeners: vec![Listener::start(pipe, address, events)?],
+        })
+    }
 }
 
-fn serve_loop(pipe: File, stopped: Arc<AtomicBool>, proxy: EventLoopProxy<SessionEvent>) {
+fn serve_loop(pipe: File, stopped: Arc<AtomicBool>, proxy: SessionEvents) {
     let handle = HANDLE(pipe.as_raw_handle());
     let event = match Event::new() {
         Ok(event) => event,
@@ -447,7 +464,7 @@ fn accept_connection(event: &Event, handle: HANDLE) -> Result<bool> {
     }
 }
 
-fn serve(pipe: &File, event: &Event, proxy: &EventLoopProxy<SessionEvent>) -> Result<()> {
+fn serve(pipe: &File, event: &Event, proxy: &SessionEvents) -> Result<()> {
     let command = read_frame(pipe, event, MAX_REQUEST)?;
     let reply = dispatch(proxy, command)?;
     write_frame(pipe, event, reply.as_bytes())?;

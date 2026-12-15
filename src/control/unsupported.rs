@@ -2,6 +2,11 @@ use anyhow::{Result, bail};
 use winit::event_loop::EventLoopProxy;
 
 use crate::session::SessionEvent;
+use crate::session::SessionEvents;
+
+pub(super) fn request_daemon(_command: &str) -> Result<Option<String>> {
+    anyhow::bail!("Teal daemon control is unsupported on this platform")
+}
 
 pub(super) fn request_pid(_pid: u32, _command: &str) -> Result<String> {
     bail!("live control is not supported on this platform")
@@ -14,6 +19,10 @@ pub(super) fn request_resident(_command: &str) -> Result<Option<String>> {
 pub(crate) struct Server;
 
 impl Server {
+    pub(crate) fn start_daemon(_events: SessionEvents) -> Result<Self> {
+        anyhow::bail!("Teal daemon control is unsupported on this platform")
+    }
+
     pub(crate) fn start(_proxy: EventLoopProxy<SessionEvent>) -> Result<Self> {
         bail!("live control is not supported on this platform")
     }
