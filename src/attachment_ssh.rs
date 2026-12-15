@@ -1,6 +1,6 @@
 //! OpenSSH transport for an interactive attachment.
 
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,14 @@ impl Connection {
         let mut updates = Updates(BufReader::new(
             process.0.stdout.take().expect("ssh stdout is piped"),
         ));
+        anyhow::ensure!(
+            !updates
+                .0
+                .fill_buf()
+                .context("failed to read from SSH")?
+                .is_empty(),
+            "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +daemon status` on the target"
+        );
         let snapshot = attachment::read_snapshot(&mut updates.0)
             .context("failed to read the terminal snapshot")?;
         Ok(Self {
@@ -52,6 +60,14 @@ impl Connection {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subprocess_without_snapshot_reports_attachment_failure() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exit 1"]);
+        let error = Connection::open_command(command).err().unwrap();
+        assert!(error.to_string().contains("teal +daemon status"));
+    }
 
     #[test]
     fn subprocess_attachment_exchanges_frames_and_closes_on_drop() {

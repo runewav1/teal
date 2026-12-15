@@ -471,9 +471,20 @@ fn serve_attachment(mut stream: UnixStream, events: SessionEvents) -> Result<()>
 }
 
 pub(crate) fn bridge_daemon() -> Result<()> {
-    let dir = existing_runtime_dir()?.context("Teal daemon is not running")?;
-    let mut stream = UnixStream::connect(dir.join("daemon.sock"))
-        .context("cannot connect to the Teal daemon")?;
+    const NOT_RUNNING: &str = "Teal daemon is not running; run `teal +daemon start` on this host";
+    let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
+    let mut stream = match UnixStream::connect(dir.join("daemon.sock")) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            anyhow::bail!(NOT_RUNNING);
+        }
+        Err(err) => return Err(err).context("cannot connect to the Teal daemon"),
+    };
     configure_stream(&stream)?;
     write_frame(&mut stream, ATTACH.as_bytes())?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
