@@ -38,11 +38,69 @@ impl Sessions {
     }
 
     pub(super) fn read(&self) -> Result<String> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => Ok(crate::config::file::strip_bom(&text).to_owned()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            Err(error) => Err(error).with_context(|| format!("reading {}", self.path.display())),
+        let mut text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", self.path.display()));
+            }
+        };
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
         }
+        Ok(text)
+    }
+
+    // A deleted line shifts every following label onto a different PTY.
+    // Never resolve names or rewrite the list using that shifted mapping.
+    pub(super) fn lines<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+        let lines: Vec<_> = text.lines().collect();
+        self.check_slots(lines.len())?;
+        Ok(lines)
+    }
+
+    fn check_slots(&self, slots: usize) -> Result<()> {
+        ensure!(
+            slots >= self.last_slot,
+            "{} was shortened; restore the missing lines before using session names",
+            self.path.display()
+        );
+        Ok(())
+    }
+
+    /// Blank inactive slots without renumbering existing sessions. The file is
+    /// a name list; the owner loop alone decides which sessions are live.
+    pub(super) fn retain_live(&self, mut is_live: impl FnMut(PtyId) -> bool) -> Result<()> {
+        let text = self.read()?;
+        let mut names = String::with_capacity(text.len());
+        let mut changed = false;
+        let mut slots = 0;
+        for (index, name) in text.lines().enumerate() {
+            slots = index + 1;
+            if is_live(PtyId(index + 1)) {
+                names.push_str(name);
+            } else if !name.is_empty() {
+                changed = true;
+            }
+            names.push('\n');
+        }
+        self.check_slots(slots)?;
+        if !changed {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(
+            self.path.parent().expect("session list has a parent"),
+        )?;
+        file.write_all(names.as_bytes())?;
+        // Avoid overwriting edits made while preparing the replacement.
+        ensure!(
+            self.read()? == text,
+            "{} changed while removing exited sessions",
+            self.path.display()
+        );
+        file.persist(&self.path)
+            .with_context(|| format!("updating {}", self.path.display()))?;
+        Ok(())
     }
 
     pub(super) fn name_at(&self, lines: &[&str], id: PtyId) -> String {
@@ -59,11 +117,7 @@ impl Sessions {
     pub(super) fn allocate(&mut self) -> Result<PtyId> {
         let text = self.read()?;
         let slots = text.lines().count();
-        ensure!(
-            slots >= self.last_slot,
-            "{} was shortened; restore the missing lines before creating sessions",
-            self.path.display()
-        );
+        self.check_slots(slots)?;
         let id = PtyId(slots.checked_add(1).context("session slots exhausted")?);
         let separator = if text.is_empty() || text.ends_with('\n') {
             ""

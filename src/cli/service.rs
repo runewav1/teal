@@ -33,6 +33,17 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         ["new"] => println!("{}", service_request("new")?),
         ["list"] => list()?,
+        ["kill", "-A"] => {
+            service_request("kill-all")?;
+        }
+        ["kill", "--", name] => {
+            let name: SessionName = name.parse()?;
+            service_request(&format!("kill\n{name}"))?;
+        }
+        ["kill", name] if !name.starts_with('-') => {
+            let name: SessionName = name.parse()?;
+            service_request(&format!("kill\n{name}"))?;
+        }
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
         ["bridge"] => crate::attachment::unix::bridge(Selection::Existing(None))?,
@@ -44,7 +55,9 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["bridge", "--new-if-busy"] => crate::attachment::unix::bridge(Selection::NewIfBusy)?,
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
-        _ => bail!("usage: teal +service <start|status|stop|new|list|connect HOST [--id NAME]>"),
+        _ => bail!(
+            "usage: teal +service <start|status|stop|new|list|kill NAME|kill -A|connect HOST [--id NAME]>"
+        ),
     }
     Ok(0)
 }
@@ -181,6 +194,7 @@ fn run_child() -> Result<()> {
             id: None,
         })?;
         let mut sessions = Sessions::for_host()?;
+        sessions.retain_live(|_| false)?;
         new_pane(&mut panes, &sender, &config, &mut sessions)?;
         Ok((server, sessions))
     })();
@@ -197,6 +211,7 @@ fn run_child() -> Result<()> {
         stdout.flush()?;
     }
     let pid = std::process::id();
+    let mut shutdowns = Vec::new();
     for event in receiver {
         match event {
             SessionEvent::ServicePane(id, event) => match event {
@@ -206,7 +221,9 @@ fn run_child() -> Result<()> {
                     }
                 }
                 ServicePaneEvent::Closed => {
-                    panes.remove(&id);
+                    if close_pane(&mut panes, id) {
+                        remove_inactive_names(&panes, &sessions);
+                    }
                 }
                 ServicePaneEvent::Error(error) => eprintln!("teal: PTY {id}: {error}"),
             },
@@ -216,8 +233,13 @@ fn run_child() -> Result<()> {
                 match request {
                     OwnerRequest::Attach {
                         selection,
+                        expires_at,
                         progress,
                     } => {
+                        if Instant::now() >= expires_at {
+                            continue;
+                        }
+                        reap_exited(&mut panes, &sessions);
                         let create = matches!(&selection, Selection::NewIfBusy)
                             && (panes.is_empty() || panes.values().any(Session::has_viewer));
                         let id = match selection {
@@ -225,37 +247,37 @@ fn run_child() -> Result<()> {
                             Selection::NewIfBusy if create => {
                                 new_pane(&mut panes, &sender, &config, &mut sessions)
                             }
-                            Selection::NewIfBusy => select_pane(&panes, &sessions, None),
+                            // No attached viewer: resume the most recently
+                            // allocated surviving session when no name was given.
+                            Selection::NewIfBusy => Ok(*panes.last_key_value().unwrap().0),
                         };
                         let result = id.and_then(|id| {
-                            let ready = progress.clone();
-                            let mut on_ready = move |bytes| {
-                                let _ = ready.send(AttachProgress::Ready(bytes));
-                            };
-                            let result =
-                                panes.get_mut(&id).unwrap().attach_with_ready(&mut on_ready);
+                            let result = panes.get_mut(&id).unwrap().deliver_attachment(
+                                |bytes| {
+                                    let _ = progress.send(AttachProgress::Ready(bytes));
+                                },
+                                |attached| {
+                                    let max = crate::attachment::MAX_SNAPSHOT;
+                                    anyhow::ensure!(
+                                        attached.ready_len <= max
+                                            && attached.snapshot.len() - attached.ready_len <= max,
+                                        "terminal snapshot exceeds attachment limits"
+                                    );
+                                    progress
+                                        .send(AttachProgress::Done(Ok((id, attached))))
+                                        .map_err(|_| {
+                                            anyhow::anyhow!("attachment worker disconnected")
+                                        })
+                                },
+                            );
                             if result.is_err() && create {
-                                panes.remove(&id);
+                                close_pane(&mut panes, id);
+                                remove_inactive_names(&panes, &sessions);
                             }
-                            result.map(|attached| (id, attached))
+                            result
                         });
-                        match result {
-                            Ok((id, attached)) => {
-                                if let Err(mpsc::SendError(AttachProgress::Done(Ok((
-                                    id,
-                                    attached,
-                                ))))) = progress.send(AttachProgress::Done(Ok((id, attached))))
-                                {
-                                    if create {
-                                        panes.remove(&id);
-                                    } else if let Some(session) = panes.get_mut(&id) {
-                                        session.detach_viewer(&attached.viewer);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let _ = progress.send(AttachProgress::Done(Err(error)));
-                            }
+                        if let Err(error) = result {
+                            let _ = progress.send(AttachProgress::Done(Err(error)));
                         }
                     }
                     OwnerRequest::Control {
@@ -267,7 +289,7 @@ fn run_child() -> Result<()> {
                         let result = panes
                             .get_mut(&id)
                             .context("the remote PTY has exited")
-                            .and_then(|session| session.apply_viewer_request(&viewer, request));
+                            .and_then(|session| session.try_viewer_request(&viewer, &request));
                         let _ = reply.send(result);
                     }
                     OwnerRequest::Detach { id, viewer } => {
@@ -278,13 +300,14 @@ fn run_child() -> Result<()> {
                 }
             }
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
+                shutdowns.retain(|thread: &std::thread::JoinHandle<()>| !thread.is_finished());
                 let stop = request.command == "stop";
                 let result = match request.command.as_str() {
                     "status" => Ok(format!("Teal service running (PID {pid})")),
                     "stop" => Ok(String::new()),
                     "new" => new_pane(&mut panes, &sender, &config, &mut sessions)
                         .map(|id| sessions.default_name(id)),
-                    _ => pane_command(&panes, &sessions, &request.command),
+                    _ => pane_command(&mut panes, &sessions, &mut shutdowns, &request.command),
                 };
                 if request.reply.send(result).is_ok() && stop {
                     break;
@@ -293,7 +316,49 @@ fn run_child() -> Result<()> {
             _ => {}
         }
     }
+    close_all(&mut panes);
+    for thread in shutdowns {
+        let _ = thread.join();
+    }
+    sessions.retain_live(|_| false)?;
     Ok(())
+}
+
+fn close_pane(panes: &mut BTreeMap<PtyId, Session>, id: PtyId) -> bool {
+    if let Some(session) = panes.remove(&id) {
+        session.close_viewer();
+        true
+    } else {
+        false
+    }
+}
+
+fn close_all(panes: &mut BTreeMap<PtyId, Session>) {
+    for session in panes.values() {
+        session.close_viewer();
+    }
+    panes.clear();
+}
+
+fn remove_inactive_names(panes: &BTreeMap<PtyId, Session>, sessions: &Sessions) {
+    if let Err(error) = sessions.retain_live(|id| panes.contains_key(&id)) {
+        eprintln!("teal: could not remove exited session names: {error:#}");
+    }
+}
+
+fn reap_exited(panes: &mut BTreeMap<PtyId, Session>, sessions: &Sessions) {
+    let before = panes.len();
+    panes.retain(|_, session| {
+        if session.try_wait().is_ok_and(|status| status.is_some()) {
+            session.close_viewer();
+            false
+        } else {
+            true
+        }
+    });
+    if panes.len() != before {
+        remove_inactive_names(panes, sessions);
+    }
 }
 
 fn new_pane(
@@ -303,12 +368,12 @@ fn new_pane(
     sessions: &mut Sessions,
 ) -> Result<PtyId> {
     let id = sessions.allocate()?;
-    let session = Session::spawn_headless_with_id(80, 24, events.clone(), config, None, Some(id))?;
+    let session = Session::spawn_headless_with_id(80, 24, events.clone(), config, None, Some(id))
+        .inspect_err(|_| remove_inactive_names(panes, sessions))?;
     panes.insert(id, session);
     Ok(id)
 }
 
-#[cfg(unix)]
 fn select_pane(
     panes: &BTreeMap<PtyId, Session>,
     sessions: &Sessions,
@@ -321,7 +386,7 @@ fn select_pane(
             return Ok(id);
         }
         let text = sessions.read()?;
-        let lines: Vec<_> = text.lines().collect();
+        let lines = sessions.lines(&text)?;
         let mut matches = panes
             .keys()
             .copied()
@@ -345,10 +410,33 @@ fn select_pane(
 }
 
 fn pane_command(
-    panes: &BTreeMap<PtyId, Session>,
+    panes: &mut BTreeMap<PtyId, Session>,
     sessions: &Sessions,
+    shutdowns: &mut Vec<std::thread::JoinHandle<()>>,
     command: &str,
 ) -> Result<String> {
+    reap_exited(panes, sessions);
+    if command == "kill-all" {
+        let mut closing = std::mem::take(panes);
+        // A child can take time to shut down. Don't hold the control queue
+        // while a large batch of PTYs is being destroyed.
+        if !closing.is_empty() {
+            shutdowns.push(
+                std::thread::Builder::new()
+                    .name("teal-service-kill-all".into())
+                    .spawn(move || close_all(&mut closing))
+                    .context("could not start session teardown")?,
+            );
+        }
+        remove_inactive_names(panes, sessions);
+        return Ok(String::new());
+    }
+    if let Some(name) = command.strip_prefix("kill\n") {
+        let id = select_pane(panes, sessions, Some(name.parse()?))?;
+        close_pane(panes, id);
+        remove_inactive_names(panes, sessions);
+        return Ok(String::new());
+    }
     if let Some(cursor) = command.strip_prefix("list\n") {
         let lower = if cursor.is_empty() {
             Unbounded
@@ -358,7 +446,8 @@ fn pane_command(
         // Keep each reply under the private control protocol's frame limit.
         const PAGE_SIZE: usize = 48;
         let text = sessions.read()?;
-        let lines: Vec<_> = text.lines().collect();
+        // If lines were deleted, list stable IDs until the file is repaired.
+        let lines = sessions.lines(&text).unwrap_or_default();
         let mut page = panes.range((lower, Unbounded)).peekable();
         let mut rows = String::new();
         let mut last = None;

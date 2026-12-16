@@ -361,21 +361,32 @@ impl Session {
     /// Capture a snapshot and subscription, delivering the renderable prefix
     /// as soon as it is encoded while history continues to be built.
     pub fn attach_with_ready(&mut self, on_ready: impl FnMut(Vec<u8>)) -> Result<AttachedTerminal> {
+        self.deliver_attachment(on_ready, Ok)
+    }
+
+    /// Publish to the worker before replacing the current viewer. A timed-out
+    /// worker must not evict a healthy attachment. Delivery must not block.
+    pub(crate) fn deliver_attachment<T>(
+        &mut self,
+        on_ready: impl FnMut(Vec<u8>),
+        deliver: impl FnOnce(AttachedTerminal) -> Result<T>,
+    ) -> Result<T> {
         // Bounded to a couple MiB so bursts absorb without letting a stalled
         // viewer grow memory or hold the terminal lock.
         let (sender, receiver) = crate::attachment::queue::channel(64);
         let mut termio = termio::lock(&self.termio);
         let snapshot = termio.attach_snapshot_with(on_ready)?;
         let viewer = Viewer(Arc::new(()));
-        termio.set_updates(viewer.clone(), sender);
-        Ok(AttachedTerminal {
-            viewer,
+        let result = deliver(AttachedTerminal {
+            viewer: viewer.clone(),
             snapshot: snapshot.bytes,
             ready_len: snapshot.ready_len,
             #[cfg(unix)]
             cols: termio.terminal().cols,
             updates: receiver,
-        })
+        })?;
+        termio.set_updates(viewer, sender);
+        Ok(result)
     }
 
     #[cfg(unix)]
@@ -390,26 +401,59 @@ impl Session {
         viewer: &Viewer,
         request: crate::attachment::ViewerRequest<'_>,
     ) -> Result<()> {
+        while let Some((wait, _)) = self.try_viewer_request(viewer, &request)? {
+            wait.wait();
+        }
+        Ok(())
+    }
+
+    /// Never wait on a viewer's queue in the shared service loop. Check room
+    /// and commit a resize under the same lock so PTY output cannot race it.
+    pub(crate) fn try_viewer_request(
+        &mut self,
+        viewer: &Viewer,
+        request: &crate::attachment::ViewerRequest<'_>,
+    ) -> Result<Option<(crate::attachment::queue::Backpressure, TerminalResize)>> {
+        let handle = Arc::clone(&self.termio);
+        let terminal = termio::lock(&handle);
         anyhow::ensure!(
-            termio::lock(&self.termio).has_viewer(viewer),
+            terminal.has_viewer(viewer),
             "terminal viewer is no longer attached"
         );
         match request {
-            crate::attachment::ViewerRequest::Input(bytes) => self.io.writer().write_raw(&bytes)?,
-            crate::attachment::ViewerRequest::Resize(size) => match size.cell_size_px {
-                Some(cell) => {
-                    self.resize_with_cell_size(size.cols, size.rows, cell.width, cell.height)?
+            crate::attachment::ViewerRequest::Input(bytes) => {
+                drop(terminal);
+                self.io.writer().write_raw(bytes)?;
+            }
+            crate::attachment::ViewerRequest::Resize(size) => {
+                if let Some(wait) = terminal.backpressure() {
+                    return Ok(Some((wait, *size)));
                 }
-                None => self.resize(size.cols, size.rows)?,
-            },
+                let cell = size.cell_size_px.unwrap_or(CellSizePx {
+                    width: self.cell_width,
+                    height: self.cell_height,
+                });
+                self.commit_resize(
+                    size.cols,
+                    size.rows,
+                    cell.width,
+                    cell.height,
+                    Some(terminal),
+                )?;
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Release control without affecting the shell. A late detach from a
     /// replaced viewer cannot release its replacement.
     pub fn detach_viewer(&mut self, viewer: &Viewer) {
         termio::lock(&self.termio).detach_viewer(viewer);
+    }
+
+    /// Release backpressure before dropping a service-owned PTY.
+    pub(crate) fn close_viewer(&self) {
+        termio::lock(&self.termio).close_viewer();
     }
 
     #[cfg(windows)]
@@ -1238,6 +1282,17 @@ impl Session {
         cell_width: u32,
         cell_height: u32,
     ) -> Result<()> {
+        self.commit_resize(cols, rows, cell_width, cell_height, None)
+    }
+
+    fn commit_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        locked: Option<std::sync::MutexGuard<'_, termio::Termio>>,
+    ) -> Result<()> {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let cell_width = cell_width.max(1);
@@ -1249,7 +1304,7 @@ impl Session {
         }
         if !self.is_remote_viewer() {
             let handle = Arc::clone(&self.termio);
-            let mut termio = termio::lock_for_update(&handle);
+            let mut termio = locked.unwrap_or_else(|| termio::lock_for_update(&handle));
             termio
                 .resize(TerminalResize {
                     cols,
@@ -2073,6 +2128,11 @@ mod tests {
             mut updates,
             ..
         } = session.attach().unwrap();
+        assert!(
+            session
+                .deliver_attachment(|_| {}, |_| Err::<(), _>(anyhow!("worker disconnected")))
+                .is_err()
+        );
         let size = TerminalResize {
             cols: 81,
             rows: 24,
@@ -2193,6 +2253,27 @@ mod tests {
         );
         producer.join().unwrap();
         assert_eq!(session.title().as_deref(), Some("still-parsing"));
+        for _ in 0..64 {
+            termio::lock_for_update(&session.termio).feed(b"x");
+        }
+        let (wait, deferred) = session
+            .try_viewer_request(&viewer, &ViewerRequest::Resize(size))
+            .unwrap()
+            .expect("a full viewer must not block the service loop");
+        assert!(updates.next().is_some());
+        wait.wait();
+        assert!(
+            session
+                .try_viewer_request(&viewer, &ViewerRequest::Resize(deferred))
+                .unwrap()
+                .is_none()
+        );
+        for _ in 0..63 {
+            assert!(matches!(updates.next(), Some(TerminalUpdate::Output(_))));
+        }
+        assert!(
+            matches!(updates.next(), Some(TerminalUpdate::Resize(actual)) if actual.cols == size.cols)
+        );
         drop(updates);
         assert!(
             session

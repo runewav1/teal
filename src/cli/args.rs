@@ -90,7 +90,10 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
     let mut pending = None;
     let mut help = false;
 
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
+        if session_name_arg(pending, args, index) {
+            continue;
+        }
         // Allow `teal -e ghostty +action`: a `-e` before any action means the
         // rest is a command, not an action selection.
         if arg == "-e" && pending.is_none() {
@@ -173,6 +176,16 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
     })
 }
 
+// A session label is opaque even if it looks like a global CLI action.
+fn session_name_arg(action: Option<Action>, args: &[String], index: usize) -> bool {
+    let before = &args[..index];
+    match action {
+        Some(Action::Ssh | Action::Service) if before.last().is_some_and(|s| s == "--id") => true,
+        Some(Action::Service) => matches!(before, [.., kill, end] if kill == "kill" && end == "--"),
+        _ => false,
+    }
+}
+
 /// Arguments that belong to a `+action` command.
 ///
 /// The `+action` token, the global `--help`/`-h`/`--version` shorthands, and
@@ -180,12 +193,21 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
 /// with its own option struct, mirroring upstream.
 pub fn command_args(args: &[String]) -> Vec<&str> {
     let mut result = Vec::new();
+    let mut action = None;
 
-    for arg in args {
-        if arg == "-e" {
+    for (index, arg) in args.iter().enumerate() {
+        if session_name_arg(action, args, index) {
+            result.push(arg.as_str());
+            continue;
+        }
+        if arg == "-e" && !matches!(action, Some(Action::Service | Action::Ssh)) {
             break;
         }
-        if arg.starts_with('+') || matches!(arg.as_str(), "--version" | "--help" | "-h") {
+        if let Some(name) = arg.strip_prefix('+') {
+            action = Action::from_name(name);
+            continue;
+        }
+        if matches!(arg.as_str(), "--version" | "--help" | "-h") {
             continue;
         }
         result.push(arg.as_str());
@@ -220,6 +242,27 @@ mod tests {
 
     fn args(raw: &str) -> Vec<String> {
         raw.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn explicit_session_names_are_not_global_options() {
+        for name in ["--version", "--help", "-h", "-e", "+build", "-A"] {
+            for (prefix, action) in [
+                ("+ssh mango --id", Action::Ssh),
+                ("+service bridge --id", Action::Service),
+                ("+s kill --", Action::Service),
+            ] {
+                let argv = args(&format!("{prefix} {name}"));
+                let detected = detect(&argv).unwrap();
+                assert_eq!(detected.action, Some(action));
+                assert!(!detected.help);
+                assert_eq!(command_args(&argv).last(), Some(&name));
+            }
+        }
+        assert_eq!(
+            command_args(&args("+s kill -A -e extra")),
+            ["kill", "-A", "-e", "extra"]
+        );
     }
 
     // Mirrors `cli/action.zig` "detect direct match".

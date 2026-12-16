@@ -49,6 +49,7 @@ fn serve_attachment(
     ensure!(
         events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
             selection,
+            expires_at: std::time::Instant::now() + ATTACH_TIMEOUT,
             progress,
         })),
         "service is closing"
@@ -132,23 +133,35 @@ fn send_history_and_updates(
         cols,
     } = attached;
     let result = (|| -> Result<()> {
-        let mut reader = stream.try_clone()?;
+        let reader = stream.try_clone()?;
         reader.set_read_timeout(None)?;
         reader.set_write_timeout(None)?;
         let reader_events = events.clone();
         let reader_viewer = viewer.clone();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                while let Ok(Some(request)) = attachment::read_request(&mut reader) {
-                    let (reply, response) = mpsc::channel();
-                    if !reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
-                        id,
-                        viewer: reader_viewer.clone(),
-                        request,
-                        reply,
-                    })) || !matches!(response.recv(), Ok(Ok(())))
-                    {
-                        break;
+                let mut input = io::BufReader::new(&reader);
+                'input: while let Ok(Some(mut request)) = attachment::read_request(&mut input) {
+                    loop {
+                        let (reply, response) = mpsc::channel();
+                        if !reader_events.send_event(SessionEvent::Attachment(
+                            OwnerRequest::Control {
+                                id,
+                                viewer: reader_viewer.clone(),
+                                request,
+                                reply,
+                            },
+                        )) {
+                            break 'input;
+                        }
+                        match response.recv() {
+                            Ok(Ok(None)) => break,
+                            Ok(Ok(Some((wait, size)))) => {
+                                wait.wait();
+                                request = attachment::ViewerRequest::Resize(size);
+                            }
+                            _ => break 'input,
+                        }
                     }
                 }
                 let _ = reader.shutdown(Shutdown::Both);

@@ -241,6 +241,16 @@ impl Termio {
         }
     }
 
+    pub(crate) fn close_viewer(&mut self) {
+        self.updates = None;
+    }
+
+    pub(crate) fn backpressure(&self) -> Option<crate::attachment::queue::Backpressure> {
+        self.updates
+            .as_ref()
+            .and_then(|(_, sender)| sender.backpressure())
+    }
+
     pub(crate) fn attach_snapshot_with(
         &mut self,
         on_ready: impl FnMut(Vec<u8>),
@@ -417,11 +427,7 @@ pub(crate) fn lock(termio: &Mutex<Termio>) -> std::sync::MutexGuard<'_, Termio> 
 pub(crate) fn lock_for_update(termio: &Mutex<Termio>) -> std::sync::MutexGuard<'_, Termio> {
     loop {
         let guard = lock(termio);
-        let Some(wait) = guard
-            .updates
-            .as_ref()
-            .and_then(|(_, sender)| sender.backpressure())
-        else {
+        let Some(wait) = guard.backpressure() else {
             return guard;
         };
         drop(guard);

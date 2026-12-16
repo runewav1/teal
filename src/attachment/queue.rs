@@ -23,7 +23,7 @@ pub(crate) struct UpdateSender(Arc<Queue>);
 /// The ordered, bounded update stream for one attachment.
 pub struct UpdateReceiver(Arc<Queue>);
 
-pub(crate) struct Backpressure(Arc<Queue>);
+pub struct Backpressure(Arc<Queue>);
 
 pub(crate) fn channel(capacity: usize) -> (UpdateSender, UpdateReceiver) {
     let queue = Arc::new(Queue {

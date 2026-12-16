@@ -24,7 +24,7 @@ pub use viewer::ViewerTerminal;
 
 const VERSION: &[u8; 8] = b"TEALATT2";
 const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
-const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 
 /// One encoded snapshot, split at the READY record.
@@ -103,13 +103,14 @@ pub enum AttachProgress {
 pub enum OwnerRequest {
     Attach {
         selection: Selection,
+        expires_at: std::time::Instant,
         progress: std::sync::mpsc::Sender<AttachProgress>,
     },
     Control {
         id: PtyId,
         viewer: crate::session::Viewer,
         request: ViewerRequest<'static>,
-        reply: std::sync::mpsc::Sender<anyhow::Result<()>>,
+        reply: std::sync::mpsc::Sender<anyhow::Result<Option<(queue::Backpressure, Resize)>>>,
     },
     Detach {
         id: PtyId,

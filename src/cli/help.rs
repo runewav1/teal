@@ -231,7 +231,8 @@ attaches in that pane; closing the connection returns to the local shell.
 From outside Teal, this opens a standalone window.
 HOST is an SSH alias or user@hostname. The target must have teal on its
 SSH command path and a running service with bridge support.
-Without --id, an active connection to the target makes Teal start a new PTY.
+Without --id, Teal starts a new PTY when any session has a viewer or no session
+is running. Otherwise it resumes the most recently created running session.
 Use --id with a session name from teal +service list on the target.
 Closing the window disconnects the viewer and leaves the remote shell running."
         }
@@ -267,16 +268,18 @@ Teal's quick terminal is not implemented yet."
         }
         Action::Service => {
             "\
-Usage: teal +service <start|status|stop|new|list|connect HOST [--id NAME]>
+Usage: teal +service <start|status|stop|new|list|kill NAME|kill -A|connect HOST [--id NAME]>
 Alias: teal +s
 
 Start, inspect, or stop a local headless Teal process.
 Stopping the service ends all of its PTYs.
 Use new to start another PTY and list to show active session names.
+Use kill NAME to end one session or kill -A to end all sessions and keep
+the service running. A name beginning with a dash must follow kill --.
 Default names are user@hostname::N. Rename by editing the matching line in
 sessions/HOST/USER/list under the service host's Teal config directory.
 Keep line order and count intact: the line number identifies the session.
-The file keeps slots for exited sessions; list shows only running ones.
+Exited sessions become blank slots. Keep those lines to avoid reusing IDs.
 
 Connect opens the binary attachment protocol on stdin/stdout over system SSH.
 The target must have teal on its PATH and a running service with bridge support."
