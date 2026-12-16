@@ -17,7 +17,7 @@ pub enum Error {
 
 /// Write a little-endian integer.
 pub fn write_int<T: LittleEndianInt>(out: &mut Vec<u8>, value: T) {
-    out.extend_from_slice(&value.to_le_bytes());
+    out.extend_from_slice(value.to_le_bytes().as_ref());
 }
 
 /// A cursor over a byte slice with bounds-checked little-endian reads.
@@ -87,7 +87,7 @@ impl<'a> Reader<'a> {
 
 /// Integers that have a fixed-size little-endian representation.
 pub trait LittleEndianInt: Copy {
-    fn to_le_bytes(self) -> Vec<u8>;
+    fn to_le_bytes(self) -> impl AsRef<[u8]>;
     fn from_le_bytes(bytes: &[u8]) -> Self;
 }
 
@@ -95,8 +95,8 @@ macro_rules! impl_le_int {
     ($($ty:ty),* $(,)?) => {
         $(
             impl LittleEndianInt for $ty {
-                fn to_le_bytes(self) -> Vec<u8> {
-                    <$ty>::to_le_bytes(self).to_vec()
+                fn to_le_bytes(self) -> impl AsRef<[u8]> {
+                    <$ty>::to_le_bytes(self)
                 }
 
                 fn from_le_bytes(bytes: &[u8]) -> Self {

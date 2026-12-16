@@ -721,6 +721,51 @@ mod tests {
         decode(bytes, options).unwrap()
     }
 
+    #[test]
+    #[ignore = "release snapshot benchmark"]
+    fn benchmark_snapshot_roundtrip() {
+        use std::time::Instant;
+        for styled in [false, true] {
+            let mut t = test_terminal(120, 40);
+            if styled {
+                t.set_attribute(crate::terminal::sgr::Attribute::Bold)
+                    .unwrap();
+            }
+            for i in 0..40_000 {
+                t.print_slice_ascii(&[b'a' + (i % 26) as u8; 116]).unwrap();
+                t.carriage_return();
+                t.linefeed().unwrap();
+            }
+            let options = DecodeOptions {
+                compress_history: true,
+                ..test_decode_options()
+            };
+            let seed = encode_terminal(&mut t, test_encode_options());
+            drop(t);
+            let mut cold = decode_bytes(&seed, options.clone()).to_owned();
+            let mut enc = Vec::new();
+            let mut dec = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                let bytes = encode_terminal(&mut cold, test_encode_options());
+                enc.push(start.elapsed());
+                let start = Instant::now();
+                let restored = decode_bytes(&bytes, options.clone());
+                dec.push(start.elapsed());
+                std::hint::black_box(restored);
+            }
+            enc.sort();
+            dec.sort();
+            eprintln!(
+                "styled={styled} bytes={} checksum={:x} encode={:?} decode={:?}",
+                seed.len(),
+                record::Crc32c::hash(&seed),
+                enc[5],
+                dec[5]
+            );
+        }
+    }
+
     type PageSpec = (u16, u16, Option<(u32, u32, char)>);
 
     fn replacement_screen(

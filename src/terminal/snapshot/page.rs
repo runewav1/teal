@@ -190,14 +190,16 @@ pub fn encode_payload(page: &Page, out: &mut Vec<u8>) -> Result<()> {
         hyperlink::encode(&value, out)?;
     }
 
-    grid::encode(page, out)?;
-    grid::encode_text_blocks(page, out);
+    if grid::encode_rows(page, out)? {
+        grid::encode_text_blocks(page, out);
+    }
     Ok(())
 }
 
 /// One decoded PAGE record and the capacity a destination must provide.
 pub struct Decoder<'a> {
     header: Header,
+    capacity: Capacity,
     body: &'a [u8],
 }
 
@@ -209,16 +211,17 @@ impl<'a> Decoder<'a> {
         }
         let mut reader = io::Reader::new(payload);
         let header = Header::decode(&mut reader)?;
-        let _ = header.page_capacity()?;
+        let capacity = header.page_capacity()?;
         Ok(Self {
             header,
+            capacity,
             body: &payload[Header::LEN..],
         })
     }
 
     /// Return the exact native capacity advertised by the PAGE header.
     pub fn capacity(&self) -> Capacity {
-        self.header.page_capacity().expect("validated in init")
+        self.capacity
     }
 
     /// Decode the remaining payload into caller-owned native page storage.
@@ -267,16 +270,8 @@ pub fn discard(record_header: record::Header, _payload: &[u8]) -> Result<()> {
 }
 
 fn decode_payload_body(reader: &mut io::Reader<'_>, page: &mut Page, header: Header) -> Result<()> {
-    let mut style_remap = if header.style_count > 0 {
-        grid::StyleRemap::new()
-    } else {
-        grid::StyleRemap::empty()
-    };
-    let mut hyperlink_remap = if header.hyperlink_count > 0 {
-        grid::HyperlinkRemap::new()
-    } else {
-        grid::HyperlinkRemap::empty()
-    };
+    let mut style_remap = grid::StyleRemap::new();
+    let mut hyperlink_remap = grid::HyperlinkRemap::new();
 
     // Styles.
     for _ in 0..header.style_count {

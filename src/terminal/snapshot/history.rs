@@ -79,17 +79,13 @@ pub fn encode(
         destination.finish()?;
     }
 
+    let mut scratch = crate::terminal::pagelist::PageScratch::default();
     let mut node = first;
     while let Some(current) = node {
-        node = screen.pages.node(current).prev();
-        let preserved = screen
-            .pages
-            .page_preserving_state(current)
-            .map_err(|_| Error::OutOfMemory)?;
-        {
-            let page = preserved.page(&mut screen.pages);
-            page::encode(page, destination)?;
-        }
+        let source = screen.pages.node(current);
+        node = source.prev();
+        let page = scratch.read(source).map_err(|_| Error::OutOfMemory)?;
+        page::encode(page, destination)?;
         if let Some(plan) = &mut kitty_plan {
             plan.encode_page_placements(current, destination)?;
         }
@@ -566,6 +562,13 @@ mod tests {
                 current = decoded.screen.pages.node(node).next();
             }
             assert!(history_pages >= 3);
+            // Re-encoding multiple cold pages must preserve both their bytes
+            // and residency when the decompression buffer is reused.
+            let mut roundtrip = Vec::new();
+            let mut writer = record::Writer::new(&mut roundtrip);
+            snapshot_screen::encode(&mut decoded.screen, ScreenKey::Primary, &mut writer).unwrap();
+            encode(&mut decoded.screen, ScreenKey::Primary, &mut writer, None).unwrap();
+            assert_eq!(roundtrip, destination);
             let mut current = Some(active);
             while let Some(node) = current {
                 assert_eq!(

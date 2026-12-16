@@ -303,6 +303,37 @@ impl Node {
     }
 }
 
+/// Read a sequence of cold pages without committing their discarded mappings.
+/// Equal layouts can reuse one page-aligned allocation across the whole walk.
+#[derive(Default)]
+pub(super) struct PageScratch(Option<Page>);
+
+impl PageScratch {
+    pub(super) fn read<'a>(&'a mut self, node: &'a Node) -> Result<&'a Page, PageError> {
+        let compressed = match node.data.as_ref().expect("node has no data") {
+            Data::Resident(page) => return Ok(page),
+            Data::Compressed(compressed) => compressed,
+        };
+        let original = &compressed.page;
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|page| page.capacity != original.capacity)
+        {
+            self.0 = Some(Page::init(original.capacity)?);
+        }
+        let page = self.0.as_mut().unwrap();
+        // SAFETY: this privately owned Page has the exact source layout.
+        // The decoder overwrites the entire allocation on success; on failure
+        // no reference to the partially overwritten backing escapes.
+        let output = unsafe { std::slice::from_raw_parts_mut(page.memory, node.raw_len()) };
+        lz4::decompress(&compressed.encoded, output).map_err(|_| PageError::OutOfSpace)?;
+        page.size = original.size;
+        page.dirty = original.dirty;
+        Ok(page)
+    }
+}
+
 /// A page whose contents are available without changing a compressed node's
 /// storage state.
 ///
@@ -6401,30 +6432,12 @@ impl PageList {
     /// independently owned, page-aligned page; the compressed node remains
     /// compressed and its discarded mapping is not modified.
     pub fn page_preserving_state(&self, id: NodeId) -> Result<PreservedPage, PageError> {
-        let Some((original, encoded)) = self.node(id).compressed_parts() else {
-            return Ok(PreservedPage::Borrowed(id));
-        };
-        let layout = Page::layout(original.capacity);
-        let raw_len = layout.total_size;
-
-        let Some(memory) = PageAlloc::alloc(raw_len, PAGE_SIZE_MIN) else {
-            return Err(PageError::OutOfMemory);
-        };
-
-        // SAFETY: the allocation has exactly `raw_len` writable bytes, is
-        // aligned to `PAGE_SIZE_MIN`, and ownership transfers to the page.
-        // `init_buf_owned` lays out the same capacity as the compressed page.
-        unsafe {
-            let mut page = Page::init_buf_owned(size::OffsetBuf::init(memory.as_ptr()), layout);
-            let output = std::slice::from_raw_parts_mut(memory.as_ptr(), raw_len);
-            if lz4::decompress(encoded, output).is_err() {
-                page.deinit();
-                return Err(PageError::OutOfSpace);
-            }
-            page.size = original.size;
-            page.dirty = original.dirty;
-            Ok(PreservedPage::Owned(Box::new(page)))
-        }
+        let mut scratch = PageScratch::default();
+        scratch.read(self.node(id))?;
+        Ok(match scratch.0 {
+            Some(page) => PreservedPage::Owned(Box::new(page)),
+            None => PreservedPage::Borrowed(id),
+        })
     }
 
     /// A metadata-only snapshot of page backing storage.

@@ -47,10 +47,8 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! Upstream has a bulk codec that bit-copies whole rows when the native cell
-//! layout matches the wire layout. This port always uses the portable
-//! field-by-field path, which is required anyway because hyperlink IDs live in
-//! a side table. The wire bytes are identical.
+//! Plain codepoint and style bits match the wire layout. Other rows need
+//! field-by-field conversion, including hyperlink IDs from a side table.
 
 use super::io;
 use super::{Error, Result};
@@ -158,21 +156,21 @@ pub fn decode(
 }
 
 fn decode_narrow_cells(width: u8, reader: &mut io::Reader<'_>, cells: &mut [Cell]) -> Result<()> {
-    for cell in cells {
-        let value = match width {
-            0 => u32::from(reader.read_u8()?),
-            _ => {
-                let value = u32::from(reader.read_int::<u16>()?);
-                if (0xD800..=0xDFFF).contains(&value) {
-                    0xFFFD
-                } else {
-                    value
-                }
-            }
-        };
-        let mut decoded = Cell::default();
-        decoded.set_codepoint(value);
-        *cell = decoded;
+    if width == 0 {
+        let bytes = reader.read_exact(cells.len())?;
+        for (cell, &byte) in cells.iter_mut().zip(bytes) {
+            *cell = Cell::init(u32::from(byte));
+        }
+    } else {
+        let bytes = reader.read_exact(cells.len() * 2)?;
+        for (cell, pair) in cells.iter_mut().zip(bytes.chunks_exact(2)) {
+            let cp = u16::from_le_bytes([pair[0], pair[1]]);
+            *cell = Cell::init(if (0xD800..=0xDFFF).contains(&cp) {
+                0xFFFD
+            } else {
+                u32::from(cp)
+            });
+        }
     }
     Ok(())
 }
@@ -190,16 +188,51 @@ fn decode_word_cells(
     hyperlink_remap: &HyperlinkRemap,
 ) -> Result<()> {
     assert!(count <= cells_len);
+    if width == 2 {
+        let words = reader.read_exact(count * 4)?.as_chunks::<4>().0;
+        // Common colored output: one style across an entire Latin-1 run.
+        // Require every other field to be clear before skipping validation.
+        let style = u32::from_le_bytes(words[0]) & (0x3f << 26);
+        if words
+            .iter()
+            .all(|&word| u32::from_le_bytes(word) & !(0xff << 2) == style)
+        {
+            let native = if style == 0 {
+                0
+            } else {
+                style_remap.get((style >> 26) as u16)
+            };
+            if native != 0 {
+                // SAFETY: the remap points into this page's live style set;
+                // count came from the u16 row header.
+                unsafe {
+                    page.styles.use_multiple(page.memory, native, count as u16);
+                    (*row).set_styled(true);
+                }
+            }
+            // SAFETY: the caller checked the row bounds. No page metadata is
+            // accessed while this cell slice is live.
+            let dest = unsafe { std::slice::from_raw_parts_mut(cells, count) };
+            for (cell, &word) in dest.iter_mut().zip(words) {
+                *cell = Cell::init((u32::from_le_bytes(word) >> 2) & 0xff);
+                cell.set_style_id(native);
+            }
+        } else {
+            for (x, &word) in words.iter().enumerate() {
+                let bits = u64::from(u32::from_le_bytes(word));
+                apply_cell(page, row, cells, x, bits, style_remap, hyperlink_remap);
+            }
+        }
+        return Ok(());
+    }
     let mut row_or = 0u64;
-    for x in 0..count {
-        let bits = match width {
-            2 => u64::from(reader.read_int::<u32>()?),
-            _ => reader.read_int::<u64>()?,
-        };
+    let words = reader.read_exact(count * 8)?.as_chunks::<8>().0;
+    for (x, &word) in words.iter().enumerate() {
+        let bits = u64::from_le_bytes(word);
         row_or |= bits;
         apply_cell(page, row, cells, x, bits, style_remap, hyperlink_remap);
     }
-    if width == 8 && row_or & CELL_WIDTH_MASK != 0 {
+    if row_or & CELL_WIDTH_MASK != 0 {
         // SAFETY: `count <= cells_len` and the pointer belongs to this page's
         // row for the duration of the call.
         let cells = unsafe { std::slice::from_raw_parts_mut(cells, cells_len) };
@@ -454,6 +487,16 @@ pub fn decode_text_blocks(page: &mut Page, reader: &mut io::Reader<'_>) -> Resul
 
 /// Encode every row, cell, and grapheme suffix directly from a page.
 pub fn encode(page: &Page, out: &mut Vec<u8>) -> Result<()> {
+    encode_rows(page, out).map(|_| ())
+}
+
+/// Return whether a PAGE needs the optional OSC 66 section.
+pub(super) fn encode_rows(page: &Page, out: &mut Vec<u8>) -> Result<bool> {
+    const _: () =
+        assert!(Cell::MASK_CODEPOINT == 0x1F_FFFF << 2 && Cell::MASK_STYLE_ID == 0xFFFF << 26);
+    let links = page.hyperlink_count() != 0;
+    let mut words = Vec::new();
+    let mut page_bits = 0;
     for y in 0..usize::from(page.size.rows) {
         let row_ptr = page.get_row(y);
         // SAFETY: `page` owns the row and its cells.
@@ -463,21 +506,35 @@ pub fn encode(page: &Page, out: &mut Vec<u8>) -> Result<()> {
         let mut count = cells.len();
         while count > 0
             && cells[count - 1].is_zero()
-            && !cell_has_hyperlink(page, &cells[count - 1])
+            && !(links && cell_has_hyperlink(page, &cells[count - 1]))
         {
             count -= 1;
         }
 
-        let mut words = Vec::with_capacity(count);
-        let mut word_or = 0u64;
-        for cell in &cells[..count] {
-            let link = unsafe { page.lookup_hyperlink(cell as *const Cell) }.unwrap_or(0);
-            let word = cell_bits(*cell, link);
-            words.push(word);
-            word_or |= word;
+        let cells = &cells[..count];
+        let raw = cells.iter().fold(0, |bits, cell| bits | cell.bits());
+        page_bits |= raw;
+        let plain = !links && raw & !(Cell::MASK_CODEPOINT | Cell::MASK_STYLE_ID) == 0;
+        let mut word_or = raw;
+        if !plain {
+            words.clear();
+            words.reserve(count);
+            word_or = 0;
+            for cell in cells {
+                let link = if links {
+                    // SAFETY: the cell belongs to this page.
+                    unsafe { page.lookup_hyperlink(cell) }.unwrap_or(0)
+                } else {
+                    0
+                };
+                let word = cell_bits(*cell, link);
+                words.push(word);
+                word_or |= word;
+            }
+            if word_or & CELL_WIDTH_MASK != 0 {
+                validate_wide_row(row, cells)?;
+            }
         }
-
-        validate_wide_row(row, &cells[..count])?;
         let width = select_width(word_or);
 
         let mut flags = 0u8;
@@ -490,35 +547,28 @@ pub fn encode(page: &Page, out: &mut Vec<u8>) -> Result<()> {
         flags |= (row.semantic_prompt() as u8) << FLAG_SEMANTIC_SHIFT;
         flags |= width << FLAG_WIDTH_SHIFT;
 
+        out.reserve(3 + (count << width));
         out.push(flags);
         io::write_int(out, count as u16);
 
-        match width {
-            0 => {
-                for word in &words {
-                    out.push((*word >> 2) as u8);
-                }
-            }
-            1 => {
-                for word in &words {
-                    io::write_int(out, (*word >> 2) as u16);
-                }
-            }
-            2 => {
-                for word in &words {
-                    io::write_int(out, *word as u32);
-                }
-            }
-            _ => {
-                for word in &words {
-                    io::write_int(out, *word);
-                }
-            }
+        if plain {
+            encode_words(out, width, cells.iter().map(|cell| cell.bits()));
+        } else {
+            encode_words(out, width, words.iter().copied());
         }
     }
 
     encode_graphemes(page, out)?;
-    Ok(())
+    Ok(page_bits & Cell::MASK_TEXT_BLOCK != 0)
+}
+
+fn encode_words(out: &mut Vec<u8>, width: u8, words: impl Iterator<Item = u64>) {
+    match width {
+        0 => out.extend(words.map(|word| (word >> 2) as u8)),
+        1 => out.extend(words.flat_map(|word| ((word >> 2) as u16).to_le_bytes())),
+        2 => out.extend(words.flat_map(|word| (word as u32).to_le_bytes())),
+        _ => out.extend(words.flat_map(u64::to_le_bytes)),
+    }
 }
 
 fn cell_has_hyperlink(page: &Page, cell: &Cell) -> bool {
@@ -585,6 +635,9 @@ fn cell_bits(cell: Cell, link_id: hyperlink::Id) -> u64 {
 fn encode_graphemes(page: &Page, out: &mut Vec<u8>) -> Result<()> {
     let entries = page.grapheme_count();
     io::write_int(out, entries as u32);
+    if entries == 0 {
+        return Ok(());
+    }
 
     let mut emitted = 0usize;
     for y in 0..usize::from(page.size.rows) {
@@ -636,19 +689,21 @@ impl Remap {
         }
     }
 
-    /// A remap with a slot for every encoded ID.
+    /// Allocate lazily: a page often has only one or two low-numbered IDs.
     pub fn new() -> Self {
-        Self {
-            entries: vec![0; Self::CAPACITY],
-            seen: vec![false; Self::CAPACITY],
-        }
+        Self::empty()
     }
 
     /// Record one encoded-to-native mapping.
     pub fn put(&mut self, encoded: u16, native: u16) {
-        assert!(!self.seen[usize::from(encoded)]);
-        self.entries[usize::from(encoded)] = native;
-        self.seen[usize::from(encoded)] = true;
+        let index = usize::from(encoded);
+        if index >= self.entries.len() {
+            self.entries.resize(index + 1, 0);
+            self.seen.resize(index + 1, false);
+        }
+        assert!(!self.seen[index]);
+        self.entries[index] = native;
+        self.seen[index] = true;
     }
 
     /// Whether the encoded ID already has an entry.
@@ -1201,6 +1256,39 @@ mod tests {
             assert_eq!(u32::from('x'), (*cell.cell).codepoint());
             assert!(!(*cell.cell).has_grapheme());
             assert_eq!(0, page.grapheme_count());
+        }
+    }
+
+    #[test]
+    fn uniform_styled_row_remaps_and_counts_every_reference() {
+        let mut page = Page::init(Capacity {
+            cols: 3,
+            rows: 1,
+            styles: 8,
+            ..Capacity::default()
+        })
+        .unwrap();
+        let bold = Style::from_bits(0).with_attribute(crate::terminal::sgr::Attribute::Bold);
+        let native = unsafe { page.styles.add(page.memory, bold).unwrap() };
+        let mut remap = StyleRemap::new();
+        remap.put(63, native);
+        let mut bytes = vec![2 << FLAG_WIDTH_SHIFT, 3, 0];
+        for cp in [0u32, 65, 255] {
+            io::write_int(&mut bytes, (63 << 26) | (cp << 2));
+        }
+        io::write_int(&mut bytes, 0u32);
+        decode(
+            &mut page,
+            &mut io::Reader::new(&bytes),
+            &remap,
+            &HyperlinkRemap::empty(),
+        )
+        .unwrap();
+        assert!(unsafe { (*page.get_row(0)).styled() });
+        assert_eq!(unsafe { page.styles.ref_count(page.memory, native) }, 4);
+        for (cell, cp) in page.get_cells_at(0).iter().zip([0, 65, 255]) {
+            assert_eq!(cell.style_id(), native);
+            assert_eq!(cell.codepoint(), cp);
         }
     }
 
