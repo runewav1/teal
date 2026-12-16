@@ -450,10 +450,20 @@ impl Context<'_> {
                         bounds,
                         InheritKind::Split,
                     );
-                    if let (Some(launch), Action::NewSplitProfile(_, id)) =
-                        (&mut self.pane_launch, action)
-                    {
-                        launch.profile = Some(id.clone());
+                    if let Some(launch) = &mut self.pane_launch {
+                        use crate::app::pane_spawn::ProfileLaunch;
+                        launch.profile = match action {
+                            Action::NewSplitProfile(_, id) => {
+                                Some(ProfileLaunch::Named(id.clone()))
+                            }
+                            _ => self.workspace.as_ref().and_then(|workspace| {
+                                workspace
+                                    .focused()
+                                    .profile()
+                                    .cloned()
+                                    .map(ProfileLaunch::Inherited)
+                            }),
+                        };
                     }
                 }
             }

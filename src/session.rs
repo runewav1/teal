@@ -463,6 +463,7 @@ impl Session {
         config: &Config,
         profile: crate::config::profiles::Profile,
         cwd: Option<&Path>,
+        inherited: bool,
     ) -> Result<Self> {
         use crate::config::profiles::Environment;
 
@@ -481,6 +482,8 @@ impl Session {
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
             let (host, id) = crate::cli::ssh_target(&args)?;
+            // A sibling must not take over the parent's specifically selected PTY.
+            let id = if inherited { None } else { id };
             let mut session = Self::attach_ssh(host, id, proxy, config)?;
             session.profile = Some(profile);
             return Ok(session);
@@ -499,6 +502,10 @@ impl Session {
         )?;
         session.profile = Some(profile);
         Ok(session)
+    }
+
+    pub(crate) fn profile(&self) -> Option<&crate::config::profiles::Profile> {
+        self.profile.as_ref()
     }
 
     /// `None` denotes an ordinary pane. A command-only profile has no

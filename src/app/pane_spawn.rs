@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use winit::event_loop::EventLoopProxy;
 
 use crate::config::Config;
+use crate::config::profiles::{self, Profile};
 use crate::datastruct::split_tree::Direction;
 use crate::input::binding::Action;
 use crate::session::{Session, SessionEvent};
@@ -33,7 +34,21 @@ pub(crate) struct Launch {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) config: Config,
     pub(crate) action: Option<crate::user_actions::Launch>,
-    pub(crate) profile: Option<String>,
+    pub(crate) profile: Option<ProfileLaunch>,
+}
+
+pub(crate) enum ProfileLaunch {
+    Named(String),
+    Inherited(Profile),
+}
+
+impl ProfileLaunch {
+    fn resolve(self) -> Result<(Profile, bool)> {
+        match self {
+            Self::Named(id) => Ok((profiles::load_one(&id)?, false)),
+            Self::Inherited(profile) => Ok((profile, true)),
+        }
+    }
 }
 
 pub(super) struct Completion {
@@ -132,14 +147,15 @@ impl Worker {
                             let (cols, rows, width, height) = launch.grid;
                             let cwd = launch.cwd.filter(|cwd| pwd::is_spawnable_cwd(cwd));
                             let session = match (launch.profile, launch.action) {
-                                (Some(id), _) => {
-                                    crate::config::profiles::load_one(&id).and_then(|profile| {
+                                (Some(profile), _) => {
+                                    profile.resolve().and_then(|(profile, inherited)| {
                                         Session::spawn_profile(
                                             launch.grid,
                                             proxy.clone(),
                                             &launch.config,
                                             profile,
                                             cwd.as_deref(),
+                                            inherited,
                                         )
                                     })
                                 }

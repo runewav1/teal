@@ -23,7 +23,7 @@ impl Environment {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Profile {
     pub(crate) id: String,
     pub(crate) name: String,
