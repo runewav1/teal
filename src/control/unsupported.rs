@@ -4,7 +4,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::session::SessionEvent;
 use crate::session::SessionEvents;
 
-pub(super) fn request_daemon(_command: &str) -> Result<Option<String>> {
+pub(super) fn request_service(_command: &str) -> Result<Option<String>> {
     anyhow::bail!("Teal service control is unsupported on this platform")
 }
 
@@ -19,7 +19,7 @@ pub(super) fn request_resident(_command: &str) -> Result<Option<String>> {
 pub(crate) struct Server;
 
 impl Server {
-    pub(crate) fn start_daemon(_events: SessionEvents) -> Result<Self> {
+    pub(crate) fn start_service(_events: SessionEvents) -> Result<Self> {
         anyhow::bail!("Teal service control is unsupported on this platform")
     }
 

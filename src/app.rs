@@ -322,7 +322,7 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     run_event_loop(build_event_loop()?, config, command, None)
 }
 
-pub(crate) fn run_ssh(host: &str, id: Option<crate::attachment::PtyId>) -> Result<()> {
+pub(crate) fn run_ssh(host: &str, id: Option<crate::attachment::SessionName>) -> Result<()> {
     run_event_loop(build_event_loop()?, Config::load(), None, Some((host, id)))
 }
 
@@ -355,7 +355,7 @@ fn run_event_loop(
     event_loop: EventLoop<SessionEvent>,
     config: Config,
     command: Option<Vec<String>>,
-    ssh_target: Option<(&str, Option<crate::attachment::PtyId>)>,
+    ssh_target: Option<(&str, Option<crate::attachment::SessionName>)>,
 ) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
@@ -372,8 +372,8 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
-    app.ssh_target = ssh_target.map(|(host, id)| (host.to_owned(), id));
     app.can_detach = control.is_some() && ssh_target.is_none();
+    app.ssh_target = ssh_target.map(|(host, id)| (host.to_owned(), id));
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -433,7 +433,7 @@ struct App {
     config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
-    ssh_target: Option<(String, Option<crate::attachment::PtyId>)>,
+    ssh_target: Option<(String, Option<crate::attachment::SessionName>)>,
     startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
@@ -1760,7 +1760,7 @@ impl App {
         &mut self,
         token: u64,
         host: &str,
-        id: Option<crate::attachment::PtyId>,
+        id: Option<crate::attachment::SessionName>,
     ) -> Result<()> {
         anyhow::ensure!(
             !self.awaiting_close && token != 0,
@@ -2730,7 +2730,7 @@ impl App {
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
                             if let Some((host, id)) = ssh_target {
-                                return Session::attach_ssh(host, *id, proxy, config);
+                                return Session::attach_ssh(host, id.clone(), proxy, config);
                             }
                             Session::spawn_with_config_command(
                                 cols, rows, cell.0, cell.1, proxy, config, command,
@@ -2915,7 +2915,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.drain_session_wakeups();
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
-            SessionEvent::DaemonPane(_, _) => {}
+            SessionEvent::ServicePane(_, _) => {}
             SessionEvent::SshAttached { token, result } => {
                 if let Ok(result) = result.try_recv() {
                     self.finish_ssh_attach(token, result);

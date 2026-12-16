@@ -225,8 +225,10 @@ pub(super) fn request_resident(command: &str) -> Result<Option<String>> {
     request_named("resident.sock", command)
 }
 
-pub(super) fn request_daemon(command: &str) -> Result<Option<String>> {
-    request_named("daemon.sock", command)
+const SERVICE_SOCKET: &str = "service.sock";
+
+pub(super) fn request_service(command: &str) -> Result<Option<String>> {
+    request_named(SERVICE_SOCKET, command)
 }
 
 fn request_named(name: &str, command: &str) -> Result<Option<String>> {
@@ -265,12 +267,12 @@ impl Worker {
     ) -> Result<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
-        let daemon = socket_path
+        let service = socket_path
             .file_name()
-            .is_some_and(|name| name == "daemon.sock");
+            .is_some_and(|name| name == SERVICE_SOCKET);
         let worker = match std::thread::Builder::new()
             .name(thread_name.into())
-            .spawn(move || accept_loop(listener, stop, proxy, daemon))
+            .spawn(move || accept_loop(listener, stop, proxy, service))
         {
             Ok(worker) => worker,
             Err(err) => {
@@ -369,12 +371,12 @@ impl Server {
         })
     }
 
-    pub(crate) fn start_daemon(events: SessionEvents) -> Result<Self> {
+    pub(crate) fn start_service(events: SessionEvents) -> Result<Self> {
         let dir = runtime_dir_path()?;
         ensure_private_dir(&dir)?;
-        let lock = try_lock_resident(&dir.join("daemon.lock"))?
+        let lock = try_lock_resident(&dir.join("service.lock"))?
             .context("another Teal service owns the endpoint")?;
-        let path = dir.join("daemon.sock");
+        let path = dir.join(SERVICE_SOCKET);
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -382,7 +384,7 @@ impl Server {
         }
         let listener = bind_listener(&path)?;
         Ok(Self {
-            _workers: vec![Worker::spawn(listener, events, "teal-daemon", path)?],
+            _workers: vec![Worker::spawn(listener, events, "teal-service", path)?],
             _resident_lock: Some(lock),
         })
     }
@@ -392,7 +394,7 @@ fn accept_loop(
     listener: UnixListener,
     stopped: Arc<AtomicBool>,
     proxy: SessionEvents,
-    daemon: bool,
+    service: bool,
 ) {
     while !stopped.load(Ordering::Acquire) {
         let stream = match listener.accept() {
@@ -403,18 +405,23 @@ fn accept_loop(
         if stopped.load(Ordering::Acquire) {
             break;
         }
-        let _ = serve(stream, &proxy, daemon);
+        let _ = serve(stream, &proxy, service);
     }
 }
 
-fn serve(mut stream: UnixStream, proxy: &SessionEvents, daemon: bool) -> Result<()> {
+fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
     let attach_id = command.strip_prefix("attach-v1\n");
-    if daemon && (command == ATTACH || attach_id.is_some()) {
+    if service && (command == ATTACH || attach_id.is_some()) {
         let selection = match attach_id {
             Some("new-if-busy") => Selection::NewIfBusy,
-            id => Selection::Existing(id.map(str::parse).transpose()?),
+            None => Selection::Existing(None),
+            Some(name) => Selection::Existing(Some(
+                name.strip_prefix("name\n")
+                    .context("invalid session selector")?
+                    .parse()?,
+            )),
         };
         let events = proxy.clone();
         std::thread::Builder::new()
@@ -560,10 +567,10 @@ fn serve_attached(
     result
 }
 
-pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
+pub(crate) fn bridge_service(selection: Selection) -> Result<()> {
     const NOT_RUNNING: &str = "Teal service is not running; run `teal +service start` on this host";
     let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
-    let mut stream = match UnixStream::connect(dir.join("daemon.sock")) {
+    let mut stream = match UnixStream::connect(dir.join(SERVICE_SOCKET)) {
         Ok(stream) => stream,
         Err(err)
             if matches!(
@@ -579,7 +586,7 @@ pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
     stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;
     let command = match selection {
         Selection::Existing(None) => ATTACH.to_owned(),
-        Selection::Existing(Some(id)) => format!("{ATTACH}\n{id}"),
+        Selection::Existing(Some(name)) => format!("{ATTACH}\nname\n{name}"),
         Selection::NewIfBusy => format!("{ATTACH}\nnew-if-busy"),
     };
     write_frame(&mut stream, command.as_bytes())?;

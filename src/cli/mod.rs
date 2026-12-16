@@ -24,7 +24,6 @@
 
 pub mod args;
 
-mod service;
 mod edit_config;
 mod exec;
 mod explain_config;
@@ -35,6 +34,7 @@ mod list_fonts;
 mod list_keybinds;
 mod list_themes;
 mod quit;
+mod service;
 mod show_config;
 mod validate_config;
 mod version;
@@ -245,12 +245,12 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
 
 pub(crate) fn ssh_target<'a>(
     args: &[&'a str],
-) -> Result<(&'a str, Option<crate::attachment::PtyId>)> {
+) -> Result<(&'a str, Option<crate::attachment::SessionName>)> {
     Ok(match args {
         [host] => (host, None),
         [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
         [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
-        _ => anyhow::bail!("usage: teal +ssh HOST [--id ID]"),
+        _ => anyhow::bail!("usage: teal +ssh HOST [--id NAME]"),
     })
 }
 

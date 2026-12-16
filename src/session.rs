@@ -60,8 +60,8 @@ pub enum SessionEvent {
     /// A local bridge requested access to a headless session.
     #[cfg(unix)]
     Attachment(crate::attachment::OwnerRequest),
-    /// A daemon-owned PTY produced output or exited.
-    DaemonPane(crate::attachment::PtyId, DaemonPaneEvent),
+    /// A service-owned PTY produced output or exited.
+    ServicePane(crate::attachment::PtyId, ServicePaneEvent),
     /// The PTY reader reached EOF.
     Closed,
     /// The PTY reader failed.
@@ -69,7 +69,7 @@ pub enum SessionEvent {
 }
 
 #[derive(Debug)]
-pub enum DaemonPaneEvent {
+pub enum ServicePaneEvent {
     Wakeup,
     Closed,
     Error(String),
@@ -121,12 +121,12 @@ impl SessionEvents {
                 id: Some(id),
             } => {
                 let event = match event {
-                    SessionEvent::Wakeup => DaemonPaneEvent::Wakeup,
-                    SessionEvent::Closed => DaemonPaneEvent::Closed,
-                    SessionEvent::Error(error) => DaemonPaneEvent::Error(error),
+                    SessionEvent::Wakeup => ServicePaneEvent::Wakeup,
+                    SessionEvent::Closed => ServicePaneEvent::Closed,
+                    SessionEvent::Error(error) => ServicePaneEvent::Error(error),
                     _ => return false,
                 };
-                sender.send(SessionEvent::DaemonPane(*id, event)).is_ok()
+                sender.send(SessionEvent::ServicePane(*id, event)).is_ok()
             }
         }
     }
@@ -653,7 +653,7 @@ impl Session {
 
     pub(crate) fn attach_ssh(
         host: &str,
-        id: Option<crate::attachment::PtyId>,
+        id: Option<crate::attachment::SessionName>,
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
     ) -> Result<Self> {
@@ -1945,7 +1945,7 @@ fn watch_child_exit(pid: u32, proxy: SessionEvents) {
 ///
 /// On Unix the PTY master reaches EOF only once every slave descriptor is
 /// closed. A background grandchild that inherited the slave (a shell plugin,
-/// a daemon, `sleep &`, an editor server) keeps it open, so the reader never
+/// a background service, `sleep &`, an editor server) keeps it open, so the reader never
 /// sees EOF even though the shell itself has exited. Watch the direct child
 /// instead, without reaping it, and let the reader remain a second source of
 /// [`SessionEvent::Closed`] for clean exits.

@@ -55,8 +55,8 @@ pub(crate) fn request_resident(command: &str) -> Result<Option<String>> {
     platform::request_resident(command)
 }
 
-pub(crate) fn request_daemon(command: &str) -> Result<Option<String>> {
-    platform::request_daemon(command)
+pub(crate) fn request_service(command: &str) -> Result<Option<String>> {
+    platform::request_service(command)
 }
 
 fn environment_pid() -> Option<u32> {
@@ -106,7 +106,7 @@ mod unix_socket;
 pub(crate) use unix_socket::Server;
 
 #[cfg(unix)]
-pub(crate) use unix_socket::bridge_daemon;
+pub(crate) use unix_socket::bridge_service;
 
 #[cfg(windows)]
 use windows_pipe as platform;

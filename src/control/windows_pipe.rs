@@ -281,8 +281,8 @@ pub(super) fn request_resident(command: &str) -> Result<Option<String>> {
     request_named("control", command)
 }
 
-pub(super) fn request_daemon(command: &str) -> Result<Option<String>> {
-    request_named("daemon", command)
+pub(super) fn request_service(command: &str) -> Result<Option<String>> {
+    request_named("service", command)
 }
 
 fn request_named(endpoint: &str, command: &str) -> Result<Option<String>> {
@@ -399,8 +399,8 @@ impl Server {
         })
     }
 
-    pub(crate) fn start_daemon(events: SessionEvents) -> Result<Self> {
-        let address = user_address("daemon");
+    pub(crate) fn start_service(events: SessionEvents) -> Result<Self> {
+        let address = user_address("service");
         let pipe = create_pipe(&address).context("could not claim the Teal service endpoint")?;
         Ok(Self {
             _listeners: vec![Listener::start(pipe, address, events)?],

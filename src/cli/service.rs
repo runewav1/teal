@@ -9,17 +9,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::attachment::{PtyId, Selection};
+use crate::attachment::{PtyId, Selection, SessionName};
 use crate::config::Config;
 use crate::control::{self, Server};
-use crate::session::{DaemonPaneEvent, Session, SessionEvent, SessionEvents};
+use crate::session::{ServicePaneEvent, Session, SessionEvent, SessionEvents};
 
 const READY: &str = "ready\n";
+mod sessions;
+use sessions::Sessions;
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
     match super::args::command_args(args).as_slice() {
         ["start"] => start()?,
-        ["status"] => match control::request_daemon("status")? {
+        ["status"] => match control::request_service("status")? {
             Some(status) => println!("{status}"),
             None => {
                 println!("Teal service is not running");
@@ -27,47 +29,32 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             }
         },
         ["stop"] => {
-            control::request_daemon("stop")?.context("Teal service is not running")?;
+            control::request_service("stop")?.context("Teal service is not running")?;
         }
-        ["new"] => println!("{}", daemon_request("new")?),
+        ["new"] => println!("{}", service_request("new")?),
         ["list"] => list()?,
-        ["rename", id, name] => {
-            let id = id.parse::<PtyId>()?;
-            validate_name(name)?;
-            daemon_request(&format!("rename\n{id}\n{name}"))?;
-        }
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
-        ["bridge"] => control::bridge_daemon(Selection::Existing(None))?,
+        ["bridge"] => control::bridge_service(Selection::Existing(None))?,
         #[cfg(unix)]
-        ["bridge", "--id", id] => control::bridge_daemon(Selection::Existing(Some(id.parse()?)))?,
+        ["bridge", "--id", id] => control::bridge_service(Selection::Existing(Some(id.parse()?)))?,
         #[cfg(unix)]
-        ["bridge", "--new-if-busy"] => control::bridge_daemon(Selection::NewIfBusy)?,
+        ["bridge", "--new-if-busy"] => control::bridge_service(Selection::NewIfBusy)?,
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
-        _ => bail!(
-            "usage: teal +service <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>"
-        ),
+        _ => bail!("usage: teal +service <start|status|stop|new|list|connect HOST [--id NAME]>"),
     }
     Ok(0)
 }
 
-fn daemon_request(command: &str) -> Result<String> {
-    control::request_daemon(command)?.context("Teal service is not running")
-}
-
-fn validate_name(name: &str) -> Result<()> {
-    anyhow::ensure!(
-        !name.trim().is_empty() && name.len() <= 96 && !name.chars().any(char::is_control),
-        "a PTY name must contain 1–96 bytes and no control characters"
-    );
-    Ok(())
+fn service_request(command: &str) -> Result<String> {
+    control::request_service(command)?.context("Teal service is not running")
 }
 
 fn list() -> Result<()> {
     let mut cursor = String::new();
     loop {
-        let page = daemon_request(&format!("list\n{cursor}"))?;
+        let page = service_request(&format!("list\n{cursor}"))?;
         let (next, rows) = page.split_once('\n').context("invalid PTY list reply")?;
         print!("{rows}");
         if next.is_empty() {
@@ -78,7 +65,7 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn connect(host: &str, id: Option<PtyId>) -> Result<u8> {
+fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
     let mut ssh = crate::attachment::ssh_command(host, Selection::Existing(id))?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
@@ -98,7 +85,7 @@ fn connect(host: &str, id: Option<PtyId>) -> Result<u8> {
 }
 
 fn start() -> Result<()> {
-    if let Some(status) = control::request_daemon("status")? {
+    if let Some(status) = control::request_service("status")? {
         println!("{status}");
         return Ok(());
     }
@@ -134,7 +121,7 @@ fn start() -> Result<()> {
 
         // Command supplies new stdio handles, but CreateProcess can also
         // inherit the launcher's original redirected handles. Don't keep a
-        // caller's pipe open for the lifetime of the daemon.
+        // caller's pipe open for the lifetime of the service.
         for slot in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: The handles are borrowed from this process; clearing
             // inheritability does not close them or change local IO.
@@ -151,7 +138,7 @@ fn start() -> Result<()> {
     let mut child = command
         .spawn()
         .context("failed to launch the Teal service")?;
-    let stdout = child.stdout.take().expect("daemon stdout is piped");
+    let stdout = child.stdout.take().expect("service stdout is piped");
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut message = String::new();
@@ -169,7 +156,7 @@ fn start() -> Result<()> {
             let _ = child.kill();
             let _ = child.wait();
             // A concurrent launcher may have claimed the same endpoint first.
-            if let Some(status) = control::request_daemon("status")? {
+            if let Some(status) = control::request_service("status")? {
                 println!("{status}");
             } else {
                 match outcome {
@@ -187,14 +174,15 @@ fn run_child() -> Result<()> {
     let config = Config::load();
     let mut panes = BTreeMap::new();
     let startup = (|| -> Result<_> {
-        let server = Server::start_daemon(SessionEvents::Headless {
+        let server = Server::start_service(SessionEvents::Headless {
             sender: sender.clone(),
             id: None,
         })?;
-        new_pane(&mut panes, &sender, &config)?;
-        Ok(server)
+        let mut sessions = Sessions::for_host()?;
+        new_pane(&mut panes, &sender, &config, &mut sessions)?;
+        Ok((server, sessions))
     })();
-    let _server = match startup {
+    let (_server, mut sessions) = match startup {
         Ok(startup) => startup,
         Err(error) => {
             println!("Teal service startup failed: {error:#}");
@@ -209,16 +197,16 @@ fn run_child() -> Result<()> {
     let pid = std::process::id();
     for event in receiver {
         match event {
-            SessionEvent::DaemonPane(id, event) => match event {
-                DaemonPaneEvent::Wakeup => {
-                    if let Some(pane) = panes.get_mut(&id) {
-                        pane.session.drain_headless();
+            SessionEvent::ServicePane(id, event) => match event {
+                ServicePaneEvent::Wakeup => {
+                    if let Some(session) = panes.get_mut(&id) {
+                        session.drain_headless();
                     }
                 }
-                DaemonPaneEvent::Closed => {
+                ServicePaneEvent::Closed => {
                     panes.remove(&id);
                 }
-                DaemonPaneEvent::Error(error) => eprintln!("teal: PTY {id}: {error}"),
+                ServicePaneEvent::Error(error) => eprintln!("teal: PTY {id}: {error}"),
             },
             #[cfg(unix)]
             SessionEvent::Attachment(request) => {
@@ -228,26 +216,22 @@ fn run_child() -> Result<()> {
                         selection,
                         progress,
                     } => {
-                        let create = matches!(selection, Selection::NewIfBusy)
-                            && (panes.is_empty()
-                                || panes.values().any(|pane| pane.session.has_viewer()));
+                        let create = matches!(&selection, Selection::NewIfBusy)
+                            && (panes.is_empty() || panes.values().any(Session::has_viewer));
                         let id = match selection {
-                            Selection::Existing(id) => select_pane(&panes, id),
+                            Selection::Existing(name) => select_pane(&panes, &sessions, name),
                             Selection::NewIfBusy if create => {
-                                new_pane(&mut panes, &sender, &config)
+                                new_pane(&mut panes, &sender, &config, &mut sessions)
                             }
-                            Selection::NewIfBusy => select_pane(&panes, None),
+                            Selection::NewIfBusy => select_pane(&panes, &sessions, None),
                         };
                         let result = id.and_then(|id| {
                             let ready = progress.clone();
                             let mut on_ready = move |bytes| {
                                 let _ = ready.send(AttachProgress::Ready(bytes));
                             };
-                            let result = panes
-                                .get_mut(&id)
-                                .unwrap()
-                                .session
-                                .attach_with_ready(&mut on_ready);
+                            let result =
+                                panes.get_mut(&id).unwrap().attach_with_ready(&mut on_ready);
                             if result.is_err() && create {
                                 panes.remove(&id);
                             }
@@ -262,8 +246,8 @@ fn run_child() -> Result<()> {
                                 {
                                     if create {
                                         panes.remove(&id);
-                                    } else if let Some(pane) = panes.get_mut(&id) {
-                                        pane.session.detach_viewer(&attached.viewer);
+                                    } else if let Some(session) = panes.get_mut(&id) {
+                                        session.detach_viewer(&attached.viewer);
                                     }
                                 }
                             }
@@ -281,12 +265,12 @@ fn run_child() -> Result<()> {
                         let result = panes
                             .get_mut(&id)
                             .context("the remote PTY has exited")
-                            .and_then(|pane| pane.session.apply_viewer_request(&viewer, request));
+                            .and_then(|session| session.apply_viewer_request(&viewer, request));
                         let _ = reply.send(result);
                     }
                     OwnerRequest::Detach { id, viewer } => {
-                        if let Some(pane) = panes.get_mut(&id) {
-                            pane.session.detach_viewer(&viewer);
+                        if let Some(session) = panes.get_mut(&id) {
+                            session.detach_viewer(&viewer);
                         }
                     }
                 }
@@ -296,8 +280,9 @@ fn run_child() -> Result<()> {
                 let result = match request.command.as_str() {
                     "status" => Ok(format!("Teal service running (PID {pid})")),
                     "stop" => Ok(String::new()),
-                    "new" => new_pane(&mut panes, &sender, &config).map(|id| id.to_string()),
-                    _ => pane_command(&mut panes, &request.command),
+                    "new" => new_pane(&mut panes, &sender, &config, &mut sessions)
+                        .map(|id| sessions.default_name(id)),
+                    _ => pane_command(&panes, &sessions, &request.command),
                 };
                 if request.reply.send(result).is_ok() && stop {
                     break;
@@ -309,37 +294,43 @@ fn run_child() -> Result<()> {
     Ok(())
 }
 
-struct DaemonPane {
-    name: String,
-    session: Session,
-}
-
 fn new_pane(
-    panes: &mut BTreeMap<PtyId, DaemonPane>,
+    panes: &mut BTreeMap<PtyId, Session>,
     events: &mpsc::Sender<SessionEvent>,
     config: &Config,
+    sessions: &mut Sessions,
 ) -> Result<PtyId> {
-    let id = loop {
-        let id = PtyId::generate()?;
-        if !panes.contains_key(&id) {
-            break id;
-        }
-    };
+    let id = sessions.allocate()?;
     let session = Session::spawn_headless_with_id(80, 24, events.clone(), config, None, Some(id))?;
-    panes.insert(
-        id,
-        DaemonPane {
-            name: String::new(),
-            session,
-        },
-    );
+    panes.insert(id, session);
     Ok(id)
 }
 
 #[cfg(unix)]
-fn select_pane(panes: &BTreeMap<PtyId, DaemonPane>, id: Option<PtyId>) -> Result<PtyId> {
-    if let Some(id) = id {
-        anyhow::ensure!(panes.contains_key(&id), "no running PTY with ID {id}");
+fn select_pane(
+    panes: &BTreeMap<PtyId, Session>,
+    sessions: &Sessions,
+    name: Option<SessionName>,
+) -> Result<PtyId> {
+    if let Some(name) = name {
+        let name = name.to_string();
+        if let Some(id) = sessions.canonical_id(&name) {
+            anyhow::ensure!(panes.contains_key(&id), "no running session named {name}");
+            return Ok(id);
+        }
+        let text = sessions.read()?;
+        let lines: Vec<_> = text.lines().collect();
+        let mut matches = panes
+            .keys()
+            .copied()
+            .filter(|&id| sessions.name_at(&lines, id) == name);
+        let id = matches
+            .next()
+            .with_context(|| format!("no running session named {name}"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "multiple running sessions named {name}"
+        );
         return Ok(id);
     }
     match panes.len() {
@@ -351,7 +342,11 @@ fn select_pane(panes: &BTreeMap<PtyId, DaemonPane>, id: Option<PtyId>) -> Result
     }
 }
 
-fn pane_command(panes: &mut BTreeMap<PtyId, DaemonPane>, command: &str) -> Result<String> {
+fn pane_command(
+    panes: &BTreeMap<PtyId, Session>,
+    sessions: &Sessions,
+    command: &str,
+) -> Result<String> {
     if let Some(cursor) = command.strip_prefix("list\n") {
         let lower = if cursor.is_empty() {
             Unbounded
@@ -359,13 +354,15 @@ fn pane_command(panes: &mut BTreeMap<PtyId, DaemonPane>, command: &str) -> Resul
             Excluded(cursor.parse::<PtyId>()?)
         };
         // Keep each reply under the private control protocol's frame limit.
-        const PAGE_SIZE: usize = 100;
+        const PAGE_SIZE: usize = 48;
+        let text = sessions.read()?;
+        let lines: Vec<_> = text.lines().collect();
         let mut page = panes.range((lower, Unbounded)).peekable();
         let mut rows = String::new();
         let mut last = None;
-        for (id, pane) in page.by_ref().take(PAGE_SIZE) {
+        for (id, _) in page.by_ref().take(PAGE_SIZE) {
             use std::fmt::Write as _;
-            let _ = writeln!(rows, "{id}\t{}", pane.name);
+            let _ = writeln!(rows, "{}", sessions.name_at(&lines, *id));
             last = Some(id);
         }
         let next = if page.peek().is_some() {
@@ -374,18 +371,6 @@ fn pane_command(panes: &mut BTreeMap<PtyId, DaemonPane>, command: &str) -> Resul
             String::new()
         };
         return Ok(format!("{next}\n{rows}"));
-    }
-    if let Some(rename) = command.strip_prefix("rename\n") {
-        let (id, name) = rename
-            .split_once('\n')
-            .context("expected PTY ID and name")?;
-        validate_name(name)?;
-        let id = id.parse::<PtyId>()?;
-        panes
-            .get_mut(&id)
-            .with_context(|| format!("no running PTY with ID {id}"))?
-            .name = name.to_owned();
-        return Ok(String::new());
     }
     bail!("unknown service request")
 }

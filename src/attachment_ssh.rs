@@ -21,7 +21,7 @@ pub struct Connection {
 impl Connection {
     /// Start OpenSSH and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
-    pub fn open(host: &str, id: Option<attachment::PtyId>) -> Result<Self> {
+    pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
