@@ -61,6 +61,8 @@ pub enum Action {
     ListColors,
     /// List keybind actions.
     ListActions,
+    /// List configured terminal profiles.
+    Profiles,
     /// Run a binding action in a running window.
     Exec,
     /// Attach a GUI to a remote Teal daemon over system SSH.
@@ -101,6 +103,7 @@ impl Action {
         Self::ListThemes,
         Self::ListColors,
         Self::ListActions,
+        Self::Profiles,
         Self::Exec,
         Self::Ssh,
         Self::SshCache,
@@ -127,6 +130,7 @@ impl Action {
             Self::ListThemes => "list-themes",
             Self::ListColors => "list-colors",
             Self::ListActions => "list-actions",
+            Self::Profiles => "profiles",
             Self::Exec => "action",
             Self::Ssh => "ssh",
             Self::SshCache => "ssh-cache",
@@ -178,6 +182,24 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::NewTab => exec::new_tab(args),
         Action::Quit => quit::run(args),
         Action::Daemon => daemon::run(args),
+        Action::Profiles => {
+            for profile in crate::config::profiles::load()? {
+                let environment = profile.environment.as_ref().map_or("-", |env| env.name());
+                let environment = match &profile.environment {
+                    Some(crate::config::profiles::Environment::Wsl {
+                        distro: Some(distro),
+                    }) => {
+                        format!("{environment}:{distro}")
+                    }
+                    _ => environment.to_owned(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    profile.id, profile.name, environment, profile.command
+                );
+            }
+            Ok(0)
+        }
         Action::EditConfig => edit_config::run(args),
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),

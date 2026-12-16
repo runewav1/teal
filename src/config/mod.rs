@@ -66,6 +66,7 @@ pub mod keybind;
 pub mod link;
 pub mod path;
 pub mod platform;
+pub(crate) mod profiles;
 pub mod quick_terminal;
 pub mod terminal;
 pub mod value;

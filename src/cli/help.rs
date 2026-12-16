@@ -206,6 +206,20 @@ Usage: teal +show-face <codepoint>
 Not implemented yet. The font layer does not expose codepoint-to-face
 diagnostics through the CLI."
         }
+        Action::Profiles => {
+            "\
+Usage: teal +profiles
+
+List terminal profiles from the profiles/ folder in Teal's user config
+directory. Each UTF-8 file is one profile; its filename is its ID.
+Output columns: ID, display name, environment, command (tab-separated).
+
+Profile keys:
+  command      Required launch command
+  name         Display name (defaults to the filename)
+  environment  Optional: local, wsl, or remote
+  distro       Optional WSL distribution; requires environment = wsl"
+        }
         Action::Ssh => {
             "\
 Usage: teal +ssh HOST [--id ID]
