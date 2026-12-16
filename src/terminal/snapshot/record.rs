@@ -48,6 +48,16 @@ impl Crc32c {
 
     /// Feed bytes into the checksum.
     pub fn update(&mut self, bytes: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if bytes.len() >= 32 && std::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 is available on this CPU.
+            self.state = unsafe { update_sse42(self.state, bytes) };
+            return;
+        }
+        self.update_portable(bytes);
+    }
+
+    fn update_portable(&mut self, bytes: &[u8]) {
         let mut state = self.state;
         for &byte in bytes {
             state = (state >> 8) ^ CRC_TABLE[((state ^ u32::from(byte)) & 0xFF) as usize];
@@ -66,6 +76,22 @@ impl Crc32c {
         crc.update(bytes);
         crc.finalize()
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn update_sse42(state: u32, bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut crc = u64::from(state);
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(word.try_into().unwrap()));
+    }
+    let mut crc = crc as u32;
+    for &byte in words.remainder() {
+        crc = _mm_crc32_u8(crc, byte);
+    }
+    crc
 }
 
 impl Default for Crc32c {
@@ -397,6 +423,20 @@ pub fn test_write_raw(out: &mut Vec<u8>, tag: u16, payload: &[u8]) -> Result<()>
 mod tests {
     use super::*;
     use crate::terminal::snapshot::fixture;
+
+    #[test]
+    fn incremental_crc_matches_portable_for_unaligned_payloads_and_tails() {
+        let bytes: Vec<_> = (0..=255u8).collect();
+        for len in 0..=255 {
+            let mut crc = Crc32c::new();
+            let mut reference = Crc32c::new();
+            for slice in [&bytes[..6], &bytes[1..1 + len]] {
+                crc.update(slice);
+                reference.update_portable(slice);
+            }
+            assert_eq!(crc.finalize(), reference.finalize());
+        }
+    }
 
     #[test]
     fn golden_page_record_header_and_checksum() {
