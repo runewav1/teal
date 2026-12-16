@@ -226,11 +226,11 @@ Profile keys:
             "\
 Usage: teal +ssh HOST [--id ID]
 
-Attach to a running Teal daemon over system SSH. From a Teal pane, this
+Attach to a running Teal service over system SSH. From a Teal pane, this
 attaches in that pane; closing the connection returns to the local shell.
 From outside Teal, this opens a standalone window.
 HOST is an SSH alias or user@hostname. The target must have teal on its
-SSH command path and a running daemon with bridge support.
+SSH command path and a running service with bridge support.
 Without --id, an active connection to the target makes Teal start a new PTY.
 Use --id to reattach to a specific PTY.
 Closing the window disconnects the viewer and leaves the remote shell running."
@@ -265,16 +265,17 @@ Usage: teal +toggle-quick-terminal
 
 Teal's quick terminal is not implemented yet."
         }
-        Action::Daemon => {
+        Action::Service => {
             "\
-Usage: teal +daemon <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>
+Usage: teal +service <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>
+Alias: teal +s
 
 Start, inspect, or stop a local headless Teal process.
-Stopping the daemon ends all of its PTYs.
+Stopping the service ends all of its PTYs.
 Use new to start another PTY, list to find IDs, and rename to change a label.
 
 Connect opens the binary attachment protocol on stdin/stdout over system SSH.
-The target must have teal on its PATH and a running daemon with bridge support."
+The target must have teal on its PATH and a running service with bridge support."
         }
         Action::Quit => {
             "\

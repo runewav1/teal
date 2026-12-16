@@ -373,7 +373,7 @@ impl Server {
         let dir = runtime_dir_path()?;
         ensure_private_dir(&dir)?;
         let lock = try_lock_resident(&dir.join("daemon.lock"))?
-            .context("another Teal daemon owns the endpoint")?;
+            .context("another Teal service owns the endpoint")?;
         let path = dir.join("daemon.sock");
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -442,7 +442,7 @@ fn serve_attachment(
             selection,
             progress,
         })),
-        "daemon is closing"
+        "service is closing"
     );
     let first = responses.recv_timeout(ATTACH_TIMEOUT)?;
     match first {
@@ -482,7 +482,7 @@ fn serve_attachment(
             stream.set_write_timeout(None)?;
             write_frame(&mut stream, b"ok\n")?;
             attachment::write_snapshot_prefix(&mut stream, &ready)?;
-            let done = responses.recv().context("daemon closed during attach")?;
+            let done = responses.recv().context("service closed during attach")?;
             match done {
                 AttachProgress::Done(Ok((id, attached))) => {
                     if attached.ready_len != ready.len() {
@@ -561,7 +561,7 @@ fn serve_attached(
 }
 
 pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
-    const NOT_RUNNING: &str = "Teal daemon is not running; run `teal +daemon start` on this host";
+    const NOT_RUNNING: &str = "Teal service is not running; run `teal +service start` on this host";
     let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
     let mut stream = match UnixStream::connect(dir.join("daemon.sock")) {
         Ok(stream) => stream,
@@ -573,7 +573,7 @@ pub(crate) fn bridge_daemon(selection: Selection) -> Result<()> {
         {
             anyhow::bail!(NOT_RUNNING);
         }
-        Err(err) => return Err(err).context("cannot connect to the Teal daemon"),
+        Err(err) => return Err(err).context("cannot connect to the Teal service"),
     };
     configure_stream(&stream)?;
     stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;

@@ -26,7 +26,7 @@ impl Connection {
             attachment::Selection::Existing(Some(id))
         });
         Self::open_command(attachment::ssh_command(host, selection)?)
-            .with_context(|| format!("could not attach to the Teal daemon on {host}"))
+            .with_context(|| format!("could not attach to the Teal service on {host}"))
     }
 
     fn open_command(mut command: std::process::Command) -> Result<Self> {
@@ -60,7 +60,7 @@ impl Connection {
                 .fill_buf()
                 .context("failed to read from SSH")?
                 .is_empty(),
-            "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +daemon status` on the target"
+            "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +service status` on the target"
         );
         let snapshot = attachment::read_snapshot_prefix(&mut updates.0)
             .context("failed to read the terminal snapshot")?;
@@ -82,7 +82,7 @@ mod tests {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "exit 1"]);
         let error = Connection::open_command(command).err().unwrap();
-        assert!(error.to_string().contains("teal +daemon status"));
+        assert!(error.to_string().contains("teal +service status"));
     }
 
     #[test]

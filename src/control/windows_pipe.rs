@@ -401,7 +401,7 @@ impl Server {
 
     pub(crate) fn start_daemon(events: SessionEvents) -> Result<Self> {
         let address = user_address("daemon");
-        let pipe = create_pipe(&address).context("could not claim the Teal daemon endpoint")?;
+        let pipe = create_pipe(&address).context("could not claim the Teal service endpoint")?;
         Ok(Self {
             _listeners: vec![Listener::start(pipe, address, events)?],
         })

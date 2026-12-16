@@ -24,7 +24,7 @@
 
 pub mod args;
 
-mod daemon;
+mod service;
 mod edit_config;
 mod exec;
 mod explain_config;
@@ -65,7 +65,7 @@ pub enum Action {
     Profiles,
     /// Run a binding action in a running window.
     Exec,
-    /// Attach a GUI to a remote Teal daemon over system SSH.
+    /// Attach a GUI to a remote Teal service over system SSH.
     Ssh,
     /// Manage the SSH terminfo cache.
     SshCache,
@@ -90,7 +90,7 @@ pub enum Action {
     /// Exit the resident Teal process from the command line.
     Quit,
     /// Start, inspect, or stop the local headless PTY owner.
-    Daemon,
+    Service,
 }
 
 impl Action {
@@ -117,7 +117,7 @@ impl Action {
         Self::NewTab,
         Self::ToggleQuickTerminal,
         Self::Quit,
-        Self::Daemon,
+        Self::Service,
     ];
 
     /// The `+action` spelling without the leading `+`.
@@ -144,12 +144,15 @@ impl Action {
             Self::NewTab => "new-tab",
             Self::ToggleQuickTerminal => "toggle-quick-terminal",
             Self::Quit => "quit",
-            Self::Daemon => "daemon",
+            Self::Service => "service",
         }
     }
 
     /// Parse an action name, without the leading `+`.
     pub fn from_name(name: &str) -> Option<Self> {
+        if name == "s" {
+            return Some(Self::Service);
+        }
         if name == "exec" {
             return Some(Self::Exec);
         }
@@ -181,7 +184,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::Exec => exec::run(args),
         Action::NewTab => exec::new_tab(args),
         Action::Quit => quit::run(args),
-        Action::Daemon => daemon::run(args),
+        Action::Service => service::run(args),
         Action::Profiles => {
             use crate::input::binding::{Action as BindingAction, SplitDirection};
 

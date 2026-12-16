@@ -75,7 +75,7 @@ pub(crate) fn ssh_command(host: &str, selection: Selection) -> anyhow::Result<Co
         "--",
         host,
         "teal",
-        "+daemon",
+        "+service",
         "bridge",
     ]);
     match selection {

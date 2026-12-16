@@ -22,12 +22,12 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["status"] => match control::request_daemon("status")? {
             Some(status) => println!("{status}"),
             None => {
-                println!("Teal daemon is not running");
+                println!("Teal service is not running");
                 return Ok(1);
             }
         },
         ["stop"] => {
-            control::request_daemon("stop")?.context("Teal daemon is not running")?;
+            control::request_daemon("stop")?.context("Teal service is not running")?;
         }
         ["new"] => println!("{}", daemon_request("new")?),
         ["list"] => list()?,
@@ -46,14 +46,14 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
         _ => bail!(
-            "usage: teal +daemon <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>"
+            "usage: teal +service <start|status|stop|new|list|rename ID NAME|connect HOST [--id ID]>"
         ),
     }
     Ok(0)
 }
 
 fn daemon_request(command: &str) -> Result<String> {
-    control::request_daemon(command)?.context("Teal daemon is not running")
+    control::request_daemon(command)?.context("Teal service is not running")
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -105,7 +105,7 @@ fn start() -> Result<()> {
 
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["+daemon", "--run-child"])
+        .args(["+service", "--run-child"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
@@ -150,7 +150,7 @@ fn start() -> Result<()> {
     }
     let mut child = command
         .spawn()
-        .context("failed to launch the Teal daemon")?;
+        .context("failed to launch the Teal service")?;
     let stdout = child.stdout.take().expect("daemon stdout is piped");
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -163,7 +163,7 @@ fn start() -> Result<()> {
     });
     match receiver.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(message)) if message == READY => {
-            println!("Teal daemon running (PID {})", child.id());
+            println!("Teal service running (PID {})", child.id());
         }
         outcome => {
             let _ = child.kill();
@@ -174,7 +174,7 @@ fn start() -> Result<()> {
             } else {
                 match outcome {
                     Ok(Ok(message)) if !message.is_empty() => bail!("{}", message.trim_end()),
-                    _ => bail!("Teal daemon failed to report readiness: {outcome:?}"),
+                    _ => bail!("Teal service failed to report readiness: {outcome:?}"),
                 }
             }
         }
@@ -197,7 +197,7 @@ fn run_child() -> Result<()> {
     let _server = match startup {
         Ok(startup) => startup,
         Err(error) => {
-            println!("Teal daemon startup failed: {error:#}");
+            println!("Teal service startup failed: {error:#}");
             return Err(error);
         }
     };
@@ -294,7 +294,7 @@ fn run_child() -> Result<()> {
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
                 let stop = request.command == "stop";
                 let result = match request.command.as_str() {
-                    "status" => Ok(format!("Teal daemon running (PID {pid})")),
+                    "status" => Ok(format!("Teal service running (PID {pid})")),
                     "stop" => Ok(String::new()),
                     "new" => new_pane(&mut panes, &sender, &config).map(|id| id.to_string()),
                     _ => pane_command(&mut panes, &request.command),
@@ -343,10 +343,10 @@ fn select_pane(panes: &BTreeMap<PtyId, DaemonPane>, id: Option<PtyId>) -> Result
         return Ok(id);
     }
     match panes.len() {
-        0 => bail!("the daemon has no running PTYs; run `teal +daemon new` on the target"),
+        0 => bail!("the service has no running PTYs; run `teal +service new` on the target"),
         1 => Ok(*panes.first_key_value().unwrap().0),
         _ => bail!(
-            "multiple PTYs are running; list them with `teal +daemon list` on the target and specify --id"
+            "multiple PTYs are running; list them with `teal +service list` on the target and specify --id"
         ),
     }
 }
@@ -387,5 +387,5 @@ fn pane_command(panes: &mut BTreeMap<PtyId, DaemonPane>, command: &str) -> Resul
             .name = name.to_owned();
         return Ok(String::new());
     }
-    bail!("unknown daemon request")
+    bail!("unknown service request")
 }

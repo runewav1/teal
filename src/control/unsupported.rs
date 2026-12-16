@@ -5,7 +5,7 @@ use crate::session::SessionEvent;
 use crate::session::SessionEvents;
 
 pub(super) fn request_daemon(_command: &str) -> Result<Option<String>> {
-    anyhow::bail!("Teal daemon control is unsupported on this platform")
+    anyhow::bail!("Teal service control is unsupported on this platform")
 }
 
 pub(super) fn request_pid(_pid: u32, _command: &str) -> Result<String> {
@@ -20,7 +20,7 @@ pub(crate) struct Server;
 
 impl Server {
     pub(crate) fn start_daemon(_events: SessionEvents) -> Result<Self> {
-        anyhow::bail!("Teal daemon control is unsupported on this platform")
+        anyhow::bail!("Teal service control is unsupported on this platform")
     }
 
     pub(crate) fn start(
