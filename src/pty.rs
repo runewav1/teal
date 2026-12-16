@@ -179,9 +179,14 @@ impl Drop for Pty {
     fn drop(&mut self) {
         // The vendored children do not terminate the process on drop. A
         // terminal closing must not leave the shell running.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        if !matches!(self.child.try_wait(), Ok(None)) || self.child.kill().is_err() {
+            return;
         }
+        // On Unix the hangup grace period can end in SIGKILL. That path
+        // only signals the child; the exit watcher deliberately uses
+        // WNOWAIT, so the PTY must reap it before losing the handle.
+        #[cfg(unix)]
+        let _ = self.child.wait();
     }
 }
 
