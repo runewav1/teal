@@ -1,24 +1,19 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail, ensure};
 use winit::event_loop::EventLoopProxy;
 
 use super::{MAX_REPLY, MAX_REQUEST, TIMEOUT, dispatch, parse_response};
-use crate::attachment::{self, OwnerRequest, Selection};
+use crate::attachment::unix as attachment;
 use crate::session::{SessionEvent, SessionEvents};
-
-const ATTACH: &str = "attach-v1";
-const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const MAX_ACTION_SOCKET: &str = "action-v1-4294967295.sock";
 // Stay below the shortest common `sun_path` limit (104 bytes on macOS),
@@ -193,7 +188,7 @@ fn read_frame(stream: &mut UnixStream, max: usize) -> Result<String> {
     Ok(String::from_utf8(data)?)
 }
 
-fn write_frame(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
+pub(crate) fn write_frame(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
     write_all_stream(stream, &(data.len() as u32).to_le_bytes())?;
     write_all_stream(stream, data)
 }
@@ -412,24 +407,8 @@ fn accept_loop(
 fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
-    let attach_id = command.strip_prefix("attach-v1\n");
-    if service && (command == ATTACH || attach_id.is_some()) {
-        let selection = match attach_id {
-            Some("new-if-busy") => Selection::NewIfBusy,
-            None => Selection::Existing(None),
-            Some(name) => Selection::Existing(Some(
-                name.strip_prefix("name\n")
-                    .context("invalid session selector")?
-                    .parse()?,
-            )),
-        };
-        let events = proxy.clone();
-        std::thread::Builder::new()
-            .name("teal-attach".into())
-            .spawn(move || {
-                let _ = serve_attachment(stream, events, selection);
-            })?;
-        return Ok(());
+    if service && let Some(selection) = attachment::selection(&command)? {
+        return attachment::spawn(stream, proxy.clone(), selection);
     }
     let reply = dispatch(proxy, command)?;
     write_frame(&mut stream, reply.as_bytes())?;
@@ -437,137 +416,10 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result
     Ok(())
 }
 
-fn serve_attachment(
-    mut stream: UnixStream,
-    events: SessionEvents,
-    selection: Selection,
-) -> Result<()> {
-    use crate::attachment::AttachProgress;
-    let (progress, responses) = mpsc::channel();
-    ensure!(
-        events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
-            selection,
-            progress,
-        })),
-        "service is closing"
-    );
-    let first = responses.recv_timeout(ATTACH_TIMEOUT)?;
-    match first {
-        AttachProgress::Done(Err(error)) => {
-            write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
-            return Ok(());
-        }
-        AttachProgress::Done(Ok((id, attached))) => {
-            // Fallback if no prefix event arrived separately.
-            let setup = (|| -> Result<()> {
-                stream.set_read_timeout(None)?;
-                stream.set_write_timeout(None)?;
-                write_frame(&mut stream, b"ok\n")?;
-                if attached.ready_len == 0 || attached.ready_len >= attached.snapshot.len() {
-                    bail!("invalid split terminal snapshot");
-                }
-                attachment::write_snapshot_prefix(
-                    &mut stream,
-                    &attached.snapshot[..attached.ready_len],
-                )?;
-                attachment::write_snapshot_history(
-                    &mut stream,
-                    &attached.snapshot[attached.ready_len..],
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = setup {
-                detach_attachment(&events, id, attached.viewer);
-                return Err(error);
-            }
-            serve_attached(stream, events, id, attached)
-        }
-        AttachProgress::Ready(ready) => {
-            // The control handshake has short socket timeouts; a viewer stream
-            // is long-lived and relies on backpressure and socket closure.
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
-            write_frame(&mut stream, b"ok\n")?;
-            attachment::write_snapshot_prefix(&mut stream, &ready)?;
-            let done = responses.recv().context("service closed during attach")?;
-            match done {
-                AttachProgress::Done(Ok((id, attached))) => {
-                    if attached.ready_len != ready.len() {
-                        detach_attachment(&events, id, attached.viewer);
-                        bail!("terminal snapshot prefix length mismatch");
-                    }
-                    if let Err(error) = attachment::write_snapshot_history(
-                        &mut stream,
-                        &attached.snapshot[attached.ready_len..],
-                    ) {
-                        detach_attachment(&events, id, attached.viewer);
-                        return Err(error.into());
-                    }
-                    serve_attached(stream, events, id, attached)
-                }
-                AttachProgress::Done(Err(error)) => {
-                    Err(error).context("failed to encode terminal history")
-                }
-                AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
-            }
-        }
-    }
-}
-
-fn detach_attachment(
-    events: &SessionEvents,
-    id: crate::attachment::PtyId,
-    viewer: crate::session::Viewer,
-) {
-    events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
-        id,
-        viewer,
-    }));
-}
-
-fn serve_attached(
-    mut stream: UnixStream,
-    events: SessionEvents,
-    id: crate::attachment::PtyId,
-    attached: crate::session::AttachedTerminal,
-) -> Result<()> {
-    let result = (|| -> Result<()> {
-        let mut reader = stream.try_clone()?;
-        reader.set_read_timeout(None)?;
-        reader.set_write_timeout(None)?;
-        let reader_events = events.clone();
-        let viewer = attached.viewer.clone();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                while let Ok(Some(request)) = attachment::read_request(&mut reader) {
-                    let (reply, response) = mpsc::channel();
-                    if !reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
-                        id,
-                        viewer: viewer.clone(),
-                        request,
-                        reply,
-                    })) || !matches!(response.recv(), Ok(Ok(())))
-                    {
-                        break;
-                    }
-                }
-                let _ = reader.shutdown(Shutdown::Both);
-                reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Detach {
-                    id,
-                    viewer,
-                }));
-            });
-            let result = attachment::send_updates(&mut stream, attached.updates);
-            let _ = stream.shutdown(Shutdown::Both);
-            result
-        })?;
-        Ok(())
-    })();
-    detach_attachment(&events, id, attached.viewer);
-    result
-}
-
-pub(crate) fn bridge_service(selection: Selection) -> Result<()> {
+pub(crate) fn open_service_attachment(
+    command: &str,
+    timeout: std::time::Duration,
+) -> Result<UnixStream> {
     const NOT_RUNNING: &str = "Teal service is not running; run `teal +service start` on this host";
     let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
     let mut stream = match UnixStream::connect(dir.join(SERVICE_SOCKET)) {
@@ -583,31 +435,10 @@ pub(crate) fn bridge_service(selection: Selection) -> Result<()> {
         Err(err) => return Err(err).context("cannot connect to the Teal service"),
     };
     configure_stream(&stream)?;
-    stream.set_read_timeout(Some(ATTACH_TIMEOUT))?;
-    let command = match selection {
-        Selection::Existing(None) => ATTACH.to_owned(),
-        Selection::Existing(Some(name)) => format!("{ATTACH}\nname\n{name}"),
-        Selection::NewIfBusy => format!("{ATTACH}\nnew-if-busy"),
-    };
+    stream.set_read_timeout(Some(timeout))?;
     write_frame(&mut stream, command.as_bytes())?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    let mut writer = stream.try_clone()?;
-    std::thread::Builder::new()
-        .name("teal-bridge-input".into())
-        .spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut writer);
-            let _ = writer.shutdown(Shutdown::Write);
-        })?;
-    // The attachment is binary. Skip Rust stdout's line buffering here.
-    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(());
-        }
-        stdout.write_all(&buffer[..count])?;
-    }
+    Ok(stream)
 }

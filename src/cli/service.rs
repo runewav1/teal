@@ -35,11 +35,13 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["list"] => list()?,
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
-        ["bridge"] => control::bridge_service(Selection::Existing(None))?,
+        ["bridge"] => crate::attachment::unix::bridge(Selection::Existing(None))?,
         #[cfg(unix)]
-        ["bridge", "--id", id] => control::bridge_service(Selection::Existing(Some(id.parse()?)))?,
+        ["bridge", "--id", id] => {
+            crate::attachment::unix::bridge(Selection::Existing(Some(id.parse()?)))?
+        }
         #[cfg(unix)]
-        ["bridge", "--new-if-busy"] => control::bridge_service(Selection::NewIfBusy)?,
+        ["bridge", "--new-if-busy"] => crate::attachment::unix::bridge(Selection::NewIfBusy)?,
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
         _ => bail!("usage: teal +service <start|status|stop|new|list|connect HOST [--id NAME]>"),
@@ -66,7 +68,7 @@ fn list() -> Result<()> {
 }
 
 fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
-    let mut ssh = crate::attachment::ssh_command(host, Selection::Existing(id))?;
+    let mut ssh = crate::attachment::ssh::command(host, Selection::Existing(id))?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
     #[cfg(unix)]

@@ -189,7 +189,7 @@ pub struct Session {
 enum SessionBackend {
     Local(Pty),
     Remote {
-        _process: crate::attachment_ssh::Process,
+        _process: crate::attachment::ssh::Process,
         closed: Arc<AtomicU8>,
     },
 }
@@ -657,12 +657,12 @@ impl Session {
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
     ) -> Result<Self> {
-        let crate::attachment_ssh::Connection {
+        let crate::attachment::ssh::Connection {
             process,
             input,
             updates,
             snapshot,
-        } = crate::attachment_ssh::Connection::open(host, id)?;
+        } = crate::attachment::ssh::Connection::open(host, id)?;
         let mut viewer = crate::attachment::ViewerTerminal::restore_ready(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);
@@ -687,14 +687,7 @@ impl Session {
             let _ = io.writer().start_synchronized_output();
         }
         let closed = Arc::new(AtomicU8::new(0));
-        let reader_closed = Arc::clone(&closed);
-        let reader_termio = Arc::downgrade(&termio);
-        std::thread::Builder::new()
-            .name("teal-ssh-reader".into())
-            .spawn(move || {
-                read_attachment(updates, reader_termio, wake, proxy, reader_closed);
-            })
-            .context("failed to start SSH attachment reader")?;
+        updates.spawn_reader(Arc::downgrade(&termio), wake, proxy, Arc::clone(&closed))?;
 
         Ok(Self::from_parts(
             SessionBackend::Remote {
@@ -2010,44 +2003,6 @@ fn session_wakeup(proxy: SessionEvents) -> (Arc<AtomicBool>, impl Fn() + Clone) 
         }
     };
     (pending, wake)
-}
-
-fn read_attachment(
-    mut updates: crate::attachment_ssh::Updates,
-    termio: Weak<Mutex<Termio>>,
-    wake: impl Fn(),
-    events: SessionEvents,
-    closed: Arc<AtomicU8>,
-) {
-    let result = (|| -> Result<()> {
-        let history = updates.read_history()?;
-        if let Some(handle) = termio.upgrade() {
-            termio::lock(&handle).apply_history(&history)?;
-            wake();
-        } else {
-            return Ok(());
-        }
-        while let Some(update) = updates.read()? {
-            let Some(handle) = termio.upgrade() else {
-                break;
-            };
-            let mut termio = termio::lock(&handle);
-            match update {
-                TerminalUpdate::Output(bytes) => termio.feed(&bytes),
-                TerminalUpdate::Resize(size) => termio
-                    .resize_viewer(size)
-                    .map_err(|error| anyhow!("invalid SSH terminal resize: {error:?}"))?,
-            }
-            drop(termio);
-            wake();
-        }
-        Ok(())
-    })();
-    closed.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
-    if let Err(error) = result {
-        events.send_event(SessionEvent::Error(error.to_string()));
-    }
-    events.send_event(SessionEvent::Closed);
 }
 
 fn read_pty(

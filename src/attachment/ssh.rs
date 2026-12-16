@@ -1,14 +1,51 @@
 //! OpenSSH transport for an interactive attachment.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result};
 
-use crate::attachment::{self, ViewerRequest};
-use crate::session::TerminalUpdate;
+use super::{self as attachment, Selection, ViewerRequest};
+use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
+use crate::termio::{self, Termio};
+
+/// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
+pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
+    anyhow::ensure!(
+        !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
+        "expected an SSH host alias or user@host"
+    );
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-T",
+        // Scrollback snapshots contain repeated cell data. Compress the
+        // attachment stream so history clears sooner and live output can follow.
+        "-C",
+        "-o",
+        "RemoteCommand=none",
+        "--",
+        host,
+        "teal",
+        "+service",
+        "bridge",
+    ]);
+    match selection {
+        Selection::Existing(Some(name)) => {
+            // OpenSSH passes the remote command through the login shell.
+            let name = name.to_string();
+            let quoted = format!("'{}'", name.replace('\'', "'\\''"));
+            ssh.args(["--id", &quoted]);
+        }
+        Selection::Existing(None) => {}
+        Selection::NewIfBusy => {
+            ssh.arg("--new-if-busy");
+        }
+    }
+    Ok(ssh)
+}
 
 /// One OpenSSH process and the two halves of its attachment stream.
 pub struct Connection {
@@ -25,7 +62,7 @@ impl Connection {
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
-        Self::open_command(attachment::ssh_command(host, selection)?)
+        Self::open_command(command(host, selection)?)
             .with_context(|| format!("could not attach to the Teal service on {host}"))
     }
 
@@ -160,6 +197,52 @@ impl Write for Input {
 pub struct Updates(BufReader<ChildStdout>);
 
 impl Updates {
+    pub(crate) fn spawn_reader(
+        mut self,
+        termio: Weak<Mutex<Termio>>,
+        wake: impl Fn() + Send + 'static,
+        events: SessionEvents,
+        closed: Arc<AtomicU8>,
+    ) -> Result<()> {
+        std::thread::Builder::new()
+            .name("teal-ssh-reader".into())
+            .spawn(move || {
+                let result = self.apply_to_viewer(termio, wake);
+                closed.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+                if let Err(error) = result {
+                    events.send_event(SessionEvent::Error(error.to_string()));
+                }
+                events.send_event(SessionEvent::Closed);
+            })
+            .context("failed to start SSH attachment reader")?;
+        Ok(())
+    }
+
+    fn apply_to_viewer(&mut self, termio: Weak<Mutex<Termio>>, wake: impl Fn()) -> Result<()> {
+        let history = self.read_history()?;
+        if let Some(handle) = termio.upgrade() {
+            termio::lock(&handle).apply_history(&history)?;
+            wake();
+        } else {
+            return Ok(());
+        }
+        while let Some(update) = self.read()? {
+            let Some(handle) = termio.upgrade() else {
+                break;
+            };
+            let mut termio = termio::lock(&handle);
+            match update {
+                TerminalUpdate::Output(bytes) => termio.feed(&bytes),
+                TerminalUpdate::Resize(size) => termio
+                    .resize_viewer(size)
+                    .map_err(|error| anyhow::anyhow!("invalid SSH terminal resize: {error:?}"))?,
+            }
+            drop(termio);
+            wake();
+        }
+        Ok(())
+    }
+
     /// Read the history payload that follows the ready snapshot prefix.
     pub fn read_history(&mut self) -> std::io::Result<Vec<u8>> {
         attachment::read_snapshot_history(&mut self.0)
