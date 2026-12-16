@@ -190,9 +190,8 @@ impl Termio {
         Ok(())
     }
 
-    pub(crate) fn begin_history<'a>(&self, bytes: &'a [u8]) -> snapshot::HistoryDecoder<'a> {
-        snapshot::HistoryDecoder::new(
-            bytes,
+    pub(crate) fn begin_history(&self) -> snapshot::HistoryStreamDecoder {
+        snapshot::HistoryStreamDecoder::new(
             &self.terminal,
             snapshot::DecodeOptions {
                 compress_history: true,
@@ -201,24 +200,15 @@ impl Termio {
         )
     }
 
-    /// Return whether more history remains, releasing the caller's terminal
-    /// lock between batches so rendering and input can use the ready screen.
-    pub(crate) fn apply_history_batch(
+    /// Restore a complete unit without holding the lock during network reads.
+    pub(crate) fn apply_history_unit(
         &mut self,
-        decoder: &mut snapshot::HistoryDecoder<'_>,
+        decoder: &mut snapshot::HistoryStreamDecoder,
+        bytes: &[u8],
     ) -> anyhow::Result<bool> {
-        const RECORDS_PER_BATCH: usize = 4;
-        let mut more = true;
-        for _ in 0..RECORDS_PER_BATCH {
-            if decoder
-                .next(&mut self.terminal)
-                .map_err(|error| anyhow::anyhow!("failed to restore terminal history: {error:?}"))?
-                .is_none()
-            {
-                more = false;
-                break;
-            }
-        }
+        let more = decoder
+            .apply(bytes, &mut self.terminal)
+            .map_err(|error| anyhow::anyhow!("failed to restore terminal history: {error:?}"))?;
         self.rebind_handler();
         self.dirty = true;
         Ok(more)

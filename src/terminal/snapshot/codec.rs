@@ -273,7 +273,7 @@ impl<'a> Decoder<'a> {
             };
         };
 
-        let result = state.next(&mut self.reader, terminal);
+        let result = state.next(&mut self.reader, terminal, false);
         match &result {
             Ok(None) => self.state = State::Finished,
             Err(_) => self.state = State::Failed,
@@ -325,6 +325,7 @@ impl HistoryState {
         &mut self,
         reader: &mut record::Reader<'_>,
         terminal: &mut Terminal,
+        complete_unit: bool,
     ) -> Result<Option<Progress>> {
         loop {
             let header = self.take_header(reader)?;
@@ -345,7 +346,7 @@ impl HistoryState {
                 None
             };
             if let Some(key) = page_info {
-                return self.next_page(reader, terminal, key, header, payload);
+                return self.next_page(reader, terminal, key, header, payload, complete_unit);
             }
 
             if self.pending == 0 {
@@ -418,6 +419,7 @@ impl HistoryState {
         key: ScreenKey,
         header: Header,
         payload: &[u8],
+        complete_unit: bool,
     ) -> Result<Option<Progress>> {
         let sequence = self.current.as_mut().expect("current sequence");
         let destination_exists = sequence.apply
@@ -447,6 +449,10 @@ impl HistoryState {
             rows,
             remaining: sequence.remaining,
         };
+
+        if complete_unit && reader.position() == reader.source().len() {
+            return Ok(Some(progress));
+        }
 
         let following = match reader.next_header() {
             Ok(header) => header,
@@ -517,11 +523,30 @@ impl<'a> HistoryDecoder<'a> {
     }
 
     pub(crate) fn next(&mut self, terminal: &mut Terminal) -> Result<Option<Progress>> {
-        let progress = self.state.next(&mut self.reader, terminal)?;
+        let progress = self.state.next(&mut self.reader, terminal, false)?;
         if progress.is_none() && self.reader.position() != self.reader.source().len() {
             return Err(Error::TrailingData);
         }
         Ok(progress)
+    }
+}
+
+/// Applies complete units read by the streaming history reader. The state
+/// refers to the terminal at READY, regardless of when any unit arrives.
+pub(crate) struct HistoryStreamDecoder(HistoryState);
+
+impl HistoryStreamDecoder {
+    pub(crate) fn new(terminal: &Terminal, options: DecodeOptions) -> Self {
+        Self(HistoryState::from_terminal(terminal, options))
+    }
+
+    pub(crate) fn apply(&mut self, bytes: &[u8], terminal: &mut Terminal) -> Result<bool> {
+        let mut reader = record::Reader::new(bytes);
+        let progress = self.0.next(&mut reader, terminal, true)?;
+        if reader.position() != bytes.len() || self.0.pending_header.is_some() {
+            return Err(Error::TrailingData);
+        }
+        Ok(progress.is_some())
     }
 }
 
@@ -1397,6 +1422,47 @@ mod tests {
         let restored_primary = restored.screens.get_mut(ScreenKey::Primary).unwrap();
         assert_eq!(restored_primary.pages.scrollbar().total, expected_total);
         assert_eq!(u32::from('A'), top_left_codepoint(restored_primary));
+        assert_eq!(
+            encode_terminal(&mut restored, test_encode_options()),
+            encode_terminal(&mut expected, test_encode_options())
+        );
+    }
+
+    #[test]
+    fn streamed_history_restores_each_page_before_finish() {
+        let mut terminal = test_history_terminal(2);
+        let mut encoded = Vec::new();
+        let ready_len = encode_split(&mut encoded, &mut terminal, test_encode_options()).unwrap();
+        let mut ready = Decoder::init(&encoded[..ready_len]);
+        let mut restored = ready.ready(test_decode_options()).unwrap().to_owned();
+        let mut decoder = HistoryStreamDecoder::new(&restored, test_decode_options());
+        let mut source = &encoded[ready_len..];
+        let mut reader = record::HistoryReader::new(source.len());
+        let mut unit = Vec::new();
+
+        let rows = |terminal: &mut Terminal| {
+            terminal
+                .screens
+                .get_mut(ScreenKey::Primary)
+                .unwrap()
+                .pages
+                .scrollbar()
+                .total
+        };
+        let initial = rows(&mut restored);
+        for expected in [initial + 2, initial + 4] {
+            reader.read_unit(&mut source, &mut unit).unwrap();
+            assert!(decoder.apply(&unit, &mut restored).unwrap());
+            assert_eq!(rows(&mut restored), expected);
+            assert!(!reader.is_empty());
+        }
+        reader.read_unit(&mut source, &mut unit).unwrap();
+        assert!(!decoder.apply(&unit, &mut restored).unwrap());
+        assert!(reader.is_empty());
+        assert!(source.is_empty());
+        let mut expected = decode_exact(&encoded, test_decode_options())
+            .unwrap()
+            .to_owned();
         assert_eq!(
             encode_terminal(&mut restored, test_encode_options()),
             encode_terminal(&mut expected, test_encode_options())

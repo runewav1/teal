@@ -110,11 +110,12 @@ pub mod terminal;
 
 mod codec;
 
-pub(crate) use codec::HistoryDecoder;
+pub(crate) use codec::HistoryStreamDecoder;
 pub use codec::{
     Continuation, DecodeExactError, DecodeOptions, Decoded, Decoder, EncodeOptions, Progress,
     decode, decode_exact, decode_history, encode, encode_split, encode_split_with,
 };
+pub(crate) use record::HistoryReader;
 pub use record::Tag;
 
 /// Every structural or semantic error a snapshot codec can return.

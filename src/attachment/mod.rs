@@ -232,9 +232,16 @@ pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
 
 /// Read the scrollback history payload that follows the READY prefix.
 pub fn read_snapshot_history(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let length = read_history_length(reader)?;
+    read_payload(reader, length, MAX_SNAPSHOT)
+}
+
+fn read_history_length(reader: &mut impl Read) -> io::Result<usize> {
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
-    read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)
+    let length = u32::from_le_bytes(length) as usize;
+    check_size(length, MAX_SNAPSHOT)?;
+    Ok(length)
 }
 
 /// Read one update, returning `None` on EOF between frames.

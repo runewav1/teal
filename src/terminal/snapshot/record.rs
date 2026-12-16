@@ -169,6 +169,93 @@ impl Header {
     }
 }
 
+/// Reads one independently applicable history unit from a length-delimited
+/// snapshot suffix. A page and its optional graphics placements stay together.
+pub(crate) struct HistoryReader {
+    remaining: usize,
+    pending: Option<([u8; Header::LEN], Header)>,
+}
+
+impl HistoryReader {
+    pub(crate) fn new(length: usize) -> Self {
+        Self {
+            remaining: length,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remaining == 0 && self.pending.is_none()
+    }
+
+    fn read_header(
+        &mut self,
+        source: &mut impl std::io::Read,
+    ) -> std::io::Result<([u8; Header::LEN], Header)> {
+        if self.remaining < Header::LEN {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut bytes = [0; Header::LEN];
+        source.read_exact(&mut bytes)?;
+        self.remaining -= Header::LEN;
+        let header = Header::decode(&mut io::Reader::new(&bytes))
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        if header.payload_len as usize > self.remaining {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok((bytes, header))
+    }
+
+    fn read_record(
+        &mut self,
+        source: &mut impl std::io::Read,
+        out: &mut Vec<u8>,
+        (bytes, header): ([u8; Header::LEN], Header),
+    ) -> std::io::Result<()> {
+        out.extend_from_slice(&bytes);
+        let start = out.len();
+        let length = header.payload_len as usize;
+        out.resize(start + length, 0);
+        source.read_exact(&mut out[start..])?;
+        self.remaining -= length;
+        Ok(())
+    }
+
+    pub(crate) fn read_unit(
+        &mut self,
+        source: &mut impl std::io::Read,
+        out: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        out.clear();
+        let mut manifests = 0;
+        loop {
+            let record = match self.pending.take() {
+                Some(record) => record,
+                None => self.read_header(source)?,
+            };
+            let tag = record.1.tag;
+            if tag == Tag::HISTORY {
+                manifests += 1;
+                if manifests > 2 || record.1.payload_len as usize != super::history::Header::LEN {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+            }
+            self.read_record(source, out, record)?;
+            if tag == Tag::PAGE && self.remaining != 0 {
+                let following = self.read_header(source)?;
+                if following.1.tag == Tag::KITTY_IMAGE_PAGE_PLACEMENTS {
+                    self.read_record(source, out, following)?;
+                } else {
+                    self.pending = Some(following);
+                }
+            }
+            if tag != Tag::HISTORY {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Compute the CRC of one record from its tag, length, and payload.
 fn checksum(tag: Tag, payload_len: u32, payload: &[u8]) -> u32 {
     let mut crc = Crc32c::new();

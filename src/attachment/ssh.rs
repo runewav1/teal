@@ -219,23 +219,28 @@ impl Updates {
     }
 
     fn apply_to_viewer(&mut self, termio: Weak<Mutex<Termio>>, wake: impl Fn()) -> Result<()> {
-        let history = self.read_history()?;
         let Some(handle) = termio.upgrade() else {
             return Ok(());
         };
-        let mut decoder = termio::lock(&handle).begin_history(&history);
+        let mut decoder = termio::lock(&handle).begin_history();
         drop(handle);
-        loop {
-            let Some(handle) = termio.upgrade() else {
-                return Ok(());
-            };
-            let more = termio::lock(&handle).apply_history_batch(&mut decoder)?;
-            wake();
-            if !more {
-                break;
+        {
+            let length = attachment::read_history_length(&mut self.0)?;
+            let mut history = crate::terminal::snapshot::HistoryReader::new(length);
+            let mut unit = Vec::new();
+            loop {
+                history.read_unit(&mut self.0, &mut unit)?;
+                let Some(handle) = termio.upgrade() else {
+                    return Ok(());
+                };
+                let more = termio::lock(&handle).apply_history_unit(&mut decoder, &unit)?;
+                wake();
+                if !more {
+                    anyhow::ensure!(history.is_empty(), "trailing terminal attachment history");
+                    break;
+                }
             }
         }
-        drop(history);
         while let Some(update) = self.read()? {
             let Some(handle) = termio.upgrade() else {
                 break;
