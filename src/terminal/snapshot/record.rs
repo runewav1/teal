@@ -190,7 +190,7 @@ impl HistoryReader {
 
     fn read_header(
         &mut self,
-        source: &mut impl std::io::Read,
+        source: &mut (impl std::io::Read + ?Sized),
     ) -> std::io::Result<([u8; Header::LEN], Header)> {
         if self.remaining < Header::LEN {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -208,7 +208,7 @@ impl HistoryReader {
 
     fn read_record(
         &mut self,
-        source: &mut impl std::io::Read,
+        source: &mut (impl std::io::Read + ?Sized),
         out: &mut Vec<u8>,
         (bytes, header): ([u8; Header::LEN], Header),
     ) -> std::io::Result<()> {
@@ -223,7 +223,7 @@ impl HistoryReader {
 
     pub(crate) fn read_unit(
         &mut self,
-        source: &mut impl std::io::Read,
+        source: &mut (impl std::io::Read + ?Sized),
         out: &mut Vec<u8>,
     ) -> std::io::Result<()> {
         out.clear();

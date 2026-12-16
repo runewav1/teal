@@ -1802,6 +1802,7 @@ mod tests {
         cursor.x = top.x;
         cursor.y = top.y;
         let replacement = Screen {
+            history_revision: 0,
             pages,
             no_scrollback: false,
             cursor,

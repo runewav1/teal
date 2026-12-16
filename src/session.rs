@@ -99,6 +99,8 @@ pub struct AttachedTerminal {
     pub viewer: Viewer,
     pub snapshot: Vec<u8>,
     pub ready_len: usize,
+    #[cfg(unix)]
+    pub(crate) cols: u16,
     pub updates: crate::attachment::UpdateReceiver,
 }
 
@@ -370,6 +372,8 @@ impl Session {
             viewer,
             snapshot: snapshot.bytes,
             ready_len: snapshot.ready_len,
+            #[cfg(unix)]
+            cols: termio.terminal().cols,
             updates: receiver,
         })
     }
@@ -2116,6 +2120,7 @@ mod tests {
             snapshot,
             ready_len,
             updates,
+            ..
         } = session.attach().unwrap();
         assert!(
             session

@@ -87,24 +87,23 @@ impl Connection {
                 .context("failed to start system ssh")?,
         );
         let input = Input(process.0.stdin.take().expect("ssh stdin is piped"));
-        let mut updates = Updates(BufReader::with_capacity(
+        let mut reader = BufReader::with_capacity(
             64 * 1024,
             process.0.stdout.take().expect("ssh stdout is piped"),
-        ));
+        );
         anyhow::ensure!(
-            !updates
-                .0
+            !reader
                 .fill_buf()
                 .context("failed to read from SSH")?
                 .is_empty(),
             "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +service status` on the target"
         );
-        let snapshot = attachment::read_snapshot_prefix(&mut updates.0)
+        let (snapshot, interleaved) = attachment::read_snapshot_prefix_with_mode(&mut reader)
             .context("failed to read the terminal snapshot")?;
         Ok(Self {
             process,
             input,
-            updates,
+            updates: Updates(reader, interleaved),
             snapshot,
         })
     }
@@ -194,7 +193,7 @@ impl Write for Input {
 }
 
 /// The read half. EOF means the viewer is disconnected.
-pub struct Updates(BufReader<ChildStdout>);
+pub struct Updates(BufReader<ChildStdout>, bool);
 
 impl Updates {
     pub(crate) fn spawn_reader(
@@ -224,12 +223,24 @@ impl Updates {
         };
         let mut decoder = termio::lock(&handle).begin_history();
         drop(handle);
+        let update = |update| apply_live_update(&termio, &wake, update);
         {
             let length = attachment::read_history_length(&mut self.0)?;
             let mut history = crate::terminal::snapshot::HistoryReader::new(length);
+            let mut interleaved = attachment::history::HistoryStream {
+                source: &mut self.0,
+                update,
+                remaining: length,
+                chunk_remaining: 0,
+            };
+            let source: &mut dyn std::io::Read = if self.1 {
+                &mut interleaved
+            } else {
+                interleaved.source
+            };
             let mut unit = Vec::new();
             loop {
-                history.read_unit(&mut self.0, &mut unit)?;
+                history.read_unit(source, &mut unit)?;
                 let Some(handle) = termio.upgrade() else {
                     return Ok(());
                 };
@@ -242,30 +253,44 @@ impl Updates {
             }
         }
         while let Some(update) = self.read()? {
-            let Some(handle) = termio.upgrade() else {
-                break;
-            };
-            let mut termio = termio::lock(&handle);
-            match update {
-                TerminalUpdate::Output(bytes) => termio.feed(&bytes),
-                TerminalUpdate::Resize(size) => termio
-                    .resize_viewer(size)
-                    .map_err(|error| anyhow::anyhow!("invalid SSH terminal resize: {error:?}"))?,
-            }
-            drop(termio);
-            wake();
+            apply_live_update(&termio, &wake, update)?;
         }
         Ok(())
     }
 
     /// Read the history payload that follows the ready snapshot prefix.
     pub fn read_history(&mut self) -> std::io::Result<Vec<u8>> {
+        if self.1 {
+            return Err(attachment::invalid(
+                "history contains interleaved live updates",
+            ));
+        }
         attachment::read_snapshot_history(&mut self.0)
     }
 
     pub fn read(&mut self) -> std::io::Result<Option<TerminalUpdate>> {
         attachment::read_update(&mut self.0)
     }
+}
+
+fn apply_live_update(
+    termio: &Weak<Mutex<Termio>>,
+    wake: &impl Fn(),
+    update: TerminalUpdate,
+) -> std::io::Result<()> {
+    let Some(handle) = termio.upgrade() else {
+        return Ok(());
+    };
+    let mut termio = termio::lock(&handle);
+    match update {
+        TerminalUpdate::Output(bytes) => termio.feed(&bytes),
+        TerminalUpdate::Resize(size) => termio.resize_viewer(size).map_err(|error| {
+            std::io::Error::other(format!("invalid SSH terminal resize: {error:?}"))
+        })?,
+    }
+    drop(termio);
+    wake();
+    Ok(())
 }
 
 /// Both handles are used by the same IO worker.

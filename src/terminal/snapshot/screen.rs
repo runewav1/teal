@@ -645,6 +645,7 @@ pub fn decode(
     header.kitty_keyboard.apply_to_native(&mut kitty_keyboard);
 
     let mut result = Screen {
+        history_revision: 0,
         pages,
         no_scrollback: header.key == ScreenKey::Alternate
             || options.max_scrollback_bytes == Some(0),

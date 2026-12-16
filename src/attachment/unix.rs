@@ -66,9 +66,10 @@ fn serve_attachment(
                 if attached.ready_len == 0 || attached.ready_len >= attached.snapshot.len() {
                     bail!("invalid split terminal snapshot");
                 }
-                attachment::write_snapshot_prefix(
+                attachment::write_snapshot_prefix_with_version(
                     &mut stream,
                     &attached.snapshot[..attached.ready_len],
+                    attachment::INTERLEAVED_VERSION,
                 )?;
                 Ok(())
             })();
@@ -80,7 +81,11 @@ fn serve_attachment(
         }
         AttachProgress::Ready(ready) => {
             begin_stream(&mut stream)?;
-            attachment::write_snapshot_prefix(&mut stream, &ready)?;
+            attachment::write_snapshot_prefix_with_version(
+                &mut stream,
+                &ready,
+                attachment::INTERLEAVED_VERSION,
+            )?;
             match responses.recv().context("service closed during attach")? {
                 AttachProgress::Done(Ok((id, attached))) => {
                     if attached.ready_len != ready.len() {
@@ -123,7 +128,8 @@ fn send_history_and_updates(
         viewer,
         snapshot,
         ready_len,
-        updates,
+        mut updates,
+        cols,
     } = attached;
     let result = (|| -> Result<()> {
         let mut reader = stream.try_clone()?;
@@ -148,9 +154,12 @@ fn send_history_and_updates(
                 let _ = reader.shutdown(Shutdown::Both);
                 detach(&reader_events, id, reader_viewer);
             });
-            let result = attachment::write_snapshot_history(&mut stream, &snapshot[ready_len..]);
+            let result =
+                attachment::history::send(&mut stream, &snapshot[ready_len..], cols, &mut updates);
             drop(snapshot);
-            let result = result.and_then(|()| attachment::send_updates(&mut stream, updates));
+            let result = result.and_then(|barrier| {
+                attachment::send_updates(&mut stream, barrier.into_iter().chain(updates))
+            });
             let _ = stream.shutdown(Shutdown::Both);
             result
         })?;

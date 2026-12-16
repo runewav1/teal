@@ -1,8 +1,10 @@
 //! Transport-independent streams for a service-owned terminal.
 //!
-//! An attachment starts with a version marker and the live snapshot, followed
-//! by ordered output and resize frames. In the reverse direction, the viewer
-//! sends input bytes and resize requests. EOF ends the attachment, not the PTY.
+//! An attachment starts with a version marker and the renderable snapshot.
+//! TEALATT3 multiplexes history chunks with ordered output and resize frames;
+//! TEALATT2 sends history before any live updates. In the reverse direction,
+//! the viewer sends input bytes and resize requests. EOF ends the attachment,
+//! not the PTY.
 //! `ssh` runs the client transport, `unix` handles the service handshake and
 //! stdio relay, and `viewer` restores terminal state from this protocol.
 
@@ -11,6 +13,7 @@ use std::io::{self, IoSlice, Read, Write};
 use crate::session::TerminalUpdate;
 use crate::terminal::terminal::{CellSizePx, Resize};
 
+mod history;
 pub(crate) mod queue;
 pub mod ssh;
 #[cfg(unix)]
@@ -20,6 +23,7 @@ pub use queue::UpdateReceiver;
 pub use viewer::ViewerTerminal;
 
 const VERSION: &[u8; 8] = b"TEALATT2";
+const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 
@@ -154,8 +158,16 @@ pub fn send(
 
 /// Send the renderable prefix through READY.
 pub fn write_snapshot_prefix(writer: &mut impl Write, ready: &[u8]) -> io::Result<()> {
+    write_snapshot_prefix_with_version(writer, ready, VERSION)
+}
+
+fn write_snapshot_prefix_with_version(
+    writer: &mut impl Write,
+    ready: &[u8],
+    version: &[u8; 8],
+) -> io::Result<()> {
     check_size(ready.len(), MAX_SNAPSHOT)?;
-    writer.write_all(VERSION)?;
+    writer.write_all(version)?;
     writer.write_all(&(ready.len() as u32).to_le_bytes())?;
     writer.write_all(ready)?;
     writer.flush()
@@ -175,19 +187,27 @@ pub fn send_updates(
     updates: impl IntoIterator<Item = TerminalUpdate>,
 ) -> io::Result<()> {
     for update in updates {
-        match update {
-            TerminalUpdate::Output(bytes) => write_bytes(&mut writer, &bytes)?,
-            TerminalUpdate::Resize(size) => write_resize(&mut writer, size)?,
-        }
-        writer.flush()?;
+        write_update(&mut writer, update)?;
     }
     Ok(())
 }
 
+fn write_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<()> {
+    match update {
+        TerminalUpdate::Output(bytes) => write_bytes(writer, &bytes)?,
+        TerminalUpdate::Resize(size) => write_resize(writer, size)?,
+    }
+    writer.flush()
+}
+
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     check_size(bytes.len(), MAX_OUTPUT)?;
+    write_tagged_bytes(writer, 0, bytes)
+}
+
+fn write_tagged_bytes(writer: &mut impl Write, tag: u8, bytes: &[u8]) -> io::Result<()> {
     let [low, high] = (bytes.len() as u16).to_le_bytes();
-    let header = [0, low, high];
+    let header = [tag, low, high];
     let mut slices = [IoSlice::new(&header), IoSlice::new(bytes)];
     let mut remaining = &mut slices[..];
     while !remaining.is_empty() {
@@ -220,14 +240,25 @@ fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
 /// The history payload follows on the same stream; read it with
 /// [`read_snapshot_history`] before consuming updates.
 pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let (ready, interleaved) = read_snapshot_prefix_with_mode(reader)?;
+    if interleaved {
+        return Err(invalid("expected a non-interleaved attachment"));
+    }
+    Ok(ready)
+}
+
+fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, bool)> {
     let mut version = [0; VERSION.len()];
     reader.read_exact(&mut version)?;
-    if &version != VERSION {
+    if &version != VERSION && &version != INTERLEAVED_VERSION {
         return Err(invalid("unsupported Teal attachment version"));
     }
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
-    read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)
+    Ok((
+        read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)?,
+        &version == INTERLEAVED_VERSION,
+    ))
 }
 
 /// Read the scrollback history payload that follows the READY prefix.
@@ -255,7 +286,11 @@ pub fn read_update(reader: &mut impl Read) -> io::Result<Option<TerminalUpdate>>
             Err(err) => return Err(err),
         }
     }
-    let update = match tag[0] {
+    read_update_with_tag(reader, tag[0]).map(Some)
+}
+
+fn read_update_with_tag(reader: &mut impl Read, tag: u8) -> io::Result<TerminalUpdate> {
+    let update = match tag {
         0 => {
             let mut length = [0; 2];
             reader.read_exact(&mut length)?;
@@ -283,7 +318,7 @@ pub fn read_update(reader: &mut impl Read) -> io::Result<Option<TerminalUpdate>>
         }
         _ => return Err(invalid("unknown Teal attachment update")),
     };
-    Ok(Some(update))
+    Ok(update)
 }
 
 fn check_resize(size: Resize) -> io::Result<()> {

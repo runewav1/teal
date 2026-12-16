@@ -215,6 +215,7 @@ struct Sequence {
 
 struct HistoryState {
     generations: [Option<usize>; 2],
+    history_revisions: [u64; 2],
     routed: [bool; 2],
     pending: usize,
     current: Option<Sequence>,
@@ -286,6 +287,7 @@ impl<'a> Decoder<'a> {
 impl HistoryState {
     fn from_terminal(terminal: &Terminal, options: DecodeOptions) -> Self {
         let mut generations = [None; 2];
+        let mut history_revisions = [0; 2];
         let mut kitty_generations = [None; 2];
         let mut pending = 0;
         for key in [ScreenKey::Primary, ScreenKey::Alternate] {
@@ -293,11 +295,13 @@ impl HistoryState {
                 continue;
             };
             generations[key_index(key)] = Some(terminal.screens.generation(key));
+            history_revisions[key_index(key)] = screen.history_revision;
             kitty_generations[key_index(key)] = Some(screen.kitty_images.generation);
             pending += 1;
         }
         Self {
             generations,
+            history_revisions,
             routed: [false; 2],
             pending,
             current: None,
@@ -425,7 +429,10 @@ impl HistoryState {
         let destination_exists = sequence.apply
             && terminal.cols == self.cols
             && terminal.screens.generation(key)
-                == self.generations[key_index(key)].unwrap_or(usize::MAX);
+                == self.generations[key_index(key)].unwrap_or(usize::MAX)
+            && terminal.screens.get(key).is_some_and(|screen| {
+                screen.history_revision == self.history_revisions[key_index(key)]
+            });
 
         sequence.remaining -= 1;
         let rows = if destination_exists {
@@ -637,6 +644,7 @@ impl<'a> Decoder<'a> {
         }
 
         self.state = State::History(HistoryState {
+            history_revisions: [0; 2],
             generations,
             routed: [false; 2],
             pending: screen_count,
@@ -769,6 +777,7 @@ mod tests {
         cursor.x = top.x;
         cursor.y = top.y;
         let mut screen = Screen {
+            history_revision: 0,
             pages,
             no_scrollback: false,
             cursor,
@@ -850,6 +859,7 @@ mod tests {
         cursor.x = top.x;
         cursor.y = top.y;
         let replacement = Screen {
+            history_revision: 0,
             pages,
             no_scrollback: false,
             cursor,
@@ -1467,6 +1477,29 @@ mod tests {
             encode_terminal(&mut restored, test_encode_options()),
             encode_terminal(&mut expected, test_encode_options())
         );
+    }
+
+    #[test]
+    fn history_clear_discards_pages_still_in_flight() {
+        let mut terminal = test_history_terminal(2);
+        let mut encoded = Vec::new();
+        let ready_len = encode_split(&mut encoded, &mut terminal, test_encode_options()).unwrap();
+        let mut ready = Decoder::init(&encoded[..ready_len]);
+        let mut restored = ready.ready(test_decode_options()).unwrap().to_owned();
+        let mut decoder = HistoryStreamDecoder::new(&restored, test_decode_options());
+        let mut source = &encoded[ready_len..];
+        let mut reader = record::HistoryReader::new(source.len());
+        let mut unit = Vec::new();
+        reader.read_unit(&mut source, &mut unit).unwrap();
+        assert!(decoder.apply(&unit, &mut restored).unwrap());
+
+        let screen = restored.screens.get_mut(ScreenKey::Primary).unwrap();
+        screen.erase_history(None);
+        let cleared = screen.pages.scrollbar().total;
+        reader.read_unit(&mut source, &mut unit).unwrap();
+        assert!(decoder.apply(&unit, &mut restored).unwrap());
+        let screen = restored.screens.get_mut(ScreenKey::Primary).unwrap();
+        assert_eq!(screen.pages.scrollbar().total, cleared);
     }
 
     #[test]

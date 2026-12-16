@@ -104,6 +104,21 @@ impl Iterator for UpdateReceiver {
     }
 }
 
+#[cfg(unix)]
+impl UpdateReceiver {
+    /// Take the next queued update without waiting for the PTY.
+    pub(crate) fn try_next(&mut self) -> Option<TerminalUpdate> {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_full = state.updates.len() == self.0.capacity;
+        let update = state.updates.pop_front();
+        drop(state);
+        if was_full {
+            self.0.writable.notify_all();
+        }
+        update
+    }
+}
+
 impl Drop for UpdateSender {
     fn drop(&mut self) {
         self.0

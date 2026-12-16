@@ -324,6 +324,8 @@ pub struct MemoryUsage {
 pub struct Screen {
     /// The pages that hold all cell and scrollback data.
     pub pages: PageList,
+    /// Changes when history captured by an attachment is no longer valid.
+    pub(crate) history_revision: u64,
 
     /// True when scrollback is disabled entirely.
     pub no_scrollback: bool,
@@ -380,6 +382,7 @@ impl Screen {
 
         Ok(Self {
             pages,
+            history_revision: 0,
             no_scrollback: opts.max_scrollback_bytes == Some(0),
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
@@ -468,6 +471,7 @@ impl Screen {
 
     /// Reset the screen as a DEC RIS sequence would.
     pub fn reset(&mut self) {
+        self.history_revision = self.history_revision.wrapping_add(1);
         self.pages.reset();
 
         let pin = self.pages.tracked_pin(self.cursor.page_pin);
@@ -665,6 +669,7 @@ impl Screen {
 
         let mut result = Self {
             pages,
+            history_revision: self.history_revision,
             no_scrollback: self.no_scrollback,
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
@@ -696,6 +701,7 @@ impl Screen {
     ) -> Self {
         let mut result = Self {
             pages,
+            history_revision: 0,
             no_scrollback,
             cursor: Cursor::new(cursor_pin),
             saved_cursor: None,
@@ -2846,6 +2852,7 @@ impl Screen {
 
     /// Erase rows from the top through the given bottom point.
     pub fn erase_history(&mut self, bl: Option<Point>) {
+        self.history_revision = self.history_revision.wrapping_add(1);
         // Placements anchored in the erased rows are removed first, while
         // their pins still identify those rows.
         self.kitty_images.erase_history(&mut self.pages, bl);
