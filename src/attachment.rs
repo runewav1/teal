@@ -81,6 +81,9 @@ pub(crate) fn ssh_command(host: &str, selection: Selection) -> anyhow::Result<Co
     let mut ssh = Command::new("ssh");
     ssh.args([
         "-T",
+        // Scrollback snapshots contain repeated cell data. Compress the
+        // attachment stream so history clears sooner and live output can follow.
+        "-C",
         "-o",
         "RemoteCommand=none",
         "--",
