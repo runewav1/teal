@@ -472,6 +472,19 @@ impl Session {
             "profile `{}` requires an executable",
             profile.id
         );
+        // This split is itself the SSH viewer. A child invoking +ssh would
+        // race the insertion of its pane and depend on teal being on PATH.
+        if let [program, action, args @ ..] = argv.as_slice()
+            && (program.eq_ignore_ascii_case("teal")
+                || (cfg!(windows) && program.eq_ignore_ascii_case("teal.exe")))
+            && action == "+ssh"
+        {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let (host, id) = crate::cli::ssh_target(&args)?;
+            let mut session = Self::attach_ssh(host, id, proxy, config)?;
+            session.profile = Some(profile);
+            return Ok(session);
+        }
         let cwd = cwd.filter(|_| profile.environment == Some(Environment::Local));
         let (cols, rows, width, height) = grid;
         let mut session = Self::spawn_with_config_command_cwd(

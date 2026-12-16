@@ -222,12 +222,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ValidateConfig => validate_config::run(args),
         Action::Ssh => {
             let args = args::command_args(args);
-            let (host, id): (&str, Option<crate::attachment::PtyId>) = match args.as_slice() {
-                [host] => (host, None),
-                [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
-                [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
-                _ => anyhow::bail!("usage: teal +ssh HOST [--id ID]"),
-            };
+            let (host, id) = ssh_target(&args)?;
             if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
                 let token: u64 = token.parse()?;
                 let id = id.map(|id| id.to_string()).unwrap_or_default();
@@ -243,6 +238,17 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         | Action::NewWindow
         | Action::ToggleQuickTerminal => not_implemented(action),
     }
+}
+
+pub(crate) fn ssh_target<'a>(
+    args: &[&'a str],
+) -> Result<(&'a str, Option<crate::attachment::PtyId>)> {
+    Ok(match args {
+        [host] => (host, None),
+        [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
+        [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
+        _ => anyhow::bail!("usage: teal +ssh HOST [--id ID]"),
+    })
 }
 
 fn not_implemented(action: Action) -> Result<u8> {
