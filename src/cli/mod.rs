@@ -183,7 +183,23 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::Quit => quit::run(args),
         Action::Daemon => daemon::run(args),
         Action::Profiles => {
+            use crate::input::binding::{Action as BindingAction, SplitDirection};
+
+            let options = args::command_args(args);
+            let direction = match options.as_slice() {
+                [] => None,
+                ["--split"] => Some(SplitDirection::default()),
+                [option] if option.starts_with("--split=") => {
+                    Some(SplitDirection::parse(&option[8..])?)
+                }
+                _ => anyhow::bail!("usage: teal +profiles [--split[=DIRECTION]]"),
+            };
             for profile in crate::config::profiles::load()? {
+                if let Some(direction) = direction {
+                    let action = BindingAction::NewSplitProfile(direction, profile.id);
+                    println!("{}\t{action}", profile.name);
+                    continue;
+                }
                 let environment = profile.environment.as_ref().map_or("-", |env| env.name());
                 let environment = match &profile.environment {
                     Some(crate::config::profiles::Environment::Wsl {

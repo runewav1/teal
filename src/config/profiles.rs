@@ -39,6 +39,17 @@ pub(crate) fn load() -> Result<Vec<Profile>> {
     load_dir(&root.join("profiles"))
 }
 
+pub(crate) fn load_one(id: &str) -> Result<Profile> {
+    let root = file::config_dir().context("Teal config directory is unavailable")?;
+    let path = Path::new(id);
+    ensure!(
+        path.file_name().and_then(|name| name.to_str()) == Some(id),
+        "invalid profile ID `{id}`"
+    );
+    read_profile(&root.join("profiles").join(path))
+        .with_context(|| format!("reading profile `{id}`"))
+}
+
 fn load_dir(dir: &Path) -> Result<Vec<Profile>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,

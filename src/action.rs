@@ -196,6 +196,7 @@ pub(crate) fn can_perform(
         }
 
         Action::NewSplit(_)
+        | Action::NewSplitProfile(..)
         | Action::GotoSplit(_)
         | Action::ToggleSplitZoom
         | Action::ResizeSplit(_)
@@ -242,7 +243,9 @@ pub(crate) fn available(
     tab_count != 0
         && can_perform(action, Some(workspace), renderer, bounds.is_some(), link)
         && match action {
-            Action::NewSplit(_) | Action::ToggleSplitZoom => !workspace.is_floating(focused),
+            Action::NewSplit(_) | Action::NewSplitProfile(..) | Action::ToggleSplitZoom => {
+                !workspace.is_floating(focused)
+            }
             Action::GotoSplit(direction) => bounds.is_some_and(|bounds| {
                 workspace
                     .split_focus_target(*direction, bounds)
@@ -438,7 +441,7 @@ impl Context<'_> {
             }
             Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
-            Action::NewSplit(direction) => {
+            Action::NewSplit(direction) | Action::NewSplitProfile(direction, _) => {
                 if let Some((placement, bounds)) = self.workspace.as_ref().and_then(|workspace| {
                     workspace.preview_split(*direction, self.content_bounds()?)
                 }) {
@@ -447,6 +450,11 @@ impl Context<'_> {
                         bounds,
                         InheritKind::Split,
                     );
+                    if let (Some(launch), Action::NewSplitProfile(_, id)) =
+                        (&mut self.pane_launch, action)
+                    {
+                        launch.profile = Some(id.clone());
+                    }
                 }
             }
             Action::GotoSplit(direction) => {
@@ -739,6 +747,7 @@ impl Context<'_> {
             cwd: self.inherited_cwd(inherit),
             config: self.config.clone(),
             action: None,
+            profile: None,
         })
     }
 
@@ -762,7 +771,11 @@ impl Context<'_> {
         if !inherit {
             return None;
         }
-        self.workspace.as_ref()?.focused().cwd()
+        let session = self.workspace.as_ref()?.focused();
+        match session.profile_environment() {
+            Some(Some(crate::config::profiles::Environment::Local)) | None => session.cwd(),
+            _ => None,
+        }
     }
 
     /// Scroll a fraction of one page (positive values scroll toward newer

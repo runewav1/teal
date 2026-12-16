@@ -33,6 +33,7 @@ pub(crate) struct Launch {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) config: Config,
     pub(crate) action: Option<crate::user_actions::Launch>,
+    pub(crate) profile: Option<String>,
 }
 
 pub(super) struct Completion {
@@ -130,8 +131,19 @@ impl Worker {
                         Job::Launch(launch, config_generation, remaining) => {
                             let (cols, rows, width, height) = launch.grid;
                             let cwd = launch.cwd.filter(|cwd| pwd::is_spawnable_cwd(cwd));
-                            let session = match launch.action {
-                                Some(action) => Session::spawn_action(
+                            let session = match (launch.profile, launch.action) {
+                                (Some(id), _) => {
+                                    crate::config::profiles::load_one(&id).and_then(|profile| {
+                                        Session::spawn_profile(
+                                            launch.grid,
+                                            proxy.clone(),
+                                            &launch.config,
+                                            profile,
+                                            cwd.as_deref(),
+                                        )
+                                    })
+                                }
+                                (None, Some(action)) => Session::spawn_action(
                                     launch.grid,
                                     proxy.clone(),
                                     &launch.config,
@@ -139,7 +151,7 @@ impl Worker {
                                     launch.source,
                                     cwd.as_deref(),
                                 ),
-                                None => Session::spawn_with_config_cwd(
+                                (None, None) => Session::spawn_with_config_cwd(
                                     cols,
                                     rows,
                                     width,

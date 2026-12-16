@@ -696,6 +696,7 @@ pub enum Action {
 
     /// Create a new split.
     NewSplit(SplitDirection),
+    NewSplitProfile(SplitDirection, String),
 
     /// Focus a split.
     GotoSplit(SplitFocusDirection),
@@ -1047,6 +1048,14 @@ impl Action {
                     .transpose()?
                     .unwrap_or_default(),
             )),
+            "new_split_profile" => {
+                let value = required(param)?;
+                let (direction, id) = match value.split_once(':') {
+                    Some((direction, id)) => (SplitDirection::parse(direction)?, id),
+                    None => (SplitDirection::default(), value),
+                };
+                Ok(Self::NewSplitProfile(direction, string(Some(id))?))
+            }
             "goto_split" => Ok(Self::GotoSplit(SplitFocusDirection::parse(required(
                 param,
             )?)?)),
@@ -1313,6 +1322,7 @@ impl Action {
             | Self::MoveTabToNewWindow
             | Self::ToggleTabOverview
             | Self::NewSplit(_)
+            | Self::NewSplitProfile(..)
             | Self::GotoSplit(_)
             | Self::SwapSplit(_)
             | Self::GotoWindow(_)
@@ -1387,6 +1397,7 @@ impl Action {
             Self::SetTabTitle(_) => "set_tab_title",
             Self::SetWindowTitle(_) => "set_window_title",
             Self::NewSplit(_) => "new_split",
+            Self::NewSplitProfile(..) => "new_split_profile",
             Self::GotoSplit(_) => "goto_split",
             Self::SwapSplit(_) => "swap_split",
             Self::GotoWindow(_) => "goto_window",
@@ -1529,6 +1540,7 @@ impl fmt::Display for Action {
             | Self::WriteScreenFile(v)
             | Self::WriteSelectionFile(v) => write!(f, ":{v}"),
             Self::NewSplit(v) => write!(f, ":{v}"),
+            Self::NewSplitProfile(direction, id) => write!(f, ":{direction}:{id}"),
             Self::GotoSplit(v) => write!(f, ":{v}"),
             Self::SwapSplit(v) => write!(f, ":{v}"),
             Self::GotoWindow(v) => write!(f, ":{v}"),

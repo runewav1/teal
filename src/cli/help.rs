@@ -208,11 +208,13 @@ diagnostics through the CLI."
         }
         Action::Profiles => {
             "\
-Usage: teal +profiles
+Usage: teal +profiles [--split[=DIRECTION]]
 
 List terminal profiles from the profiles/ folder in Teal's user config
 directory. Each UTF-8 file is one profile; its filename is its ID.
 Output columns: ID, display name, environment, command (tab-separated).
+With --split, output display-name/action pairs for a picker whose selection
+is passed to teal +action --stdin. The default direction is auto.
 
 Profile keys:
   command      Required launch command

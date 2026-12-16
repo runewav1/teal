@@ -137,6 +137,7 @@ pub struct Session {
     pub(crate) token: u64,
     pub(crate) ssh_pending: bool,
     ssh_parent: Option<Box<Session>>,
+    profile: Option<crate::config::profiles::Profile>,
     pub(crate) program: std::ffi::OsString,
     render_state: RenderState,
     /// Parser and terminal state, shared with the reader and IO threads.
@@ -456,6 +457,52 @@ impl Session {
         Ok(session)
     }
 
+    pub(crate) fn spawn_profile(
+        grid: (u16, u16, u32, u32),
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        profile: crate::config::profiles::Profile,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        use crate::config::profiles::Environment;
+
+        let argv = split_command_line(&profile.command);
+        anyhow::ensure!(
+            argv.first().is_some_and(|program| !program.is_empty()),
+            "profile `{}` requires an executable",
+            profile.id
+        );
+        let cwd = cwd.filter(|_| profile.environment == Some(Environment::Local));
+        let (cols, rows, width, height) = grid;
+        let mut session = Self::spawn_with_config_command_cwd(
+            cols,
+            rows,
+            width,
+            height,
+            proxy,
+            config,
+            Some(&argv),
+            cwd,
+        )?;
+        session.profile = Some(profile);
+        Ok(session)
+    }
+
+    /// `None` denotes an ordinary pane. A command-only profile has no
+    /// declared environment and is not a source for directory inheritance.
+    pub(crate) fn profile_environment(
+        &self,
+    ) -> Option<Option<&crate::config::profiles::Environment>> {
+        use crate::config::profiles::Environment;
+
+        if matches!(self.backend, SessionBackend::Remote { .. }) {
+            return Some(Some(&Environment::Remote));
+        }
+        self.profile
+            .as_ref()
+            .map(|profile| profile.environment.as_ref())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner(
         cols: u16,
@@ -664,6 +711,7 @@ impl Session {
         Self {
             token: 0,
             ssh_pending: false,
+            profile: None,
             ssh_parent: None,
             action: None,
             program,
@@ -1764,7 +1812,6 @@ fn shell_argv(line: &str) -> Vec<String> {
 /// Split a Windows command line: whitespace separates arguments, double
 /// quotes group, `\"` is a literal quote, and backslashes are literal
 /// otherwise.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn split_command_line(line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
