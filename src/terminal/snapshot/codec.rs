@@ -497,13 +497,32 @@ pub fn decode_history(
     terminal: &mut Terminal,
     options: DecodeOptions,
 ) -> Result<()> {
-    let mut reader = record::Reader::new(source);
-    let mut state = HistoryState::from_terminal(terminal, options);
-    while state.next(&mut reader, terminal)?.is_some() {}
-    if reader.position() != source.len() {
-        return Err(Error::TrailingData);
-    }
+    let mut decoder = HistoryDecoder::new(source, terminal, options);
+    while decoder.next(terminal)?.is_some() {}
     Ok(())
+}
+
+/// Restore the portion of a snapshot after READY, one page or image at a time.
+pub(crate) struct HistoryDecoder<'a> {
+    reader: record::Reader<'a>,
+    state: HistoryState,
+}
+
+impl<'a> HistoryDecoder<'a> {
+    pub(crate) fn new(source: &'a [u8], terminal: &Terminal, options: DecodeOptions) -> Self {
+        Self {
+            reader: record::Reader::new(source),
+            state: HistoryState::from_terminal(terminal, options),
+        }
+    }
+
+    pub(crate) fn next(&mut self, terminal: &mut Terminal) -> Result<Option<Progress>> {
+        let progress = self.state.next(&mut self.reader, terminal)?;
+        if progress.is_none() && self.reader.position() != self.reader.source().len() {
+            return Err(Error::TrailingData);
+        }
+        Ok(progress)
+    }
 }
 
 fn decode_impl(source: &[u8], options: DecodeOptions, exact: bool) -> Result<Decoded> {

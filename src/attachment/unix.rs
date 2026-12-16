@@ -119,20 +119,25 @@ fn send_history_and_updates(
     id: PtyId,
     attached: AttachedTerminal,
 ) -> Result<()> {
+    let AttachedTerminal {
+        viewer,
+        snapshot,
+        ready_len,
+        updates,
+    } = attached;
     let result = (|| -> Result<()> {
-        attachment::write_snapshot_history(&mut stream, &attached.snapshot[attached.ready_len..])?;
         let mut reader = stream.try_clone()?;
         reader.set_read_timeout(None)?;
         reader.set_write_timeout(None)?;
         let reader_events = events.clone();
-        let viewer = attached.viewer.clone();
+        let reader_viewer = viewer.clone();
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 while let Ok(Some(request)) = attachment::read_request(&mut reader) {
                     let (reply, response) = mpsc::channel();
                     if !reader_events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
                         id,
-                        viewer: viewer.clone(),
+                        viewer: reader_viewer.clone(),
                         request,
                         reply,
                     })) || !matches!(response.recv(), Ok(Ok(())))
@@ -141,15 +146,17 @@ fn send_history_and_updates(
                     }
                 }
                 let _ = reader.shutdown(Shutdown::Both);
-                detach(&reader_events, id, viewer);
+                detach(&reader_events, id, reader_viewer);
             });
-            let result = attachment::send_updates(&mut stream, attached.updates);
+            let result = attachment::write_snapshot_history(&mut stream, &snapshot[ready_len..]);
+            drop(snapshot);
+            let result = result.and_then(|()| attachment::send_updates(&mut stream, updates));
             let _ = stream.shutdown(Shutdown::Both);
             result
         })?;
         Ok(())
     })();
-    detach(&events, id, attached.viewer);
+    detach(&events, id, viewer);
     result
 }
 

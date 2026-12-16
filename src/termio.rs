@@ -190,19 +190,38 @@ impl Termio {
         Ok(())
     }
 
-    pub(crate) fn apply_history(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
-        snapshot::decode_history(
+    pub(crate) fn begin_history<'a>(&self, bytes: &'a [u8]) -> snapshot::HistoryDecoder<'a> {
+        snapshot::HistoryDecoder::new(
             bytes,
-            &mut self.terminal,
+            &self.terminal,
             snapshot::DecodeOptions {
                 compress_history: true,
                 ..Default::default()
             },
         )
-        .map_err(|error| anyhow::anyhow!("failed to restore terminal history: {error:?}"))?;
+    }
+
+    /// Return whether more history remains, releasing the caller's terminal
+    /// lock between batches so rendering and input can use the ready screen.
+    pub(crate) fn apply_history_batch(
+        &mut self,
+        decoder: &mut snapshot::HistoryDecoder<'_>,
+    ) -> anyhow::Result<bool> {
+        const RECORDS_PER_BATCH: usize = 4;
+        let mut more = true;
+        for _ in 0..RECORDS_PER_BATCH {
+            if decoder
+                .next(&mut self.terminal)
+                .map_err(|error| anyhow::anyhow!("failed to restore terminal history: {error:?}"))?
+                .is_none()
+            {
+                more = false;
+                break;
+            }
+        }
         self.rebind_handler();
         self.dirty = true;
-        Ok(())
+        Ok(more)
     }
 
     pub(crate) fn set_updates(&mut self, viewer: Viewer, sender: UpdateSender) {

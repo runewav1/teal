@@ -220,12 +220,22 @@ impl Updates {
 
     fn apply_to_viewer(&mut self, termio: Weak<Mutex<Termio>>, wake: impl Fn()) -> Result<()> {
         let history = self.read_history()?;
-        if let Some(handle) = termio.upgrade() {
-            termio::lock(&handle).apply_history(&history)?;
-            wake();
-        } else {
+        let Some(handle) = termio.upgrade() else {
             return Ok(());
+        };
+        let mut decoder = termio::lock(&handle).begin_history(&history);
+        drop(handle);
+        loop {
+            let Some(handle) = termio.upgrade() else {
+                return Ok(());
+            };
+            let more = termio::lock(&handle).apply_history_batch(&mut decoder)?;
+            wake();
+            if !more {
+                break;
+            }
         }
+        drop(history);
         while let Some(update) = self.read()? {
             let Some(handle) = termio.upgrade() else {
                 break;
