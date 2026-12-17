@@ -6243,12 +6243,41 @@ const fn compression_overhead() -> usize {
         + 2 * std::mem::size_of::<usize>()
 }
 
-const fn compression_required_scratch(raw_len: usize) -> Option<usize> {
-    let overhead = compression_overhead();
-    if raw_len <= overhead {
-        return Some(0);
+struct CompressionScratch {
+    output: Box<[u8]>,
+    table: Box<lz4::HashTable>,
+}
+
+impl CompressionScratch {
+    fn new(size: usize) -> Self {
+        Self {
+            output: vec![0; size].into_boxed_slice(),
+            table: Box::new([0; lz4::HASH_TABLE_SIZE]),
+        }
     }
-    Some(raw_len - overhead - 1)
+
+    fn encode(&mut self, bytes: &[u8]) -> Option<Box<[u8]>> {
+        // Even with a larger workspace, require a net saving for this page.
+        let limit = bytes.len().checked_sub(compression_overhead() + 1)?;
+        let output = &mut self.output[..limit];
+        let len = lz4::compress(bytes, output, &mut self.table).ok()?;
+        Some(Box::from(&output[..len]))
+    }
+}
+
+fn compress_page_bytes(bytes: &[u8]) -> Option<Box<[u8]>> {
+    // Retain at most one standard workspace across all panes. Never wait for
+    // another terminal's compression while holding the current terminal lock.
+    static SCRATCH: std::sync::Mutex<Option<CompressionScratch>> = std::sync::Mutex::new(None);
+    let size = std_size();
+    if bytes.len() <= size
+        && let Ok(mut slot) = SCRATCH.try_lock()
+    {
+        return slot
+            .get_or_insert_with(|| CompressionScratch::new(size))
+            .encode(bytes);
+    }
+    CompressionScratch::new(bytes.len()).encode(bytes)
 }
 
 impl PageList {
@@ -6369,49 +6398,22 @@ impl PageList {
     }
 
     fn compress_page(&mut self, id: NodeId) -> bool {
-        if self.node(id).is_compressed() {
-            return false;
-        }
-
-        let (raw_len, required, ptr) = {
-            let Some(page) = self.page_if_resident(id) else {
-                return false;
-            };
-            let raw_len = Page::layout(page.capacity).total_size;
-            let Some(required) = compression_required_scratch(raw_len) else {
-                return false;
-            };
-            if required == 0 {
-                return false;
-            }
-            (
-                raw_len,
-                required,
-                std::ptr::NonNull::new(page.memory).expect("missing page backing"),
-            )
-        };
-
-        // SAFETY: the resident page owns `raw_len` bytes at `ptr`.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), raw_len) };
-        let mut scratch = vec![0u8; required];
-        let mut table: Box<lz4::HashTable> = Box::new([0u32; lz4::HASH_TABLE_SIZE]);
-
-        let encoded_len = match lz4::compress(bytes, &mut scratch, &mut table) {
-            Ok(len) => len,
-            Err(_) => return false,
-        };
-
-        if std::mem::size_of::<CompressedPage>() + encoded_len
-            >= std::mem::size_of::<Page>() + raw_len
-        {
-            return false;
-        }
-
         if !terminal_mem::can_reclaim(terminal_mem::DecommitMode::Strict) {
             return false;
         }
 
-        let encoded = scratch[..encoded_len].to_vec().into_boxed_slice();
+        let Some(page) = self.page_if_resident(id) else {
+            return false;
+        };
+        let raw_len = Page::layout(page.capacity).total_size;
+        let ptr = std::ptr::NonNull::new(page.memory).expect("missing page backing");
+
+        // SAFETY: the resident page owns `raw_len` bytes at `ptr`.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), raw_len) };
+        let Some(encoded) = compress_page_bytes(bytes) else {
+            return false;
+        };
+
         // SAFETY: the node owns the entire page range. It will only be read
         // after recommitting and decoding, or via a separate decoded page.
         if !unsafe { PageAlloc::discard(ptr, raw_len) } {
@@ -13812,6 +13814,23 @@ mod stage10_tests {
         for b in compressed.encoded.iter_mut() {
             *b ^= 0xFF;
         }
+    }
+
+    #[test]
+    fn compression_scratch_preserves_page_limits_across_reuse() {
+        let mut scratch = CompressionScratch::new(8192);
+        let first = scratch.encode(&[42; 8192]).unwrap();
+
+        // This fits the workspace but would expand the smaller page.
+        let unique: [u8; 256] = std::array::from_fn(|i| i as u8);
+        assert!(scratch.encode(&unique).is_none());
+        let second = scratch.encode(&[17; 4096]).unwrap();
+
+        let mut restored = [0; 8192];
+        lz4::decompress(&first, &mut restored).unwrap();
+        assert_eq!(restored, [42; 8192]);
+        lz4::decompress(&second, &mut restored[..4096]).unwrap();
+        assert_eq!(restored[..4096], [17; 4096]);
     }
 
     #[test]
