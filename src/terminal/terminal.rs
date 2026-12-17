@@ -3173,34 +3173,36 @@ impl Terminal {
         let (start, end) = match mode {
             csi::EraseLine::Right => {
                 let mut start = x;
-                let row = self.screens.active_mut().cursor_row_and_cell();
-                // SAFETY: the cell belongs to the cursor row.
-                if start > 0 && unsafe { (*row.cell).wide() } == Wide::SpacerTail {
-                    start -= 1;
+                if start > 0 {
+                    let cell = self.screens.active_mut().pages.pin_row_and_cell(pin).cell;
+                    // SAFETY: the cell belongs to the cursor row.
+                    if unsafe { (*cell).wide() } == Wide::SpacerTail {
+                        start -= 1;
+                    }
                 }
-                self.screens.active_mut().cursor_reset_wrap();
+                self.screens.active_mut().cursor_reset_wrap_at(pin);
                 (start, usize::from(self.cols))
             }
             csi::EraseLine::Left => {
                 let mut end = x + 1;
-                let row = self.screens.active_mut().cursor_row_and_cell();
+                let cell = self.screens.active_mut().pages.pin_row_and_cell(pin).cell;
                 // SAFETY: the cell belongs to the cursor row.
-                if unsafe { (*row.cell).wide() } == Wide::Wide {
+                if unsafe { (*cell).wide() } == Wide::Wide {
                     end += 1;
                 }
                 (0, end.min(usize::from(self.cols)))
             }
             csi::EraseLine::Complete => {
-                self.screens.active_mut().cursor_reset_wrap();
+                self.screens.active_mut().cursor_reset_wrap_at(pin);
                 (0, usize::from(self.cols))
             }
             _ => return,
         };
 
         self.screens.active_mut().cursor.pending_wrap = false;
-        self.screens.active_mut().cursor_mark_dirty();
         let protected =
             self.screens.active().protected_mode == ansi::ProtectedMode::Iso || protected_req;
+        // Clearing the range marks the cursor row dirty.
         self.clear_cells_at(pin, start, end, protected, false);
     }
 

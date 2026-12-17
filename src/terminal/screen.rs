@@ -1009,9 +1009,14 @@ impl Screen {
 
     /// Reset the cursor row's wrap state and the pending wrap flag.
     pub fn cursor_reset_wrap(&mut self) {
+        let pin = self.cursor_pin();
+        self.cursor_reset_wrap_at(pin);
+    }
+
+    /// Reset the wrap state at a known cursor pin.
+    pub(crate) fn cursor_reset_wrap_at(&mut self, pin: Pin) {
         self.cursor.pending_wrap = false;
 
-        let pin = self.cursor_pin();
         let rac = self.pages.pin_row_and_cell(pin);
         // SAFETY: `rac.row` belongs to the cursor page.
         if !unsafe { (*rac.row).wrap() } {
@@ -1584,12 +1589,25 @@ impl Screen {
     ) {
         let cols = self.pages.node_cols(pin.node);
         let end = end.min(cols);
-        if start >= end
-            || !self.pages.pin_cells(pin, CellSubset::All)[start..end]
-                .iter()
-                .any(|cell| cell.is_text_block())
-        {
+        if start >= end {
             return;
+        }
+        let page = self.pages.page(pin.node);
+        let row = page.get_row(usize::from(pin.y));
+        // SAFETY: `row` belongs to this page and `start..end` is within its
+        // columns.
+        unsafe {
+            if (*row).blank() {
+                return;
+            }
+            let cells = page.get_cells(row);
+            // A fixed reduction lets LLVM vectorize the flag test.
+            let bits = cells[start..end]
+                .iter()
+                .fold(0, |bits, cell| bits | cell.bits());
+            if bits & Cell::MASK_TEXT_BLOCK == 0 {
+                return;
+            }
         }
         for x in start..end {
             pin.x = x as CellCountInt;
