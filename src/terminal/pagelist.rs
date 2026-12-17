@@ -1364,6 +1364,9 @@ impl PageList {
     }
 
     fn unlink(&mut self, id: NodeId) {
+        // Removal alone doesn't advance page_serial. Don't resume through
+        // a detached slot, even if the active and visible pages didn't move.
+        self.page_compression.resume = None;
         let prev = self.node(id).prev;
         let next = self.node(id).next;
         if let Some(prev) = prev {
@@ -1671,6 +1674,7 @@ struct IncrementalCompressionState {
     activity_serial: u64,
     last_serial: Option<u64>,
     next_serial: u64,
+    resume: Option<CompressionIterator>,
 }
 
 impl IncrementalCompressionState {
@@ -6192,6 +6196,7 @@ impl PageList {
 const INCREMENTAL_COMPRESSION_MAX_INSPECTED: usize = 8;
 
 /// Iterate complete historical pages that do not intersect the viewport.
+#[derive(Debug, Clone, Copy)]
 struct CompressionIterator {
     current: Option<NodeId>,
     active: NodeId,
@@ -6203,17 +6208,52 @@ impl CompressionIterator {
     fn init(list: &PageList) -> Self {
         let first = list.first.expect("empty page list");
         let active = list.get_top_left(Tag::Active).node;
-        let viewport_first = list.get_top_left(Tag::Viewport).node;
-        let viewport_last = list
-            .get_bottom_right(Tag::Viewport)
-            .map(|pin| pin.node)
-            .unwrap_or(viewport_first);
+        let (viewport_first, viewport_last) = if list.viewport == Viewport::Active {
+            (active, list.last.expect("empty page list"))
+        } else {
+            let first = list.get_top_left(Tag::Viewport).node;
+            let last = list
+                .get_bottom_right(Tag::Viewport)
+                .map_or(first, |pin| pin.node);
+            (first, last)
+        };
         Self {
             current: Some(first),
             active,
             viewport_first,
             viewport_last,
         }
+    }
+
+    fn resume(list: &PageList) -> Self {
+        let state = &list.page_compression;
+        let mut it = Self::init(list);
+        // Allocations and layout changes advance page_serial; unlink clears
+        // the cache. Ordinary output within the tail page needs no rescan.
+        if let Some(saved) = state.resume
+            && list.page_serial == state.next_serial
+            && saved.active == it.active
+            && saved.viewport_first == it.viewport_first
+            && saved.viewport_last == it.viewport_last
+        {
+            return saved;
+        }
+
+        // After an edit, preserve progress only if the old marker is still
+        // eligible and no newer page precedes it.
+        if let Some(last_serial) = state.last_serial {
+            while let Some(node) = it.next(list) {
+                let serial = list.node(node).serial;
+                if serial >= state.next_serial {
+                    break;
+                }
+                if serial == last_serial {
+                    return it;
+                }
+            }
+            it.current = list.first;
+        }
+        it
     }
 
     fn next(&mut self, list: &PageList) -> Option<NodeId> {
@@ -6338,25 +6378,7 @@ impl PageList {
             return IncrementalCompressionResult::Unsupported;
         }
 
-        let mut it = CompressionIterator::init(self);
-        if let Some(last_serial) = self.page_compression.last_serial {
-            let mut found = false;
-            while let Some(node) = it.next(self) {
-                if self.node(node).serial >= self.page_compression.next_serial {
-                    break;
-                }
-                if self.node(node).serial != last_serial {
-                    continue;
-                }
-                found = true;
-                break;
-            }
-            if !found {
-                self.page_compression.last_serial = None;
-                it = CompressionIterator::init(self);
-            }
-        }
-
+        let mut it = CompressionIterator::resume(self);
         self.page_compression.next_serial = self.page_serial;
 
         let mut inspected = 0usize;
@@ -6378,6 +6400,7 @@ impl PageList {
         }
 
         if !it.done() {
+            self.page_compression.resume = Some(it);
             return IncrementalCompressionResult::Pending;
         }
 
@@ -10071,6 +10094,7 @@ mod stage5_tests {
             activity_serial: 42,
             last_serial: Some(42),
             next_serial: 43,
+            resume: None,
         };
 
         s.page_compression = state;
@@ -10123,6 +10147,7 @@ mod stage5_tests {
             activity_serial: 42,
             last_serial: Some(7),
             next_serial: 8,
+            resume: None,
         };
 
         s.page_compression = state;
@@ -10139,6 +10164,41 @@ mod stage5_tests {
         assert_eq!(s.page_compression.next_serial, 8);
         let _ = clamped;
         s.deinit();
+    }
+
+    #[test]
+    #[ignore = "release incremental compression benchmark"]
+    fn benchmark_incremental_compression_traversal() {
+        use std::time::Instant;
+
+        let mut list = init(80, 24);
+        for pages in [64, 256, 1024] {
+            while list.total_pages() <= pages {
+                let mut allocation = list.allocate_page(initial_capacity(80)).unwrap();
+                allocation.page().size.rows = 1;
+                allocation
+                    .finalize(
+                        AllocationLocation::Prepend,
+                        FinalizeOptions { compress: true },
+                    )
+                    .unwrap();
+            }
+            // Already compressed: time the two incremental passes, not LZ4.
+            assert_eq!(list.memory_stats().compressed_pages, pages);
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                for _ in 0..50 {
+                    assert_eq!(
+                        list.compress(CompressionMode::Drain),
+                        IncrementalCompressionResult::Complete
+                    );
+                }
+                samples.push(start.elapsed() / 50);
+            }
+            samples.sort_unstable();
+            eprintln!("pages={pages} median={:?}", samples[5]);
+        }
     }
 
     #[test]
@@ -10218,6 +10278,30 @@ mod stage5_tests {
         );
         assert!(s.node(second).is_compressed());
         s.deinit();
+    }
+
+    #[test]
+    fn incremental_compression_survives_pruning_the_next_page_without_allocation() {
+        let mut list = init(80, 24);
+        grow_cold_pages(&mut list, 4);
+        let generation = list.page_serial();
+        let first = list.first().unwrap();
+        let next = list.next_node(first).unwrap();
+        let survivor = list.next_node(next).unwrap();
+        assert_eq!(
+            list.compress(CompressionMode::Incremental),
+            IncrementalCompressionResult::Pending
+        );
+        assert!(list.node(first).is_compressed());
+
+        list.set_max_bytes(Some(list.page_size() - 2 * std_size()));
+        assert_eq!(list.first(), Some(survivor));
+        assert_eq!(list.page_serial(), generation);
+        assert_eq!(
+            list.compress(CompressionMode::Incremental),
+            IncrementalCompressionResult::Pending
+        );
+        assert!(list.node(survivor).is_compressed());
     }
 
     #[test]
@@ -10323,6 +10407,7 @@ mod stage5_tests {
             activity_serial: s.compression_activity(),
             last_serial: Some(s.node(marker).serial),
             next_serial: s.page_serial(),
+            resume: None,
         };
 
         let activity = s.page_compression.activity_serial;
