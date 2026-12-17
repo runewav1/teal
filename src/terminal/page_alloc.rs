@@ -16,6 +16,17 @@ use std::ptr::NonNull;
 pub struct PageAlloc;
 
 impl PageAlloc {
+    /// Whether a successful discard/restore cycle supplies fresh zeros.
+    /// Windows decommits, Linux/Android use MADV_DONTNEED, and FreeBSD
+    /// replaces the mapping. Darwin's reusable pages can retain old bytes.
+    pub(crate) const RESTORES_ZEROED: bool = cfg!(any(
+        test,
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    ));
+
     /// Allocate `size` zero-filled bytes aligned to `align`.
     ///
     /// Returns `None` when the requested layout is invalid or the allocator

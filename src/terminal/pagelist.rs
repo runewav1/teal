@@ -20,9 +20,8 @@
 //!   [`std::collections::HashMap`].
 //! - `simd`/`fastmem` helpers become scalar standard-library loops and
 //!   `slice::rotate_left`.
-//! - Page pooling is an owned `Vec<Page>` free list instead of an
-//!   `UntouchedPool`. Items are still zeroed and decommitted before being
-//!   returned, and only `page_preheat` idle items are retained.
+//! - The page pool retains up to `PAGE_PREHEAT` idle standard allocations,
+//!   either zeroed or discarded, without keeping their old page layouts.
 //! - Compression stores the moved page value plus the encoded block directly.
 //!   This preserves the retained mapping and infallible restoration contract;
 //!   the codec and break-even policy mirror `compress/page.zig`.
@@ -536,6 +535,36 @@ pub enum CellSubset {
 /// which matters for scrollback with many pages.
 const NODES_PER_CHUNK: usize = 8;
 
+/// A standard allocation, zeroed except for a possibly discarded prefix.
+/// A smaller layout never writes beyond its prefix, so the next layout can
+/// safely grow without clearing the untouched tail.
+struct IdlePage {
+    memory: std::ptr::NonNull<u8>,
+    discarded: usize,
+}
+
+impl IdlePage {
+    fn free(self) {
+        // SAFETY: idle entries exclusively own a standard allocation.
+        unsafe { PageAlloc::free(self.memory, std_size(), PAGE_SIZE_MIN) };
+    }
+
+    fn into_zeroed(self) -> Option<std::ptr::NonNull<u8>> {
+        if self.discarded != 0 {
+            // SAFETY: this is the exact prefix discarded before pooling.
+            if !unsafe { PageAlloc::restore(self.memory, self.discarded) } {
+                self.free();
+                return None;
+            }
+            if !PageAlloc::RESTORES_ZEROED {
+                // SAFETY: the restored prefix is writable again.
+                unsafe { self.memory.as_ptr().write_bytes(0, self.discarded) };
+            }
+        }
+        Some(self.memory)
+    }
+}
+
 /// An owned memory pool shared by pages, nodes, and pins.
 pub struct MemoryPool {
     /// Stable chunked slot arena for nodes.
@@ -550,7 +579,7 @@ pub struct MemoryPool {
     /// Free node slots.
     free_nodes: Vec<NodeId>,
     /// Idle standard-size page items.
-    pages: Vec<Page>,
+    pages: Vec<IdlePage>,
     /// Slot arena for tracked pins.
     pins: Vec<Option<Pin>>,
     /// Free pin slots.
@@ -560,27 +589,23 @@ pub struct MemoryPool {
 impl MemoryPool {
     /// Create a pool with `preheat` idle standard-size page items.
     pub fn init(preheat: usize) -> Result<Self, PageError> {
-        let mut pages = Vec::with_capacity(preheat);
-        for _ in 0..preheat {
-            match Page::init(STD_CAPACITY) {
-                Ok(page) => pages.push(page),
-                Err(err) => {
-                    for mut page in pages {
-                        page.deinit();
-                    }
-                    return Err(err.into());
-                }
-            }
-        }
-
-        Ok(Self {
+        let mut pool = Self {
             nodes: Vec::with_capacity(NODE_PREHEAT.min(NODES_PER_CHUNK)),
             next_node: 0,
             free_nodes: Vec::new(),
-            pages,
+            pages: Vec::with_capacity(preheat),
             pins: Vec::with_capacity(PIN_PREHEAT),
             free_pins: Vec::new(),
-        })
+        };
+        for _ in 0..preheat {
+            let memory =
+                PageAlloc::alloc(std_size(), PAGE_SIZE_MIN).ok_or(PageError::OutOfMemory)?;
+            pool.pages.push(IdlePage {
+                memory,
+                discarded: 0,
+            });
+        }
+        Ok(pool)
     }
 
     /// Create an empty pool without preheated pages.
@@ -607,8 +632,8 @@ impl MemoryPool {
         }
         self.next_node = 0;
         self.free_nodes.clear();
-        for mut page in self.pages.drain(..) {
-            free_page_alloc(&mut page, Owned::Pool);
+        for page in self.pages.drain(..) {
+            page.free();
         }
         self.pins.clear();
         self.free_pins.clear();
@@ -624,8 +649,7 @@ impl MemoryPool {
         };
 
         while self.pages.len() > retain {
-            let mut page = self.pages.pop().expect("page pool non-empty");
-            free_page_alloc(&mut page, Owned::Pool);
+            self.pages.pop().expect("page pool non-empty").free();
             reclaimed = true;
         }
 
@@ -1397,20 +1421,16 @@ fn create_page_ext(
     let pooled = !exact_size && layout.total_size <= std_size();
     let (page, item_size, owned) = if pooled {
         let size = std_size();
-        let memory = if let Some(page) = pool.pages.pop() {
-            // The recycled item can have a different layout from the new
-            // page. Clear the entire range the new layout will use.
-            unsafe { std::ptr::write_bytes(page.memory, 0, layout.total_size) };
-            page.memory
-        } else {
-            PageAlloc::alloc(size, PAGE_SIZE_MIN)
-                .ok_or(PageError::OutOfMemory)?
-                .as_ptr()
-        };
+        let memory = pool
+            .pages
+            .pop()
+            .and_then(IdlePage::into_zeroed)
+            .or_else(|| PageAlloc::alloc(size, PAGE_SIZE_MIN))
+            .ok_or(PageError::OutOfMemory)?;
 
         // SAFETY: both paths supply an aligned standard-size allocation
         // with at least `layout.total_size` zeroed bytes.
-        let page = unsafe { Page::init_buf(size::OffsetBuf::init(memory), layout) };
+        let page = unsafe { Page::init_buf(size::OffsetBuf::init(memory.as_ptr()), layout) };
         (page, size, Owned::Pool)
     } else {
         let page = Page::init(cap)?;
@@ -1428,7 +1448,7 @@ fn create_page_ext(
 enum DestroyMode {
     /// Decommit the item and keep it for reuse.
     Reclaim,
-    /// Zero the item and keep it for reuse.
+    /// Zero resident items for reuse; keep discarded items cold.
     Retain,
     /// Free the item without restoring compressed backing.
     Release,
@@ -1451,42 +1471,27 @@ impl PageList {
 
         let keep_in_pool = node.owned == Owned::Pool
             && mode != DestroyMode::Release
-            && self.pool.pages.len() < PAGE_PREHEAT
-            && node.prepare_backing_for_reuse();
+            && self.pool.pages.len() < PAGE_PREHEAT;
+        let compressed = node.is_compressed();
         let mut page = node.take_page();
-        match node.owned {
-            Owned::Pool => {
-                if !keep_in_pool {
-                    free_page_alloc(&mut page, Owned::Pool);
-                } else {
-                    match mode {
-                        DestroyMode::Reclaim => {
-                            // SAFETY: the page owns a live mapping of this
-                            // layout length.
-                            let bytes = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    page.memory,
-                                    Page::layout(page.capacity).total_size,
-                                )
-                            };
-                            let _ = terminal_mem::decommit(
-                                terminal_mem::DecommitMode::Zero,
-                                bytes,
-                                bytes.len(),
-                            );
-                        }
-                        DestroyMode::Retain => {
-                            let len = Page::layout(page.capacity).total_size;
-                            unsafe { std::ptr::write_bytes(page.memory, 0, len) };
-                        }
-                        DestroyMode::Release => unreachable!("released pages are not pooled"),
-                    }
-                    // The retained item is zeroed (or decommitted) and will
-                    // be fully re-laid out by `create_page_ext` before reuse.
-                    self.pool.pages.push(page);
-                }
-            }
-            Owned::Heap => free_page_alloc(&mut page, Owned::Heap),
+        if keep_in_pool {
+            let memory = std::ptr::NonNull::new(page.memory).expect("missing page backing");
+            let len = Page::layout(page.capacity).total_size;
+            // Compressed pages already discarded this prefix. Leave it alone
+            // until checkout, even when the caller would retain a live page.
+            // SAFETY: only resident pages reach discard and own this prefix.
+            let discarded = if compressed
+                || (mode == DestroyMode::Reclaim && unsafe { PageAlloc::discard(memory, len) })
+            {
+                len
+            } else {
+                // SAFETY: retained pages and failed discards remain writable.
+                unsafe { memory.as_ptr().write_bytes(0, len) };
+                0
+            };
+            self.pool.pages.push(IdlePage { memory, discarded });
+        } else {
+            free_page_alloc(&mut page, node.owned);
         }
 
         self.pool.free_node(id);
@@ -3664,11 +3669,14 @@ impl PageList {
                     // Reuse the removed item for the new last page.
                     let mut node = self.pool.take_node(first).expect("invalid node");
                     self.page_size = self.page_size.saturating_sub(std_size());
+                    let was_compressed = node.is_compressed();
                     let mut page = node.take_page();
                     let len = Page::layout(page.capacity).total_size;
                     // SAFETY: the pool item owns at least `len` bytes.
                     unsafe {
-                        std::ptr::write_bytes(page.memory, 0, len);
+                        if !PageAlloc::RESTORES_ZEROED || !was_compressed {
+                            std::ptr::write_bytes(page.memory, 0, len);
+                        }
                         page = Page::init_buf(size::OffsetBuf::init(page.memory), layout);
                     }
                     page.size.rows = 1;
@@ -6945,6 +6953,78 @@ mod stage1_tests {
         );
         assert!(s.total_pages() >= 2);
         s.deinit();
+    }
+
+    #[test]
+    #[ignore = "release page recycling benchmark"]
+    fn benchmark_page_recycling() {
+        use std::time::Instant;
+
+        // Test builds simulate discard with a zero fill, so this measures
+        // recycling work, not OS decommit/recommit latency.
+        let mut list = init(80, 24);
+        let cap = initial_capacity(80);
+        for mode in [DestroyMode::Retain, DestroyMode::Reclaim] {
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                for _ in 0..1000 {
+                    let id = list.create_page_node(cap).unwrap();
+                    let page = list.page(id);
+                    page.size.rows = 1;
+                    // Dirty one cell and make the initialized layout observable.
+                    unsafe { (*page.get_row_and_cell(0, 0).cell).set_codepoint(65) };
+                    std::hint::black_box(page);
+                    list.destroy_node_ext(id, mode, true);
+                }
+                samples.push(start.elapsed() / 1000);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{mode:?} bytes={} median={:?}",
+                Page::layout(cap).total_size,
+                samples[5]
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_backing_matches_fresh_pages_across_layout_changes() {
+        let mut list = init(80, 24);
+        let mut preheated = MemoryPool::init(1).unwrap();
+        list.pool.pages.append(&mut preheated.pages);
+        let backing = list.pool.pages[0].memory.as_ptr();
+        let small = Capacity {
+            rows: 8,
+            ..STD_CAPACITY
+        };
+
+        for (cap, mode, compress) in [
+            (STD_CAPACITY, DestroyMode::Retain, false),
+            (small, DestroyMode::Reclaim, false),
+            (STD_CAPACITY, DestroyMode::Reclaim, true),
+            (small, DestroyMode::Retain, true),
+            (STD_CAPACITY, DestroyMode::Release, false),
+        ] {
+            let id = list.create_page_node(cap).unwrap();
+            let page = list.page(id);
+            assert_eq!(page.memory, backing);
+            let fresh = Page::init(cap).unwrap();
+            let len = Page::layout(cap).total_size;
+            // SAFETY: both allocations have this layout and are initialized.
+            unsafe {
+                assert!(
+                    std::slice::from_raw_parts(page.memory, len)
+                        == std::slice::from_raw_parts(fresh.memory, len)
+                );
+                // Dirty even the padding. Retirement uses only page metadata.
+                page.memory.write_bytes(0x5a, len);
+            }
+            if compress {
+                assert!(list.compress_page(id));
+            }
+            list.destroy_node_ext(id, mode, true);
+        }
     }
 
     #[test]
@@ -13467,18 +13547,16 @@ mod stage8_tests {
     #[test]
     fn memory_pool_never_touches_idle_page_memory() {
         let mut s = init(80, 24);
-        grow_cold_pages(&mut s, 1);
-        s.erase_history(None);
-        let page = s.pool.pages.pop().unwrap();
-        let len = Page::layout(page.capacity).total_size;
-        let ptr = page.memory;
+        let id = s.create_page_node(STD_CAPACITY).unwrap();
+        s.destroy_node_ext(id, DestroyMode::Retain, true);
+        let len = std_size();
+        let ptr = s.pool.pages.last().unwrap().memory.as_ptr();
         unsafe {
             std::ptr::write_bytes(ptr, 0x5A, len);
         }
-        s.pool.pages.push(page);
         s.pool.reset(ResetMode::RetainCapacity);
         let page = &s.pool.pages[s.pool.pages.len() - 1];
-        let bytes = unsafe { std::slice::from_raw_parts(page.memory, len) };
+        let bytes = unsafe { std::slice::from_raw_parts(page.memory.as_ptr(), len) };
         assert!(bytes.iter().all(|b| *b == 0x5A));
         s.deinit();
     }
