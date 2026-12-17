@@ -1193,11 +1193,18 @@ pub(crate) fn paste_text(
         return false;
     }
 
-    let bytes = winit_bridge::encode_paste(&mut data, opts);
+    // The unbracketed encoder sanitizes the clipboard buffer in place.
+    // Only a bracketed paste needs a new buffer to carry its frame.
+    let bytes = if opts.bracketed {
+        winit_bridge::encode_paste(&mut data, opts)
+    } else {
+        paste::encode(&mut data, opts);
+        data
+    };
     if bytes.is_empty() {
         return false;
     }
-    if let Err(err) = session.write_input(&bytes) {
+    if let Err(err) = session.write_owned_input(bytes) {
         eprintln!("teal: paste write failed: {err}");
         return false;
     }

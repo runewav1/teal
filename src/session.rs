@@ -1498,9 +1498,16 @@ impl Session {
     /// blocks on the PTY. DEC linefeed mode is read under the terminal lock
     /// and travels with the message.
     pub fn write_input(&mut self, data: &[u8]) -> io::Result<()> {
-        let linefeed = data.contains(&b'\r')
-            && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed));
-        self.io.write(data, linefeed)
+        self.io.write(data, self.input_linefeed(data))
+    }
+
+    pub(crate) fn write_owned_input(&self, data: Vec<u8>) -> io::Result<()> {
+        let linefeed = self.input_linefeed(&data);
+        self.io.write_owned(data, linefeed)
+    }
+
+    fn input_linefeed(&self, data: &[u8]) -> bool {
+        data.contains(&b'\r') && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed))
     }
 
     pub(crate) fn write_action_paste(&mut self, text: String) -> io::Result<()> {

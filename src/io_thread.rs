@@ -177,10 +177,11 @@ pub struct IoWriter {
 impl IoWriter {
     /// Write input to the child, expanding CR to CRLF when `linefeed` is on.
     pub fn write(&self, data: &[u8], linefeed: bool) -> io::Result<()> {
-        self.send(Message::Write(InputWrite::Bytes {
-            request: WriteRequest::new(data),
-            linefeed,
-        }))
+        self.write_request(WriteRequest::new(data), linefeed)
+    }
+
+    fn write_request(&self, request: WriteRequest, linefeed: bool) -> io::Result<()> {
+        self.send(Message::Write(InputWrite::Bytes { request, linefeed }))
     }
 
     /// Write terminal effect output (DSR, DA, clipboard replies). These are
@@ -276,6 +277,11 @@ impl IoThread {
 
     pub(crate) fn write(&self, bytes: &[u8], linefeed: bool) -> io::Result<()> {
         self.writer.write(bytes, linefeed)
+    }
+
+    pub(crate) fn write_owned(&self, bytes: Vec<u8>, linefeed: bool) -> io::Result<()> {
+        self.writer
+            .write_request(WriteRequest::Owned(bytes), linefeed)
     }
 
     pub(crate) fn write_action_paste(&self, text: String) -> io::Result<()> {
@@ -600,11 +606,13 @@ mod tests {
         )
         .unwrap();
         thread.writer().write(b"a\rb\r\nc", true).unwrap();
+        thread.write_owned(b"\rraw".to_vec(), false).unwrap();
+        thread.write_owned(b"\rpaste".to_vec(), true).unwrap();
         drop(thread);
         // Every CR becomes CRLF, including the CR of an existing CRLF; this
         // matches Ghostty's `Exec.queueWrite`, which replaces the byte rather
         // than the pair.
-        assert_eq!(buffer.take(), b"a\r\nb\r\n\nc");
+        assert_eq!(buffer.take(), b"a\r\nb\r\n\nc\rraw\r\npaste");
     }
 
     #[test]
