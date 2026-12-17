@@ -2999,6 +2999,68 @@ mod tests {
     // ---- Basic terminal actions -----------------------------------------
 
     #[test]
+    #[ignore = "release VT throughput benchmark"]
+    fn benchmark_terminal_core() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Keep dispatch observable without allocating a list of actions.
+        struct Sink;
+        impl stream::Handler for Sink {
+            fn vt(&mut self, action: stream::Action) {
+                black_box(action);
+            }
+            fn print(&mut self, cp: u32) {
+                black_box(cp);
+            }
+            fn print_ascii(&mut self, bytes: &[u8]) {
+                black_box(bytes);
+            }
+            fn print_slice(&mut self, cps: &[u32]) {
+                black_box(cps);
+            }
+            fn csi_dispatch_borrowed(&mut self, csi: super::super::parser::CsiRef<'_>) -> bool {
+                black_box(csi);
+                true
+            }
+        }
+
+        fn throughput(data: &[u8], chunk: usize, mut feed: impl FnMut(&[u8])) -> f64 {
+            let mut samples = [0.0; 9];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for bytes in data.chunks(chunk) {
+                    feed(black_box(bytes));
+                }
+                *sample = data.len() as f64 / start.elapsed().as_secs_f64() / 1048576.0;
+            }
+            samples.sort_unstable_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        }
+
+        for (name, unit) in [
+            ("ascii", &b"abcdefghijklmnopqrstuvwxyz0123456789"[..]),
+            ("lines", b"short line\r\n"),
+            ("styled", b"\x1b[1;31merror:\x1b[0m missing argument\r\n"),
+            ("redraw", b"\x1b[4;8H\x1b[Kprogress: 75%"),
+            ("mixed", "café: тест 你好 e\u{301} 👩‍💻\r\n".as_bytes()),
+            ("cjk", "日本語中文한국어".as_bytes()),
+            ("invalid", b"\xff"),
+        ] {
+            let data = unit.repeat(128 * 1024 / unit.len());
+            for chunk in [4096, crate::session::PTY_READ_SIZE] {
+                let mut parser = stream::Stream::new(stream::Options::new(Sink));
+                let parse = throughput(&data, chunk, |bytes| parser.next_slice(bytes));
+                let mut t = terminal(120, 40);
+                let mut core = stream_with(&mut t, |_| {});
+                let full = throughput(&data, chunk, |bytes| core.next_slice_with(bytes, &mut t));
+                assert!(parser.ground() && core.ground() && !core.handler.semantic_failure);
+                eprintln!("{name:8} {chunk:5} bytes: parser {parse:8.2} core {full:8.2} MiB/s");
+            }
+        }
+    }
+
+    #[test]
     fn basic_print() {
         reset();
         let mut t = terminal(10, 10);
