@@ -3046,6 +3046,7 @@ mod tests {
             ("mixed", "café: тест 你好 e\u{301} 👩‍💻\r\n".as_bytes()),
             ("cjk", "日本語中文한국어".as_bytes()),
             ("invalid", b"\xff"),
+            ("truncated", b"\xe2\x82!"),
         ] {
             let data = unit.repeat(128 * 1024 / unit.len());
             for chunk in [4096, crate::session::PTY_READ_SIZE] {

@@ -1160,6 +1160,7 @@ impl<H: Handler> Stream<H> {
     /// Process ground-state input, batching printable runs.
     fn consume_ground(&mut self, input: &[u8]) -> usize {
         let mut offset = 0;
+        let mut text_end = 0;
         while offset < input.len() {
             // SIMD fast path: print a leading run of printable ASCII without
             // touching the UTF-8 decoder. Skip it while a codepoint is split
@@ -1186,13 +1187,20 @@ impl<H: Handler> Stream<H> {
                         offset += 1;
                         continue;
                     }
-                    _ => {
-                        let run = self.consume_utf8_run(&input[offset..]);
+                    0xC2..=0xF4 if input.len() - offset >= 16 && crate::simd::simd_enabled() => {
+                        // A malformed sequence can end the valid prefix early.
+                        // Reuse the C0 boundary across retries rather than
+                        // rescanning the remaining input for every error.
+                        if offset >= text_end {
+                            text_end = offset + crate::simd::osc_payload_run(&input[offset..]);
+                        }
+                        let run = self.consume_utf8_run(&input[offset..text_end]);
                         if run > 0 {
                             offset += run;
                             continue;
                         }
                     }
+                    _ => {}
                 }
             }
 
@@ -1237,11 +1245,7 @@ impl<H: Handler> Stream<H> {
     /// per-codepoint parser dispatch out of mixed text and lets terminal
     /// handlers write narrow runs in bulk. C1 controls decoded from UTF-8 are
     /// dropped here, matching [`Self::handle_codepoint`].
-    fn consume_utf8_run(&mut self, input: &[u8]) -> usize {
-        if input.len() < 16 || !crate::simd::simd_enabled() {
-            return 0;
-        }
-        let run = &input[..crate::simd::osc_payload_run(input)];
+    fn consume_utf8_run(&mut self, run: &[u8]) -> usize {
         let text = match std::str::from_utf8(run) {
             Ok(text) => text,
             Err(error) => std::str::from_utf8(&run[..error.valid_up_to()])
@@ -2375,6 +2379,9 @@ mod tests {
     #[test]
     fn bulk_utf8_matches_bytewise_actions_and_continuation() {
         let mut input = "é你好😀abc\u{009b}שלום".repeat(23).into_bytes();
+        input.extend_from_slice(&[0xff; 64]);
+        input.extend_from_slice(&b"\xc2\xe2\x82\xf0\x9f\x92".repeat(32));
+        input.extend_from_slice("中\x7f\r\né\u{009b}😀".as_bytes());
         input.extend_from_slice(b"\xe0\x80\xed\xa0\x80\xf4\x90\x80\x80\xc2\x1b[31m");
         input.extend_from_slice("éx😀\n中".repeat(18).as_bytes());
         input.extend_from_slice(b"\xf0\x9f");
