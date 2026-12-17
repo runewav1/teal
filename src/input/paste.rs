@@ -68,6 +68,27 @@ const STRIP: &[u8] = &[
     0x0F, // VDISCARD (Ctrl+O)
 ];
 
+// Both transformations are byte-local. Build the two maps once so a paste
+// needs one pass regardless of its contents or the number of strip values.
+const fn translation(bracketed: bool) -> [u8; 256] {
+    let mut map = [0; 256];
+    let mut i = 0;
+    while i < map.len() {
+        map[i] = i as u8;
+        i += 1;
+    }
+    if !bracketed {
+        // Like xterm, an existing CRLF becomes two carriage returns.
+        map[b'\n' as usize] = b'\r';
+    }
+    let mut strip = STRIP;
+    while let Some((&byte, rest)) = strip.split_first() {
+        map[byte as usize] = b' ';
+        strip = rest;
+    }
+    map
+}
+
 /// Options controlling how pasted data is encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Options {
@@ -76,6 +97,24 @@ pub struct Options {
 }
 
 impl Options {
+    fn translation(self) -> &'static [u8; 256] {
+        static BRACKETED: [u8; 256] = translation(true);
+        static UNBRACKETED: [u8; 256] = translation(false);
+        if self.bracketed {
+            &BRACKETED
+        } else {
+            &UNBRACKETED
+        }
+    }
+
+    fn frame(self, data: &[u8]) -> [&[u8]; 3] {
+        if self.bracketed {
+            [BRACKETED_PREFIX, data, BRACKETED_SUFFIX]
+        } else {
+            [b"", data, b""]
+        }
+    }
+
     /// Return the encoding options based on the current terminal state.
     pub const fn from_terminal(terminal: &Terminal) -> Self {
         Self {
@@ -100,32 +139,12 @@ impl Options {
 // `data`; clippy would otherwise suggest eliding it.
 #[allow(clippy::needless_lifetimes)]
 pub fn encode<'a>(data: &'a mut [u8], opts: Options) -> [&'a [u8]; 3] {
-    // If we have any of the strip values, then we need to replace them with
-    // spaces. This is what xterm does and it does it regardless of bracketed
-    // paste mode. This is a security measure to prevent pastes from
-    // containing bytes that could be used to inject commands.
+    let map = opts.translation();
     for byte in data.iter_mut() {
-        if STRIP.contains(&*byte) {
-            *byte = b' ';
-        }
+        *byte = map[usize::from(*byte)];
     }
 
-    // Bracketed paste mode (mode 2004) wraps pasted data in fenceposts so
-    // that the terminal can ignore things like newlines.
-    if opts.bracketed {
-        return [BRACKETED_PREFIX, &*data, BRACKETED_SUFFIX];
-    }
-
-    // Non-bracketed. We have to replace newline with `\r`. This matches the
-    // behavior of xterm and other terminals. For `\r\n` this will result in
-    // `\r\r`, which does match xterm.
-    for byte in data.iter_mut() {
-        if *byte == b'\n' {
-            *byte = b'\r';
-        }
-    }
-
-    [b"", &*data, b""]
+    opts.frame(data)
 }
 
 /// Encode the given const data for pasting, or return an error if encoding
@@ -144,23 +163,12 @@ pub fn encode<'a>(data: &'a mut [u8], opts: Options) -> [&'a [u8]; 3] {
 // `data`; clippy would otherwise suggest eliding it.
 #[allow(clippy::needless_lifetimes)]
 pub fn encode_const<'a>(data: &'a [u8], opts: Options) -> Result<[&'a [u8]; 3], PasteError> {
-    // Replacing unsafe bytes always needs mutable data, regardless of
-    // bracketed paste mode.
-    if data.iter().any(|byte| STRIP.contains(byte)) {
+    let map = opts.translation();
+    if data.iter().any(|&byte| map[usize::from(byte)] != byte) {
         return Err(PasteError::MutableRequired);
     }
 
-    if opts.bracketed {
-        return Ok([BRACKETED_PREFIX, data, BRACKETED_SUFFIX]);
-    }
-
-    // Unbracketed data has its newlines converted to carriage returns, which
-    // also needs mutable data.
-    if data.contains(&b'\n') {
-        return Err(PasteError::MutableRequired);
-    }
-
-    Ok([b"", data, b""])
+    Ok(opts.frame(data))
 }
 
 /// Why a paste could not be encoded from const data.
@@ -268,8 +276,10 @@ pub fn is_safe_with(data: &[u8], opts: Options) -> bool {
 
 /// Returns true if `data` contains the bracketed paste terminator.
 fn contains_bracketed_suffix(data: &[u8]) -> bool {
-    data.windows(BRACKETED_SUFFIX.len())
-        .any(|window| window == BRACKETED_SUFFIX)
+    data.contains(&BRACKETED_SUFFIX[0])
+        && data
+            .windows(BRACKETED_SUFFIX.len())
+            .any(|window| window == BRACKETED_SUFFIX)
 }
 
 /// An action may return plain text, indentation, and line endings. Other
@@ -321,6 +331,24 @@ mod tests {
             encode_action_paste("curl --head example.com".to_owned(), Options::default()).unwrap(),
             b"curl --head example.com",
         );
+    }
+
+    #[test]
+    fn paste_encoders_agree_for_every_byte() {
+        for bracketed in [false, true] {
+            let opts = Options { bracketed };
+            for byte in 0..=u8::MAX {
+                let expected = if STRIP.contains(&byte) {
+                    b' '
+                } else if !bracketed && byte == b'\n' {
+                    b'\r'
+                } else {
+                    byte
+                };
+                assert_eq!(encode(&mut [byte], opts)[1], &[expected]);
+                assert_eq!(encode_const(&[byte], opts).is_ok(), byte == expected);
+            }
+        }
     }
 
     #[test]
