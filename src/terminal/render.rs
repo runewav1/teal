@@ -1010,6 +1010,8 @@ impl RenderState {
             above: top_above as CellCountInt,
             below: below as CellCountInt,
         };
+        s.pages
+            .set_compression_overscan(self.overscan.above, self.overscan.below);
         if self.cursor.cell.is_text_block() {
             self.cursor.text_block = self.text_block_cursor();
         }
@@ -3161,6 +3163,88 @@ mod tests {
             result = Some(result.unwrap_or(0) * 10 + (cp - u32::from(b'0')) as usize);
         }
         result
+    }
+
+    fn cold_history() -> (Terminal, usize) {
+        use crate::terminal::pagelist::CompressionMode;
+
+        let mut t = Terminal::init(Options {
+            max_scrollback_bytes: None,
+            ..options(80, 24)
+        })
+        .unwrap();
+        let pages = &t.screens.active().pages;
+        let boundary = usize::from(pages.node_capacity(pages.first().unwrap()).rows);
+        t.set_cursor_pos(24, 1);
+        for _ in 0..3 * boundary {
+            t.index().unwrap();
+        }
+        let pages = &mut t.screens.active_mut().pages;
+        pages.compress(CompressionMode::Full);
+        assert_eq!(pages.memory_stats().compressed_pages, 3);
+        (t, boundary)
+    }
+
+    #[test]
+    fn compression_tracks_captured_rows_across_page_boundaries() {
+        use crate::terminal::pagelist::CompressionMode;
+
+        let (mut t, boundary) = cold_history();
+        let mut state = RenderState::empty();
+        let first = t.screens.active().pages.first().unwrap();
+        let second = t.screens.active().pages.next_node(first).unwrap();
+        let third = t.screens.active().pages.next_node(second).unwrap();
+        for (row, overscan, extra) in [
+            (boundary - 24, Overscan { above: 0, below: 1 }, second),
+            (boundary, Overscan { above: 1, below: 0 }, first),
+        ] {
+            t.scroll_viewport(ScrollViewport::Row(row));
+            state.overscan_request = overscan;
+            state.update(&mut t);
+            assert_eq!(state.overscan, overscan);
+            let pages = &mut t.screens.active_mut().pages;
+            pages.compress(CompressionMode::Drain);
+            assert!(!pages.node(first).is_compressed());
+            assert!(!pages.node(second).is_compressed());
+            assert!(pages.node(third).is_compressed());
+            let activity = pages.compression_activity();
+
+            // Disabling overscan without moving must schedule reclamation.
+            state.overscan_request = Overscan::default();
+            state.update(&mut t);
+            let pages = &mut t.screens.active_mut().pages;
+            assert_ne!(pages.compression_activity(), activity);
+            pages.compress(CompressionMode::Drain);
+            assert!(pages.node(extra).is_compressed());
+        }
+    }
+
+    #[test]
+    #[ignore = "release scrollback boundary benchmark"]
+    fn benchmark_scroll_at_page_boundary() {
+        use crate::terminal::pagelist::CompressionMode;
+        use std::time::Instant;
+
+        let (mut t, boundary) = cold_history();
+        let mut state = RenderState::empty();
+        state.overscan_request.below = 1;
+        for bottom in [boundary / 2, boundary] {
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                for i in 0..100 {
+                    t.scroll_viewport(ScrollViewport::Row(bottom - 24 + i % 2));
+                    state.update(&mut t);
+                    t.screens
+                        .active_mut()
+                        .pages
+                        .compress(CompressionMode::Drain);
+                }
+                samples.push(start.elapsed() / 100);
+            }
+            samples.sort_unstable();
+            eprintln!("bottom={bottom} median={:?}", samples[5]);
+        }
     }
 
     #[test]

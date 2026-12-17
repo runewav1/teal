@@ -848,6 +848,8 @@ pub struct PageList {
     page_size: usize,
     /// Incremental compression continuation state.
     page_compression: IncrementalCompressionState,
+    /// Extra rows captured above and below the viewport by the renderer.
+    compression_overscan: (CellCountInt, CellCountInt),
     /// A node available for immediate reuse during reflow.
     #[allow(dead_code)]
     recycle_node: Option<NodeId>,
@@ -905,6 +907,7 @@ impl PageList {
             page_serial_epoch: 0,
             page_size,
             page_compression: IncrementalCompressionState::default(),
+            compression_overscan: (0, 0),
             recycle_node: None,
             grow_hints: [None; GROW_HINT_PAGES],
             grow_hint_next: 0,
@@ -5993,6 +5996,7 @@ impl PageList {
             page_serial_epoch: 0,
             page_size,
             page_compression: IncrementalCompressionState::default(),
+            compression_overscan: (0, 0),
             recycle_node: None,
             grow_hints: [None; GROW_HINT_PAGES],
             grow_hint_next: 0,
@@ -6168,7 +6172,8 @@ impl<'a> PageAllocation<'a> {
 
         if options.compress
             && terminal_mem::can_reclaim(terminal_mem::DecommitMode::Strict)
-            && destination.get_top_left(Tag::Viewport).node != node
+            && destination.compression_viewport_start(destination.get_top_left(Tag::Viewport))
+                != node
         {
             let _ = destination.compress_page(node);
         }
@@ -6207,20 +6212,20 @@ struct CompressionIterator {
 impl CompressionIterator {
     fn init(list: &PageList) -> Self {
         let first = list.first.expect("empty page list");
-        let active = list.get_top_left(Tag::Active).node;
-        let (viewport_first, viewport_last) = if list.viewport == Viewport::Active {
-            (active, list.last.expect("empty page list"))
+        let active = list.get_top_left(Tag::Active);
+        let last = list.last.expect("empty page list");
+        let (top, viewport_last) = if list.viewport == Viewport::Active {
+            (active, last)
         } else {
-            let first = list.get_top_left(Tag::Viewport).node;
-            let last = list
-                .get_bottom_right(Tag::Viewport)
-                .map_or(first, |pin| pin.node);
-            (first, last)
+            let top = list.get_top_left(Tag::Viewport);
+            let below = usize::from(list.compression_overscan.1);
+            let bottom = list.pin_down(top, usize::from(list.rows) - 1 + below);
+            (top, bottom.map_or(last, |pin| pin.node))
         };
         Self {
             current: Some(first),
-            active,
-            viewport_first,
+            active: active.node,
+            viewport_first: list.compression_viewport_start(top),
             viewport_last,
         }
     }
@@ -6329,14 +6334,34 @@ fn compress_page_bytes(bytes: &[u8]) -> Option<Box<[u8]>> {
 }
 
 impl PageList {
+    /// Keep the rows used for smooth scrolling resident with the viewport.
+    /// Store counts rather than node IDs so a resize or prune can't leave a
+    /// stale page reference. A smaller capture can make a page cold again.
+    pub(super) fn set_compression_overscan(&mut self, above: CellCountInt, below: CellCountInt) {
+        if self.compression_overscan != (above, below) {
+            self.compression_overscan = (above, below);
+            self.page_compression.reset();
+            self.page_compression.mark_activity();
+        }
+    }
+
+    fn compression_viewport_start(&self, top: Pin) -> NodeId {
+        let above = usize::from(self.compression_overscan.0);
+        if above == 0 {
+            return top.node;
+        }
+        self.pin_up(top, above)
+            .map_or_else(|| self.first.expect("empty page list"), |pin| pin.node)
+    }
+
     /// Give the newest cold page one compression attempt as output advances.
     /// The incremental sweep handles older pages and viewports in scrollback.
     pub(crate) fn compress_newly_cold(&mut self, last_attempt: &mut Option<u64>) {
         if self.viewport != Viewport::Active || self.first == self.last {
             return;
         }
-        let active = self.get_top_left(Tag::Active).node;
-        if let Some(cold) = self.node(active).prev {
+        let first = self.compression_viewport_start(self.get_top_left(Tag::Active));
+        if let Some(cold) = self.node(first).prev {
             let serial = self.node(cold).serial;
             if *last_attempt != Some(serial) {
                 *last_attempt = Some(serial);
@@ -6710,6 +6735,7 @@ impl Builder {
             page_serial_epoch: 0,
             page_size: self.page_size,
             page_compression: IncrementalCompressionState::default(),
+            compression_overscan: (0, 0),
             recycle_node: None,
             grow_hints: [None; GROW_HINT_PAGES],
             grow_hint_next: 0,
