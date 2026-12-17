@@ -550,30 +550,42 @@ fn is_printable_ascii(cp: u32) -> bool {
     (0x20..=0x7E).contains(&cp)
 }
 
-/// Whether a codepoint may join a bulk narrow-cell run.
+/// How [`Terminal::print_slice`] may batch a codepoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintBatch {
+    Narrow,
+    Wide,
+    Scalar,
+}
+
+/// Classify a codepoint for the batched printers.
 ///
-/// The batched writer bypasses the per-cell width and grapheme handling in
+/// The batched writers bypass per-cell width and grapheme handling in
 /// `Screen::print_with_options`, so a codepoint is only eligible when that
-/// path would write exactly one narrow cell with no clustering:
+/// path would write exactly one narrow or wide cell with no clustering:
 ///
 /// - printable ASCII is always one narrow cell;
-/// - any other codepoint must have terminal width one, and
+/// - any other codepoint must have terminal width one or two, and
 /// - with grapheme clustering enabled, only codepoints at or below `0xFF`
 ///   skip the clustering branch (`Terminal::print` only clusters above that).
 ///
 /// The Kitty placeholder is excluded because `print` records its cursor
 /// position after writing; a bulk run cannot do that per cell.
-fn is_batchable_narrow(cp: u32, grapheme_cluster: bool) -> bool {
+fn print_batch(cp: u32, grapheme_cluster: bool) -> PrintBatch {
     if is_printable_ascii(cp) {
-        return true;
+        return PrintBatch::Narrow;
     }
     if cp > 0x10FFFF || cp == kitty::graphics::PLACEHOLDER {
-        return false;
+        return PrintBatch::Scalar;
     }
     if grapheme_cluster && cp > 0xFF {
-        return false;
+        return PrintBatch::Scalar;
     }
-    screen::codepoint_width(cp) == 1
+    match screen::codepoint_width(cp) {
+        1 => PrintBatch::Narrow,
+        2 => PrintBatch::Wide,
+        _ => PrintBatch::Scalar,
+    }
 }
 
 impl Terminal {
@@ -867,23 +879,34 @@ impl Terminal {
             return Ok(());
         }
 
-        // Batch runs that `Screen` would write as one narrow cell each.
-        // Anything else (wide or zero-width codepoints, grapheme clusters,
-        // the Kitty placeholder, insert mode) goes through `print`, which is
-        // the reference implementation for every edge case.
+        // Batch runs that `Screen` would write as narrow or wide cells.
+        // Anything else (zero-width codepoints, grapheme clusters, the Kitty
+        // placeholder, insert mode) goes through `print`, which is the
+        // reference implementation for every edge case.
         let grapheme_cluster = self.modes.get(Mode::GraphemeCluster);
         let mut i = 0;
         while i < cps.len() {
             let start = i;
-            while i < cps.len() && is_batchable_narrow(cps[i], grapheme_cluster) {
-                i += 1;
-            }
-
-            if i > start {
-                self.print_narrow_slice(&cps[start..i])?;
-            } else {
-                self.print(cps[i])?;
-                i += 1;
+            match print_batch(cps[i], grapheme_cluster) {
+                PrintBatch::Narrow => {
+                    while i < cps.len()
+                        && print_batch(cps[i], grapheme_cluster) == PrintBatch::Narrow
+                    {
+                        i += 1;
+                    }
+                    self.print_narrow_slice(&cps[start..i])?;
+                }
+                PrintBatch::Wide => {
+                    while i < cps.len() && print_batch(cps[i], grapheme_cluster) == PrintBatch::Wide
+                    {
+                        i += 1;
+                    }
+                    self.print_wide_slice(&cps[start..i])?;
+                }
+                PrintBatch::Scalar => {
+                    self.print(cps[i])?;
+                    i += 1;
+                }
             }
         }
         Ok(())
@@ -1375,6 +1398,62 @@ impl Terminal {
                     self.screens
                         .active_mut()
                         .cursor_right(written as CellCountInt);
+                }
+                i += written;
+            }
+
+            if written < count {
+                self.print(cps[i].into())?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Print a run of wide codepoints one row chunk at a time.
+    ///
+    /// Wide cells occupy a base and a tail. The row writer fills the complete
+    /// pairs that fit without moving the cursor; this loop advances the cursor
+    /// once per chunk, matching `print`'s wrap and pending-wrap semantics. A
+    /// pair that needs scalar cleanup, or one final wide character in an
+    /// odd-width row, is printed below.
+    fn print_wide_slice<C>(&mut self, cps: &[C]) -> Result<(), pagelist::IncreaseCapacityError>
+    where
+        C: Copy + Into<u32>,
+    {
+        let mut i = 0;
+        while i < cps.len() {
+            if self.screens.active().cursor.pending_wrap {
+                self.print_wrap()?;
+            }
+
+            let x = usize::from(self.screens.active().cursor.x);
+            let avail = (usize::from(self.cols) - x) / 2;
+            if avail == 0 {
+                self.print(cps[i].into())?;
+                i += 1;
+                continue;
+            }
+            let count = avail.min(cps.len() - i);
+            let written = self
+                .screens
+                .active_mut()
+                .write_wide_run(&cps[i..i + count], count);
+
+            if written > 0 {
+                self.previous_char = Some(cps[i + written - 1].into());
+                let width = written * 2;
+                if x + width == usize::from(self.cols) {
+                    // The row is full: stay on the last cell with the pending
+                    // wrap flag, exactly like `print`.
+                    self.screens
+                        .active_mut()
+                        .cursor_right((width - 1) as CellCountInt);
+                    self.screens.active_mut().cursor.pending_wrap = true;
+                } else {
+                    self.screens
+                        .active_mut()
+                        .cursor_right(width as CellCountInt);
                 }
                 i += written;
             }
@@ -5731,6 +5810,31 @@ mod tests_scrolling {
         t.configure_charset(charsets::Slots::G0, charsets::Charset::Ascii);
         t.print_repeat(2).unwrap();
         assert_eq!("£───qq", t.plain_string());
+    }
+
+    #[test]
+    fn print_slice_wide_style_refs() {
+        let mut t = term(20, 3);
+        let cps = [0x4E00u32; 8];
+        t.set_attribute(sgr::Attribute::Bold).unwrap();
+        let style_id = t.screens.active().cursor.style_id;
+        t.print_slice(&cps[..4]).unwrap();
+
+        let pin = t.screens.active().cursor_pin();
+        let page = t.screens.active_mut().pages.page(pin.node);
+        // Four wide cells (eight cell references) plus the cursor's.
+        assert_eq!(9, unsafe { page.styles.ref_count(page.memory, style_id) });
+
+        // Overwrite half of the run with the default style.
+        t.set_cursor_pos(1, 1);
+        t.set_attribute(sgr::Attribute::Unset).unwrap();
+        t.print_slice(&cps[..2]).unwrap();
+
+        assert_eq!(0, t.screens.active().cursor.style_id);
+        let pin = t.screens.active().cursor_pin();
+        let page = t.screens.active_mut().pages.page(pin.node);
+        assert_eq!(4, unsafe { page.styles.ref_count(page.memory, style_id) });
+        assert_eq!(Ok(()), page.verify_integrity());
     }
 
     #[test]

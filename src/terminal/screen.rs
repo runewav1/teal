@@ -1940,11 +1940,6 @@ impl Screen {
         // Check a full block before touching it. The fixed-size reduction
         // lets LLVM vectorize the flag checks. Background-only cells stay on
         // the scalar path even when their style matches.
-        const CHECK_MASK: u64 = Cell::MASK_CONTENT_TAG
-            | Cell::MASK_WIDE
-            | Cell::MASK_HYPERLINK
-            | Cell::MASK_STYLE_ID
-            | Cell::MASK_TEXT_BLOCK;
         let expected = template_bits & Cell::MASK_STYLE_ID;
         // SAFETY: `count` is clamped to both the input and the page row.
         let (cell_blocks, _) =
@@ -1955,7 +1950,7 @@ impl Screen {
             let differences = block
                 .iter()
                 .fold(0, |bits, cell| bits | (cell.bits() ^ expected));
-            if differences & CHECK_MASK != 0 {
+            if differences & RUN_CHECK_MASK != 0 {
                 break;
             }
             for (cell, &cp) in block.iter_mut().zip(input) {
@@ -1970,12 +1965,7 @@ impl Screen {
             // SAFETY: `cells` points at the cursor cell in this page's row and
             // `written < count` is within the columns left in the row.
             let old = unsafe { *cells.add(written) };
-            if old.wide() != Wide::Narrow
-                || old.is_text_block()
-                || old.has_grapheme()
-                || old.is_hyperlink()
-                || old.style_id() != style_id
-            {
+            if !is_plain_cell(old) || old.style_id() != style_id {
                 break;
             }
 
@@ -1993,31 +1983,11 @@ impl Screen {
             while written < count {
                 // SAFETY: as above.
                 let old = unsafe { *cells.add(written) };
-                if old.wide() != Wide::Narrow
-                    || old.is_text_block()
-                    || old.has_grapheme()
-                    || old.is_hyperlink()
-                {
+                if !is_plain_cell(old) {
                     break;
                 }
 
-                let old_style = old.style_id();
-                if old_style == style_id {
-                    if let Some((run_style, run_len)) = style_run.take() {
-                        move_style_refs(page, run_style, style_id, run_len);
-                    }
-                } else {
-                    match style_run {
-                        Some((run_style, run_len)) if run_style == old_style => {
-                            style_run = Some((run_style, run_len + 1));
-                        }
-                        Some((run_style, run_len)) => {
-                            move_style_refs(page, run_style, style_id, run_len);
-                            style_run = Some((old_style, 1));
-                        }
-                        None => style_run = Some((old_style, 1)),
-                    }
-                }
+                track_style_change(page, old.style_id(), style_id, &mut style_run);
 
                 let bits = template_bits | Cell::init(cps[written].into()).bits();
                 // SAFETY: as above.
@@ -2039,6 +2009,166 @@ impl Screen {
                 }
                 if linked {
                     page.set_hyperlink_run(row, cells, written, link_id);
+                }
+            }
+        }
+
+        written
+    }
+
+    /// Write a run of wide codepoints starting at the cursor.
+    ///
+    /// Each codepoint occupies a wide base cell followed by a spacer tail.
+    /// Like [`Screen::write_narrow_run`], the caller advances the cursor after
+    /// the whole row chunk. The run stops before the first pair that needs
+    /// `write_cell`'s cleanup: an old wide base or spacer, grapheme data, or
+    /// an existing hyperlink. It also stops when the page's hyperlink map
+    /// cannot hold a full pair, so the scalar path can grow the page.
+    ///
+    /// Returns the number of wide codepoints written.
+    pub fn write_wide_run<C>(&mut self, cps: &[C], count: usize) -> usize
+    where
+        C: Copy + Into<u32>,
+    {
+        let count = count.min(cps.len());
+        if count == 0 {
+            return 0;
+        }
+
+        let pin = self.cursor_pin();
+        let cols_left = self
+            .pages
+            .node_cols(pin.node)
+            .saturating_sub(usize::from(pin.x));
+        // Each codepoint needs a base and a tail in this row.
+        let count = count.min(cols_left / 2);
+        if count == 0 {
+            return 0;
+        }
+
+        // The style and hyperlink IDs are page-local. A wrap can move the
+        // cursor to another page that re-interns both, so the caller reads
+        // them per row by calling this per row.
+        let style_id = self.cursor.style_id;
+        let linked = self.cursor.hyperlink_id != 0;
+        let link_id = self.cursor.hyperlink_id;
+
+        let mut base = Cell::init(0);
+        base.set_style_id(style_id);
+        base.set_wide(Wide::Wide);
+        base.set_protected(self.cursor.protected);
+        base.set_semantic_content(self.cursor.semantic_content);
+        base.set_hyperlink(linked);
+        let base_bits = base.bits() & !Cell::MASK_CODEPOINT;
+
+        let mut tail = Cell::init(0);
+        tail.set_style_id(style_id);
+        tail.set_wide(Wide::SpacerTail);
+        tail.set_protected(self.cursor.protected);
+        tail.set_semantic_content(self.cursor.semantic_content);
+        tail.set_hyperlink(linked);
+        let tail_bits = tail.bits();
+
+        let rac = self.pages.pin_row_and_cell(pin);
+        let page = self.pages.page(pin.node);
+
+        // Both the base and its spacer tail need a hyperlink map entry.
+        let count = if linked {
+            count.min(page.hyperlink_cells_free() / 2)
+        } else {
+            count
+        };
+        if count == 0 {
+            return 0;
+        }
+
+        let row = rac.row;
+        let cells = rac.cell;
+        const PAIRS_PER_BLOCK: usize = 4;
+        const CELLS_PER_BLOCK: usize = PAIRS_PER_BLOCK * 2;
+        let expected = base_bits & Cell::MASK_STYLE_ID;
+        // SAFETY: `count` is clamped to the input and to complete pairs left
+        // in the page row.
+        let (cell_blocks, _) = unsafe { std::slice::from_raw_parts_mut(cells, count * 2) }
+            .as_chunks_mut::<CELLS_PER_BLOCK>();
+        let (input_blocks, _) = cps[..count].as_chunks::<PAIRS_PER_BLOCK>();
+        let mut written = 0;
+        for (block, input) in cell_blocks.iter_mut().zip(input_blocks) {
+            let differences = block
+                .iter()
+                .fold(0, |bits, cell| bits | (cell.bits() ^ expected));
+            if differences & RUN_CHECK_MASK != 0 {
+                break;
+            }
+            for (pair, &cp) in input.iter().enumerate() {
+                block[pair * 2] = Cell::from_bits(base_bits | Cell::init(cp.into()).bits());
+                block[pair * 2 + 1] = Cell::from_bits(tail_bits);
+            }
+            written += PAIRS_PER_BLOCK;
+        }
+
+        // Finish the tail or the matching prefix of a rejected block when the
+        // old cells already use the current style.
+        while written < count {
+            let index = written * 2;
+            // SAFETY: `cells` starts at the cursor and `written < count` keeps
+            // both cells within the columns left in the row.
+            let (old_base, old_tail) = unsafe { (*cells.add(index), *cells.add(index + 1)) };
+            if !is_plain_cell(old_base)
+                || old_base.style_id() != style_id
+                || !is_plain_cell(old_tail)
+                || old_tail.style_id() != style_id
+            {
+                break;
+            }
+
+            let bits = base_bits | Cell::init(cps[written].into()).bits();
+            // SAFETY: as above.
+            unsafe {
+                *cells.add(index) = Cell::from_bits(bits);
+                *cells.add(index + 1) = Cell::from_bits(tail_bits);
+            }
+            written += 1;
+        }
+
+        // Slower continuation for pairs whose style changes. Old styles move
+        // their references in runs, matching the narrow-cell writer.
+        if written < count {
+            let mut style_run: Option<(style::Id, CellCountInt)> = None;
+            while written < count {
+                let index = written * 2;
+                // SAFETY: as above.
+                let (old_base, old_tail) = unsafe { (*cells.add(index), *cells.add(index + 1)) };
+                if !is_plain_cell(old_base) || !is_plain_cell(old_tail) {
+                    break;
+                }
+
+                track_style_change(page, old_base.style_id(), style_id, &mut style_run);
+                track_style_change(page, old_tail.style_id(), style_id, &mut style_run);
+
+                let bits = base_bits | Cell::init(cps[written].into()).bits();
+                // SAFETY: as above.
+                unsafe {
+                    *cells.add(index) = Cell::from_bits(bits);
+                    *cells.add(index + 1) = Cell::from_bits(tail_bits);
+                }
+                written += 1;
+            }
+            if let Some((run_style, run_len)) = style_run.take() {
+                move_style_refs(page, run_style, style_id, run_len);
+            }
+        }
+
+        if written > 0 {
+            // SAFETY: `row` and `cells` belong to this page. The run starts
+            // at the cursor and `written * 2` cells were replaced above.
+            unsafe {
+                (*row).mark_written();
+                if style_id != style::DEFAULT_ID {
+                    (*row).set_styled(true);
+                }
+                if linked {
+                    page.set_hyperlink_run(row, cells, written * 2, link_id);
                 }
             }
         }
@@ -3445,6 +3575,52 @@ fn map_charset(c: u32, set: charsets::Charset) -> u32 {
         return c;
     }
     u32::from(charsets::table(set)[c as usize])
+}
+
+/// True when a run writer can replace a cell in place: narrow text without
+/// grapheme data, hyperlink state, or text-block metadata.
+fn is_plain_cell(cell: Cell) -> bool {
+    cell.wide() == Wide::Narrow
+        && !cell.is_text_block()
+        && !cell.has_grapheme()
+        && !cell.is_hyperlink()
+}
+
+/// Bits that must match for a run writer to replace a cell without scalar
+/// cleanup: the old cell must be plain, narrow, unlinked, and in the target
+/// style. The target style's bits come from the writer's template.
+const RUN_CHECK_MASK: u64 = Cell::MASK_CONTENT_TAG
+    | Cell::MASK_WIDE
+    | Cell::MASK_HYPERLINK
+    | Cell::MASK_STYLE_ID
+    | Cell::MASK_TEXT_BLOCK;
+
+/// Account for one cell whose style changes from `old` to `new`.
+///
+/// Adjacent cells with the same old style accumulate in `run`, so their
+/// references move in one update when the run ends or the style changes.
+fn track_style_change(
+    page: &mut Page,
+    old: style::Id,
+    new: style::Id,
+    run: &mut Option<(style::Id, CellCountInt)>,
+) {
+    if old == new {
+        if let Some((run_style, run_len)) = run.take() {
+            move_style_refs(page, run_style, new, run_len);
+        }
+        return;
+    }
+    match *run {
+        Some((run_style, run_len)) if run_style == old => {
+            *run = Some((run_style, run_len + 1));
+        }
+        Some((run_style, run_len)) => {
+            move_style_refs(page, run_style, new, run_len);
+            *run = Some((old, 1));
+        }
+        None => *run = Some((old, 1)),
+    }
 }
 
 /// Move a run's style references from `old` to `new` in one update.
