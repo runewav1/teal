@@ -2759,10 +2759,7 @@ impl PageList {
             return;
         }
 
-        // Moving the viewport changes which historical pages are visible.
-        self.page_compression.reset();
-        self.page_compression.mark_activity();
-
+        let before = CompressionIterator::init(self);
         match behavior {
             Scroll::Active => self.viewport = Viewport::Active,
             Scroll::Top => self.viewport = Viewport::Top,
@@ -2781,6 +2778,7 @@ impl PageList {
             Scroll::DeltaPrompt(n) => self.scroll_prompt(n),
             Scroll::DeltaRow(n) => self.scroll_delta_row(n),
         }
+        self.check_compression_viewport(before);
         self.assert_integrity();
     }
 
@@ -2798,7 +2796,7 @@ impl PageList {
             && let Some(offset) = self.viewport_pin_row_offset
         {
             let delta = n as isize - offset as isize;
-            self.scroll(Scroll::DeltaRow(delta));
+            self.scroll_delta_row(delta);
             return;
         }
 
@@ -2917,12 +2915,14 @@ impl PageList {
                 Some(pin) => pin,
                 None => return,
             };
-            // SAFETY: the pin belongs to this list.
-            let row = unsafe { &*self.pin_row_and_cell(tl).row };
-            if row.semantic_prompt() != page::SemanticPrompt::None {
+            // A continuation can extend beyond the viewport. Inspect it
+            // without restoring cold pages if the jump finds no next prompt.
+            let mut decoded = None;
+            if self.semantic_prompt_at(tl, &mut decoded) != page::SemanticPrompt::None {
                 loop {
-                    let row = unsafe { &*self.pin_row_and_cell(adjusted).row };
-                    if row.semantic_prompt() != page::SemanticPrompt::PromptContinuation {
+                    if self.semantic_prompt_at(adjusted, &mut decoded)
+                        != page::SemanticPrompt::PromptContinuation
+                    {
                         break;
                     }
                     adjusted = match self.pin_down(adjusted, 1) {
@@ -6230,6 +6230,12 @@ impl CompressionIterator {
         }
     }
 
+    fn same_bounds(&self, other: &Self) -> bool {
+        self.active == other.active
+            && self.viewport_first == other.viewport_first
+            && self.viewport_last == other.viewport_last
+    }
+
     fn resume(list: &PageList) -> Self {
         let state = &list.page_compression;
         let mut it = Self::init(list);
@@ -6237,9 +6243,7 @@ impl CompressionIterator {
         // the cache. Ordinary output within the tail page needs no rescan.
         if let Some(saved) = state.resume
             && list.page_serial == state.next_serial
-            && saved.active == it.active
-            && saved.viewport_first == it.viewport_first
-            && saved.viewport_last == it.viewport_last
+            && saved.same_bounds(&it)
         {
             return saved;
         }
@@ -6334,14 +6338,23 @@ fn compress_page_bytes(bytes: &[u8]) -> Option<Box<[u8]>> {
 }
 
 impl PageList {
+    // Compression operates on whole pages. Motion within the same captured
+    // pages neither needs a new sweep nor invalidates a partially finished one.
+    fn check_compression_viewport(&mut self, before: CompressionIterator) {
+        if !before.same_bounds(&CompressionIterator::init(self)) {
+            self.page_compression.reset();
+            self.page_compression.mark_activity();
+        }
+    }
+
     /// Keep the rows used for smooth scrolling resident with the viewport.
     /// Store counts rather than node IDs so a resize or prune can't leave a
     /// stale page reference. A smaller capture can make a page cold again.
     pub(super) fn set_compression_overscan(&mut self, above: CellCountInt, below: CellCountInt) {
         if self.compression_overscan != (above, below) {
+            let before = CompressionIterator::init(self);
             self.compression_overscan = (above, below);
-            self.page_compression.reset();
-            self.page_compression.mark_activity();
+            self.check_compression_viewport(before);
         }
     }
 
@@ -10114,6 +10127,7 @@ mod stage5_tests {
     #[test]
     fn owns_incremental_compression_state() {
         let mut s = init(80, 24);
+        grow_cold_pages(&mut s, 1);
         let state = IncrementalCompressionState {
             did_compress: true,
             verifying: true,
@@ -10190,6 +10204,97 @@ mod stage5_tests {
         assert_eq!(s.page_compression.next_serial, 8);
         let _ = clamped;
         s.deinit();
+    }
+
+    #[test]
+    fn scrolling_within_captured_pages_preserves_compression_progress() {
+        let mut list = init(80, 24);
+        grow_cold_pages(&mut list, 4);
+        list.scroll(Scroll::Top);
+        list.compress(CompressionMode::Incremental);
+        let activity = list.compression_activity();
+        let marker = list.page_compression.last_serial;
+        assert!(marker.is_some());
+
+        list.scroll(Scroll::DeltaRow(-1)); // clamped at the top
+        list.scroll(Scroll::DeltaRow(1));
+        list.set_compression_overscan(0, 1);
+        let boundary = list.node_rows(list.first().unwrap());
+        list.scroll(Scroll::Row(boundary - 25));
+        assert_eq!(list.compression_activity(), activity);
+        assert_eq!(list.page_compression.last_serial, marker);
+
+        // Only the overscan row enters the second page.
+        list.scroll(Scroll::Row(boundary - 24));
+        assert_eq!(list.compression_activity(), activity + 1);
+        assert!(list.page_compression.last_serial.is_none());
+        list.scroll(Scroll::DeltaRow(1));
+        assert_eq!(list.compression_activity(), activity + 1);
+
+        // The top leaves the first page, making it eligible again.
+        list.scroll(Scroll::Row(boundary));
+        assert_eq!(list.compression_activity(), activity + 2);
+        list.compress(CompressionMode::Drain);
+        assert!(list.node(list.first().unwrap()).is_compressed());
+    }
+
+    #[test]
+    fn unsuccessful_prompt_jump_keeps_offscreen_pages_compressed() {
+        let mut list = init(80, 1);
+        grow_cold_pages(&mut list, 2);
+        let first = list.first().unwrap();
+        let next = list.next_node(first).unwrap();
+        let y = list.node_rows(first) - 1;
+        unsafe { (*list.page(first).get_row(y)).set_semantic_prompt(page::SemanticPrompt::Prompt) };
+        list.scroll(Scroll::Row(y));
+        list.compress(CompressionMode::Drain);
+        let activity = list.compression_activity();
+        list.scroll(Scroll::DeltaPrompt(1));
+        assert_eq!(list.compression_activity(), activity);
+        assert!(list.node(next).is_compressed());
+    }
+
+    #[test]
+    #[ignore = "release scroll compression scheduling benchmark"]
+    fn benchmark_scroll_compression_scheduling() {
+        use std::time::Instant;
+
+        let mut list = init(80, 24);
+        for _ in 0..256 {
+            let cap = initial_capacity(80);
+            let mut allocation = list.allocate_page(cap).unwrap();
+            allocation.page().size.rows = cap.rows;
+            allocation
+                .finalize(
+                    AllocationLocation::Prepend,
+                    FinalizeOptions { compress: true },
+                )
+                .unwrap();
+        }
+        list.scroll(Scroll::Top);
+        let _ = list.page(list.first().unwrap());
+        list.compress(CompressionMode::Drain);
+        let mut completed = list.compression_activity();
+        let mut samples = Vec::new();
+        let mut sweeps = 0;
+        for _ in 0..11 {
+            let start = Instant::now();
+            for _ in 0..100 {
+                for delta in [1, -1] {
+                    list.scroll(Scroll::DeltaRow(delta));
+                    // Model the IO scheduler with enough idle time to finish.
+                    if list.compression_activity() != completed {
+                        list.compress(CompressionMode::Drain);
+                        completed = list.compression_activity();
+                        sweeps += 1;
+                    }
+                    std::hint::black_box(&list);
+                }
+            }
+            samples.push(start.elapsed() / 200);
+        }
+        samples.sort_unstable();
+        eprintln!("sweeps={sweeps} median per scroll={:?}", samples[5]);
     }
 
     #[test]
