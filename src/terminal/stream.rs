@@ -1311,6 +1311,26 @@ impl<H: Handler> Stream<H> {
     fn consume_escape(&mut self, input: &[u8]) -> usize {
         let mut offset = 0;
         while self.parser.state != State::Ground && offset < input.len() {
+            // Bulk-parse a plain CSI sequence. Private markers, intermediate
+            // bytes, colon subparameters, and split sequences fall through to
+            // the general byte-at-a-time state machine.
+            if self.parser.state == State::CsiEntry {
+                let fast = {
+                    let handler = &mut self.handler;
+                    self.parser
+                        .next_plain_csi(&input[offset..], |csi| handler.csi_dispatch_borrowed(csi))
+                };
+                if let Some((consumed, action)) = fast {
+                    offset += consumed;
+                    if let Some(action) = action
+                        && !self.handler.vt_raw(&action)
+                    {
+                        self.dispatch(action);
+                    }
+                    continue;
+                }
+            }
+
             let c = input[offset];
 
             // Fast path for CSI entry.
@@ -2698,6 +2718,63 @@ mod tests {
                 Action::SetMode(modes::Mode::Origin),
             ]
         );
+    }
+
+    #[test]
+    fn plain_csi_matches_bytewise_parsing() {
+        let mut cases: Vec<Vec<u8>> = [
+            &b"\x1b[m"[..],
+            b"\x1b[0m",
+            b"\x1b[1;31m",
+            b"\x1b[4;8H",
+            b"\x1b[K",
+            b"\x1b[;m",
+            b"\x1b[1;;2m",
+            b"\x1b[1;m",
+            b"\x1b[65535m",
+            b"\x1b[655350m",
+            b"\x1b[999999999999m",
+            b"\x1b[1:2m",
+            b"\x1b[?25h",
+            b"\x1b[1 q",
+            b"\x1b[1\x07m",
+            b"\x1b[123",
+        ]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+        let mut long_digits = b"\x1b[".to_vec();
+        long_digits.extend(std::iter::repeat_n(b'1', 256));
+        long_digits.push(b'm');
+        cases.push(long_digits);
+        let mut many_params = b"\x1b[".to_vec();
+        for _ in 0..25 {
+            many_params.extend_from_slice(b"1;");
+        }
+        many_params.push(b'm');
+        cases.push(many_params);
+
+        for case in cases {
+            let mut scalar = stream();
+            for &byte in &case {
+                scalar.next(byte);
+            }
+            for width in [case.len(), 1, 2, 3, 5, 8] {
+                let mut bulk = stream();
+                for chunk in case.chunks(width) {
+                    bulk.next_slice(chunk);
+                }
+                assert_eq!(
+                    bulk.handler.actions, scalar.handler.actions,
+                    "case {case:?} width {width}"
+                );
+                assert_eq!(
+                    bulk.ground(),
+                    scalar.ground(),
+                    "case {case:?} width {width}"
+                );
+            }
+        }
     }
 
     #[test]

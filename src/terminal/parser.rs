@@ -471,6 +471,95 @@ impl Parser {
         [exit_action, transition_action, entry_action]
     }
 
+    /// Parse one plain CSI sequence directly from `input`.
+    ///
+    /// This recognizes the common form of parameter bytes (digits and
+    /// semicolons) followed by a final byte, with no collected intermediate
+    /// or existing state. It avoids the per-byte transition table and action
+    /// loop while leaving every other sequence to [`Self::next_with_csi`].
+    ///
+    /// Returns `None` without changing parser state when the general state
+    /// machine is needed. On success returns the bytes consumed and, when
+    /// `dispatch_csi` declines the borrowed sequence, the owned CSI action.
+    pub(crate) fn next_plain_csi(
+        &mut self,
+        input: &[u8],
+        dispatch_csi: impl FnOnce(CsiRef<'_>) -> bool,
+    ) -> Option<(usize, Option<Action>)> {
+        if self.state != State::CsiEntry
+            || self.intermediates_idx != 0
+            || self.params_idx != 0
+            || self.param_acc_idx != 0
+            || self.params_sep.count() != 0
+        {
+            return None;
+        }
+
+        let mut params = [0u16; MAX_PARAMS];
+        let mut len = 0usize;
+        let mut acc = 0u16;
+        let mut digits = 0u16;
+        let mut index = 0usize;
+        loop {
+            let c = *input.get(index)?;
+            match c {
+                b'0'..=b'9' => {
+                    acc = acc.saturating_mul(10).saturating_add(u16::from(c - b'0'));
+                    digits += 1;
+                    if digits > u16::from(u8::MAX) {
+                        return None;
+                    }
+                    index += 1;
+                }
+                b';' => {
+                    if len >= MAX_PARAMS {
+                        return None;
+                    }
+                    params[len] = acc;
+                    len += 1;
+                    acc = 0;
+                    digits = 0;
+                    index += 1;
+                }
+                0x40..=0x7E => {
+                    if digits > 0 {
+                        if len >= MAX_PARAMS {
+                            return None;
+                        }
+                        params[len] = acc;
+                        len += 1;
+                    }
+
+                    self.params[..len].copy_from_slice(&params[..len]);
+                    self.params_idx = len as u8;
+                    self.param_acc = 0;
+                    self.param_acc_idx = 0;
+                    self.params_sep = SepList::EMPTY;
+                    self.intermediates_idx = 0;
+                    self.state = State::Ground;
+
+                    let params_sep = SepList::EMPTY;
+                    let csi = CsiRef {
+                        intermediates: &[],
+                        params: &self.params[..len],
+                        params_sep,
+                        final_: c,
+                    };
+                    let action = (!dispatch_csi(csi)).then(|| {
+                        Action::CsiDispatch(CSI {
+                            intermediates: Vec::new(),
+                            params: self.params[..len].to_vec(),
+                            params_sep,
+                            final_: c,
+                        })
+                    });
+                    return Some((index + 1, action));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn finish_csi(&mut self, final_: u8) -> Option<CsiRef<'_>> {
         if usize::from(self.params_idx) >= MAX_PARAMS {
             return None;
