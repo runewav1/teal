@@ -2110,6 +2110,86 @@ fn read_pty(
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "release PTY round-trip benchmark"]
+    fn benchmark_pty_roundtrip() -> Result<()> {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        // Run this test binary as the child on both platforms. A distinct
+        // title acknowledges each request after its output has been parsed.
+        const CHILD: &str = "TEAL_BENCH_PTY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let data = format!("{:062}\r\n", 1).repeat(1024 * 1024 / 64);
+            let mut out = std::io::stdout().lock();
+            for line in std::io::stdin().lines() {
+                let line = line?;
+                if line.starts_with('b') {
+                    out.write_all(data.as_bytes())?;
+                }
+                write!(out, "\x1b]0;ack-{line}\x07")?;
+                out.flush()?;
+            }
+            return Ok(());
+        }
+
+        // Run this benchmark alone: portable-pty selects its host on first use.
+        #[cfg(windows)]
+        if let Some(dir) = std::env::var_os("TEAL_BENCH_OPENCONSOLE") {
+            portable_pty::win::set_openconsole_directory(std::fs::canonicalize(dir)?);
+        }
+        let mut command = CommandBuilder::new(std::env::current_exe()?);
+        command.args([
+            "--exact",
+            "session::tests::benchmark_pty_roundtrip",
+            "--ignored",
+            "--nocapture",
+        ]);
+        command.env(CHILD, "1");
+        let config = Config::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut session = Session::spawn_inner(
+            120,
+            40,
+            1,
+            1,
+            SessionEvents::Headless { sender, id: None },
+            terminal_options(&config),
+            command,
+            Some(&config),
+        )?;
+        let mut request = |line: &str| -> Result<Duration> {
+            let expected = format!("ack-{line}");
+            let bytes = format!("{line}\r");
+            let start = Instant::now();
+            session.write_input(bytes.as_bytes())?;
+            let deadline = start + Duration::from_secs(10);
+            loop {
+                let event =
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                anyhow::ensure!(matches!(event, SessionEvent::Wakeup), "{event:?}");
+                session.drain_headless();
+                if session.title().as_deref() == Some(&expected) {
+                    return Ok(start.elapsed());
+                }
+            }
+        };
+        request("warmup")?;
+        let mut latency = [Duration::ZERO; 100];
+        for (i, sample) in latency.iter_mut().enumerate() {
+            *sample = request(&format!("p{i}"))?;
+        }
+        latency.sort_unstable();
+        eprintln!("round trip: p50 {:?}, p95 {:?}", latency[49], latency[94]);
+        let mut bulk = [Duration::ZERO; 7];
+        for (i, sample) in bulk.iter_mut().enumerate() {
+            *sample = request(&format!("b{i}"))?;
+        }
+        bulk.sort_unstable();
+        eprintln!("child output: {:.2} MiB/s", 1.0 / bulk[3].as_secs_f64());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn headless_session_parses_output_and_observes_exit() {
