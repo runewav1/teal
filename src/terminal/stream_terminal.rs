@@ -589,12 +589,8 @@ impl Handler {
                 }
             }
             Action::Backspace => self.terminal_mut().backspace(),
-            Action::CarriageReturn => self.terminal_mut().carriage_return(),
-            Action::Linefeed => {
-                if self.terminal_mut().linefeed().is_err() {
-                    self.fail();
-                }
-            }
+            Action::CarriageReturn => stream::Handler::carriage_return(self),
+            Action::Linefeed => stream::Handler::linefeed(self),
             Action::Index => {
                 if self.terminal_mut().index().is_err() {
                     self.fail();
@@ -2246,6 +2242,16 @@ impl stream::Handler for Handler {
 
     fn vt(&mut self, action: stream::Action) {
         self.dispatch(action);
+    }
+
+    fn carriage_return(&mut self) {
+        self.terminal_mut().carriage_return();
+    }
+
+    fn linefeed(&mut self) {
+        if self.terminal_mut().linefeed().is_err() {
+            self.fail();
+        }
     }
 
     fn csi_dispatch_borrowed(&mut self, csi: super::parser::CsiRef<'_>) -> bool {

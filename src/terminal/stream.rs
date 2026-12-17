@@ -606,8 +606,8 @@ pub trait Handler {
             ansi::C0::BEL => self.vt(Action::Bell),
             ansi::C0::BS => self.vt(Action::Backspace),
             ansi::C0::HT => self.vt(Action::HorizontalTab(1)),
-            ansi::C0::LF | ansi::C0::VT | ansi::C0::FF => self.vt(Action::Linefeed),
-            ansi::C0::CR => self.vt(Action::CarriageReturn),
+            ansi::C0::LF | ansi::C0::VT | ansi::C0::FF => self.linefeed(),
+            ansi::C0::CR => self.carriage_return(),
             ansi::C0::SO => self.vt(Action::InvokeCharset(InvokeCharset {
                 bank: charsets::ActiveSlot::GL,
                 charset: charsets::Slots::G1,
@@ -620,6 +620,14 @@ pub trait Handler {
             })),
             _ => {}
         }
+    }
+
+    fn linefeed(&mut self) {
+        self.vt(Action::Linefeed);
+    }
+
+    fn carriage_return(&mut self) {
+        self.vt(Action::CarriageReturn);
     }
 
     fn csi_dispatch(&mut self, csi: &parser::CSI) {
@@ -1166,8 +1174,10 @@ impl<H: Handler> Stream<H> {
             // touching the UTF-8 decoder. Skip it while a codepoint is split
             // across feeds.
             if !self.utf8_pending {
-                let run = crate::simd::printable_ascii_run(&input[offset..]);
-                if run > 0 {
+                // Avoid starting a vector scan for an empty run (e.g. LF
+                // immediately after CR). DEL prints like the scalar path.
+                if (0x20..=0x7F).contains(&input[offset]) {
+                    let run = crate::simd::printable_ascii_run(&input[offset..]);
                     self.handler.print_ascii(&input[offset..offset + run]);
                     offset += run;
                     if offset >= input.len() {
