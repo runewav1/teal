@@ -21,7 +21,8 @@
 //! - `uucode` generates multi-stage lookup tables at build time. This port
 //!   commits the results as sorted range tables (and, for full case folding,
 //!   a sorted entry table plus a codepoint pool) and looks them up with a
-//!   binary search. The values are identical.
+//!   binary search. Terminal widths are indexed at compile time from those
+//!   same ranges. The values are identical.
 //! - [`cluster_width`] takes an explicit slice of code points instead of
 //!   advancing `uucode`'s grapheme iterator. It reproduces the iterator's
 //!   `is_break` and [`BreakState`] bookkeeping internally.
@@ -521,16 +522,77 @@ pub fn width_standalone(cp: u32) -> usize {
 /// - emoji modifiers and prepend code points keep their standalone width,
 /// - widths are clamped to 2.
 pub fn width(cp: u32) -> usize {
-    let standalone = width_standalone(cp);
-    let property = grapheme_break_property(cp);
+    static WIDTHS: WidthTable = WidthTable::build();
+    let Some(&block) = WIDTHS.index.get((cp >> 8) as usize) else {
+        return 1;
+    };
+    let word = WIDTHS.blocks[usize::from(block)][((cp >> 5) & 7) as usize];
+    ((word >> (2 * (cp & 31))) & 3) as usize
+}
 
-    if zero_in_grapheme(cp)
-        && property != GraphemeBreak::emoji_modifier
-        && property != GraphemeBreak::prepend
-    {
-        0
-    } else {
-        standalone.min(2)
+// Share the three uniform blocks. Only blocks containing range boundaries
+// need their own storage. Each block packs 256 two-bit widths in 64 bytes.
+struct WidthTable {
+    index: [u8; 0x1100],
+    blocks: [[u64; 8]; 128],
+}
+
+impl WidthTable {
+    const fn build() -> Self {
+        let mut table = Self {
+            index: [1; 0x1100],
+            blocks: [[0; 8]; 128],
+        };
+        table.blocks[1] = [0x5555_5555_5555_5555; 8];
+        table.blocks[2] = [0xaaaa_aaaa_aaaa_aaaa; 8];
+        let mut next = 3;
+        let mut ranges = WCWIDTH_STANDALONE;
+        while let Some((&(start, end, width), rest)) = ranges.split_first() {
+            table.set(start, end, width, &mut next);
+            ranges = rest;
+        }
+        let mut zero = WCWIDTH_ZERO_IN_GRAPHEME;
+        while let Some((&(start, end), rest)) = zero.split_first() {
+            table.set(start, end, 0, &mut next);
+            zero = rest;
+        }
+        // These exceptions retain their standalone width inside zero ranges.
+        let mut breaks = GRAPHEME_BREAK;
+        while let Some((&(mut cp, end, property), rest)) = breaks.split_first() {
+            if matches!(
+                property,
+                GraphemeBreak::emoji_modifier | GraphemeBreak::prepend
+            ) {
+                while cp <= end {
+                    let width = range_value(WCWIDTH_STANDALONE, cp, 1);
+                    table.set(cp, cp, width, &mut next);
+                    cp += 1;
+                }
+            }
+            breaks = rest;
+        }
+        table
+    }
+
+    const fn set(&mut self, mut cp: u32, end: u32, width: u8, next: &mut u8) {
+        let width = if width > 2 { 2 } else { width };
+        while cp <= end {
+            let block = &mut self.index[(cp >> 8) as usize];
+            if cp & 0xff == 0 && end - cp >= 255 {
+                *block = width;
+                cp += 256;
+                continue;
+            }
+            if *block < 3 {
+                self.blocks[*next as usize] = self.blocks[*block as usize];
+                *block = *next;
+                *next += 1;
+            }
+            let word = &mut self.blocks[*block as usize][((cp >> 5) & 7) as usize];
+            let shift = 2 * (cp & 31);
+            *word = (*word & !(3 << shift)) | ((width as u64) << shift);
+            cp += 1;
+        }
     }
 }
 
@@ -5894,6 +5956,22 @@ mod tests {
             GraphemeWidth { len: 1, width: 1 },
             grapheme_width(&[b'a' as u32, 0x110000])
         );
+    }
+
+    #[test]
+    fn indexed_width_matches_unicode_ranges() {
+        for cp in (0..=0x110000).chain([u32::MAX]) {
+            let expected = if zero_in_grapheme(cp)
+                && !matches!(
+                    grapheme_break_property(cp),
+                    GraphemeBreak::emoji_modifier | GraphemeBreak::prepend
+                ) {
+                0
+            } else {
+                width_standalone(cp).min(2)
+            };
+            assert_eq!(width(cp), expected, "U+{cp:04X}");
+        }
     }
 
     #[test]
