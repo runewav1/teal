@@ -31,6 +31,14 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["revoke", id] => Store::local()?.revoke(id)?,
         ["trust", address, token] => Store::local()?.trust(address, token)?,
         ["untrust", address] => Store::local()?.untrust(address)?,
+        ["listen", address] => {
+            let address: std::net::SocketAddr = address.parse().context("expected IP:PORT")?;
+            start()?;
+            println!("{}", service_request(&format!("listen\n{address}"))?);
+        }
+        ["unlisten"] => {
+            service_request("unlisten")?;
+        }
         ["start"] => println!("{}", start()?),
         ["status"] => match control::request_service("status")? {
             Some(status) => println!("{status}"),
@@ -258,6 +266,7 @@ fn run_child() -> Result<()> {
         stdout.flush()?;
     }
     let pid = std::process::id();
+    let mut listener: Option<crate::remote::quic::Listener> = None;
     let mut shutdowns = Vec::new();
     for event in receiver {
         match event {
@@ -349,7 +358,37 @@ fn run_child() -> Result<()> {
                 shutdowns.retain(|thread: &std::thread::JoinHandle<()>| !thread.is_finished());
                 let stop = request.command == "stop";
                 let result = match request.command.as_str() {
-                    "status" => Ok(format!("Teal service running (PID {pid})")),
+                    "status" => (|| {
+                        let mut status = format!("Teal service running (PID {pid})");
+                        if let Some(listener) = &listener {
+                            status
+                                .push_str(&format!("; QUIC listening on {}", listener.address()?));
+                        }
+                        Ok(status)
+                    })(),
+                    "unlisten" => {
+                        listener = None;
+                        Ok(String::new())
+                    }
+                    command if command.starts_with("listen\n") => (|| {
+                        anyhow::ensure!(
+                            listener.is_none(),
+                            "already listening; run `teal +service unlisten` first"
+                        );
+                        let events = SessionEvents::Headless {
+                            sender: sender.clone(),
+                            id: None,
+                        };
+                        let store = crate::remote::quic::identity::Store::local()?;
+                        let bound = crate::remote::quic::Listener::bind(
+                            command[7..].parse()?,
+                            events,
+                            &store,
+                        )?;
+                        let message = format!("QUIC listening on {}", bound.address()?);
+                        listener = Some(bound);
+                        Ok(message)
+                    })(),
                     "stop" => Ok(String::new()),
                     "new" => new_pane(&mut panes, &sender, &config, &mut sessions)
                         .map(|id| sessions.default_name(id)),
@@ -362,6 +401,7 @@ fn run_child() -> Result<()> {
             _ => {}
         }
     }
+    drop(listener);
     close_all(&mut panes);
     for thread in shutdowns {
         let _ = thread.join();
