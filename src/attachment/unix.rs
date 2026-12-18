@@ -55,52 +55,30 @@ fn serve_attachment(
         "service is closing"
     );
     let first = responses.recv_timeout(ATTACH_TIMEOUT)?;
-    match first {
+    let ready = match first {
+        AttachProgress::Ready(ready) => ready,
         AttachProgress::Done(Err(error)) => {
             write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
-            Ok(())
+            return Ok(());
         }
+        AttachProgress::Done(Ok(_)) => bail!("terminal snapshot prefix missing"),
+    };
+    begin_stream(&mut stream)?;
+    attachment::write_snapshot_prefix_with_version(
+        &mut stream,
+        &ready,
+        attachment::INTERLEAVED_VERSION,
+    )?;
+    match responses.recv().context("service closed during attach")? {
         AttachProgress::Done(Ok((id, attached))) => {
-            // Fallback if no prefix event arrived separately.
-            let setup = (|| -> Result<()> {
-                begin_stream(&mut stream)?;
-                if attached.ready_len == 0 || attached.ready_len >= attached.snapshot.len() {
-                    bail!("invalid split terminal snapshot");
-                }
-                attachment::write_snapshot_prefix_with_version(
-                    &mut stream,
-                    &attached.snapshot[..attached.ready_len],
-                    attachment::INTERLEAVED_VERSION,
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = setup {
+            if attached.ready_len != ready.len() {
                 detach(&events, id, attached.viewer);
-                return Err(error);
+                bail!("terminal snapshot prefix length mismatch");
             }
             send_history_and_updates(stream, events, id, attached)
         }
-        AttachProgress::Ready(ready) => {
-            begin_stream(&mut stream)?;
-            attachment::write_snapshot_prefix_with_version(
-                &mut stream,
-                &ready,
-                attachment::INTERLEAVED_VERSION,
-            )?;
-            match responses.recv().context("service closed during attach")? {
-                AttachProgress::Done(Ok((id, attached))) => {
-                    if attached.ready_len != ready.len() {
-                        detach(&events, id, attached.viewer);
-                        bail!("terminal snapshot prefix length mismatch");
-                    }
-                    send_history_and_updates(stream, events, id, attached)
-                }
-                AttachProgress::Done(Err(error)) => {
-                    Err(error).context("failed to encode terminal history")
-                }
-                AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
-            }
-        }
+        AttachProgress::Done(Err(error)) => Err(error).context("failed to encode terminal history"),
+        AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
     }
 }
 
