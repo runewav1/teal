@@ -26,6 +26,10 @@ const VERSION: &[u8; 8] = b"TEALATT2";
 const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
 pub(crate) const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
+/// Frame tags on the attachment stream in both directions.
+const TAG_OUTPUT: u8 = 0;
+const TAG_RESIZE: u8 = 1;
+const TAG_HISTORY: u8 = 2;
 
 /// One encoded snapshot, split at the READY record.
 pub struct EncodedSnapshot {
@@ -203,7 +207,7 @@ fn write_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<(
 
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     check_size(bytes.len(), MAX_OUTPUT)?;
-    write_tagged_bytes(writer, 0, bytes)
+    write_tagged_bytes(writer, TAG_OUTPUT, bytes)
 }
 
 fn write_tagged_bytes(writer: &mut impl Write, tag: u8, bytes: &[u8]) -> io::Result<()> {
@@ -225,7 +229,7 @@ fn write_tagged_bytes(writer: &mut impl Write, tag: u8, bytes: &[u8]) -> io::Res
 fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
     check_resize(size)?;
     let mut frame = [0; 14];
-    frame[0] = 1;
+    frame[0] = TAG_RESIZE;
     frame[1..3].copy_from_slice(&size.cols.to_le_bytes());
     frame[3..5].copy_from_slice(&size.rows.to_le_bytes());
     if let Some(cell) = size.cell_size_px {
@@ -292,13 +296,13 @@ pub fn read_update(reader: &mut impl Read) -> io::Result<Option<TerminalUpdate>>
 
 fn read_update_with_tag(reader: &mut impl Read, tag: u8) -> io::Result<TerminalUpdate> {
     let update = match tag {
-        0 => {
+        TAG_OUTPUT => {
             let mut length = [0; 2];
             reader.read_exact(&mut length)?;
             let bytes = read_payload(reader, usize::from(u16::from_le_bytes(length)), MAX_OUTPUT)?;
             TerminalUpdate::Output(bytes.into_boxed_slice())
         }
-        1 => {
+        TAG_RESIZE => {
             let mut frame = [0; 13];
             reader.read_exact(&mut frame)?;
             let cell_size_px = match frame[4] {

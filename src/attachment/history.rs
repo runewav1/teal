@@ -5,10 +5,9 @@
 use std::io::Write;
 use std::io::{self, Read};
 
-use super::{invalid, read_update_with_tag};
+use super::{TAG_HISTORY, invalid, read_update_with_tag};
 use crate::session::TerminalUpdate;
 
-const HISTORY_CHUNK: u8 = 2;
 const CHUNK_BYTES: usize = 16 * 1024;
 
 /// Expose only history bytes to the snapshot reader, dispatching live frames
@@ -28,7 +27,7 @@ impl<R: Read, F: FnMut(TerminalUpdate) -> io::Result<()>> Read for HistoryStream
         while self.chunk_remaining == 0 {
             let mut tag = [0];
             self.source.read_exact(&mut tag)?;
-            if tag[0] == HISTORY_CHUNK {
+            if tag[0] == TAG_HISTORY {
                 let mut length = [0; 2];
                 self.source.read_exact(&mut length)?;
                 let length = usize::from(u16::from_le_bytes(length));
@@ -76,7 +75,7 @@ pub(super) fn send(
                 super::write_update(writer, update)?;
             }
         }
-        super::write_tagged_bytes(writer, HISTORY_CHUNK, chunk)?;
+        super::write_tagged_bytes(writer, TAG_HISTORY, chunk)?;
         writer.flush()?;
     }
     Ok(barrier)
