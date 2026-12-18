@@ -65,7 +65,9 @@ pub enum Action {
     Profiles,
     /// Run a binding action in a running window.
     Exec,
-    /// Attach a GUI to a remote Teal service over system SSH.
+    /// Attach to a paired Teal service over QUIC.
+    Connect,
+    /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
     /// Manage the SSH terminfo cache.
     SshCache,
@@ -105,6 +107,7 @@ impl Action {
         Self::ListActions,
         Self::Profiles,
         Self::Exec,
+        Self::Connect,
         Self::Ssh,
         Self::SshCache,
         Self::EditConfig,
@@ -133,6 +136,7 @@ impl Action {
             Self::Profiles => "profiles",
             Self::Exec => "action",
             Self::Ssh => "ssh",
+            Self::Connect => "connect",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
             Self::ShowConfig => "show-config",
@@ -223,15 +227,23 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Ssh => {
+        Action::Ssh | Action::Connect => {
             let args = args::command_args(args);
-            let (host, id) = ssh_target(&args)?;
+            let (host, id) = remote_target(&args)?;
             if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
                 let token: u64 = token.parse()?;
                 let id = id.map(|id| id.to_string()).unwrap_or_default();
-                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}\n{id}"))?;
+                crate::control::request(
+                    None,
+                    &format!("attach-{}\n{token}\n{host}\n{id}", action.name()),
+                )?;
             } else {
-                crate::app::run_ssh(host, id)?;
+                let target = if action == Action::Connect {
+                    crate::remote::Target::Quic(host.into())
+                } else {
+                    crate::remote::Target::Ssh(host.into())
+                };
+                crate::app::run_remote(target, id)?;
             }
             Ok(0)
         }
@@ -243,15 +255,22 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     }
 }
 
-pub(crate) fn ssh_target<'a>(
+pub(crate) fn remote_target<'a>(
     args: &[&'a str],
 ) -> Result<(&'a str, Option<crate::attachment::SessionName>)> {
-    Ok(match args {
+    let target = match args {
         [host] => (host, None),
         [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
         [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
-        _ => anyhow::bail!("usage: teal +ssh HOST [--id NAME]"),
-    })
+        _ => anyhow::bail!(
+            "usage: teal +ssh HOST [--id NAME] or teal +connect HOST:PORT [--id NAME]"
+        ),
+    };
+    anyhow::ensure!(
+        !target.0.chars().any(char::is_control),
+        "invalid remote address"
+    );
+    Ok((*target.0, target.1))
 }
 
 fn not_implemented(action: Action) -> Result<u8> {

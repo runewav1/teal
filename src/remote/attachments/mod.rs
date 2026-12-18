@@ -5,7 +5,7 @@
 //! TEALATT2 sends history before any live updates. In the reverse direction,
 //! the viewer sends input bytes and resize requests. EOF ends the attachment,
 //! not the PTY.
-//! `ssh` runs the client transport, `unix` handles the service handshake and
+//! `connection` handles viewer IO, `owner` serves attachment requests and
 //! stdio relay, and `viewer` restores terminal state from this protocol.
 
 use std::io::{self, IoSlice, Read, Write};
@@ -13,10 +13,11 @@ use std::io::{self, IoSlice, Read, Write};
 use crate::session::TerminalUpdate;
 use crate::terminal::terminal::{CellSizePx, Resize};
 
+pub mod connection;
+pub use connection as ssh;
 mod history;
 pub(crate) mod owner;
 pub(crate) mod queue;
-pub mod ssh;
 #[cfg(unix)]
 pub(crate) mod unix;
 mod viewer;

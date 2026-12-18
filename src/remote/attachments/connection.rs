@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use super::{self as attachment, ViewerRequest};
 use crate::config::app::SshBackend;
 use crate::remote::prompt::Prompt;
-pub use crate::remote::ssh::Process;
-use crate::remote::ssh::{Reader, Transport, Writer};
+pub use crate::remote::transport::Process;
+use crate::remote::transport::{Reader, Transport, Writer};
 use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
@@ -21,6 +21,7 @@ use crate::termio::{self, Termio};
 /// Only local, fixed strings may be rendered directly into the invoking pane.
 #[derive(Debug, PartialEq)]
 pub(crate) enum AttachError {
+    Native,
     MissingTeal,
     StartFailed,
     TimedOut,
@@ -35,6 +36,7 @@ pub(crate) enum AttachError {
 impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Native => "Teal connection failed. Check the address, pairing, session name and QUIC listener.",
             Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
             Self::StartFailed => "Could not start or contact the remote Teal service; run `teal +service start` on the target for details",
             Self::TimedOut => "SSH attachment timed out; check authentication and `teal +service status` on the target",
@@ -59,6 +61,15 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn native(address: &str, id: Option<attachment::SessionName>) -> Result<Self> {
+        let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
+            attachment::Selection::Existing(Some(id))
+        });
+        crate::remote::quic::open(address, selection)
+            .and_then(|transport| Self::handshake(transport, attachment::owner::ATTACH_TIMEOUT))
+            .context(AttachError::Native)
+    }
+
     /// Connect and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
@@ -95,7 +106,7 @@ impl Connection {
         Self::handshake(Transport::system(command)?, timeout)
     }
 
-    fn handshake(
+    pub(crate) fn handshake(
         Transport {
             mut process,
             input,
@@ -106,11 +117,11 @@ impl Connection {
         let input = Input(input);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("teal-ssh-handshake".into())
+            .name("teal-remote-handshake".into())
             .spawn(move || {
                 let _ = tx.send(read_handshake(output));
             })
-            .context("failed to start SSH handshake reader")?;
+            .context("failed to start remote handshake reader")?;
         let (snapshot, updates) = match rx.recv_timeout(timeout) {
             Ok(Ok(Some(ready))) => ready,
             Ok(Ok(None)) => {
@@ -122,7 +133,7 @@ impl Connection {
             Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(AttachError::TimedOut),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("SSH handshake reader stopped")
+                anyhow::bail!("remote handshake reader stopped")
             }
         };
         Ok(Self {
@@ -138,7 +149,7 @@ fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     if reader
         .fill_buf()
-        .context("failed to read from SSH")?
+        .context("failed to read remote snapshot")?
         .is_empty()
     {
         return Ok(None);
@@ -319,8 +330,8 @@ impl Input {
         attachment::write_request(&mut self.0, ViewerRequest::Resize(size))
     }
 
-    pub(crate) fn into_sink(self) -> SshSink {
-        SshSink(Arc::new(Mutex::new(self)))
+    pub(crate) fn into_sink(self) -> RemoteSink {
+        RemoteSink(Arc::new(Mutex::new(self)))
     }
 }
 
@@ -347,7 +358,7 @@ impl Updates {
         closed: Arc<AtomicU8>,
     ) -> Result<()> {
         std::thread::Builder::new()
-            .name("teal-ssh-reader".into())
+            .name("teal-remote-reader".into())
             .spawn(move || {
                 let result = self.apply_to_viewer(termio, wake);
                 closed.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
@@ -356,7 +367,7 @@ impl Updates {
                 }
                 events.send_event(SessionEvent::Closed);
             })
-            .context("failed to start SSH attachment reader")?;
+            .context("failed to start remote attachment reader")?;
         Ok(())
     }
 
@@ -428,7 +439,7 @@ fn apply_live_update(
     match update {
         TerminalUpdate::Output(bytes) => termio.feed(&bytes),
         TerminalUpdate::Resize(size) => termio.resize_viewer(size).map_err(|error| {
-            std::io::Error::other(format!("invalid SSH terminal resize: {error:?}"))
+            std::io::Error::other(format!("invalid remote terminal resize: {error:?}"))
         })?,
     }
     drop(termio);
@@ -438,9 +449,9 @@ fn apply_live_update(
 
 /// Both handles are used by the same IO worker.
 #[derive(Clone)]
-pub(crate) struct SshSink(Arc<Mutex<Input>>);
+pub(crate) struct RemoteSink(Arc<Mutex<Input>>);
 
-impl Write for SshSink {
+impl Write for RemoteSink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().write(bytes)
     }
@@ -450,7 +461,7 @@ impl Write for SshSink {
     }
 }
 
-impl crate::io_thread::ResizeSink for SshSink {
+impl crate::io_thread::ResizeSink for RemoteSink {
     fn resize(&self, size: crate::pty::PtySize) -> Result<()> {
         use crate::terminal::terminal::CellSizePx;
         self.0.lock().unwrap().resize(Resize {

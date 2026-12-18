@@ -105,7 +105,7 @@ fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transp
             cancelled,
             status,
         }),
-        process: Process(Guard::Embedded(Channel {
+        process: Process::ssh(Guard::Embedded(Channel {
             handle,
             write,
             cancel,
@@ -120,7 +120,7 @@ mod tests;
 
 type SendHalf = Arc<ChannelWriteHalf<client::Msg>>;
 
-pub(super) struct Channel {
+pub(crate) struct Channel {
     handle: Handle,
     write: SendHalf,
     cancel: watch::Sender<()>,

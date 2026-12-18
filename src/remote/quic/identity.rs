@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(a.server("HOST:1234")?, b.identity()?.cert);
         assert!(a.server("host:1235").is_err());
         let id = a.authorize(&token)?;
-        assert_eq!(a.authorized()?, [id.clone()]);
+        assert_eq!(a.authorized()?, std::slice::from_ref(&id));
         assert!(a.revoke("../identity").is_err());
         a.revoke(&id)?;
         assert!(a.authorized()?.is_empty());

@@ -5,7 +5,14 @@ pub(crate) mod prompt;
 pub(crate) mod quic;
 pub(crate) mod ssh;
 
-pub use attachments::ssh::Connection;
+mod transport;
+pub use attachments::connection::Connection;
+
+#[derive(Clone)]
+pub(crate) enum Target {
+    Ssh(String),
+    Quic(String),
+}
 
 // Only initialized on the first native connection or embedded SSH login.
 // Synchronous terminal workers never drive the network executor.

@@ -322,8 +322,16 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     run_event_loop(build_event_loop()?, config, command, None)
 }
 
-pub(crate) fn run_ssh(host: &str, id: Option<crate::attachment::SessionName>) -> Result<()> {
-    run_event_loop(build_event_loop()?, Config::load(), None, Some((host, id)))
+pub(crate) fn run_remote(
+    target: crate::remote::Target,
+    id: Option<crate::attachment::SessionName>,
+) -> Result<()> {
+    run_event_loop(
+        build_event_loop()?,
+        Config::load(),
+        None,
+        Some((target, id)),
+    )
 }
 
 /// Load the GUI configuration while setting up the native event loop.
@@ -355,7 +363,10 @@ fn run_event_loop(
     event_loop: EventLoop<SessionEvent>,
     config: Config,
     command: Option<Vec<String>>,
-    ssh_target: Option<(&str, Option<crate::attachment::SessionName>)>,
+    remote_target: Option<(
+        crate::remote::Target,
+        Option<crate::attachment::SessionName>,
+    )>,
 ) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
@@ -364,7 +375,7 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let control = match crate::control::Server::start(proxy.clone(), ssh_target.is_none()) {
+    let control = match crate::control::Server::start(proxy.clone(), remote_target.is_none()) {
         Ok(server) => Some(server),
         Err(err) => {
             eprintln!("teal: could not start CLI control: {err}");
@@ -372,8 +383,8 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
-    app.can_detach = control.is_some() && ssh_target.is_none();
-    app.ssh_target = ssh_target.map(|(host, id)| (host.to_owned(), id));
+    app.can_detach = control.is_some() && remote_target.is_none();
+    app.remote_target = remote_target;
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -433,7 +444,10 @@ struct App {
     config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
-    ssh_target: Option<(String, Option<crate::attachment::SessionName>)>,
+    remote_target: Option<(
+        crate::remote::Target,
+        Option<crate::attachment::SessionName>,
+    )>,
     startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
@@ -563,7 +577,7 @@ impl App {
             config_watch,
             config_reload_at,
             initial_command,
-            ssh_target: None,
+            remote_target: None,
             startup_error: None,
             proxy,
             modifiers: ModifiersState::empty(),
@@ -1719,11 +1733,16 @@ impl App {
             }
             _ => {}
         }
-        if let Some(target) = command.strip_prefix("attach-ssh\n") {
-            let (token, target) = target.split_once('\n').context("missing SSH target")?;
+        if let Some(("attach-ssh" | "attach-connect", target)) = command.split_once('\n') {
+            let (token, target) = target.split_once('\n').context("missing remote target")?;
             let (host, id) = target.split_once('\n').unwrap_or((target, ""));
             let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
-            self.attach_ssh_in_pane(token.parse()?, host, id)?;
+            let target = if command.starts_with("attach-connect\n") {
+                crate::remote::Target::Quic(host.into())
+            } else {
+                crate::remote::Target::Ssh(host.into())
+            };
+            self.attach_remote_in_pane(token.parse()?, target, id)?;
             return Ok(String::new());
         }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
@@ -1756,10 +1775,10 @@ impl App {
         Ok(String::new())
     }
 
-    fn attach_ssh_in_pane(
+    fn attach_remote_in_pane(
         &mut self,
         token: u64,
-        host: &str,
+        target: crate::remote::Target,
         id: Option<crate::attachment::SessionName>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1777,18 +1796,17 @@ impl App {
         );
         let proxy = self.proxy.clone();
         let config = self.config.clone();
-        let host = host.to_owned();
         std::thread::Builder::new()
-            .name("teal-ssh-attach".into())
+            .name("teal-remote-attach".into())
             .spawn(move || {
                 let (sender, result) = std::sync::mpsc::channel();
                 let _ = sender.send(
-                    Session::attach_ssh(&host, id, proxy.clone(), &config, Some(token))
+                    Session::attach_remote(&target, id, proxy.clone(), &config, Some(token))
                         .map(Box::new),
                 );
                 let _ = proxy.send_event(SessionEvent::SshAttached { token, result });
             })
-            .context("failed to start the SSH attachment worker")?;
+            .context("failed to start the remote attachment worker")?;
         session.ssh_pending = true;
         Ok(())
     }
@@ -1807,11 +1825,11 @@ impl App {
         let mut remote = match result {
             Ok(remote) => remote,
             Err(err) => {
-                eprintln!("teal: SSH attach failed: {err:#}");
+                eprintln!("teal: remote attach failed: {err:#}");
                 // The invoking CLI has already returned. Show the failure in
                 // its pane without feeding remote-controlled text to the parser.
                 let message = err
-                    .downcast_ref::<crate::attachment::ssh::AttachError>()
+                    .downcast_ref::<crate::attachment::connection::AttachError>()
                     .map_or_else(
                         || "SSH attach failed; check your SSH configuration".into(),
                         ToString::to_string,
@@ -2748,13 +2766,19 @@ impl App {
                     .grid_size();
                     let config = &self.config;
                     let command = self.initial_command.as_deref();
-                    let ssh_target = self.ssh_target.as_ref();
+                    let remote_target = self.remote_target.as_ref();
                     let proxy = self.proxy.clone();
                     std::thread::Builder::new()
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
-                            if let Some((host, id)) = ssh_target {
-                                return Session::attach_ssh(host, id.clone(), proxy, config, None);
+                            if let Some((target, id)) = remote_target {
+                                return Session::attach_remote(
+                                    target,
+                                    id.clone(),
+                                    proxy,
+                                    config,
+                                    None,
+                                );
                             }
                             Session::spawn_with_config_command(
                                 cols, rows, cell.0, cell.1, proxy, config, command,
@@ -2860,7 +2884,7 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(err) = self.open_window(event_loop) {
-            if self.ssh_target.is_some() {
+            if self.remote_target.is_some() {
                 self.startup_error = Some(err);
             } else {
                 eprintln!("teal: startup failed: {err:#}");

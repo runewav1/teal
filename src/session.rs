@@ -194,7 +194,7 @@ pub struct Session {
 enum SessionBackend {
     Local(Pty),
     Remote {
-        _process: crate::attachment::ssh::Process,
+        _process: crate::attachment::connection::Process,
         closed: Arc<AtomicU8>,
     },
 }
@@ -480,18 +480,23 @@ impl Session {
             "profile `{}` requires an executable",
             profile.id
         );
-        // This split is itself the SSH viewer. A child invoking +ssh would
+        // This split is itself the remote viewer. A child launcher would
         // race the insertion of its pane and depend on teal being on PATH.
         if let [program, action, args @ ..] = argv.as_slice()
             && (program.eq_ignore_ascii_case("teal")
                 || (cfg!(windows) && program.eq_ignore_ascii_case("teal.exe")))
-            && action == "+ssh"
+            && matches!(action.as_str(), "+ssh" | "+connect")
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let (host, id) = crate::cli::ssh_target(&args)?;
+            let (host, id) = crate::cli::remote_target(&args)?;
+            let target = if action == "+connect" {
+                crate::remote::Target::Quic(host.into())
+            } else {
+                crate::remote::Target::Ssh(host.into())
+            };
             // A sibling must not take over the parent's specifically selected PTY.
             let id = if inherited { None } else { id };
-            let mut session = Self::attach_ssh(host, id, proxy, config, None)?;
+            let mut session = Self::attach_remote(&target, id, proxy, config, None)?;
             session.profile = Some(profile);
             return Ok(session);
         }
@@ -658,21 +663,32 @@ impl Session {
         Ok(session)
     }
 
-    pub(crate) fn attach_ssh(
-        host: &str,
+    pub(crate) fn attach_remote(
+        target: &crate::remote::Target,
         id: Option<crate::attachment::SessionName>,
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
         pane: Option<u64>,
     ) -> Result<Self> {
         use crate::remote::prompt::Prompt;
-        let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
+        use crate::remote::{Connection, Target};
+        let (host, connection) = match target {
+            Target::Quic(address) => (address, Connection::native(address, id)?),
+            Target::Ssh(host) => {
+                let prompt =
+                    pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
+                (
+                    host,
+                    Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?,
+                )
+            }
+        };
         let crate::remote::Connection {
             process,
             input,
             updates,
             snapshot,
-        } = crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?;
+        } = connection;
         let mut viewer = crate::attachment::ViewerTerminal::restore_ready(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);
@@ -682,13 +698,13 @@ impl Session {
         let (wakeup_pending, wake) = session_wakeup(proxy.clone());
         let sink = input.into_sink();
         let io = IoThread::spawn(Box::new(sink.clone()), sink, wake.clone())
-            .context("failed to start SSH terminal IO")?;
+            .context("failed to start remote terminal IO")?;
         let mut render_state = RenderState::new();
         render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
         viewer.update_render_state(&mut render_state);
         let termio = Arc::new(Mutex::new(Termio::from_viewer(viewer, io.writer(), config)));
         io.install_termio(Arc::clone(&termio))
-            .context("failed to attach SSH terminal IO")?;
+            .context("failed to attach remote terminal IO")?;
         if termio::lock(&termio)
             .terminal()
             .modes

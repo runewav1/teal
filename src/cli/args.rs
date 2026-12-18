@@ -180,7 +180,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
 fn session_name_arg(action: Option<Action>, args: &[String], index: usize) -> bool {
     let before = &args[..index];
     match action {
-        Some(Action::Ssh | Action::Service) if before.last().is_some_and(|s| s == "--id") => true,
+        Some(Action::Ssh | Action::Connect | Action::Service)
+            if before.last().is_some_and(|s| s == "--id") =>
+        {
+            true
+        }
         Some(Action::Service) => matches!(before, [.., kill, end] if kill == "kill" && end == "--"),
         _ => false,
     }
@@ -200,7 +204,12 @@ pub fn command_args(args: &[String]) -> Vec<&str> {
             result.push(arg.as_str());
             continue;
         }
-        if arg == "-e" && !matches!(action, Some(Action::Service | Action::Ssh)) {
+        if arg == "-e"
+            && !matches!(
+                action,
+                Some(Action::Service | Action::Ssh | Action::Connect)
+            )
+        {
             break;
         }
         if let Some(name) = arg.strip_prefix('+') {
@@ -249,6 +258,7 @@ mod tests {
         for name in ["--version", "--help", "-h", "-e", "+build", "-A"] {
             for (prefix, action) in [
                 ("+ssh mango --id", Action::Ssh),
+                ("+connect mango:4433 --id", Action::Connect),
                 ("+service bridge --id", Action::Service),
                 ("+s kill --", Action::Service),
             ] {

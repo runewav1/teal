@@ -74,9 +74,7 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["bridge", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
-        _ => bail!(
-            "usage: teal +service <start|status|stop|new|list|kill NAME|kill -A|connect HOST [--id NAME]>"
-        ),
+        _ => bail!("usage: teal +service COMMAND (see teal +service --help)"),
     }
     Ok(0)
 }

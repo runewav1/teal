@@ -1,6 +1,8 @@
 //! Native transport for mutually authorized Teal installations.
 
+mod client;
 pub(crate) mod identity;
+pub(crate) use client::{Channel, open};
 mod server;
 mod stream;
 mod tls;
