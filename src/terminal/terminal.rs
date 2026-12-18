@@ -1410,6 +1410,33 @@ impl Terminal {
         Ok(())
     }
 
+    /// Try to print one narrow codepoint through the batched row writer.
+    ///
+    /// Returns false when the target cell needs the scalar cleanup path; the
+    /// caller then falls through to `print`'s reference implementation.
+    fn try_print_narrow_cell(&mut self, c: u32) -> Result<bool, pagelist::IncreaseCapacityError> {
+        if self.screens.active().cursor.pending_wrap {
+            self.print_wrap()?;
+        }
+        let x = usize::from(self.screens.active().cursor.x);
+        let avail = usize::from(self.cols) - x;
+        let written = self.screens.active_mut().write_narrow_run(&[c], 1);
+        if written == 0 {
+            return Ok(false);
+        }
+        self.previous_char = Some(c);
+        if written == avail {
+            // The row is full: stay on the last cell with the pending wrap
+            // flag, exactly like `print`.
+            self.screens.active_mut().cursor.pending_wrap = true;
+        } else {
+            self.screens
+                .active_mut()
+                .cursor_right(written as CellCountInt);
+        }
+        Ok(true)
+    }
+
     /// Print a run of wide codepoints one row chunk at a time.
     ///
     /// Wide cells occupy a base and a tail. The row writer fills the complete
@@ -1487,6 +1514,15 @@ impl Terminal {
             } else {
                 screen::codepoint_width(c)
             };
+            if width == 1
+                && c > 0xFF
+                && !grapheme
+                && c != kitty::graphics::PLACEHOLDER
+                && self.can_print_fast()
+                && self.try_print_narrow_cell(c)?
+            {
+                return Ok(());
+            }
             let can_cluster = c > 255 && grapheme && self.screens.active().cursor.x > 0;
             if width > 0 && !can_cluster {
                 if !self.screens.active().cursor.pending_wrap || !wraparound {
@@ -5837,6 +5873,33 @@ mod tests_scrolling {
         let page = t.screens.active_mut().pages.page(pin.node);
         assert_eq!(4, unsafe { page.styles.ref_count(page.memory, style_id) });
         assert_eq!(Ok(()), page.verify_integrity());
+    }
+
+    #[test]
+    fn print_narrow_non_ascii_falls_back_over_wide_cell() {
+        let mut t = term(5, 2);
+        t.print(0x4E00).unwrap();
+        t.set_cursor_pos(1, 1);
+        t.print(0xFFFD).unwrap();
+
+        assert_eq!("�", t.plain_string());
+        assert_eq!(1, t.screens.active().cursor.x);
+        assert_eq!(Wide::Narrow, cell(&mut t, 0, 0).wide());
+        assert_eq!(Wide::Narrow, cell(&mut t, 1, 0).wide());
+        assert_eq!(0xFFFD, cell(&mut t, 0, 0).codepoint());
+    }
+
+    #[test]
+    fn print_narrow_scalar_wraps_at_pending_wrap() {
+        let mut t = term(2, 2);
+        t.print_slice(&[u32::from(b'a'), u32::from(b'a')]).unwrap();
+        assert!(t.screens.active().cursor.pending_wrap);
+        t.print(0xFFFD).unwrap();
+
+        assert_eq!("aa\n�", t.plain_string());
+        assert_eq!(1, t.screens.active().cursor.x);
+        assert_eq!(1, t.screens.active().cursor.y);
+        assert!(!t.screens.active().cursor.pending_wrap);
     }
 
     #[test]
