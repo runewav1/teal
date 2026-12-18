@@ -1,39 +1,13 @@
 //! User authentication. Passwords are never command arguments or SSH channel data.
 
+use crate::remote::prompt::Prompt;
 use anyhow::{Context, Result, bail};
 use russh::MethodKind;
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse as Challenge};
 use russh::keys::{self, PrivateKeyWithHashAlg, agent::client::AgentClient};
 use ssh2_config::PubkeyAuthentication;
-use zeroize::Zeroizing;
 
 use super::{AttachError, target::Target, trust::Verify};
-
-#[derive(Clone)]
-pub(super) struct Prompt;
-
-impl Prompt {
-    pub async fn ask(&self, message: String) -> Result<Zeroizing<String>> {
-        let text: String = message
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(1024)
-            .collect();
-        tokio::task::spawn_blocking(move || {
-            if let Some(helper) = std::env::var_os("SSH_ASKPASS").filter(|s| !s.is_empty()) {
-                let output = std::process::Command::new(helper).arg(text)
-                    .stdin(std::process::Stdio::null()).output()?;
-                anyhow::ensure!(output.status.success(), "SSH prompt cancelled");
-                let mut answer = Zeroizing::new(String::from_utf8(output.stdout)?);
-                while answer.ends_with(['\r', '\n']) { answer.pop(); }
-                Ok(answer)
-            } else {
-                rpassword::prompt_password(text).map(Zeroizing::new)
-                    .context("no interactive SSH prompt available; configure SSH_ASKPASS or use an agent")
-            }
-        }).await?
-    }
-}
 
 type Client = Handle<Verify>;
 

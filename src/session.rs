@@ -50,6 +50,10 @@ pub enum SessionEvent {
     Wakeup,
     /// The pane launcher has delivered a completed session.
     Spawned,
+    SshPrompt {
+        token: u64,
+        request: crate::remote::prompt::Request,
+    },
     /// A connection requested from an existing pane has completed.
     SshAttached {
         token: u64,
@@ -138,6 +142,7 @@ impl SessionEvents {
 pub struct Session {
     pub(crate) token: u64,
     pub(crate) ssh_pending: bool,
+    pub(crate) ssh_prompt: Option<crate::remote::prompt::Pending>,
     ssh_parent: Option<Box<Session>>,
     profile: Option<crate::config::profiles::Profile>,
     pub(crate) program: std::ffi::OsString,
@@ -490,7 +495,7 @@ impl Session {
             let (host, id) = crate::cli::ssh_target(&args)?;
             // A sibling must not take over the parent's specifically selected PTY.
             let id = if inherited { None } else { id };
-            let mut session = Self::attach_ssh(host, id, proxy, config)?;
+            let mut session = Self::attach_ssh(host, id, proxy, config, None)?;
             session.profile = Some(profile);
             return Ok(session);
         }
@@ -662,13 +667,16 @@ impl Session {
         id: Option<crate::attachment::SessionName>,
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
+        pane: Option<u64>,
     ) -> Result<Self> {
+        use crate::remote::prompt::Prompt;
+        let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
         let crate::remote::Connection {
             process,
             input,
             updates,
             snapshot,
-        } = crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend)?;
+        } = crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?;
         let mut viewer = crate::attachment::ViewerTerminal::restore_ready(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);
@@ -730,6 +738,7 @@ impl Session {
         Self {
             token: 0,
             ssh_pending: false,
+            ssh_prompt: None,
             profile: None,
             ssh_parent: None,
             action: None,

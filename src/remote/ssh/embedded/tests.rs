@@ -67,6 +67,7 @@ impl server::Handler for Echo {
 #[test]
 fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let open_target = |target, command| super::open_target(target, command, Prompt::Terminal);
     let rt = runtime()?;
     let socket = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let port = socket.local_addr()?.port();

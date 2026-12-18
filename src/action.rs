@@ -1178,6 +1178,10 @@ pub(crate) fn paste_text(
     config: &crate::config::terminal::TerminalConfig,
     text: String,
 ) -> bool {
+    if let Some(prompt) = &mut session.ssh_prompt {
+        prompt.push(&zeroize::Zeroizing::new(text));
+        return true;
+    }
     let opts = session.with_terminal(paste::Options::from_terminal);
     let mut data = text.into_bytes();
     let safe = if config.clipboard_paste_bracketed_safe {

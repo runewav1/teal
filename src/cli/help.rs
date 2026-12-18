@@ -236,6 +236,8 @@ Teal uses embedded SSH by default. Set ssh-backend = openssh in Teal's
 config for system SSH, including jump hosts and advanced OpenSSH options.
 The embedded client reads ~/.ssh/config and verifies ~/.ssh/known_hosts.
 It supports key files, agents, passwords and keyboard-interactive login.
+In a Teal pane, type your response to the hidden prompt and press Enter,
+or press Esc to cancel. Standalone launches use SSH_ASKPASS or a terminal.
 The initial snapshot must arrive within two minutes. Remote shell startup
 scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::attachments::{Selection, ssh::AttachError};
 use crate::config::app::SshBackend;
+use crate::remote::prompt::Prompt;
 use anyhow::{Context, Result};
 
 mod auth;
@@ -71,7 +72,7 @@ pub(crate) fn relay(host: &str, selection: Selection) -> Result<u8> {
         process,
         mut input,
         mut output,
-    } = Transport::open(host, selection, SshBackend::Embedded)?;
+    } = Transport::open(host, selection, SshBackend::Embedded, Prompt::Terminal)?;
     std::thread::Builder::new()
         .name("teal-ssh-stdin".into())
         .spawn(move || {
@@ -106,12 +107,17 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub(crate) fn open(host: &str, selection: Selection, backend: SshBackend) -> Result<Self> {
+    pub(crate) fn open(
+        host: &str,
+        selection: Selection,
+        backend: SshBackend,
+        prompt: Prompt,
+    ) -> Result<Self> {
         match backend {
             SshBackend::OpenSsh => Self::system(command(host, selection)?),
             SshBackend::Embedded => {
                 validate(host)?;
-                embedded::open(host, bootstrap(selection))
+                embedded::open(host, bootstrap(selection), prompt)
             }
         }
     }

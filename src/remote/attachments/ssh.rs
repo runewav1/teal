@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 use super::{self as attachment, ViewerRequest};
 use crate::config::app::SshBackend;
+use crate::remote::prompt::Prompt;
 pub use crate::remote::ssh::Process;
 use crate::remote::ssh::{Reader, Transport, Writer};
 use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
@@ -61,20 +62,21 @@ impl Connection {
     /// Connect and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
-        Self::open_with_backend(host, id, SshBackend::default())
+        Self::open_with_backend(host, id, SshBackend::default(), Prompt::Terminal)
     }
 
     pub(crate) fn open_with_backend(
         host: &str,
         id: Option<attachment::SessionName>,
         backend: SshBackend,
+        prompt: Prompt,
     ) -> Result<Self> {
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
-        Transport::open(host, selection, backend)
+        Transport::open(host, selection, backend, prompt)
             .and_then(|transport| {
                 Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
             })

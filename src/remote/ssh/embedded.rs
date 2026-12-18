@@ -10,12 +10,7 @@ use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client, compression};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::{
-    AttachError, Guard, Process, Transport,
-    auth::{self, Prompt},
-    target::Target,
-    trust::Verify,
-};
+use super::{AttachError, Guard, Process, Prompt, Transport, auth, target::Target, trust::Verify};
 
 // Created only on the first embedded attachment. The renderer and terminal
 // workers stay synchronous and never drive an executor.
@@ -93,17 +88,17 @@ impl Session {
     }
 }
 
-pub(super) fn open(host: &str, command: String) -> Result<Transport> {
+pub(super) fn open(host: &str, command: String, prompt: Prompt) -> Result<Transport> {
     let target = Target::load(host).context(AttachError::Unsupported)?;
-    open_target(target, command)
+    open_target(target, command, prompt)
 }
 
-fn open_target(target: Target, command: String) -> Result<Transport> {
+fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transport> {
     let session = Session::acquire(target);
     let rt = runtime()?;
     let channel = rt
         .block_on(async {
-            tokio::time::timeout(Duration::from_secs(120), session.channel(command, Prompt)).await
+            tokio::time::timeout(Duration::from_secs(120), session.channel(command, prompt)).await
         })
         .map_err(|_| AttachError::TimedOut)??;
     let (read, write) = channel.split();

@@ -11,7 +11,8 @@ use russh::keys::{
 };
 use ssh2_config::StrictHostKeyChecking;
 
-use super::{AttachError, auth::Prompt, target::Target};
+use super::{AttachError, target::Target};
+use crate::remote::prompt::Prompt;
 
 pub(super) struct Verify {
     pub target: Arc<Target>,

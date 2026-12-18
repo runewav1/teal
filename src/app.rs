@@ -1771,7 +1771,10 @@ impl App {
             .sessions_mut()
             .find(|(_, session)| session.token == token)
             .context("the invoking pane is no longer available")?;
-        anyhow::ensure!(!session.ssh_pending, "this pane is already connecting");
+        anyhow::ensure!(
+            !session.ssh_pending && session.ssh_prompt.is_none(),
+            "this pane is already connecting"
+        );
         let proxy = self.proxy.clone();
         let config = self.config.clone();
         let host = host.to_owned();
@@ -1779,8 +1782,10 @@ impl App {
             .name("teal-ssh-attach".into())
             .spawn(move || {
                 let (sender, result) = std::sync::mpsc::channel();
-                let _ = sender
-                    .send(Session::attach_ssh(&host, id, proxy.clone(), &config).map(Box::new));
+                let _ = sender.send(
+                    Session::attach_ssh(&host, id, proxy.clone(), &config, Some(token))
+                        .map(Box::new),
+                );
                 let _ = proxy.send_event(SessionEvent::SshAttached { token, result });
             })
             .context("failed to start the SSH attachment worker")?;
@@ -1812,6 +1817,13 @@ impl App {
                         ToString::to_string,
                     );
                 session.feed_output(format!("\r\n{message}\r\n").as_bytes());
+                // If authentication timed out mid-entry, keep intercepting
+                // keystrokes until the user explicitly dismisses the prompt.
+                if session.ssh_prompt.is_some() {
+                    session.feed_output(
+                        b"SSH prompt expired. Press Esc or Enter to return to the shell.\r\n",
+                    );
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -2742,7 +2754,7 @@ impl App {
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
                             if let Some((host, id)) = ssh_target {
-                                return Session::attach_ssh(host, id.clone(), proxy, config);
+                                return Session::attach_ssh(host, id.clone(), proxy, config, None);
                             }
                             Session::spawn_with_config_command(
                                 cols, rows, cell.0, cell.1, proxy, config, command,
@@ -2928,6 +2940,25 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
             SessionEvent::ServicePane(_, _) => {}
+            SessionEvent::SshPrompt { token, request } => {
+                if let Some(workspace) = &mut self.workspace
+                    && let Some((_, session)) = workspace
+                        .sessions_mut()
+                        .find(|(_, s)| s.token == token && s.ssh_pending)
+                {
+                    session.feed_output(
+                        format!(
+                            "\r\n[Teal SSH · hidden input · Esc cancels] {}\r\n",
+                            request.message
+                        )
+                        .as_bytes(),
+                    );
+                    session.ssh_prompt = Some(crate::remote::prompt::Pending::new(request));
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             SessionEvent::SshAttached { token, result } => {
                 if let Ok(result) = result.try_recv() {
                     self.finish_ssh_attach(token, result);
@@ -3324,6 +3355,23 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.consumed_keys.remove(&physical);
                 }
 
+                // Intercept credentials before key logging, bindings, or PTY encoding.
+                if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut)
+                    && let Some(prompt) = &mut session.ssh_prompt
+                {
+                    if event.state == ElementState::Pressed {
+                        self.consumed_keys.insert(physical, true);
+                        if !self.ime.composing() && prompt.key(&event, self.modifiers) {
+                            session.ssh_prompt = None;
+                            if session.ssh_pending {
+                                session.feed_output(b"[Teal SSH] Prompt closed.\r\n");
+                                self.request_content_redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 // Winit reports modifiers from the native key message and
                 // filters AltGr according to the active keyboard layout.
                 let mods = self.modifiers;
@@ -3394,6 +3442,14 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::Ime(event) => {
+                if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut)
+                    && let Some(prompt) = &mut session.ssh_prompt
+                {
+                    if let Some(text) = self.ime.update(&event) {
+                        prompt.push(text);
+                    }
+                    return;
+                }
                 if self.key_debug {
                     eprintln!("teal: ime {event:?}");
                 }
