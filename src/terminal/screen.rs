@@ -2715,6 +2715,8 @@ impl Screen {
 
         // Scrolling moves image placements.
         self.kitty_images.mark_dirty();
+        let old_pin = self.cursor_pin();
+        self.pages.pin_mark_dirty(old_pin);
 
         if self.no_scrollback {
             if self.pages.rows == 1 {
@@ -2726,7 +2728,6 @@ impl Screen {
                 unsafe { (*rac.row).reset() };
                 self.cursor_mark_dirty();
             } else {
-                let old_pin = self.cursor_pin();
                 let top = self
                     .pages
                     .pin(Point::Active(Coordinate::default()))
@@ -2738,26 +2739,31 @@ impl Screen {
                 self.set_cursor_pin(old_pin);
             }
         } else {
-            let old_node = self.cursor_pin().node;
-
             self.pages
                 .grow()
                 .map_err(|_| pagelist::IncreaseCapacityError::OutOfMemory)?;
 
-            let pruned = self.cursor_pin().node != old_node;
+            let pin = self.cursor_pin();
+            let pruned = pin.node != old_pin.node;
             if pruned {
-                let mut pin = self.cursor_pin();
+                let mut pin = pin;
                 pin.x = self.cursor.x;
                 pin.garbage = false;
                 self.set_cursor_pin(pin);
                 self.cursor_page_replaced();
             } else {
-                let pin = self.cursor_pin();
                 let new = self
                     .pages
                     .pin_down(pin, 1)
                     .expect("scrolling moved the cursor below the screen");
-                self.cursor_change_pin(new);
+                if pin.node == new.node {
+                    // The old row is already marked dirty and the new row is
+                    // marked cleared below, so no page-local cursor state
+                    // needs migration here.
+                    self.set_cursor_pin(new);
+                } else {
+                    self.cursor_change_pin(new);
+                }
             }
 
             let pin = self.cursor_pin();
@@ -2772,11 +2778,10 @@ impl Screen {
 
     /// Scroll the active area at and above the cursor.
     pub fn cursor_scroll_above(&mut self) -> Result<(), pagelist::IncreaseCapacityError> {
-        self.cursor_mark_dirty();
-
         if self.cursor.y == self.pages.rows - 1 {
             return self.cursor_down_scroll();
         }
+        self.cursor_mark_dirty();
 
         assert!(self.cursor.y < self.pages.rows - 1);
 
