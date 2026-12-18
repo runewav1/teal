@@ -9,8 +9,8 @@
 
 pub mod action;
 pub mod app;
-pub mod attachment;
-pub use attachment::ssh as attachment_ssh;
+pub use remote::attachments as attachment;
+pub use remote::attachments::ssh as attachment_ssh;
 pub mod cli;
 pub mod config;
 mod control;
@@ -23,6 +23,7 @@ pub mod font;
 pub mod input;
 pub mod io_thread;
 pub mod pty;
+pub mod remote;
 pub mod renderer;
 pub mod session;
 pub mod shell_integration;
