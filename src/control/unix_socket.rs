@@ -30,7 +30,8 @@ fn current_uid() -> u32 {
 }
 
 fn socket_path_fits(dir: &Path, name: &str) -> bool {
-    dir.as_os_str().as_encoded_bytes().len() + 1 + name.len() + 1 <= MAX_SOCKET_PATH
+    // Include the separator and leave room for the terminating NUL.
+    dir.as_os_str().as_encoded_bytes().len() + 1 + name.len() < MAX_SOCKET_PATH
 }
 
 fn runtime_dir_path() -> Result<PathBuf> {
