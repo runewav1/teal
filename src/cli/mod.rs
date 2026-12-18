@@ -36,6 +36,7 @@ mod list_themes;
 mod quit;
 mod service;
 mod show_config;
+mod style;
 mod validate_config;
 mod version;
 
@@ -44,7 +45,7 @@ use anyhow::Result;
 /// A special command selected by `+action` or a shorthand flag.
 ///
 /// The declaration order matches `cli/ghostty.zig`; [`Action::ALL`] is used for
-/// help output and detection.
+/// detection and name lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Output the version and exit.
@@ -164,6 +165,56 @@ impl Action {
             .iter()
             .copied()
             .find(|action| action.name() == name)
+    }
+
+    /// Short description used in the general help listing.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Version => "Print version and build information",
+            Self::Help => "Show this help",
+            Self::ListFonts => "List installed fonts",
+            Self::ListKeybinds => "List effective keybindings",
+            Self::ListThemes => "List installed themes",
+            Self::ListColors => "List X11 named colors",
+            Self::ListActions => "List available keybind actions",
+            Self::Profiles => "List terminal profiles",
+            Self::Exec => "Run an action in a running Teal window",
+            Self::Connect => "Attach to a paired service over QUIC",
+            Self::Ssh => "Attach to a remote service over SSH",
+            Self::SshCache => "Manage the SSH terminfo cache",
+            Self::EditConfig => "Open the configuration file in an editor",
+            Self::ShowConfig => "Print the effective configuration",
+            Self::ExplainConfig => "Explain a configuration option or keybind action",
+            Self::ValidateConfig => "Validate the configuration",
+            Self::ShowFace => "Show which font face a codepoint uses",
+            Self::CrashReport => "List or view crash reports",
+            Self::NewWindow => "Open a new window",
+            Self::NewTab => "Open a tab in a running Teal window",
+            Self::ToggleQuickTerminal => "Toggle the quick terminal",
+            Self::Quit => "Exit the resident Teal process",
+            Self::Service => "Manage hosted sessions and remote access",
+        }
+    }
+
+    /// Additional `+action` spellings accepted for this action.
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Exec => &["exec"],
+            Self::Service => &["s"],
+            _ => &[],
+        }
+    }
+
+    /// Whether the action is implemented and should be listed in help.
+    pub const fn is_implemented(self) -> bool {
+        !matches!(
+            self,
+            Self::SshCache
+                | Self::ShowFace
+                | Self::CrashReport
+                | Self::NewWindow
+                | Self::ToggleQuickTerminal
+        )
     }
 }
 

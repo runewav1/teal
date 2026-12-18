@@ -10,39 +10,99 @@
 //! - There is no `help_strings` comptime table; [`run_action`] matches on
 //!   [`Action`].
 
+use std::fmt::Write as _;
+
 use anyhow::Result;
 
 use super::Action;
+use super::style::Style;
+
+/// Width of the left-hand name column in help listings.
+const COLUMN_WIDTH: usize = 18;
+
+/// Actions shown in general help, in reading order. Stub actions are
+/// intentionally omitted until they are implemented.
+const HELP_ACTIONS: &[Action] = &[
+    Action::Help,
+    Action::Version,
+    Action::Exec,
+    Action::NewTab,
+    Action::EditConfig,
+    Action::ShowConfig,
+    Action::ExplainConfig,
+    Action::ValidateConfig,
+    Action::ListFonts,
+    Action::ListKeybinds,
+    Action::ListThemes,
+    Action::ListColors,
+    Action::ListActions,
+    Action::Profiles,
+    Action::Service,
+    Action::Connect,
+    Action::Ssh,
+    Action::Quit,
+];
 
 /// Print general help.
 pub fn run() -> Result<u8> {
-    println!(
-        "\
-Usage: teal [+action] [options]
+    print!("{}", render(Style::stdout()));
+    Ok(0)
+}
 
-Run the Teal terminal emulator or a specific helper action.
-
-If no `+action` is specified, run the Teal terminal emulator.
-All configuration keys are available as command line options.
-To specify a configuration key, use the `--<key>=<value>` syntax
-where key and value are the same format you'd put into a configuration
-file. For example, `--font-size=12` or `--font-family=\"Fira Code\"`.
-
-A special command line argument `-e <command>` is reserved for running
-the given command inside the terminal. Teal currently records this
-argument but does not spawn the command yet.
-
-Available actions:
-"
+fn render(style: Style) -> String {
+    let mut out = String::new();
+    out.push_str("Teal terminal emulator\n\n");
+    let _ = writeln!(out, "{} teal [+action] [options]", style.bold("Usage:"));
+    out.push_str("       teal [options] -e <command> [args...]\n\n");
+    out.push_str(
+        "Run the Teal terminal emulator or a helper action. Any configuration key\n\
+         can be overridden with --<key>=<value> using config-file syntax.\n\n",
     );
 
-    for action in Action::ALL {
-        println!("  +{}", action.name());
+    let _ = writeln!(out, "{}", style.bold("Actions:"));
+    for &action in HELP_ACTIONS {
+        if !action.is_implemented() {
+            continue;
+        }
+        let (plain, styled) = action_name(style, action);
+        write_row(&mut out, &plain, &styled, action.summary());
     }
 
-    println!();
-    println!("Specify `+<action> --help` to see the help for a specific action.");
-    Ok(0)
+    out.push('\n');
+    let _ = writeln!(out, "{}", style.bold("Options:"));
+    for (plain, description) in [
+        ("-e <command>...", "Run a command in the terminal"),
+        ("--<key>=<value>", "Override a configuration option"),
+        ("-h, --help", "Show this help or an action's help"),
+        ("--version", "Print version and build information"),
+    ] {
+        write_row(&mut out, plain, &style.bold(plain), description);
+    }
+
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "{}",
+        style.dim("Run `teal +<action> --help` for action-specific help.")
+    );
+    out
+}
+
+fn action_name(style: Style, action: Action) -> (String, String) {
+    let name = format!("+{}", action.name());
+    let mut plain = name.clone();
+    let mut styled = style.bold(&name);
+    for alias in action.aliases() {
+        let alias = format!(", +{alias}");
+        plain.push_str(&alias);
+        styled.push_str(&style.dim(&alias));
+    }
+    (plain, styled)
+}
+
+fn write_row(out: &mut String, plain: &str, styled: &str, description: &str) {
+    let padding = " ".repeat(COLUMN_WIDTH.saturating_sub(plain.chars().count()));
+    let _ = writeln!(out, "  {styled}{padding}  {description}");
 }
 
 /// Print help for one action.
@@ -335,5 +395,48 @@ Options:
   --pid=PID     Select a running Teal process (defaults to the calling pane's
                 Teal when run inside one, otherwise the resident instance)"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_implemented_actions() {
+        let text = render(Style::plain());
+        for action in Action::ALL {
+            if action.is_implemented() {
+                assert!(
+                    text.contains(&format!("+{}", action.name())),
+                    "missing action +{}",
+                    action.name()
+                );
+            } else {
+                assert!(
+                    !text.contains(&format!("+{}", action.name())),
+                    "stub action +{} should not be advertised",
+                    action.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_stays_plain_when_style_is_disabled() {
+        let text = render(Style::plain());
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("Usage: teal [+action] [options]"));
+        assert!(text.contains("  +service, +s"));
+    }
+
+    #[test]
+    fn styling_is_limited_to_names_aliases_and_hint() {
+        let text = render(Style::forced());
+        assert!(text.contains("\x1b[1m+action\x1b[0m\x1b[2m, +exec\x1b[0m"));
+        assert!(text.contains("Run an action in a running Teal window"));
+        assert!(
+            text.contains("\x1b[2mRun `teal +<action> --help` for action-specific help.\x1b[0m")
+        );
     }
 }
