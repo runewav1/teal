@@ -76,6 +76,15 @@ flags_struct! {
 }
 
 config_enum! {
+    /// Transport for persistent remote sessions.
+    pub enum SshBackend {
+        #[default]
+        Embedded = "embedded",
+        OpenSsh = "openssh",
+    }
+}
+
+config_enum! {
     /// The shell integration injection mode.
     ///
     /// Mirrors `Config.ShellIntegration`.
@@ -388,6 +397,7 @@ pub struct AppConfig {
     pub auto_update_channel: Option<AutoUpdateChannel>,
     /// `shell-integration`.
     pub shell_integration: ShellIntegration,
+    pub ssh_backend: SshBackend,
     /// `shell-integration-features`.
     pub shell_integration_features: ShellIntegrationFeatures,
     /// `config-default-files`. CLI-only in effect.
@@ -427,6 +437,7 @@ impl Default for AppConfig {
             auto_update: None,
             auto_update_channel: None,
             shell_integration: ShellIntegration::Detect,
+            ssh_backend: SshBackend::default(),
             shell_integration_features: ShellIntegrationFeatures::default(),
             config_default_files: true,
             confirm_close_surface: ConfirmCloseSurface::True,
@@ -450,6 +461,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_backend_defaults_to_embedded_and_round_trips() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(config.app.ssh_backend, SshBackend::Embedded);
+        config.load_str("ssh-backend = openssh\n", None);
+        assert!(config.diagnostics().is_empty());
+        assert_eq!(config.app.ssh_backend, SshBackend::OpenSsh);
+        assert!(crate::config::formatter::format(&config).contains("ssh-backend = openssh"));
+        config.load_str("ssh-backend =\n", None);
+        assert_eq!(config.app.ssh_backend, SshBackend::Embedded);
+    }
 
     #[test]
     fn editor_command_round_trips_and_can_be_cleared() {

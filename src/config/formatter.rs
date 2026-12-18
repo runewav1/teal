@@ -1008,6 +1008,7 @@ fn write_all(config: &Config) -> String {
     } else {
         writeln!(out, "auto-update-channel =").ok();
     }
+    writeln!(out, "ssh-backend = {}", config.app.ssh_backend).ok();
     writeln!(out, "shell-integration = {}", config.app.shell_integration).ok();
     writeln!(
         out,

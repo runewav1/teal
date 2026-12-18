@@ -5,7 +5,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::attachments::{Selection, ssh::AttachError};
+use crate::config::app::SshBackend;
 use anyhow::{Context, Result};
+
+mod auth;
+mod embedded;
+mod target;
+mod trust;
 
 pub(crate) const START_FAILED: u8 = 125;
 const MISSING_TEAL: i32 = 127;
@@ -59,6 +65,40 @@ pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
 pub(crate) type Reader = Box<dyn Read + Send>;
 pub(crate) type Writer = Box<dyn Write + Send>;
 
+/// Binary diagnostic CLI. Keep stdout free of prompts and bootstrap messages.
+pub(crate) fn relay(host: &str, selection: Selection) -> Result<u8> {
+    let Transport {
+        process,
+        mut input,
+        mut output,
+    } = Transport::open(host, selection, SshBackend::Embedded)?;
+    std::thread::Builder::new()
+        .name("teal-ssh-stdin".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut input);
+        })?;
+    let mut stdout = std::io::stdout().lock();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = output.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        stdout.write_all(&buffer[..n])?;
+        stdout.flush()?;
+    }
+    let Guard::Embedded(channel) = &process.0 else {
+        unreachable!()
+    };
+    let status = channel
+        .status()
+        .context("SSH closed without an exit status")?;
+    if status != 0 {
+        eprintln!("teal: {}", exit_error(Some(status)));
+    }
+    Ok(u8::try_from(status).unwrap_or(1))
+}
+
 pub(crate) struct Transport {
     pub process: Process,
     pub input: Writer,
@@ -66,6 +106,16 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    pub(crate) fn open(host: &str, selection: Selection, backend: SshBackend) -> Result<Self> {
+        match backend {
+            SshBackend::OpenSsh => Self::system(command(host, selection)?),
+            SshBackend::Embedded => {
+                validate(host)?;
+                embedded::open(host, bootstrap(selection))
+            }
+        }
+    }
+
     pub(crate) fn system(mut command: Command) -> Result<Self> {
         #[cfg(windows)]
         {
@@ -85,21 +135,30 @@ impl Transport {
         Ok(Self {
             input: Box::new(child.stdin.take().expect("ssh stdin is piped")),
             output: Box::new(child.stdout.take().expect("ssh stdout is piped")),
-            process: Process(child),
+            process: Process(Guard::System(child)),
         })
     }
 }
 
 /// Dropping this guard disconnects the viewer, leaving the remote PTY alive.
-pub struct Process(Child);
+pub struct Process(Guard);
+
+enum Guard {
+    System(Child),
+    Embedded(embedded::Channel),
+}
 
 impl Process {
     pub(crate) fn startup_error(&mut self, grace: Duration) -> std::io::Result<AttachError> {
         // EOF can precede the SSH exit status, or a stuck child may close
         // stdout without exiting at all.
+        let child = match &mut self.0 {
+            Guard::System(child) => child,
+            Guard::Embedded(channel) => return Ok(exit_error(channel.status())),
+        };
         let deadline = Instant::now() + grace;
         loop {
-            if let Some(status) = self.0.try_wait()? {
+            if let Some(status) = child.try_wait()? {
                 return Ok(exit_error(status.code()));
             }
             if Instant::now() >= deadline {
@@ -120,7 +179,9 @@ fn exit_error(code: Option<i32>) -> AttachError {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Guard::System(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

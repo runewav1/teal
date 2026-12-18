@@ -1,0 +1,144 @@
+//! Loopback only: an ephemeral SSH server, with no dependency on sshd or user keys.
+
+use super::*;
+use russh::{
+    ChannelId,
+    keys::{Algorithm, PrivateKey},
+    server,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Echo(russh::keys::PublicKey);
+
+impl server::Handler for Echo {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        Ok(
+            if user == "tester" && key.public_key.key_data() == self.0.key_data() {
+                server::Auth::Accept
+            } else {
+                server::Auth::reject()
+            },
+        )
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: russh::Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        command: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(id)?;
+        if command == b"missing" {
+            session.eof(id)?;
+            session.exit_status_request(id, 127)?;
+            session.close(id)?;
+        } else {
+            session.data(id, Bytes::copy_from_slice(command))?;
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        id: ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        session.data(id, Bytes::copy_from_slice(data))
+    }
+}
+
+#[test]
+fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rt = runtime()?;
+    let socket = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let port = socket.local_addr()?.port();
+    let target = || {
+        let mut t = Target::resolve(
+            "tester@127.0.0.1",
+            dir.path(),
+            ssh2_config::SshConfig::default(),
+        )
+        .unwrap();
+        t.port = port;
+        t.options.batch_mode = Some(true);
+        t.options.identity_agent = Some("none".into());
+        t
+    };
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let public = identity.public_key().clone();
+    let known = format!(
+        "[127.0.0.1]:{port} {}\n",
+        host_key.public_key().to_openssh()?
+    );
+    let config = Arc::new(server::Config {
+        keys: vec![host_key],
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
+    let server = rt.spawn(async move {
+        while let Ok((stream, _)) = socket.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let config = config.clone();
+            let handler = Echo(public.clone());
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(config, stream, handler).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    let path = target().known_hosts;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    identity.write_openssh_file(&target().keys[0], Default::default())?;
+    assert!(open_target(target(), "unknown".into()).is_err());
+    std::fs::write(&path, &known)?;
+    let mut first = open_target(target(), "one".into())?;
+    let mut second = open_target(target(), "two".into())?;
+    let mut buf = [0; 3];
+    first.output.read_exact(&mut buf)?;
+    assert_eq!(&buf, b"one");
+    drop(first);
+    second.output.read_exact(&mut buf)?;
+    assert_eq!(&buf, b"two");
+    second.input.write_all(b"\0\xff\x01")?;
+    second.output.read_exact(&mut buf)?;
+    assert_eq!(buf, [0, 255, 1]);
+    let mut missing = open_target(target(), "missing".into())?;
+    assert_eq!(missing.output.read(&mut buf)?, 0);
+    assert_eq!(
+        missing.process.startup_error(Duration::ZERO)?,
+        AttachError::MissingTeal
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    drop((missing, second));
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    std::fs::write(
+        path,
+        format!("[127.0.0.1]:{port} {}\n", other.public_key().to_openssh()?),
+    )?;
+    assert!(open_target(target(), "changed".into()).is_err());
+    server.abort();
+    Ok(())
+}

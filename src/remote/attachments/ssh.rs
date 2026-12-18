@@ -1,6 +1,7 @@
 //! Restore and stream a viewer over a remote transport.
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(all(test, unix))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -9,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::{self as attachment, ViewerRequest};
+use crate::config::app::SshBackend;
 pub use crate::remote::ssh::Process;
-use crate::remote::ssh::{Reader, Transport, Writer, command};
+use crate::remote::ssh::{Reader, Transport, Writer};
 use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
@@ -22,6 +24,10 @@ pub(crate) enum AttachError {
     StartFailed,
     TimedOut,
     InvalidSnapshot,
+    HostKey,
+    Authentication,
+    Unsupported,
+    Unreachable,
     Closed,
 }
 
@@ -32,6 +38,10 @@ impl std::fmt::Display for AttachError {
             Self::StartFailed => "Could not start or contact the remote Teal service; run `teal +service start` on the target for details",
             Self::TimedOut => "SSH attachment timed out; check authentication and `teal +service status` on the target",
             Self::InvalidSnapshot => "Invalid Teal snapshot; check Teal versions and make sure remote shell startup scripts write nothing to stdout",
+            Self::HostKey => "SSH host key verification failed. Verify the server fingerprint and known_hosts entry.",
+            Self::Authentication => "SSH authentication failed. Check your key, agent or credentials.",
+            Self::Unsupported => "Unsupported SSH configuration. Set ssh-backend = openssh to use system SSH.",
+            Self::Unreachable => "Could not connect to the SSH server. Check the host, port and network.",
             Self::Closed => "SSH closed before Teal sent a snapshot; check authentication and `teal +service status` on the target",
         })
     }
@@ -48,22 +58,37 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Start OpenSSH and wait for the remote terminal snapshot. Call on a
+    /// Connect and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
+        Self::open_with_backend(host, id, SshBackend::default())
+    }
+
+    pub(crate) fn open_with_backend(
+        host: &str,
+        id: Option<attachment::SessionName>,
+        backend: SshBackend,
+    ) -> Result<Self> {
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
-        Self::open_command(command(host, selection)?)
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(120);
+        Transport::open(host, selection, backend)
+            .and_then(|transport| {
+                Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
+            })
             .with_context(|| format!("could not attach to the Teal service on {host}"))
     }
 
+    #[cfg(all(test, unix))]
     fn open_command(command: Command) -> Result<Self> {
         // Allow time for interactive authentication, service startup and the
         // ready snapshot. History transfer and live sessions have no deadline.
         Self::open_with_timeout(command, Duration::from_secs(120))
     }
 
+    #[cfg(all(test, unix))]
     fn open_with_timeout(command: Command, timeout: Duration) -> Result<Self> {
         Self::handshake(Transport::system(command)?, timeout)
     }
@@ -125,7 +150,7 @@ fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
 mod tests {
     use super::attachment::Selection;
     use super::*;
-    use crate::remote::ssh::START_FAILED;
+    use crate::remote::ssh::{START_FAILED, command};
     use std::process::Stdio;
     use std::time::Instant;
 

@@ -663,12 +663,12 @@ impl Session {
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
     ) -> Result<Self> {
-        let crate::attachment::ssh::Connection {
+        let crate::remote::Connection {
             process,
             input,
             updates,
             snapshot,
-        } = crate::attachment::ssh::Connection::open(host, id)?;
+        } = crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend)?;
         let mut viewer = crate::attachment::ViewerTerminal::restore_ready(&snapshot)?;
         let terminal = viewer.terminal();
         let (cols, rows) = (terminal.cols, terminal.rows);

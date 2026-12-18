@@ -226,13 +226,16 @@ Profile keys:
             "\
 Usage: teal +ssh HOST [--id NAME]
 
-Attach to a remote Teal service over system SSH. From a Teal pane, this
+Attach to a remote Teal service over SSH. From a Teal pane, this
 attaches in that pane; closing the connection returns to the local shell.
 From outside Teal, this opens a standalone window.
 HOST is an SSH alias or user@hostname. The Unix target must have teal with
-bridge support on the SSH command path. Teal starts the service as the SSH
-user if needed. No sudo is required. OpenSSH handles authentication; use
-a key, agent or SSH_ASKPASS when no controlling terminal is available.
+bridge support on the SSH command path. The remote bridge starts the service
+as the SSH user if needed. No sudo is required.
+Teal uses embedded SSH by default. Set ssh-backend = openssh in Teal's
+config for system SSH, including jump hosts and advanced OpenSSH options.
+The embedded client reads ~/.ssh/config and verifies ~/.ssh/known_hosts.
+It supports key files, agents, passwords and keyboard-interactive login.
 The initial snapshot must arrive within two minutes. Remote shell startup
 scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
@@ -285,7 +288,7 @@ sessions/HOST/USER/list under the service host's Teal config directory.
 Keep line order and count intact: the line number identifies the session.
 Exited sessions become blank slots. Keep those lines to avoid reusing IDs.
 
-Connect opens the binary attachment protocol on stdin/stdout over system SSH.
+Connect opens the binary attachment protocol on stdin/stdout using ssh-backend.
 The Unix target needs teal with bridge support on its SSH command path.
 Connect starts the remote user's service if needed. On Unix, if SSH and
 desktop sessions see different services, set TEAL_RUNTIME_DIR to the same

@@ -100,6 +100,9 @@ fn list() -> Result<()> {
 }
 
 fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
+    if Config::load().app.ssh_backend == crate::config::app::SshBackend::Embedded {
+        return crate::remote::ssh::relay(host, Selection::Existing(id));
+    }
     let mut ssh = crate::remote::ssh::command(host, Selection::Existing(id))?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
