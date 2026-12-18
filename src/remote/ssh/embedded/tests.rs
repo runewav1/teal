@@ -123,7 +123,8 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     drop(first);
     second.output.read_exact(&mut buf)?;
     assert_eq!(&buf, b"two");
-    second.input.write_all(b"\0\xff\x01")?;
+    let slices = [io::IoSlice::new(b"\0"), io::IoSlice::new(b"\xff\x01")];
+    assert_eq!(second.input.write_vectored(&slices)?, 3);
     second.output.read_exact(&mut buf)?;
     assert_eq!(buf, [0, 255, 1]);
     let mut missing = open_target(target(), "missing".into())?;

@@ -103,7 +103,7 @@ fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transp
         .map_err(|_| AttachError::TimedOut)??;
     let (read, write) = channel.split();
     let (cancel, cancelled) = watch::channel(());
-    let (status, exit) = std::sync::mpsc::channel();
+    let (status, exit) = std::sync::mpsc::sync_channel(1);
     let write = Arc::new(write);
     let handle = rt.handle().clone();
     Ok(Transport {
@@ -164,15 +164,35 @@ struct Input {
     cancelled: watch::Receiver<()>,
 }
 
-impl Write for Input {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl Input {
+    fn send(&mut self, data: Bytes) -> io::Result<usize> {
+        let len = data.len();
+        if len == 0 {
+            return Ok(0);
+        }
         self.handle.block_on(async {
             tokio::select! {
                 _ = self.cancelled.changed() => Err(io::ErrorKind::BrokenPipe.into()),
-                result = self.write.data_bytes(Bytes::copy_from_slice(buf)) =>
-                    result.map(|_| buf.len()).map_err(io::Error::other),
+                result = self.write.data_bytes(data) =>
+                    result.map(|_| len).map_err(io::Error::other),
             }
         })
+    }
+}
+
+impl Write for Input {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.send(Bytes::copy_from_slice(buf))
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        // The attachment encoder supplies the frame header and payload as
+        // separate slices. Give russh both in one channel write per keystroke.
+        let mut data = Vec::with_capacity(bufs.iter().map(|b| b.len()).sum());
+        for buf in bufs {
+            data.extend_from_slice(buf);
+        }
+        self.send(data.into())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -197,7 +217,7 @@ struct Output {
     read: ChannelReadHalf,
     pending: Bytes,
     cancelled: watch::Receiver<()>,
-    status: std::sync::mpsc::Sender<i32>,
+    status: std::sync::mpsc::SyncSender<i32>,
 }
 
 impl Read for Output {
@@ -215,7 +235,7 @@ impl Read for Output {
             match msg {
                 Some(ChannelMsg::Data { data }) => self.pending = data,
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    let _ = self.status.send(exit_status as i32);
+                    let _ = self.status.try_send(exit_status as i32);
                 }
                 Some(ChannelMsg::Failure | ChannelMsg::Close) | None => return Ok(0),
                 // sshd may send exit-status after EOF. Extended data (stderr)
