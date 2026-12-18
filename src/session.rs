@@ -200,50 +200,8 @@ pub(crate) const PANE_TOKEN_ENV: &str = "TEAL_PANE_TOKEN";
 static NEXT_PANE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
-    /// Spawn the default shell in a PTY of the given grid dimensions.
-    ///
-    /// This keeps the original pre-config constructor; configuration-aware
-    /// hosts should call [`Self::spawn_with_config`].
-    pub fn spawn(
-        cols: u16,
-        rows: u16,
-        cell_width: u32,
-        cell_height: u32,
-        proxy: EventLoopProxy<SessionEvent>,
-    ) -> Result<Self> {
-        let mut builder = crate::shell_integration::default_command_builder();
-        builder.env("TERM", DEFAULT_TERM);
-        builder.env("COLORTERM", "truecolor");
-        Self::spawn_inner(
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            SessionEvents::Window(proxy),
-            TerminalOptions {
-                kitty_image_loading_limits: kitty_image_loading_limits(),
-                ..Default::default()
-            },
-            builder,
-            None,
-        )
-    }
-
     /// Spawn a shell with terminal colors, cursor style, and scrollback from
-    /// the loaded configuration.
-    pub fn spawn_with_config(
-        cols: u16,
-        rows: u16,
-        cell_width: u32,
-        cell_height: u32,
-        proxy: EventLoopProxy<SessionEvent>,
-        config: &Config,
-    ) -> Result<Self> {
-        Self::spawn_with_config_cwd(cols, rows, cell_width, cell_height, proxy, config, None)
-    }
-
-    /// Like [`Self::spawn_with_config`], with an optional working-directory
-    /// override used for split/tab/window inheritance.
+    /// the loaded configuration, optionally overriding the working directory.
     ///
     /// When `cwd` is `Some`, it wins over `config.app.working_directory`.
     pub fn spawn_with_config_cwd(
