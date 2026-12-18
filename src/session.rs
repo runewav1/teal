@@ -62,7 +62,6 @@ pub enum SessionEvent {
     /// A command-line client requested an action or the live action list.
     Control(crate::control::Request),
     /// A local bridge requested access to a headless session.
-    #[cfg(unix)]
     Attachment(crate::attachment::OwnerRequest),
     /// A service-owned PTY produced output or exited.
     ServicePane(crate::attachment::PtyId, ServicePaneEvent),
@@ -103,7 +102,6 @@ pub struct AttachedTerminal {
     pub viewer: Viewer,
     pub snapshot: Vec<u8>,
     pub ready_len: usize,
-    #[cfg(unix)]
     pub(crate) cols: u16,
     pub updates: crate::attachment::UpdateReceiver,
 }
@@ -344,7 +342,6 @@ impl Session {
             viewer: viewer.clone(),
             snapshot: snapshot.bytes,
             ready_len: snapshot.ready_len,
-            #[cfg(unix)]
             cols: termio.terminal().cols,
             updates: receiver,
         })?;
@@ -352,7 +349,6 @@ impl Session {
         Ok(result)
     }
 
-    #[cfg(unix)]
     pub(crate) fn has_viewer(&self) -> bool {
         termio::lock(&self.termio).has_active_viewer()
     }

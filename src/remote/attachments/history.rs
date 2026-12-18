@@ -1,9 +1,7 @@
 //! Scheduled history transfer. TEALATT3 retains the snapshot suffix length
 //! but divides its bytes into frames that share the live update stream.
 
-#[cfg(unix)]
-use std::io::Write;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use super::{TAG_HISTORY, invalid, read_update_with_tag};
 use crate::session::TerminalUpdate;
@@ -50,7 +48,6 @@ impl<R: Read, F: FnMut(TerminalUpdate) -> io::Result<()>> Read for HistoryStream
 /// Send history in bounded chunks, giving queued output and same-width resizes
 /// a turn between chunks. A width change must reflow the complete history, so
 /// it and subsequent updates form an ordering barrier until history finishes.
-#[cfg(unix)]
 pub(super) fn send(
     writer: &mut impl Write,
     history: &[u8],
@@ -81,7 +78,7 @@ pub(super) fn send(
     Ok(barrier)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal::terminal::Resize;

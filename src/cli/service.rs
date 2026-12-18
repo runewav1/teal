@@ -263,7 +263,6 @@ fn run_child() -> Result<()> {
                 }
                 ServicePaneEvent::Error(error) => eprintln!("teal: PTY {id}: {error}"),
             },
-            #[cfg(unix)]
             SessionEvent::Attachment(request) => {
                 use crate::attachment::{AttachProgress, OwnerRequest};
                 match request {

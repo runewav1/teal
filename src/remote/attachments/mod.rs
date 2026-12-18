@@ -14,6 +14,7 @@ use crate::session::TerminalUpdate;
 use crate::terminal::terminal::{CellSizePx, Resize};
 
 mod history;
+pub(crate) mod owner;
 pub(crate) mod queue;
 pub mod ssh;
 #[cfg(unix)]
@@ -95,14 +96,12 @@ pub enum ViewerRequest<'a> {
 }
 
 /// Progress of an attach request from the service's owner loop.
-#[cfg(unix)]
 pub enum AttachProgress {
     Ready(Vec<u8>),
     Done(anyhow::Result<(PtyId, crate::session::AttachedTerminal)>),
 }
 
 /// Requests delivered by the private bridge to the service's owner loop.
-#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
     Attach {

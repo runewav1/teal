@@ -110,7 +110,7 @@ mod unix_socket;
 pub(crate) use unix_socket::Server;
 
 #[cfg(unix)]
-pub(crate) use unix_socket::{open_service_attachment, write_frame};
+pub(crate) use unix_socket::open_service_attachment;
 
 #[cfg(windows)]
 use windows_pipe as platform;

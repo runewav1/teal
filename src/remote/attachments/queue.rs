@@ -104,7 +104,6 @@ impl Iterator for UpdateReceiver {
     }
 }
 
-#[cfg(unix)]
 impl UpdateReceiver {
     /// Take the next queued update without waiting for the PTY.
     pub(crate) fn try_next(&mut self) -> Option<TerminalUpdate> {

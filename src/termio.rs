@@ -224,7 +224,6 @@ impl Termio {
             .is_some_and(|(current, sender)| current.same_as(viewer) && sender.is_connected())
     }
 
-    #[cfg(unix)]
     pub(crate) fn has_active_viewer(&self) -> bool {
         self.updates
             .as_ref()

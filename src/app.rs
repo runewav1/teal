@@ -2964,7 +2964,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     self.finish_ssh_attach(token, result);
                 }
             }
-            #[cfg(unix)]
             SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {
                 let result = if Instant::now() < request.expires_at {
