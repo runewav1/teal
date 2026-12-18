@@ -19,7 +19,18 @@ mod sessions;
 use sessions::Sessions;
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
+    use crate::remote::quic::identity::Store;
     match super::args::command_args(args).as_slice() {
+        ["identity"] => println!("{}", Store::local()?.public()?),
+        ["authorize", token] => println!("{}", Store::local()?.authorize(token)?),
+        ["authorized"] => {
+            for id in Store::local()?.authorized()? {
+                println!("{id}");
+            }
+        }
+        ["revoke", id] => Store::local()?.revoke(id)?,
+        ["trust", address, token] => Store::local()?.trust(address, token)?,
+        ["untrust", address] => Store::local()?.untrust(address)?,
         ["start"] => println!("{}", start()?),
         ["status"] => match control::request_service("status")? {
             Some(status) => println!("{status}"),

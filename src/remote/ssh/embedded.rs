@@ -1,32 +1,18 @@
 //! One authenticated SSH connection can carry independent viewer channels.
 
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client, compression};
-use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::{AttachError, Guard, Process, Prompt, Transport, auth, target::Target, trust::Verify};
 
-// Created only on the first embedded attachment. The renderer and terminal
-// workers stay synchronous and never drive an executor.
-fn runtime() -> Result<&'static Runtime> {
-    static RUNTIME: OnceLock<io::Result<Runtime>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("teal-ssh")
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map_err(|err| anyhow::anyhow!("cannot start SSH runtime: {err}"))
-}
+use crate::remote::runtime;
 
 struct Session {
     target: Arc<Target>,
