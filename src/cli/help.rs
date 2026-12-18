@@ -226,11 +226,13 @@ Profile keys:
             "\
 Usage: teal +ssh HOST [--id NAME]
 
-Attach to a running Teal service over system SSH. From a Teal pane, this
+Attach to a remote Teal service over system SSH. From a Teal pane, this
 attaches in that pane; closing the connection returns to the local shell.
 From outside Teal, this opens a standalone window.
-HOST is an SSH alias or user@hostname. The target must have teal on its
-SSH command path and a running service with bridge support.
+HOST is an SSH alias or user@hostname. The Unix target must have teal with
+bridge support on the SSH command path. Teal starts the service as the SSH
+user if needed. No sudo is required. OpenSSH handles authentication; use
+a key, agent or SSH_ASKPASS when no controlling terminal is available.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
 Use --id with a session name from teal +service list on the target.
@@ -282,7 +284,8 @@ Keep line order and count intact: the line number identifies the session.
 Exited sessions become blank slots. Keep those lines to avoid reusing IDs.
 
 Connect opens the binary attachment protocol on stdin/stdout over system SSH.
-The target must have teal on its PATH and a running service with bridge support."
+The Unix target needs teal with bridge support on its SSH command path.
+Connect starts the remote user's service if needed."
         }
         Action::Quit => {
             "\

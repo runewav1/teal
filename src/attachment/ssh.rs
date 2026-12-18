@@ -12,6 +12,30 @@ use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
 
+#[derive(Debug)]
+pub(crate) struct MissingTeal;
+
+impl std::fmt::Display for MissingTeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("teal is not installed on the remote (or is inaccessible via ssh)")
+    }
+}
+
+impl std::error::Error for MissingTeal {}
+
+// OpenSSH joins the remote arguments into a command for the login shell.
+// Keep session names outside the script, as positional parameters to sh.
+// `start` probes the service first and waits for readiness on a cold start.
+// Only the bridge may read stdin or write to the binary stdout stream.
+fn bootstrap() -> String {
+    format!(
+        "/bin/sh -c 'bin=$(command -v teal); \
+         [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{MissingTeal}\" >&2; exit 127; }}; \
+         \"$bin\" +service start </dev/null >/dev/null || exit $?; \
+         exec \"$bin\" +service bridge \"$@\"' teal"
+    )
+}
+
 /// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
 pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
     anyhow::ensure!(
@@ -28,9 +52,7 @@ pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
         "RemoteCommand=none",
         "--",
         host,
-        "teal",
-        "+service",
-        "bridge",
+        &bootstrap(),
     ]);
     match selection {
         Selection::Existing(Some(name)) => {
@@ -91,13 +113,20 @@ impl Connection {
             64 * 1024,
             process.0.stdout.take().expect("ssh stdout is piped"),
         );
-        anyhow::ensure!(
-            !reader
-                .fill_buf()
-                .context("failed to read from SSH")?
-                .is_empty(),
-            "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +service status` on the target"
-        );
+        if reader
+            .fill_buf()
+            .context("failed to read from SSH")?
+            .is_empty()
+        {
+            drop(input);
+            // A GUI-launched SSH process may have no visible stderr.
+            match process.0.wait()?.code() {
+                Some(126 | 127) => anyhow::bail!(MissingTeal),
+                _ => anyhow::bail!(
+                    "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +service status` on the target"
+                ),
+            }
+        }
         let (snapshot, interleaved) = attachment::read_snapshot_prefix_with_mode(&mut reader)
             .context("failed to read the terminal snapshot")?;
         Ok(Self {
@@ -112,6 +141,71 @@ impl Connection {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    // Reproduce sshd's login-shell invocation without a network or credentials.
+    fn remote(path: &std::path::Path, selection: Selection) -> Command {
+        let ssh = command("test-host", selection).unwrap();
+        let script = ssh
+            .get_args()
+            .skip_while(|arg| *arg != "test-host")
+            .skip(1)
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut shell = Command::new("/bin/sh");
+        shell.env("PATH", path).args(["-c", &script]);
+        shell
+    }
+
+    #[test]
+    fn bootstrap_reports_missing_binary_to_cli_and_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = remote(dir.path(), Selection::NewIfBusy);
+        let output = shell.output().unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, format!("{MissingTeal}\n").as_bytes());
+        // Some shells also resolve files that lack execute permission.
+        std::fs::write(dir.path().join("teal"), b"").unwrap();
+        shell.stderr(Stdio::null());
+        assert!(
+            Connection::open_command(shell)
+                .err()
+                .unwrap()
+                .is::<MissingTeal>()
+        );
+    }
+
+    #[test]
+    fn bootstrap_preserves_bridge_arguments_and_stream() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("teal");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = +service || exit 2
+case "$2" in
+    start) echo "Teal service running"; exit "${START_STATUS:-0}" ;;
+    bridge) shift 2; printf '%s\n' "$@" ;;
+    *) exit 3 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let name = "user's $(echo injected); $HOME";
+        let selection = Selection::Existing(Some(name.parse().unwrap()));
+        let output = remote(dir.path(), selection).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("--id\n{name}\n").as_bytes());
+
+        let mut shell = remote(dir.path(), Selection::NewIfBusy);
+        assert_eq!(shell.output().unwrap().stdout, b"--new-if-busy\n");
+        let failed = shell.env("START_STATUS", "42").output().unwrap();
+        assert_eq!(failed.status.code(), Some(42));
+        assert!(failed.stdout.is_empty());
+    }
 
     #[test]
     fn subprocess_without_snapshot_reports_attachment_failure() {
