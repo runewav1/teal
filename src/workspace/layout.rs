@@ -1,6 +1,6 @@
 //! Pixel layout for tabs, tiled splits, and floating panes.
 
-use super::{FloatingState, PaneId, Workspace, prune_floating};
+use super::{PaneId, Workspace, prune_floating};
 use crate::config::window::WindowShowTabBar;
 use crate::datastruct::split_tree::{Direction, Handle, Layout, Node, Slot};
 
@@ -409,13 +409,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
         }
 
         // Tab-local floats.
-        let mut floats: Vec<(PaneId, FloatingState)> = tab
-            .floating
-            .iter()
-            .map(|(id, state)| (*id, *state))
-            .collect();
-        floats.sort_unstable_by_key(|(id, state)| (state.z, id.get()));
-        for (id, state) in floats {
+        for (id, state) in super::floats_in_draw_order(&tab.floating) {
             panes.push(PaneRect {
                 id,
                 rect: state.to_rect(content),
@@ -426,13 +420,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
     }
 
     // Follow floats (always on top of the active tab's content).
-    let mut follow: Vec<(PaneId, FloatingState)> = workspace
-        .follow
-        .iter()
-        .map(|(id, state)| (*id, *state))
-        .collect();
-    follow.sort_unstable_by_key(|(id, state)| (state.z, id.get()));
-    for (id, state) in follow {
+    for (id, state) in super::floats_in_draw_order(&workspace.follow) {
         panes.push(PaneRect {
             id,
             rect: state.to_rect(content),

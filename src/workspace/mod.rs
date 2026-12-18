@@ -550,9 +550,7 @@ impl Workspace {
                 .map(|(_, &id)| id)
                 .collect();
             for floats in [&tab.floating, &self.follow] {
-                let mut ordered: Vec<_> = floats.iter().collect();
-                ordered.sort_unstable_by_key(|&(&id, state)| (state.z, id.get()));
-                visible.extend(ordered.into_iter().map(|(&id, _)| id));
+                visible.extend(floats_in_draw_order(floats).into_iter().map(|(id, _)| id));
             }
             return cycle_target(
                 &visible,
@@ -1146,6 +1144,13 @@ fn resize_floating(state: &mut FloatingState, direction: SplitResizeDirection, d
     state.x = state.x.clamp(0.0, 1.0 - state.width);
     state.y = state.y.clamp(0.0, 1.0 - state.height);
     *state != before
+}
+
+/// Floating panes in back-to-front stacking order, with stable id tie-breaking.
+fn floats_in_draw_order(floats: &HashMap<PaneId, FloatingState>) -> Vec<(PaneId, FloatingState)> {
+    let mut ordered: Vec<_> = floats.iter().map(|(&id, &state)| (id, state)).collect();
+    ordered.sort_unstable_by_key(|(id, state)| (state.z, id.get()));
+    ordered
 }
 
 fn cycle_target(visible: &[PaneId], focused: PaneId, previous: bool) -> Option<PaneId> {
