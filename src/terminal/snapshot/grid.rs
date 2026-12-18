@@ -163,8 +163,9 @@ fn decode_narrow_cells(width: u8, reader: &mut io::Reader<'_>, cells: &mut [Cell
         }
     } else {
         let bytes = reader.read_exact(cells.len() * 2)?;
-        for (cell, pair) in cells.iter_mut().zip(bytes.chunks_exact(2)) {
-            let cp = u16::from_le_bytes([pair[0], pair[1]]);
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (cell, pair) in cells.iter_mut().zip(pairs) {
+            let cp = u16::from_le_bytes(*pair);
             *cell = Cell::init(if (0xD800..=0xDFFF).contains(&cp) {
                 0xFFFD
             } else {

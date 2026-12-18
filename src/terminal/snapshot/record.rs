@@ -83,12 +83,12 @@ impl Crc32c {
 unsafe fn update_sse42(state: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc = u64::from(state);
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        crc = _mm_crc32_u64(crc, u64::from_le_bytes(word.try_into().unwrap()));
+    let (words, remainder) = bytes.as_chunks::<8>();
+    for word in words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(*word));
     }
     let mut crc = crc as u32;
-    for &byte in words.remainder() {
+    for &byte in remainder {
         crc = _mm_crc32_u8(crc, byte);
     }
     crc

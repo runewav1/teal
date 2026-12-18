@@ -43,7 +43,7 @@ fn user_address(endpoint: &str) -> String {
     // below remains the access-control boundary.
     let value = ["USERPROFILE", "HOME", "USERNAME"]
         .into_iter()
-        .find_map(|key| std::env::var_os(key))
+        .find_map(std::env::var_os)
         .unwrap_or_default();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in value.as_encoded_bytes() {
