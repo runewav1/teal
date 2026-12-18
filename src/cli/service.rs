@@ -72,7 +72,7 @@ fn bridge(selection: Selection) -> Result<u8> {
         None => {
             if let Err(err) = start() {
                 eprintln!("teal: {err:#}");
-                return Ok(crate::attachment::ssh::START_FAILED);
+                return Ok(crate::remote::ssh::START_FAILED);
             }
             unix::connect(&selection)?.context("Teal service exited during startup")?
         }
@@ -100,7 +100,7 @@ fn list() -> Result<()> {
 }
 
 fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
-    let mut ssh = crate::attachment::ssh::command(host, Selection::Existing(id))?;
+    let mut ssh = crate::remote::ssh::command(host, Selection::Existing(id))?;
     // On Unix, replace the launcher so signals and exit status go directly to
     // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
     #[cfg(unix)]

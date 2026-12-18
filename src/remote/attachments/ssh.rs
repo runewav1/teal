@@ -1,20 +1,19 @@
-//! OpenSSH transport for an interactive attachment.
+//! Restore and stream a viewer over a remote transport.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::{self as attachment, Selection, ViewerRequest};
+use super::{self as attachment, ViewerRequest};
+pub use crate::remote::ssh::Process;
+use crate::remote::ssh::{Reader, Transport, Writer, command};
 use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
-
-pub(crate) const START_FAILED: u8 = 125;
-const MISSING_TEAL: i32 = 127;
 
 /// Only local, fixed strings may be rendered directly into the invoking pane.
 #[derive(Debug, PartialEq)]
@@ -40,52 +39,7 @@ impl std::fmt::Display for AttachError {
 
 impl std::error::Error for AttachError {}
 
-// OpenSSH joins the remote arguments into a command for the login shell.
-// Keep session names outside the script, as positional parameters to sh.
-// The bridge starts the service if its socket is absent.
-fn bootstrap() -> String {
-    let missing = AttachError::MissingTeal;
-    format!(
-        "/bin/sh -c 'bin=$(command -v teal); \
-         [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{missing}\" >&2; exit {MISSING_TEAL}; }}; \
-         exec \"$bin\" +service bridge \"$@\"' teal"
-    )
-}
-
-/// Build the OpenSSH command shared by the diagnostic CLI and GUI viewer.
-pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
-    anyhow::ensure!(
-        !host.is_empty() && !host.starts_with('-') && !host.chars().any(char::is_whitespace),
-        "expected an SSH host alias or user@host"
-    );
-    let mut ssh = Command::new("ssh");
-    ssh.args([
-        "-T",
-        // Scrollback snapshots contain repeated cell data. Compress the
-        // attachment stream so history clears sooner and live output can follow.
-        "-C",
-        "-o",
-        "RemoteCommand=none",
-        "--",
-        host,
-        &bootstrap(),
-    ]);
-    match selection {
-        Selection::Existing(Some(name)) => {
-            // OpenSSH passes the remote command through the login shell.
-            let name = name.to_string();
-            let quoted = format!("'{}'", name.replace('\'', "'\\''"));
-            ssh.args(["--id", &quoted]);
-        }
-        Selection::Existing(None) => {}
-        Selection::NewIfBusy => {
-            ssh.arg("--new-if-busy");
-        }
-    }
-    Ok(ssh)
-}
-
-/// One OpenSSH process and the two halves of its attachment stream.
+/// One viewer and the two halves of its attachment stream.
 pub struct Connection {
     pub process: Process,
     pub input: Input,
@@ -110,35 +64,24 @@ impl Connection {
         Self::open_with_timeout(command, Duration::from_secs(120))
     }
 
-    fn open_with_timeout(mut command: Command, timeout: Duration) -> Result<Self> {
-        // An SSH viewer uses pipes. OpenSSH must not allocate a separate
-        // console window when the GUI itself was launched without a console.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::System::Console::GetConsoleCP;
-            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-            // SAFETY: This only queries the calling process's console.
-            if unsafe { GetConsoleCP() } == 0 {
-                command.creation_flags(CREATE_NO_WINDOW.0);
-            }
-        }
-        let mut process = Process(
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .context("failed to start system ssh")?,
-        );
-        let input = Input(process.0.stdin.take().expect("ssh stdin is piped"));
-        // ChildStdout has no portable read timeout. On timeout Process::drop
-        // kills and reaps ssh, releasing the blocked reader.
-        let stdout = process.0.stdout.take().expect("ssh stdout is piped");
+    fn open_with_timeout(command: Command, timeout: Duration) -> Result<Self> {
+        Self::handshake(Transport::system(command)?, timeout)
+    }
+
+    fn handshake(
+        Transport {
+            mut process,
+            input,
+            output,
+        }: Transport,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let input = Input(input);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("teal-ssh-handshake".into())
             .spawn(move || {
-                let _ = tx.send(read_handshake(stdout));
+                let _ = tx.send(read_handshake(output));
             })
             .context("failed to start SSH handshake reader")?;
         let (snapshot, updates) = match rx.recv_timeout(timeout) {
@@ -164,7 +107,7 @@ impl Connection {
     }
 }
 
-fn read_handshake(stdout: ChildStdout) -> Result<Option<(Vec<u8>, Updates)>> {
+fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
     let mut reader = BufReader::with_capacity(64 * 1024, stdout);
     if reader
         .fill_buf()
@@ -180,7 +123,11 @@ fn read_handshake(stdout: ChildStdout) -> Result<Option<(Vec<u8>, Updates)>> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::attachment::Selection;
     use super::*;
+    use crate::remote::ssh::START_FAILED;
+    use std::process::Stdio;
+    use std::time::Instant;
 
     // Reproduce sshd's login-shell invocation without a network or credentials.
     fn remote(path: &std::path::Path, selection: Selection) -> Command {
@@ -337,39 +284,8 @@ esac
     }
 }
 
-/// Dropping the attachment closes the local SSH process, not the remote PTY.
-pub struct Process(Child);
-
-impl Process {
-    // EOF can precede delivery of the SSH exit status, or a stuck child
-    // may close stdout without exiting at all.
-    fn startup_error(&mut self, grace: Duration) -> std::io::Result<AttachError> {
-        let deadline = Instant::now() + grace;
-        loop {
-            if let Some(status) = self.0.try_wait()? {
-                return Ok(match status.code() {
-                    Some(MISSING_TEAL) => AttachError::MissingTeal,
-                    Some(code) if code == i32::from(START_FAILED) => AttachError::StartFailed,
-                    _ => AttachError::Closed,
-                });
-            }
-            if Instant::now() >= deadline {
-                return Ok(AttachError::TimedOut);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// The write half, owned by the same worker for input and resize requests.
-pub struct Input(ChildStdin);
+pub struct Input(Writer);
 
 impl Input {
     pub fn resize(&mut self, size: Resize) -> std::io::Result<()> {
@@ -393,7 +309,7 @@ impl Write for Input {
 }
 
 /// The read half. EOF means the viewer is disconnected.
-pub struct Updates(BufReader<ChildStdout>, bool);
+pub struct Updates(BufReader<Reader>, bool);
 
 impl Updates {
     pub(crate) fn spawn_reader(
