@@ -419,9 +419,10 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result
 pub(crate) fn open_service_attachment(
     command: &str,
     timeout: std::time::Duration,
-) -> Result<UnixStream> {
-    const NOT_RUNNING: &str = "Teal service is not running; run `teal +service start` on this host";
-    let dir = existing_runtime_dir()?.context(NOT_RUNNING)?;
+) -> Result<Option<UnixStream>> {
+    let Some(dir) = existing_runtime_dir()? else {
+        return Ok(None);
+    };
     let mut stream = match UnixStream::connect(dir.join(SERVICE_SOCKET)) {
         Ok(stream) => stream,
         Err(err)
@@ -430,7 +431,7 @@ pub(crate) fn open_service_attachment(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            anyhow::bail!(NOT_RUNNING);
+            return Ok(None);
         }
         Err(err) => return Err(err).context("cannot connect to the Teal service"),
     };
@@ -440,5 +441,5 @@ pub(crate) fn open_service_attachment(
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    Ok(stream)
+    Ok(Some(stream))
 }

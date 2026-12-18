@@ -160,13 +160,16 @@ fn send_history_and_updates(
     result
 }
 
-pub(crate) fn bridge(selection: Selection) -> Result<()> {
+pub(crate) fn connect(selection: &Selection) -> Result<Option<UnixStream>> {
     let command = match selection {
         Selection::Existing(None) => ATTACH.to_owned(),
         Selection::Existing(Some(name)) => format!("{ATTACH}\nname\n{name}"),
         Selection::NewIfBusy => format!("{ATTACH}\nnew-if-busy"),
     };
-    let mut stream = open_service_attachment(&command, ATTACH_TIMEOUT)?;
+    open_service_attachment(&command, ATTACH_TIMEOUT)
+}
+
+pub(crate) fn bridge(mut stream: UnixStream) -> Result<()> {
     let mut writer = stream.try_clone()?;
     std::thread::Builder::new()
         .name("teal-bridge-input".into())

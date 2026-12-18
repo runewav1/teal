@@ -13,7 +13,7 @@ use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
 
-const START_FAILED: i32 = 125;
+pub(crate) const START_FAILED: u8 = 125;
 const MISSING_TEAL: i32 = 127;
 
 /// Only local, fixed strings may be rendered directly into the invoking pane.
@@ -42,14 +42,12 @@ impl std::error::Error for AttachError {}
 
 // OpenSSH joins the remote arguments into a command for the login shell.
 // Keep session names outside the script, as positional parameters to sh.
-// `start` probes the service first and waits for readiness on a cold start.
-// Only the bridge may read stdin or write to the binary stdout stream.
+// The bridge starts the service if its socket is absent.
 fn bootstrap() -> String {
     let missing = AttachError::MissingTeal;
     format!(
         "/bin/sh -c 'bin=$(command -v teal); \
          [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{missing}\" >&2; exit {MISSING_TEAL}; }}; \
-         \"$bin\" +service start </dev/null >/dev/null || exit {START_FAILED}; \
          exec \"$bin\" +service bridge \"$@\"' teal"
     )
 }
@@ -233,8 +231,7 @@ mod tests {
             r#"#!/bin/sh
 test "$1" = +service || exit 2
 case "$2" in
-    start) echo "Teal service running"; exit "${START_STATUS:-0}" ;;
-    bridge) shift 2; printf '%s\n' "$@" ;;
+    bridge) shift 2; test -z "$FAIL" || exit 125; printf '%s\n' "$@" ;;
     *) exit 3 ;;
 esac
 "#,
@@ -249,8 +246,8 @@ esac
 
         let mut shell = remote(dir.path(), Selection::NewIfBusy);
         assert_eq!(shell.output().unwrap().stdout, b"--new-if-busy\n");
-        let failed = shell.env("START_STATUS", "42").output().unwrap();
-        assert_eq!(failed.status.code(), Some(START_FAILED));
+        let failed = shell.env("FAIL", "1").output().unwrap();
+        assert_eq!(failed.status.code(), Some(i32::from(START_FAILED)));
         assert!(failed.stdout.is_empty());
         assert_eq!(
             Connection::open_command(shell)
@@ -352,7 +349,7 @@ impl Process {
             if let Some(status) = self.0.try_wait()? {
                 return Ok(match status.code() {
                     Some(MISSING_TEAL) => AttachError::MissingTeal,
-                    Some(START_FAILED) => AttachError::StartFailed,
+                    Some(code) if code == i32::from(START_FAILED) => AttachError::StartFailed,
                     _ => AttachError::Closed,
                 });
             }

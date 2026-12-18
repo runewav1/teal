@@ -20,7 +20,7 @@ use sessions::Sessions;
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
     match super::args::command_args(args).as_slice() {
-        ["start"] => start()?,
+        ["start"] => println!("{}", start()?),
         ["status"] => match control::request_service("status")? {
             Some(status) => println!("{status}"),
             None => {
@@ -46,19 +46,38 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         ["--run-child"] => run_child()?,
         #[cfg(unix)]
-        ["bridge"] => crate::attachment::unix::bridge(Selection::Existing(None))?,
+        ["bridge"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]
         ["bridge", "--id", id] => {
-            crate::attachment::unix::bridge(Selection::Existing(Some(id.parse()?)))?
+            return bridge(Selection::Existing(Some(id.parse()?)));
         }
         #[cfg(unix)]
-        ["bridge", "--new-if-busy"] => crate::attachment::unix::bridge(Selection::NewIfBusy)?,
+        ["bridge", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
         _ => bail!(
             "usage: teal +service <start|status|stop|new|list|kill NAME|kill -A|connect HOST [--id NAME]>"
         ),
     }
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn bridge(selection: Selection) -> Result<u8> {
+    use crate::remote::attachments::unix;
+    // Only an absent endpoint permits startup. A rejected attach (e.g. an
+    // unknown session name) must never start a second service or be replayed.
+    let stream = match unix::connect(&selection)? {
+        Some(stream) => stream,
+        None => {
+            if let Err(err) = start() {
+                eprintln!("teal: {err:#}");
+                return Ok(crate::attachment::ssh::START_FAILED);
+            }
+            unix::connect(&selection)?.context("Teal service exited during startup")?
+        }
+    };
+    unix::bridge(stream)?;
     Ok(0)
 }
 
@@ -115,10 +134,9 @@ fn startup_status() -> Result<Option<String>> {
     })
 }
 
-fn start() -> Result<()> {
+fn start() -> Result<String> {
     if let Some(status) = startup_status()? {
-        println!("{status}");
-        return Ok(());
+        return Ok(status);
     }
 
     let mut command = Command::new(std::env::current_exe()?);
@@ -181,14 +199,14 @@ fn start() -> Result<()> {
     });
     match receiver.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(message)) if message == READY => {
-            println!("Teal service running (PID {})", child.id());
+            Ok(format!("Teal service running (PID {})", child.id()))
         }
         outcome => {
             let _ = child.kill();
             let _ = child.wait();
             // A concurrent launcher may have claimed the same endpoint first.
             if let Some(status) = startup_status()? {
-                println!("{status}");
+                Ok(status)
             } else {
                 match outcome {
                     Ok(Ok(message)) if !message.is_empty() => bail!("{}", message.trim_end()),
@@ -197,7 +215,6 @@ fn start() -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 fn run_child() -> Result<()> {
