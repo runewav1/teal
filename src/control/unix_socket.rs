@@ -148,7 +148,7 @@ fn timeout_error(err: io::Error, what: &str) -> anyhow::Error {
         err.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     ) {
-        anyhow::anyhow!("{what} timed out")
+        io::Error::new(io::ErrorKind::TimedOut, format!("{what} timed out")).into()
     } else {
         err.into()
     }

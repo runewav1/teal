@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub(crate) const MAX_REQUEST: usize = 4096;
 pub(crate) const MAX_REPLY: usize = 16 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_TIMEOUT: &str = "control request timed out";
 
 /// Set in every pane's environment so commands can target their owning GUI.
 pub(crate) const PID_ENV: &str = "TEAL_PID";
@@ -78,7 +79,7 @@ pub(super) fn dispatch(events: &SessionEvents, command: String) -> Result<String
     let reply = match response.recv_timeout(TIMEOUT) {
         Ok(Ok(output)) => format!("ok\n{output}"),
         Ok(Err(err)) => format!("error\n{err}"),
-        Err(_) => "error\ncontrol request timed out".to_owned(),
+        Err(_) => format!("error\n{CONTROL_TIMEOUT}"),
     };
     ensure!(reply.len() <= MAX_REPLY, "action reply is too long");
     Ok(reply)
@@ -88,6 +89,9 @@ pub(super) fn dispatch(events: &SessionEvents, command: String) -> Result<String
 pub(super) fn parse_response(response: String) -> Result<String> {
     match response.split_once('\n') {
         Some(("ok", output)) => Ok(output.to_owned()),
+        Some(("error", CONTROL_TIMEOUT)) => {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, CONTROL_TIMEOUT).into())
+        }
         Some(("error", message)) => bail!("{message}"),
         _ => bail!("invalid reply from Teal"),
     }

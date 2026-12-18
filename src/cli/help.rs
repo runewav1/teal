@@ -233,6 +233,8 @@ HOST is an SSH alias or user@hostname. The Unix target must have teal with
 bridge support on the SSH command path. Teal starts the service as the SSH
 user if needed. No sudo is required. OpenSSH handles authentication; use
 a key, agent or SSH_ASKPASS when no controlling terminal is available.
+The initial snapshot must arrive within two minutes. Remote shell startup
+scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
 Use --id with a session name from teal +service list on the target.
@@ -285,7 +287,9 @@ Exited sessions become blank slots. Keep those lines to avoid reusing IDs.
 
 Connect opens the binary attachment protocol on stdin/stdout over system SSH.
 The Unix target needs teal with bridge support on its SSH command path.
-Connect starts the remote user's service if needed."
+Connect starts the remote user's service if needed. On Unix, if SSH and
+desktop sessions see different services, set TEAL_RUNTIME_DIR to the same
+private, user-owned directory in both environments."
         }
         Action::Quit => {
             "\

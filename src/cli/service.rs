@@ -99,8 +99,24 @@ fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
     }
 }
 
+// The owner can be busy encoding another viewer's snapshot for longer
+// than the control timeout. Only retry the read-only probe, and only start
+// a new process when the endpoint is actually absent.
+fn startup_status() -> Result<Option<String>> {
+    control::request_service("status").or_else(|err| {
+        if err
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        {
+            control::request_service("status")
+        } else {
+            Err(err)
+        }
+    })
+}
+
 fn start() -> Result<()> {
-    if let Some(status) = control::request_service("status")? {
+    if let Some(status) = startup_status()? {
         println!("{status}");
         return Ok(());
     }
@@ -171,7 +187,7 @@ fn start() -> Result<()> {
             let _ = child.kill();
             let _ = child.wait();
             // A concurrent launcher may have claimed the same endpoint first.
-            if let Some(status) = control::request_service("status")? {
+            if let Some(status) = startup_status()? {
                 println!("{status}");
             } else {
                 match outcome {

@@ -1805,11 +1805,12 @@ impl App {
                 eprintln!("teal: SSH attach failed: {err:#}");
                 // The invoking CLI has already returned. Show the failure in
                 // its pane without feeding remote-controlled text to the parser.
-                let message = if err.is::<crate::attachment::ssh::MissingTeal>() {
-                    crate::attachment::ssh::MissingTeal.to_string()
-                } else {
-                    "SSH attach failed; check SSH authentication and `teal +service status` on the target".into()
-                };
+                let message = err
+                    .downcast_ref::<crate::attachment::ssh::AttachError>()
+                    .map_or_else(
+                        || "SSH attach failed; check your SSH configuration".into(),
+                        ToString::to_string,
+                    );
                 session.feed_output(format!("\r\n{message}\r\n").as_bytes());
                 if let Some(window) = &self.window {
                     window.request_redraw();

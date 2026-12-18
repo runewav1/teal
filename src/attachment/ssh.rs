@@ -3,7 +3,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -12,26 +13,43 @@ use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
 use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
 
-#[derive(Debug)]
-pub(crate) struct MissingTeal;
+const START_FAILED: i32 = 125;
+const MISSING_TEAL: i32 = 127;
 
-impl std::fmt::Display for MissingTeal {
+/// Only local, fixed strings may be rendered directly into the invoking pane.
+#[derive(Debug, PartialEq)]
+pub(crate) enum AttachError {
+    MissingTeal,
+    StartFailed,
+    TimedOut,
+    InvalidSnapshot,
+    Closed,
+}
+
+impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("teal is not installed on the remote (or is inaccessible via ssh)")
+        f.write_str(match self {
+            Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
+            Self::StartFailed => "Could not start or contact the remote Teal service; run `teal +service start` on the target for details",
+            Self::TimedOut => "SSH attachment timed out; check authentication and `teal +service status` on the target",
+            Self::InvalidSnapshot => "Invalid Teal snapshot; check Teal versions and make sure remote shell startup scripts write nothing to stdout",
+            Self::Closed => "SSH closed before Teal sent a snapshot; check authentication and `teal +service status` on the target",
+        })
     }
 }
 
-impl std::error::Error for MissingTeal {}
+impl std::error::Error for AttachError {}
 
 // OpenSSH joins the remote arguments into a command for the login shell.
 // Keep session names outside the script, as positional parameters to sh.
 // `start` probes the service first and waits for readiness on a cold start.
 // Only the bridge may read stdin or write to the binary stdout stream.
 fn bootstrap() -> String {
+    let missing = AttachError::MissingTeal;
     format!(
         "/bin/sh -c 'bin=$(command -v teal); \
-         [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{MissingTeal}\" >&2; exit 127; }}; \
-         \"$bin\" +service start </dev/null >/dev/null || exit $?; \
+         [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{missing}\" >&2; exit {MISSING_TEAL}; }}; \
+         \"$bin\" +service start </dev/null >/dev/null || exit {START_FAILED}; \
          exec \"$bin\" +service bridge \"$@\"' teal"
     )
 }
@@ -88,7 +106,13 @@ impl Connection {
             .with_context(|| format!("could not attach to the Teal service on {host}"))
     }
 
-    fn open_command(mut command: std::process::Command) -> Result<Self> {
+    fn open_command(command: Command) -> Result<Self> {
+        // Allow time for interactive authentication, service startup and the
+        // ready snapshot. History transfer and live sessions have no deadline.
+        Self::open_with_timeout(command, Duration::from_secs(120))
+    }
+
+    fn open_with_timeout(mut command: Command, timeout: Duration) -> Result<Self> {
         // An SSH viewer uses pipes. OpenSSH must not allocate a separate
         // console window when the GUI itself was launched without a console.
         #[cfg(windows)]
@@ -109,33 +133,51 @@ impl Connection {
                 .context("failed to start system ssh")?,
         );
         let input = Input(process.0.stdin.take().expect("ssh stdin is piped"));
-        let mut reader = BufReader::with_capacity(
-            64 * 1024,
-            process.0.stdout.take().expect("ssh stdout is piped"),
-        );
-        if reader
-            .fill_buf()
-            .context("failed to read from SSH")?
-            .is_empty()
-        {
-            drop(input);
-            // A GUI-launched SSH process may have no visible stderr.
-            match process.0.wait()?.code() {
-                Some(126 | 127) => anyhow::bail!(MissingTeal),
-                _ => anyhow::bail!(
-                    "SSH closed before Teal sent a snapshot; check the SSH error above and run `teal +service status` on the target"
-                ),
+        // ChildStdout has no portable read timeout. On timeout Process::drop
+        // kills and reaps ssh, releasing the blocked reader.
+        let stdout = process.0.stdout.take().expect("ssh stdout is piped");
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("teal-ssh-handshake".into())
+            .spawn(move || {
+                let _ = tx.send(read_handshake(stdout));
+            })
+            .context("failed to start SSH handshake reader")?;
+        let (snapshot, updates) = match rx.recv_timeout(timeout) {
+            Ok(Ok(Some(ready))) => ready,
+            Ok(Ok(None)) => {
+                drop(input);
+                return Err(process
+                    .startup_error(timeout.min(Duration::from_secs(1)))?
+                    .into());
             }
-        }
-        let (snapshot, interleaved) = attachment::read_snapshot_prefix_with_mode(&mut reader)
-            .context("failed to read the terminal snapshot")?;
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(AttachError::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("SSH handshake reader stopped")
+            }
+        };
         Ok(Self {
             process,
             input,
-            updates: Updates(reader, interleaved),
+            updates,
             snapshot,
         })
     }
+}
+
+fn read_handshake(stdout: ChildStdout) -> Result<Option<(Vec<u8>, Updates)>> {
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    if reader
+        .fill_buf()
+        .context("failed to read from SSH")?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let (snapshot, interleaved) = attachment::read_snapshot_prefix_with_mode(&mut reader)
+        .context(AttachError::InvalidSnapshot)?;
+    Ok(Some((snapshot, Updates(reader, interleaved))))
 }
 
 #[cfg(all(test, unix))]
@@ -164,15 +206,20 @@ mod tests {
         let output = shell.output().unwrap();
         assert_eq!(output.status.code(), Some(127));
         assert!(output.stdout.is_empty());
-        assert_eq!(output.stderr, format!("{MissingTeal}\n").as_bytes());
+        assert_eq!(
+            output.stderr,
+            format!("{}\n", AttachError::MissingTeal).as_bytes()
+        );
         // Some shells also resolve files that lack execute permission.
         std::fs::write(dir.path().join("teal"), b"").unwrap();
         shell.stderr(Stdio::null());
-        assert!(
+        assert_eq!(
             Connection::open_command(shell)
                 .err()
                 .unwrap()
-                .is::<MissingTeal>()
+                .downcast::<AttachError>()
+                .unwrap(),
+            AttachError::MissingTeal
         );
     }
 
@@ -203,8 +250,49 @@ esac
         let mut shell = remote(dir.path(), Selection::NewIfBusy);
         assert_eq!(shell.output().unwrap().stdout, b"--new-if-busy\n");
         let failed = shell.env("START_STATUS", "42").output().unwrap();
-        assert_eq!(failed.status.code(), Some(42));
+        assert_eq!(failed.status.code(), Some(START_FAILED));
         assert!(failed.stdout.is_empty());
+        assert_eq!(
+            Connection::open_command(shell)
+                .err()
+                .unwrap()
+                .downcast::<AttachError>()
+                .unwrap(),
+            AttachError::StartFailed
+        );
+    }
+
+    #[test]
+    fn handshake_bounds_silent_partial_and_closed_streams() {
+        for script in [
+            "exec sleep 10",
+            "printf TEAL; exec sleep 10",
+            "exec >&-; exec sleep 10",
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let start = Instant::now();
+            let err = Connection::open_with_timeout(command, Duration::from_millis(100))
+                .err()
+                .unwrap();
+            assert_eq!(
+                err.downcast::<AttachError>().unwrap(),
+                AttachError::TimedOut
+            );
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn shell_banner_reports_invalid_snapshot_without_echoing_remote_text() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'remote banner\\nTEALATT3'"]);
+        let err = Connection::open_command(command).err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<AttachError>(),
+            Some(&AttachError::InvalidSnapshot)
+        );
+        assert!(!err.to_string().contains("remote banner"));
     }
 
     #[test]
@@ -254,6 +342,27 @@ esac
 
 /// Dropping the attachment closes the local SSH process, not the remote PTY.
 pub struct Process(Child);
+
+impl Process {
+    // EOF can precede delivery of the SSH exit status, or a stuck child
+    // may close stdout without exiting at all.
+    fn startup_error(&mut self, grace: Duration) -> std::io::Result<AttachError> {
+        let deadline = Instant::now() + grace;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(match status.code() {
+                    Some(MISSING_TEAL) => AttachError::MissingTeal,
+                    Some(START_FAILED) => AttachError::StartFailed,
+                    _ => AttachError::Closed,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Ok(AttachError::TimedOut);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
