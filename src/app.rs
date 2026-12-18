@@ -157,7 +157,8 @@ impl PaneDrag {
 }
 
 /// A manual window resize begun on a border or corner of the client-side
-/// frame. winit removes `WS_SIZEBOX` from undecorated windows on Windows.
+/// frame. Windows uses the native resize loop (`Window::drag_resize_window`);
+/// this drives the resize on platforms where that is unavailable.
 struct WindowResize {
     edges: [i32; 2],
     start_cursor: PhysicalPosition<f64>,
@@ -257,6 +258,23 @@ const fn resize_cursor(edges: [i32; 2]) -> Option<CursorIcon> {
     }
 }
 
+#[cfg(windows)]
+const fn resize_direction(edges: [i32; 2]) -> Option<winit::window::ResizeDirection> {
+    use winit::window::ResizeDirection;
+    match edges {
+        [0, 0] => None,
+        [0, -1] => Some(ResizeDirection::North),
+        [0, 1] => Some(ResizeDirection::South),
+        [-1, 0] => Some(ResizeDirection::West),
+        [1, 0] => Some(ResizeDirection::East),
+        [-1, -1] => Some(ResizeDirection::NorthWest),
+        [1, -1] => Some(ResizeDirection::NorthEast),
+        [-1, 1] => Some(ResizeDirection::SouthWest),
+        [1, 1] => Some(ResizeDirection::SouthEast),
+        _ => None,
+    }
+}
+
 #[test]
 fn window_resize_keeps_the_opposite_edge_fixed() {
     assert_eq!(resize_axis(100, 800, -50, -1, 320), (50, 850));
@@ -281,6 +299,21 @@ fn window_resize_edges_and_cursor() {
     assert_eq!(resize_cursor([0, 1]), Some(CursorIcon::NsResize));
     assert_eq!(resize_cursor([-1, 1]), Some(CursorIcon::NeswResize));
     assert_eq!(resize_cursor([1, 1]), Some(CursorIcon::NwseResize));
+}
+
+#[cfg(windows)]
+#[test]
+fn window_resize_direction_maps_edges() {
+    use winit::window::ResizeDirection;
+    assert_eq!(resize_direction([0, 0]), None);
+    assert_eq!(resize_direction([-1, 0]), Some(ResizeDirection::West));
+    assert_eq!(resize_direction([1, 0]), Some(ResizeDirection::East));
+    assert_eq!(resize_direction([0, -1]), Some(ResizeDirection::North));
+    assert_eq!(resize_direction([0, 1]), Some(ResizeDirection::South));
+    assert_eq!(resize_direction([-1, -1]), Some(ResizeDirection::NorthWest));
+    assert_eq!(resize_direction([1, -1]), Some(ResizeDirection::NorthEast));
+    assert_eq!(resize_direction([-1, 1]), Some(ResizeDirection::SouthWest));
+    assert_eq!(resize_direction([1, 1]), Some(ResizeDirection::SouthEast));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2311,6 +2344,16 @@ impl App {
                 self.cursor_icon = icon;
                 self.hover_resize = true;
             }
+            // Drive the resize through Windows' native sizing loop. The manual
+            // path below tracks the cursor in window-relative coordinates,
+            // which feed back into the window origin when a left or top edge
+            // moves and makes those edges shudder.
+            #[cfg(windows)]
+            if let Some(direction) = resize_direction(resize.edges)
+                && window.drag_resize_window(direction).is_ok()
+            {
+                return true;
+            }
             self.window_resize = Some(resize);
             return true;
         }
@@ -2677,9 +2720,17 @@ impl App {
             use winit::platform::windows::WindowAttributesExtWindows;
             // Keep DWM's drop shadow on a borderless window; without it the
             // client-side frame looks detached from the desktop.
-            attributes
+            let attributes = attributes
                 .with_no_redirection_bitmap(backdrop.enabled)
-                .with_undecorated_shadow(client_side)
+                .with_undecorated_shadow(client_side);
+            // The native sizing loop enforces the same minimum as the manual
+            // border resize.
+            if client_side {
+                attributes
+                    .with_min_inner_size(PhysicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+            } else {
+                attributes
+            }
         };
         // X11 needs an ARGB visual for the swapchain's alpha to reach the
         // compositor, and `with_transparent` is the only way to request one
