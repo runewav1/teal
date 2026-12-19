@@ -147,9 +147,6 @@ impl Action {
 
     /// Parse an action name, without the leading `+`.
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == "s" {
-            return Some(Self::Service);
-        }
         if name == "exec" {
             return Some(Self::Exec);
         }
@@ -182,7 +179,7 @@ impl Action {
             Self::NewWindow => "Open a new window",
             Self::ToggleQuickTerminal => "Toggle the quick terminal",
             Self::Quit => "Exit the resident Teal process",
-            Self::Service => "Manage hosted sessions and remote access",
+            Self::Service => "Internal service control",
         }
     }
 
@@ -190,12 +187,11 @@ impl Action {
     pub const fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Exec => &["exec"],
-            Self::Service => &["s"],
             _ => &[],
         }
     }
 
-    /// Whether the action is implemented and should be listed in help.
+    /// Whether the action is implemented.
     pub const fn is_implemented(self) -> bool {
         !matches!(
             self,
@@ -205,6 +201,11 @@ impl Action {
                 | Self::NewWindow
                 | Self::ToggleQuickTerminal
         )
+    }
+
+    /// Whether the action is shown in general help.
+    pub const fn is_listed(self) -> bool {
+        self.is_implemented() && !matches!(self, Self::Service)
     }
 }
 

@@ -98,8 +98,8 @@ fn roots(cert: &Cert) -> Result<RootCertStore> {
     Ok(roots)
 }
 
-// In addition to chain and signature verification, require the exact paired
-// leaf. A paired key must not be able to delegate access to another identity.
+// In addition to signature verification, require the exact authorized leaf.
+// An authorized key must not be able to delegate access to another identity.
 pub(super) fn check_peer(connection: &quinn::Connection, allowed: &[Cert]) -> Result<()> {
     let chain = connection
         .peer_identity()
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn both_peers_must_be_paired() -> Result<()> {
+    fn both_peers_must_be_authorized() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let a = Store::at(dir.path().join("a"))?;
         let b = Store::at(dir.path().join("b"))?;
@@ -203,7 +203,8 @@ mod tests {
         let peer = b.identity()?;
         let other = c.identity()?;
         assert!(server(&host, &Authorizer::default()).is_err());
-        let allowed = Authorizer::new([peer.cert.clone()]);
+        let allowed = Authorizer::default();
+        allowed.authorize(peer.cert.clone());
         crate::remote::runtime()?.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 handshake(&host, &peer, &host.cert, allowed.clone()).await?;
@@ -232,7 +233,8 @@ mod tests {
         let host = a.identity()?;
         let peer = b.identity()?;
         let added = c.identity()?;
-        let allowed = Authorizer::new([peer.cert.clone()]);
+        let allowed = Authorizer::default();
+        allowed.authorize(peer.cert.clone());
         crate::remote::runtime()?.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let endpoint =

@@ -21,7 +21,6 @@ use sessions::Sessions;
 struct QuicBinding {
     listener: crate::remote::quic::Listener,
     authorizer: crate::remote::quic::Authorizer,
-    _lock: Option<std::fs::File>,
 }
 
 fn bootstrap_quic(
@@ -43,7 +42,6 @@ fn bootstrap_quic(
         *binding = Some(QuicBinding {
             listener,
             authorizer,
-            _lock: None,
         });
     }
     let binding = binding.as_ref().expect("QUIC binding exists");
@@ -55,58 +53,10 @@ fn bootstrap_quic(
 }
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
-    use crate::remote::quic::Store;
     match super::args::command_args(args).as_slice() {
-        ["identity"] => println!("{}", Store::local()?.public()?),
-        ["authorize", token] => println!("{}", Store::local()?.authorize(token)?),
-        ["authorized"] => {
-            for id in Store::local()?.authorized()? {
-                println!("{id}");
-            }
-        }
-        ["revoke", id] => Store::local()?.revoke(id)?,
-        ["trust", address, token] => Store::local()?.trust(address, token)?,
-        ["untrust", address] => Store::local()?.untrust(address)?,
-        ["listen", address] => {
-            let address: std::net::SocketAddr = address.parse().context("expected IP:PORT")?;
-            let store = Store::local()?;
-            anyhow::ensure!(
-                !store.authorized()?.is_empty(),
-                "authorize at least one client before listening"
-            );
-            start()?;
-            println!("{}", service_request(&format!("listen\n{address}"))?);
-        }
-        ["unlisten"] => {
-            service_request("unlisten")?;
-        }
-        ["start"] => println!("{}", start()?),
-        ["status"] => match control::request_service("status")? {
-            Some(status) => println!("{status}"),
-            None => {
-                println!("Teal service is not running");
-                return Ok(1);
-            }
-        },
-        ["stop"] => {
-            control::request_service("stop")?.context("Teal service is not running")?;
-        }
-        ["new"] => println!("{}", service_request("new")?),
-        ["list"] => list_service(true)?,
-        ["kill", "*"] => {
-            service_request("kill-all")?;
-        }
-        ["kill", "--", name] => {
-            let name: SessionName = name.parse()?;
-            service_request(&format!("kill\n{name}"))?;
-        }
-        ["kill", name] if !name.starts_with('-') => {
-            let name: SessionName = name.parse()?;
-            service_request(&format!("kill\n{name}"))?;
-        }
         ["--run-child"] => run_child()?,
         ["__bootstrap"] => bootstrap_remote()?,
-        ["__list"] => list_service(false)?,
+        ["__list"] => list_service()?,
         ["__kill"] => kill_remote()?,
         #[cfg(unix)]
         ["bridge"] => return bridge(Selection::Existing(None)),
@@ -116,39 +66,10 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         #[cfg(unix)]
         ["bridge", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
-        ["connect", host] => return connect(host, None),
-        ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
-        [] => bail!("usage: teal +service COMMAND (see teal +service --help)"),
-        [command, ..] => match usage(command) {
-            Some(usage) => bail!("usage: {usage}"),
-            None => bail!("unknown +service command `{command}` (see teal +service --help)"),
-        },
+        [] => bail!("usage: teal +service"),
+        [command, ..] => bail!("unknown +service command `{command}`"),
     }
     Ok(0)
-}
-
-fn usage(command: &str) -> Option<&'static str> {
-    Some(match command {
-        "identity" => "teal +service identity",
-        "authorize" => "teal +service authorize CLIENT_IDENTITY",
-        "authorized" => "teal +service authorized",
-        "revoke" => "teal +service revoke FINGERPRINT",
-        "trust" => "teal +service trust HOST:PORT SERVER_IDENTITY",
-        "untrust" => "teal +service untrust HOST:PORT",
-        "listen" => "teal +service listen IP:PORT",
-        "unlisten" => "teal +service unlisten",
-        "start" => "teal +service start",
-        "status" => "teal +service status",
-        "stop" => "teal +service stop",
-        "new" => "teal +service new",
-        "list" => "teal +service list",
-        "kill" => "teal +service kill NAME | *",
-        "connect" => "teal +service connect HOST [--id NAME]",
-        #[cfg(unix)]
-        "bridge" => "teal +service bridge [--id NAME | --new-if-busy]",
-        "--run-child" => "teal +service --run-child",
-        _ => return None,
-    })
 }
 
 // Hidden SSH bootstrap entry point: reads the client's public identity from
@@ -227,13 +148,11 @@ fn service_request(command: &str) -> Result<String> {
     control::request_service(command)?.context("Teal service is not running")
 }
 
-fn list_service(require_running: bool) -> Result<()> {
+fn list_service() -> Result<()> {
     let mut cursor = String::new();
     loop {
-        let page = match control::request_service(&format!("list\n{cursor}"))? {
-            Some(page) => page,
-            None if require_running => bail!("Teal service is not running"),
-            None => return Ok(()),
+        let Some(page) = control::request_service(&format!("list\n{cursor}"))? else {
+            return Ok(());
         };
         let (next, rows) = page.split_once('\n').context("invalid PTY list reply")?;
         print!("{rows}");
@@ -243,28 +162,6 @@ fn list_service(require_running: bool) -> Result<()> {
         cursor = next.to_owned();
     }
     Ok(())
-}
-
-fn connect(host: &str, id: Option<SessionName>) -> Result<u8> {
-    if Config::load().app.ssh_backend == crate::config::app::SshBackend::Embedded {
-        return crate::remote::ssh::relay(host, Selection::Existing(id));
-    }
-    let mut ssh = crate::remote::ssh::command(host, Selection::Existing(id))?;
-    // On Unix, replace the launcher so signals and exit status go directly to
-    // OpenSSH, and terminating the viewer's child can't orphan a wrapper.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(ssh.exec()).context("failed to launch system ssh")
-    }
-    #[cfg(not(unix))]
-    {
-        let status = ssh.status().context("failed to run system ssh")?;
-        Ok(status
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .unwrap_or(1))
-    }
 }
 
 // The owner can be busy encoding another viewer's snapshot for longer
@@ -495,36 +392,6 @@ fn run_child() -> Result<()> {
                         }
                         Ok(status)
                     })(),
-                    "unlisten" => {
-                        quic = None;
-                        Ok(String::new())
-                    }
-                    command if command.starts_with("listen\n") => (|| {
-                        anyhow::ensure!(
-                            quic.is_none(),
-                            "already listening; run `teal +service unlisten` first"
-                        );
-                        let events = SessionEvents::Headless {
-                            sender: sender.clone(),
-                            id: None,
-                        };
-                        let store = crate::remote::quic::Store::local()?;
-                        let lock = store.lock_clients()?;
-                        let authorizer = crate::remote::quic::Authorizer::new(store.clients()?);
-                        let listener = crate::remote::quic::Listener::bind(
-                            command[7..].parse()?,
-                            events,
-                            &store.identity()?,
-                            authorizer.clone(),
-                        )?;
-                        let message = format!("QUIC listening on {}", listener.address()?);
-                        quic = Some(QuicBinding {
-                            listener,
-                            authorizer,
-                            _lock: Some(lock),
-                        });
-                        Ok(message)
-                    })(),
                     // Internal bootstrap over SSH: "<address>\n<client identity>".
                     // Returns "<bound address>\n<server identity>".
                     command if command.starts_with("quic-bootstrap\n") => (|| {
@@ -544,8 +411,6 @@ fn run_child() -> Result<()> {
                         bootstrap_quic(&mut quic, address, token, events, &store)
                     })(),
                     "stop" => Ok(String::new()),
-                    "new" => new_pane(&mut panes, &sender, &config, &mut sessions)
-                        .map(|id| sessions.default_name(id)),
                     _ => pane_command(&mut panes, &sessions, &mut shutdowns, &request.command),
                 };
                 if request.reply.send(result).is_ok() && stop {
@@ -641,11 +506,9 @@ fn select_pane(
         return Ok(id);
     }
     match panes.len() {
-        0 => bail!("the service has no running PTYs; run `teal +service new` on the target"),
+        0 => bail!("the service has no running PTYs"),
         1 => Ok(*panes.first_key_value().unwrap().0),
-        _ => bail!(
-            "multiple PTYs are running; list them with `teal +service list` on the target and specify --id"
-        ),
+        _ => bail!("multiple PTYs are running; list sessions on the target and specify --id"),
     }
 }
 
@@ -715,35 +578,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_arguments_report_subcommand_usage() {
-        for (raw, expected) in [
-            ("+service listen", "usage: teal +service listen IP:PORT"),
-            (
-                "+service authorize",
-                "usage: teal +service authorize CLIENT_IDENTITY",
-            ),
-            (
-                "+service trust host:1",
-                "usage: teal +service trust HOST:PORT SERVER_IDENTITY",
-            ),
-            ("+service kill", "usage: teal +service kill NAME | *"),
-        ] {
-            assert_eq!(run(&words(raw)).unwrap_err().to_string(), expected);
-        }
-    }
-
-    #[test]
     fn unknown_service_commands_are_named() {
         assert_eq!(
             run(&words("+service frobnicate")).unwrap_err().to_string(),
-            "unknown +service command `frobnicate` (see teal +service --help)"
+            "unknown +service command `frobnicate`"
         );
-    }
-
-    #[test]
-    fn listen_rejects_invalid_addresses_before_starting_service() {
-        let error = run(&words("+service listen 4433")).unwrap_err();
-        assert!(format!("{error:#}").contains("expected IP:PORT"));
     }
 
     #[test]
@@ -758,11 +597,14 @@ mod tests {
             sender: sender.clone(),
             id: None,
         };
+        let first_token = first.identity()?.token();
+        let second_token = second.identity()?.token();
+        let host_token = host.identity()?.token();
         let mut binding = None;
         let response = bootstrap_quic(
             &mut binding,
             "127.0.0.1:0".parse()?,
-            &first.public()?,
+            &first_token,
             events(),
             &host,
         )?;
@@ -770,19 +612,19 @@ mod tests {
             .split_once('\n')
             .context("missing server identity")?;
         assert!(address.parse::<std::net::SocketAddr>().is_ok());
-        assert_eq!(server_token, host.public()?);
+        assert_eq!(server_token, host_token);
         assert!(
             binding
                 .as_ref()
                 .expect("listener bound")
                 .authorizer
-                .contains(crate::remote::quic::identity::decode(&first.public()?)?.as_ref())
+                .contains(crate::remote::quic::identity::decode(&first_token)?.as_ref())
         );
 
         let again = bootstrap_quic(
             &mut binding,
             "127.0.0.1:0".parse()?,
-            &second.public()?,
+            &second_token,
             events(),
             &host,
         )?;
@@ -795,7 +637,7 @@ mod tests {
                 .as_ref()
                 .expect("listener bound")
                 .authorizer
-                .contains(crate::remote::quic::identity::decode(&second.public()?)?.as_ref())
+                .contains(crate::remote::quic::identity::decode(&second_token)?.as_ref())
         );
         Ok(())
     }

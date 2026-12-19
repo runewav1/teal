@@ -36,7 +36,6 @@ const HELP_ACTIONS: &[Action] = &[
     Action::ListColors,
     Action::ListActions,
     Action::Profiles,
-    Action::Service,
     Action::Ssh,
     Action::Quit,
 ];
@@ -59,7 +58,7 @@ fn render(style: Style) -> String {
 
     let _ = writeln!(out, "{}", style.bold("Actions:"));
     for &action in HELP_ACTIONS {
-        if !action.is_implemented() {
+        if !action.is_listed() {
             continue;
         }
         let (plain, styled) = action_name(style, action);
@@ -332,34 +331,8 @@ Teal's quick terminal is not implemented yet."
         }
         Action::Service => {
             "\
-Usage: teal +service COMMAND
-Alias: teal +s
-
-Local: start | status | stop | new | list | kill NAME | kill *
-SSH relay: connect HOST [--id NAME]
-Native QUIC: identity | authorize CLIENT_IDENTITY | authorized | revoke FINGERPRINT
-             listen IP:PORT | unlisten | trust HOST:PORT SERVER_IDENTITY | untrust HOST:PORT
-
-Listening is opt-in until unlisten or service shutdown. Authorize at least
-one client before listening. Use unlisten before changing authorized
-clients; this disconnects native viewers and keeps PTYs alive.
-Authorization grants shell access.
-
-Start, inspect, or stop a local headless Teal process.
-Stopping the service ends all of its PTYs.
-Use new to start another PTY and list to show active session names.
-Use kill NAME to end one session or kill * to end all sessions and keep
-the service running. A name beginning with a dash must follow kill --.
-Default names are user@hostname::N. Rename by editing the matching line in
-sessions/HOST/USER/list under the service host's Teal config directory.
-Keep line order and count intact: the line number identifies the session.
-Exited sessions become blank slots. Keep those lines to avoid reusing IDs.
-
-Connect opens the binary attachment protocol on stdin/stdout using ssh-backend.
-The Unix target needs teal with bridge support on its SSH command path.
-Connect starts the remote user's service if needed. On Unix, if SSH and
-desktop sessions see different services, set TEAL_RUNTIME_DIR to the same
-private, user-owned directory in both environments."
+Usage: teal +service
+Internal headless service control for Teal's +ssh path."
         }
         Action::Quit => {
             "\
@@ -381,10 +354,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_only_implemented_actions() {
+    fn lists_only_public_actions() {
         let text = render(Style::plain());
         for action in Action::ALL {
-            if action.is_implemented() {
+            if action.is_listed() {
                 assert!(
                     text.contains(&format!("+{}", action.name())),
                     "missing action +{}",
@@ -393,7 +366,7 @@ mod tests {
             } else {
                 assert!(
                     !text.contains(&format!("+{}", action.name())),
-                    "stub action +{} should not be advertised",
+                    "internal or stub action +{} should not be advertised",
                     action.name()
                 );
             }
@@ -405,7 +378,8 @@ mod tests {
         let text = render(Style::plain());
         assert!(!text.contains('\x1b'));
         assert!(text.contains("Usage: teal [+action] [options]"));
-        assert!(text.contains("  +service, +s"));
+        assert!(text.contains("  +ssh"));
+        assert!(!text.contains("+service"));
     }
 
     #[test]

@@ -330,7 +330,7 @@ impl Write for Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        // +service connect can finish stdin while stdout is still draining.
+        // A remote attachment can finish stdin while stdout is still draining.
         if !self.cancelled.has_changed().unwrap_or(true) {
             let write = self.write.clone();
             self.handle.spawn(async move {

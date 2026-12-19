@@ -147,7 +147,8 @@ mod tests {
         let host_identity = host.identity()?;
         let viewer = Store::at(dir.path().join("client"))?;
         let viewer_identity = viewer.identity()?;
-        let allowed = Authorizer::new([viewer_identity.cert.clone()]);
+        let allowed = Authorizer::default();
+        allowed.authorize(viewer_identity.cert.clone());
         let (sender, events) = mpsc::channel();
         let listener = Listener::bind(
             "127.0.0.1:0".parse()?,

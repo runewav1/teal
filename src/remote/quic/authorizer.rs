@@ -10,12 +10,6 @@ pub(crate) struct Authorizer {
 }
 
 impl Authorizer {
-    pub(crate) fn new(certs: impl IntoIterator<Item = Cert>) -> Self {
-        Self {
-            certs: Arc::new(RwLock::new(certs.into_iter().collect())),
-        }
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.read().is_empty()
     }
@@ -56,17 +50,13 @@ mod tests {
     fn tracks_authorized_certificates_exactly() -> anyhow::Result<()> {
         let client = Identity::generate()?;
         let other = Identity::generate()?;
-        let authorizer = Authorizer::new([client.cert.clone()]);
+        let authorizer = Authorizer::default();
+        assert!(authorizer.is_empty());
+        authorizer.authorize(client.cert.clone());
+        authorizer.authorize(client.cert.clone());
         assert!(!authorizer.is_empty());
         assert!(authorizer.contains(client.cert.as_ref()));
         assert!(!authorizer.contains(other.cert.as_ref()));
-
-        let added = Authorizer::default();
-        assert!(added.is_empty());
-        added.authorize(client.cert.clone());
-        added.authorize(client.cert.clone());
-        assert!(added.contains(client.cert.as_ref()));
-        assert!(!added.contains(other.cert.as_ref()));
         Ok(())
     }
 }

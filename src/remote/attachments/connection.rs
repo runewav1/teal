@@ -36,16 +36,16 @@ pub(crate) enum AttachError {
 impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Native => "Teal connection failed. Check the address, pairing, session name and QUIC listener.",
+            Self::Native => "Teal connection failed. Check the address, session name and listener.",
             Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
-            Self::StartFailed => "Could not start or contact the remote Teal service; run `teal +service start` on the target for details",
-            Self::TimedOut => "SSH attachment timed out; check authentication and `teal +service status` on the target",
+            Self::StartFailed => "Could not start or contact the remote Teal service; check the target Teal installation",
+            Self::TimedOut => "SSH connection timed out; check authentication and the remote host",
             Self::InvalidSnapshot => "Invalid Teal snapshot; check Teal versions and make sure remote shell startup scripts write nothing to stdout",
             Self::HostKey => "SSH host key verification failed. Verify the server fingerprint and known_hosts entry.",
             Self::Authentication => "SSH authentication failed. Check your key, agent or credentials.",
             Self::Unsupported => "Unsupported SSH configuration. Set ssh-backend = openssh to use system SSH.",
             Self::Unreachable => "Could not connect to the SSH server. Check the host, port and network.",
-            Self::Closed => "SSH closed before Teal sent a snapshot; check authentication and `teal +service status` on the target",
+            Self::Closed => "SSH closed before Teal sent a snapshot; check authentication and the target service",
         })
     }
 }
@@ -74,19 +74,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn native(address: &str, id: Option<attachment::SessionName>) -> Result<Self> {
-        let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
-            attachment::Selection::Existing(Some(id))
-        });
-        let store = crate::remote::quic::Store::local()?;
-        let client =
-            crate::remote::quic::Client::new(address, store.identity()?, store.server(address)?);
-        client
-            .attach(selection)
-            .and_then(|transport| Self::handshake(transport, attachment::owner::ATTACH_TIMEOUT))
-            .context(AttachError::Native)
-    }
-
     /// Connect and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
@@ -350,7 +337,7 @@ esac
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "exit 1"]);
         let error = Connection::open_command(command).err().unwrap();
-        assert!(error.to_string().contains("teal +service status"));
+        assert!(error.to_string().contains("target service"));
     }
 
     #[test]

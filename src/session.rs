@@ -667,18 +667,10 @@ impl Session {
         pane: Option<u64>,
     ) -> Result<Self> {
         use crate::remote::prompt::Prompt;
-        use crate::remote::{Connection, Target};
-        let (host, connection) = match target {
-            Target::Quic(address) => (address, Connection::native(address, id)?),
-            Target::Ssh(host) => {
-                let prompt =
-                    pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
-                (
-                    host,
-                    Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?,
-                )
-            }
-        };
+        let crate::remote::Target::Ssh(host) = target;
+        let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
+        let connection =
+            crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?;
         let crate::remote::Connection {
             process,
             input,

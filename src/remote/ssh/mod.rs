@@ -1,6 +1,6 @@
 //! SSH channels carry a single binary attachment in each direction.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,40 +130,6 @@ pub(crate) fn bootstrap_quic(host: &str, client_token: &str, prompt: Prompt) -> 
         session: raw.session,
         prompt: raw.prompt,
     })
-}
-
-/// Binary diagnostic CLI. Keep stdout free of prompts and bootstrap messages.
-pub(crate) fn relay(host: &str, selection: Selection) -> Result<u8> {
-    let Transport {
-        process,
-        mut input,
-        mut output,
-    } = Transport::open(host, selection, SshBackend::Embedded, Prompt::Terminal)?;
-    std::thread::Builder::new()
-        .name("teal-ssh-stdin".into())
-        .spawn(move || {
-            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut input);
-        })?;
-    let mut stdout = std::io::stdout().lock();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let n = output.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        stdout.write_all(&buffer[..n])?;
-        stdout.flush()?;
-    }
-    let Some(Guard::Embedded(channel)) = process.ssh_guard() else {
-        unreachable!()
-    };
-    let status = channel
-        .status()
-        .context("SSH closed without an exit status")?;
-    if status != 0 {
-        eprintln!("teal: {}", exit_error(Some(status)));
-    }
-    Ok(u8::try_from(status).unwrap_or(1))
 }
 
 impl Transport {

@@ -31,13 +31,6 @@ impl Process {
         Self(Guard::Ssh(guard))
     }
 
-    pub(crate) fn ssh_guard(&self) -> Option<&ssh::Guard> {
-        match &self.0 {
-            Guard::Ssh(guard) => Some(guard),
-            Guard::Native { .. } => None,
-        }
-    }
-
     pub(crate) fn startup_error(&mut self, grace: Duration) -> std::io::Result<AttachError> {
         match &mut self.0 {
             Guard::Ssh(guard) => guard.startup_error(grace),

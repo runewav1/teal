@@ -3,10 +3,9 @@
 //! Only the certificate leaves the local store; the private key never does.
 
 use anyhow::{Context, Result, ensure};
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::BASE64URL_NOPAD;
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use sha2::{Digest, Sha256};
 
 use super::SERVER_NAME;
 
@@ -46,25 +45,16 @@ pub(crate) fn decode(token: &str) -> Result<Cert> {
     Ok(cert)
 }
 
-pub(super) fn fingerprint(cert: &Cert) -> String {
-    fingerprint_bytes(cert.as_ref())
-}
-
-pub(super) fn fingerprint_bytes(bytes: &[u8]) -> String {
-    HEXLOWER.encode(&Sha256::digest(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tokens_round_trip_and_fingerprint_the_certificate() -> Result<()> {
+    fn tokens_round_trip() -> Result<()> {
         let identity = Identity::generate()?;
         let token = identity.token();
         assert!(token.starts_with("teal1:"));
         assert_eq!(decode(&token)?, identity.cert);
-        assert_eq!(fingerprint(&identity.cert).len(), 64);
         assert!(decode("teal1:not-base64").is_err());
         Ok(())
     }

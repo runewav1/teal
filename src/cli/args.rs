@@ -179,11 +179,10 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
 // A session label is opaque even if it looks like a global CLI action.
 fn session_name_arg(action: Option<Action>, args: &[String], index: usize) -> bool {
     let before = &args[..index];
-    match action {
-        Some(Action::Ssh | Action::Service) if before.last().is_some_and(|s| s == "--id") => true,
-        Some(Action::Service) => matches!(before, [.., kill, end] if kill == "kill" && end == "--"),
-        _ => false,
-    }
+    matches!(
+        action,
+        Some(Action::Ssh | Action::Service) if before.last().is_some_and(|s| s == "--id")
+    )
 }
 
 /// Arguments that belong to a `+action` command.
@@ -250,7 +249,6 @@ mod tests {
             for (prefix, action) in [
                 ("+ssh mango --id", Action::Ssh),
                 ("+service bridge --id", Action::Service),
-                ("+s kill --", Action::Service),
             ] {
                 let argv = args(&format!("{prefix} {name}"));
                 let detected = detect(&argv).unwrap();
@@ -259,10 +257,7 @@ mod tests {
                 assert_eq!(command_args(&argv).last(), Some(&name));
             }
         }
-        assert_eq!(
-            command_args(&args("+s kill -A -e extra")),
-            ["kill", "-A", "-e", "extra"]
-        );
+        assert_eq!(detect(&args("+s bridge")), Err(DetectError::InvalidAction));
     }
 
     // Mirrors `cli/action.zig` "detect direct match".
