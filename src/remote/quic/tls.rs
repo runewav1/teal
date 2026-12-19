@@ -5,8 +5,15 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::{RootCertStore, server::WebPkiClientVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore,
+    SignatureScheme,
+};
 
+use super::authorizer::Authorizer;
 use super::identity::{Cert, Identity};
 
 const ALPN: &[u8] = b"teal-attach/1";
@@ -20,15 +27,74 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn roots(peers: &[Cert]) -> Result<RootCertStore> {
-    ensure!(
-        !peers.is_empty(),
-        "authorize at least one client before listening"
-    );
-    let mut roots = RootCertStore::empty();
-    for cert in peers {
-        roots.add(cert.clone())?;
+struct ClientVerifier {
+    clients: Authorizer,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl std::fmt::Debug for ClientVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientVerifier")
+            .field("clients", &self.clients)
+            .finish_non_exhaustive()
     }
+}
+
+impl ClientCertVerifier for ClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if !intermediates.is_empty() || !self.clients.contains(end_entity.as_ref()) {
+            return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn roots(cert: &Cert) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone())?;
     Ok(roots)
 }
 
@@ -61,15 +127,20 @@ fn transport(streams: u32) -> Arc<quinn::TransportConfig> {
     Arc::new(config)
 }
 
-pub(super) fn server(identity: Identity, clients: &[Cert]) -> Result<quinn::ServerConfig> {
+pub(super) fn server(identity: &Identity, clients: &Authorizer) -> Result<quinn::ServerConfig> {
+    ensure!(
+        !clients.is_empty(),
+        "authorize at least one client before listening"
+    );
     let provider = provider();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots(clients)?), provider.clone())
-            .build()?;
+    let verifier = Arc::new(ClientVerifier {
+        clients: clients.clone(),
+        provider: provider.clone(),
+    });
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![identity.cert], identity.key)?;
+        .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.send_tls13_tickets = 0;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
@@ -77,11 +148,11 @@ pub(super) fn server(identity: Identity, clients: &[Cert]) -> Result<quinn::Serv
     Ok(server)
 }
 
-pub(super) fn client(identity: Identity, server: &Cert) -> Result<quinn::ClientConfig> {
+pub(super) fn client(identity: &Identity, server: &Cert) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots(std::slice::from_ref(server))?)
-        .with_client_auth_cert(vec![identity.cert], identity.key)?;
+        .with_root_certificates(roots(server)?)
+        .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     client.transport_config(transport(0));
@@ -91,27 +162,26 @@ pub(super) fn client(identity: Identity, server: &Cert) -> Result<quinn::ClientC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::quic::{SERVER_NAME, identity::Store};
+    use crate::remote::quic::{SERVER_NAME, Store};
 
-    async fn handshake(host: &Store, peer: &Store, pin: Cert) -> Result<()> {
-        let allowed = host.clients()?;
-        let server =
-            quinn::Endpoint::server(server(host.identity()?, &allowed)?, "127.0.0.1:0".parse()?)?;
+    async fn handshake(
+        host: &Identity,
+        peer: &Identity,
+        pin: &Cert,
+        allowed: Authorizer,
+    ) -> Result<()> {
+        let server = quinn::Endpoint::server(server(host, &allowed)?, "127.0.0.1:0".parse()?)?;
         let client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-        let connecting = client_endpoint.connect_with(
-            client(peer.identity()?, &pin)?,
-            server.local_addr()?,
-            SERVER_NAME,
-        )?;
+        let connecting =
+            client_endpoint.connect_with(client(peer, pin)?, server.local_addr()?, SERVER_NAME)?;
         let (outbound, inbound) = tokio::try_join!(
             async {
                 let conn = connecting.await?;
-                check_peer(&conn, &[pin])?;
+                check_peer(&conn, std::slice::from_ref(pin))?;
                 Ok::<_, anyhow::Error>(conn)
             },
             async {
                 let conn = server.accept().await.unwrap().await?;
-                check_peer(&conn, &allowed)?;
                 Ok::<_, anyhow::Error>(conn)
             },
         )?;
@@ -125,13 +195,24 @@ mod tests {
         let a = Store::at(dir.path().join("a"))?;
         let b = Store::at(dir.path().join("b"))?;
         let c = Store::at(dir.path().join("c"))?;
-        assert!(server(a.identity()?, &[]).is_err());
-        a.authorize(&b.public()?)?;
+        let host = a.identity()?;
+        let peer = b.identity()?;
+        let other = c.identity()?;
+        assert!(server(&host, &Authorizer::default()).is_err());
+        let allowed = Authorizer::new([peer.cert.clone()]);
         crate::remote::runtime()?.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                handshake(&a, &b, a.identity()?.cert).await?;
-                assert!(handshake(&a, &c, a.identity()?.cert).await.is_err());
-                assert!(handshake(&a, &b, c.identity()?.cert).await.is_err());
+                handshake(&host, &peer, &host.cert, allowed.clone()).await?;
+                assert!(
+                    handshake(&host, &other, &host.cert, allowed.clone())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    handshake(&host, &peer, &other.cert, allowed.clone())
+                        .await
+                        .is_err()
+                );
                 Ok::<_, anyhow::Error>(())
             })
             .await?

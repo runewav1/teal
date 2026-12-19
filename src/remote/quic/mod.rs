@@ -1,12 +1,17 @@
 //! Native transport for mutually authorized Teal installations.
 
+mod authorizer;
 mod client;
-pub(crate) mod identity;
-pub(crate) use client::{Channel, open};
+mod identity;
 mod server;
+mod store;
 mod stream;
 mod tls;
+
+pub(crate) use authorizer::Authorizer;
+pub(crate) use client::{Channel, Client};
 pub(crate) use server::Listener;
+pub(crate) use store::Store;
 
 // The peer certificate is pinned independently for each destination. This
 // fixed SAN is only a protocol identifier, never a public DNS trust anchor.

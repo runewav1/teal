@@ -9,27 +9,31 @@ use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use super::{identity::Store, stream, tls};
+use super::authorizer::Authorizer;
+use super::identity::Identity;
+use super::{stream, tls};
 use crate::remote::{attachments::owner, runtime};
 use crate::session::SessionEvents;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
+/// Accepts QUIC attachments from clients authorized by `Authorizer`.
 pub(crate) struct Listener {
     endpoint: quinn::Endpoint,
-    _clients: std::fs::File,
 }
 
 impl Listener {
-    pub fn bind(address: SocketAddr, events: SessionEvents, store: &Store) -> Result<Self> {
-        let lock = store.lock_clients()?;
-        let clients = Arc::new(store.clients()?);
-        let config = tls::server(store.identity()?, &clients)?;
+    pub(crate) fn bind(
+        address: SocketAddr,
+        events: SessionEvents,
+        identity: &Identity,
+        authorizer: Authorizer,
+    ) -> Result<Self> {
+        let config = tls::server(identity, &authorizer)?;
         let _enter = runtime()?.enter();
         let endpoint = quinn::Endpoint::server(config, address)?;
         let listener = Self {
             endpoint: endpoint.clone(),
-            _clients: lock,
         };
         tokio::spawn(async move {
             let connections = Arc::new(Semaphore::new(16));
@@ -43,7 +47,6 @@ impl Listener {
                     incoming.refuse();
                     continue;
                 };
-                let clients = clients.clone();
                 let events = events.clone();
                 let streams = streams.clone();
                 tokio::spawn(async move {
@@ -51,10 +54,6 @@ impl Listener {
                     let Ok(Ok(connection)) = timeout(HANDSHAKE, incoming).await else {
                         return;
                     };
-                    if tls::check_peer(&connection, &clients).is_err() {
-                        connection.close(1u32.into(), b"unpaired");
-                        return;
-                    }
                     while let Ok((send, recv)) = connection.accept_bi().await {
                         let Ok(permit) = streams.clone().try_acquire_owned() else {
                             continue;

@@ -19,7 +19,7 @@ mod sessions;
 use sessions::Sessions;
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
-    use crate::remote::quic::identity::Store;
+    use crate::remote::quic::Store;
     match super::args::command_args(args).as_slice() {
         ["identity"] => println!("{}", Store::local()?.public()?),
         ["authorize", token] => println!("{}", Store::local()?.authorize(token)?),
@@ -298,6 +298,7 @@ fn run_child() -> Result<()> {
     }
     let pid = std::process::id();
     let mut listener: Option<crate::remote::quic::Listener> = None;
+    let mut listener_lock: Option<std::fs::File> = None;
     let mut shutdowns = Vec::new();
     for event in receiver {
         match event {
@@ -399,6 +400,7 @@ fn run_child() -> Result<()> {
                     })(),
                     "unlisten" => {
                         listener = None;
+                        listener_lock = None;
                         Ok(String::new())
                     }
                     command if command.starts_with("listen\n") => (|| {
@@ -410,14 +412,18 @@ fn run_child() -> Result<()> {
                             sender: sender.clone(),
                             id: None,
                         };
-                        let store = crate::remote::quic::identity::Store::local()?;
+                        let store = crate::remote::quic::Store::local()?;
+                        let lock = store.lock_clients()?;
+                        let authorizer = crate::remote::quic::Authorizer::new(store.clients()?);
                         let bound = crate::remote::quic::Listener::bind(
                             command[7..].parse()?,
                             events,
-                            &store,
+                            &store.identity()?,
+                            authorizer,
                         )?;
                         let message = format!("QUIC listening on {}", bound.address()?);
                         listener = Some(bound);
+                        listener_lock = Some(lock);
                         Ok(message)
                     })(),
                     "stop" => Ok(String::new()),

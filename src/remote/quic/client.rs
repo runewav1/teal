@@ -8,7 +8,7 @@ use tokio::time::timeout;
 
 use super::{
     SERVER_NAME,
-    identity::{Cert, Store},
+    identity::{Cert, Identity},
     stream, tls,
 };
 use crate::remote::{
@@ -22,30 +22,49 @@ pub(crate) struct Channel {
     _peer: Arc<Peer>,
 }
 
+/// One destination, local identity, and pinned server certificate.
+///
+/// Connections are shared across panes that target the same peers; attaching
+/// opens an independent stream for each pane.
+#[derive(Clone)]
+pub(crate) struct Client {
+    peer: Arc<Peer>,
+}
+
+impl Client {
+    pub(crate) fn new(address: &str, identity: Identity, server: Cert) -> Self {
+        Self {
+            peer: Peer::shared(address, identity, server),
+        }
+    }
+
+    pub(crate) fn attach(&self, selection: Selection) -> Result<Transport> {
+        attach(&self.peer, selection)
+    }
+}
+
 struct Peer {
     address: String,
-    pin: Cert,
-    identity: Cert,
+    server: Cert,
+    identity: Identity,
     connection: tokio::sync::Mutex<Option<quinn::Connection>>,
 }
 
 impl Peer {
-    fn shared(address: &str, pin: Cert, identity: Cert) -> Arc<Self> {
+    fn shared(address: &str, identity: Identity, server: Cert) -> Arc<Self> {
         static POOL: Mutex<Vec<Weak<Peer>>> = Mutex::new(Vec::new());
         let mut pool = POOL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pool.retain(|p| p.strong_count() != 0);
-        if let Some(peer) = pool
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|p| p.address == address && p.pin == pin && p.identity == identity)
-        {
+        if let Some(peer) = pool.iter().filter_map(Weak::upgrade).find(|p| {
+            p.address == address && p.server == server && p.identity.cert == identity.cert
+        }) {
             return peer;
         }
         let peer = Arc::new(Self {
             address: address.into(),
-            pin,
+            server,
             identity,
             connection: tokio::sync::Mutex::new(None),
         });
@@ -53,12 +72,12 @@ impl Peer {
         peer
     }
 
-    async fn connect(&self, identity: super::identity::Identity) -> Result<quinn::Connection> {
+    async fn connect(&self) -> Result<quinn::Connection> {
         let mut slot = self.connection.lock().await;
         if let Some(conn) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok(conn.clone());
         }
-        let config = tls::client(identity, &self.pin)?;
+        let config = tls::client(&self.identity, &self.server)?;
         let mut last = None;
         for addr in tokio::net::lookup_host(&self.address).await? {
             let bind = if addr.is_ipv4() {
@@ -71,7 +90,7 @@ impl Peer {
                 let conn = endpoint
                     .connect_with(config.clone(), addr, SERVER_NAME)?
                     .await?;
-                tls::check_peer(&conn, std::slice::from_ref(&self.pin))?;
+                tls::check_peer(&conn, std::slice::from_ref(&self.server))?;
                 Ok::<_, anyhow::Error>(conn)
             };
             match timeout(Duration::from_secs(5), attempt).await {
@@ -87,15 +106,9 @@ impl Peer {
     }
 }
 
-pub(crate) fn open(address: &str, selection: Selection) -> Result<Transport> {
-    attach(&Store::local()?, address, selection)
-}
-
-fn attach(store: &Store, address: &str, selection: Selection) -> Result<Transport> {
-    let identity = store.identity()?;
-    let peer = Peer::shared(address, store.server(address)?, identity.cert.clone());
+fn attach(peer: &Arc<Peer>, selection: Selection) -> Result<Transport> {
     runtime()?.block_on(async {
-        let conn = timeout(Duration::from_secs(15), peer.connect(identity)).await??;
+        let conn = timeout(Duration::from_secs(15), peer.connect()).await??;
         timeout(owner::ATTACH_TIMEOUT, async {
             let (mut send, mut recv) = conn.open_bi().await?;
             let command = owner::command(&selection);
@@ -110,7 +123,7 @@ fn attach(store: &Store, address: &str, selection: Selection) -> Result<Transpor
                 output: Box::new(reader),
                 process: Process::native(Channel {
                     _stop: stop,
-                    _peer: peer,
+                    _peer: peer.clone(),
                 }),
             })
         })
@@ -123,7 +136,7 @@ fn attach(store: &Store, address: &str, selection: Selection) -> Result<Transpor
 mod tests {
     use super::*;
     use crate::attachment::{self, AttachProgress, OwnerRequest, PtyId, ViewerRequest};
-    use crate::remote::quic::Listener;
+    use crate::remote::quic::{Authorizer, Listener, Store};
     use crate::session::{Session, SessionEvent, SessionEvents};
     use std::sync::mpsc;
 
@@ -131,8 +144,10 @@ mod tests {
     fn panes_share_a_connection_and_detach_independently() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = Store::at(dir.path().join("host"))?;
-        let client = Store::at(dir.path().join("client"))?;
-        let fingerprint = host.authorize(&client.public()?)?;
+        let host_identity = host.identity()?;
+        let viewer = Store::at(dir.path().join("client"))?;
+        let viewer_identity = viewer.identity()?;
+        let allowed = Authorizer::new([viewer_identity.cert.clone()]);
         let (sender, events) = mpsc::channel();
         let listener = Listener::bind(
             "127.0.0.1:0".parse()?,
@@ -140,12 +155,12 @@ mod tests {
                 sender: sender.clone(),
                 id: None,
             },
-            &host,
+            &host_identity,
+            allowed,
         )?;
-        assert!(host.revoke(&fingerprint).is_err());
         let address = listener.address()?.to_string();
-        client.trust(&address, &host.public()?)?;
-        let peer = Peer::shared(&address, client.server(&address)?, client.identity()?.cert);
+        let client = Client::new(&address, viewer_identity, host_identity.cert.clone());
+        let peer = client.peer.clone();
         let next = || -> Result<_> {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
@@ -167,7 +182,7 @@ mod tests {
         let connect = |session: &mut Session, id, selection: Selection| -> Result<_> {
             let expected = owner::command(&selection);
             let transport = std::thread::scope(|scope| -> Result<_> {
-                let task = scope.spawn(|| attach(&client, &address, selection));
+                let task = scope.spawn(|| client.attach(selection));
                 let progress = loop {
                     match next()? {
                         OwnerRequest::Attach {
@@ -238,7 +253,6 @@ mod tests {
         let _resumed = connect(&mut one, 1, Selection::Existing(Some("first".parse()?)))?;
         assert!(one.has_viewer());
         drop(listener);
-        host.revoke(&fingerprint)?;
         while !matches!(next()?, OwnerRequest::Detach { id: PtyId(2), .. }) {}
         Ok(())
     }

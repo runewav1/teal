@@ -65,7 +65,11 @@ impl Connection {
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
-        crate::remote::quic::open(address, selection)
+        let store = crate::remote::quic::Store::local()?;
+        let client =
+            crate::remote::quic::Client::new(address, store.identity()?, store.server(address)?);
+        client
+            .attach(selection)
             .and_then(|transport| Self::handshake(transport, attachment::owner::ATTACH_TIMEOUT))
             .context(AttachError::Native)
     }
