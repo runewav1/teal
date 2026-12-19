@@ -11,6 +11,8 @@ pub use attachments::connection::Connection;
 #[derive(Clone)]
 pub(crate) enum Target {
     Ssh(String),
+    // Reachable internally once SSH bootstrap hands off to QUIC.
+    #[allow(dead_code)]
     Quic(String),
 }
 

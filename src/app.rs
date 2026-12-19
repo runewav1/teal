@@ -1766,15 +1766,11 @@ impl App {
             }
             _ => {}
         }
-        if let Some(("attach-ssh" | "attach-connect", target)) = command.split_once('\n') {
+        if let Some(("attach-ssh", target)) = command.split_once('\n') {
             let (token, target) = target.split_once('\n').context("missing remote target")?;
             let (host, id) = target.split_once('\n').unwrap_or((target, ""));
             let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
-            let target = if command.starts_with("attach-connect\n") {
-                crate::remote::Target::Quic(host.into())
-            } else {
-                crate::remote::Target::Ssh(host.into())
-            };
+            let target = crate::remote::Target::Ssh(host.into());
             self.attach_remote_in_pane(token.parse()?, target, id)?;
             return Ok(String::new());
         }

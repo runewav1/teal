@@ -37,7 +37,6 @@ const HELP_ACTIONS: &[Action] = &[
     Action::ListActions,
     Action::Profiles,
     Action::Service,
-    Action::Connect,
     Action::Ssh,
     Action::Quit,
 ];
@@ -281,24 +280,6 @@ Profile keys:
   environment  Optional: local, wsl, or remote
   distro       Optional WSL distribution; requires environment = wsl"
         }
-        Action::Connect => {
-            "\
-Usage: teal +connect HOST:PORT [--id NAME]
-
-Attach to a paired Teal service over QUIC (UDP). Use [IPv6]:PORT for IPv6.
-Run teal +service identity on each machine. Exchange the public identities
-over a trusted channel. Authorizing a client grants shell access as your user.
-
-On the host:
-  teal +service authorize CLIENT_IDENTITY
-  teal +service listen IP:PORT
-On the client:
-  teal +service trust HOST:PORT SERVER_IDENTITY
-  teal +connect HOST:PORT
-
-Use --id to take over a named session. Without it, a busy session stays
-attached and Teal can create a new one. Run the command again to reconnect."
-        }
         Action::Ssh => {
             "\
 Usage: teal +ssh HOST [--id NAME]
@@ -359,7 +340,7 @@ Native QUIC: identity | authorize CLIENT_IDENTITY | authorized | revoke FINGERPR
 Listening is opt-in until unlisten or service shutdown. Authorize at least
 one client before listening. Use unlisten before changing authorized
 clients; this disconnects native viewers and keeps PTYs alive.
-Authorization grants shell access. See teal +connect --help for pairing.
+Authorization grants shell access.
 
 Start, inspect, or stop a local headless Teal process.
 Stopping the service ends all of its PTYs.

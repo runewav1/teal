@@ -66,8 +66,6 @@ pub enum Action {
     Profiles,
     /// Run a binding action in a running window.
     Exec,
-    /// Attach to a paired Teal service over QUIC.
-    Connect,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
     /// Manage the SSH terminfo cache.
@@ -106,7 +104,6 @@ impl Action {
         Self::ListActions,
         Self::Profiles,
         Self::Exec,
-        Self::Connect,
         Self::Ssh,
         Self::SshCache,
         Self::EditConfig,
@@ -134,7 +131,6 @@ impl Action {
             Self::Profiles => "profiles",
             Self::Exec => "action",
             Self::Ssh => "ssh",
-            Self::Connect => "connect",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
             Self::ShowConfig => "show-config",
@@ -175,7 +171,6 @@ impl Action {
             Self::ListActions => "List available keybind actions",
             Self::Profiles => "List terminal profiles",
             Self::Exec => "Run an action in a running Teal window",
-            Self::Connect => "Attach to a paired service over QUIC",
             Self::Ssh => "Attach to a remote service over SSH",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
@@ -272,22 +267,15 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Ssh | Action::Connect => {
+        Action::Ssh => {
             let args = args::command_args(args);
             let (host, id) = remote_target(&args)?;
             if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
                 let token: u64 = token.parse()?;
                 let id = id.map(|id| id.to_string()).unwrap_or_default();
-                crate::control::request(
-                    None,
-                    &format!("attach-{}\n{token}\n{host}\n{id}", action.name()),
-                )?;
+                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}\n{id}"))?;
             } else {
-                let target = if action == Action::Connect {
-                    crate::remote::Target::Quic(host.into())
-                } else {
-                    crate::remote::Target::Ssh(host.into())
-                };
+                let target = crate::remote::Target::Ssh(host.into());
                 crate::app::run_remote(target, id)?;
             }
             Ok(0)
@@ -307,9 +295,7 @@ pub(crate) fn remote_target<'a>(
         [host] => (host, None),
         [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
         [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
-        _ => anyhow::bail!(
-            "usage: teal +ssh HOST [--id NAME] or teal +connect HOST:PORT [--id NAME]"
-        ),
+        _ => anyhow::bail!("usage: teal +ssh HOST [--id NAME]"),
     };
     anyhow::ensure!(
         !target.0.chars().any(char::is_control),

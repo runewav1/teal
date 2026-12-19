@@ -485,15 +485,11 @@ impl Session {
         if let [program, action, args @ ..] = argv.as_slice()
             && (program.eq_ignore_ascii_case("teal")
                 || (cfg!(windows) && program.eq_ignore_ascii_case("teal.exe")))
-            && matches!(action.as_str(), "+ssh" | "+connect")
+            && action == "+ssh"
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
             let (host, id) = crate::cli::remote_target(&args)?;
-            let target = if action == "+connect" {
-                crate::remote::Target::Quic(host.into())
-            } else {
-                crate::remote::Target::Ssh(host.into())
-            };
+            let target = crate::remote::Target::Ssh(host.into());
             // A sibling must not take over the parent's specifically selected PTY.
             let id = if inherited { None } else { id };
             let mut session = Self::attach_remote(&target, id, proxy, config, None)?;
