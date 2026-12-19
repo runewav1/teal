@@ -1,12 +1,17 @@
 //! Adapt Quinn streams to Teal's synchronous, backpressured attachment IO.
 //! Cancellation is per stream: disconnecting a pane leaves its siblings alone.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 pub(super) struct Reader(Handle, quinn::RecvStream, watch::Receiver<()>);
-pub(super) struct Writer(Handle, quinn::SendStream, watch::Receiver<()>);
+pub(super) struct Writer {
+    handle: Handle,
+    stream: quinn::SendStream,
+    cancelled: watch::Receiver<()>,
+    pending: Vec<u8>,
+}
 
 pub(super) struct Stop(watch::Sender<()>);
 
@@ -27,7 +32,12 @@ pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader
     let handle = Handle::current();
     (
         Reader(handle.clone(), recv, cancelled.clone()),
-        Writer(handle, send, cancelled),
+        Writer {
+            handle,
+            stream: send,
+            cancelled,
+            pending: Vec::new(),
+        },
         Stop(cancel),
     )
 }
@@ -46,17 +56,36 @@ impl Read for Reader {
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.block_on(async {
-            tokio::select! {
-                biased;
-                _ = self.2.changed() => Err(io::ErrorKind::BrokenPipe.into()),
-                written = self.1.write(buf) => Ok(written?),
-            }
-        })
+        self.pending.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut total = 0;
+        for buf in bufs {
+            self.pending.extend_from_slice(buf);
+            total += buf.len();
+        }
+        Ok(total)
+    }
+
+    /// Commit buffered bytes as one stream write so a frame header and its
+    /// payload reach Quinn together instead of as separate stream writes.
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut data = std::mem::take(&mut self.pending);
+        let result: io::Result<()> = self.handle.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.cancelled.changed() => Err(io::ErrorKind::BrokenPipe.into()),
+                written = self.stream.write_all(&data) => written.map_err(io::Error::from),
+            }
+        });
+        data.clear();
+        self.pending = data;
+        result
     }
 }
 

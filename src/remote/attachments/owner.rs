@@ -27,7 +27,8 @@ pub(crate) fn selection(command: &str) -> Result<Option<Selection>> {
 
 fn write_frame(writer: &mut impl Write, message: &[u8]) -> io::Result<()> {
     writer.write_all(&(message.len() as u32).to_le_bytes())?;
-    writer.write_all(message)
+    writer.write_all(message)?;
+    writer.flush()
 }
 
 pub(crate) fn serve(
