@@ -26,7 +26,6 @@ const HELP_ACTIONS: &[Action] = &[
     Action::Help,
     Action::Version,
     Action::Exec,
-    Action::NewTab,
     Action::EditConfig,
     Action::ShowConfig,
     Action::ExplainConfig,
@@ -340,12 +339,6 @@ Not implemented yet. Teal has no crash reporter."
 Usage: teal +new-window
 
 Opening a new window over IPC is not implemented yet."
-        }
-        Action::NewTab => {
-            "\
-Usage: teal +new-tab [--pid=PID]
-
-Open a tab in the running Teal window. Equivalent to teal +action new_tab."
         }
         Action::ToggleQuickTerminal => {
             "\

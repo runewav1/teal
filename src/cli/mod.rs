@@ -86,8 +86,6 @@ pub enum Action {
     CrashReport,
     /// Use IPC to open a new window.
     NewWindow,
-    /// Use IPC to open a new tab.
-    NewTab,
     /// Use IPC to toggle the quick terminal.
     ToggleQuickTerminal,
     /// Exit the resident Teal process from the command line.
@@ -118,7 +116,6 @@ impl Action {
         Self::ShowFace,
         Self::CrashReport,
         Self::NewWindow,
-        Self::NewTab,
         Self::ToggleQuickTerminal,
         Self::Quit,
         Self::Service,
@@ -146,7 +143,6 @@ impl Action {
             Self::ShowFace => "show-face",
             Self::CrashReport => "crash-report",
             Self::NewWindow => "new-window",
-            Self::NewTab => "new-tab",
             Self::ToggleQuickTerminal => "toggle-quick-terminal",
             Self::Quit => "quit",
             Self::Service => "service",
@@ -189,7 +185,6 @@ impl Action {
             Self::ShowFace => "Show which font face a codepoint uses",
             Self::CrashReport => "List or view crash reports",
             Self::NewWindow => "Open a new window",
-            Self::NewTab => "Open a tab in a running Teal window",
             Self::ToggleQuickTerminal => "Toggle the quick terminal",
             Self::Quit => "Exit the resident Teal process",
             Self::Service => "Manage hosted sessions and remote access",
@@ -237,7 +232,6 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ListColors => list_colors::run(args),
         Action::ListActions => list_actions::run(args),
         Action::Exec => exec::run(args),
-        Action::NewTab => exec::new_tab(args),
         Action::Quit => quit::run(args),
         Action::Service => service::run(args),
         Action::Profiles => {

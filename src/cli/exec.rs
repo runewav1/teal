@@ -69,15 +69,6 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
     execute(pid, &words.join(" "))
 }
 
-pub(super) fn new_tab(argv: &[String]) -> Result<u8> {
-    let mut pid = None;
-    for arg in args::command_args(argv) {
-        let value = arg.strip_prefix("--pid=").context("expected --pid=PID")?;
-        pid = Some(parse_pid(value)?);
-    }
-    execute(pid, "new_tab")
-}
-
 fn execute(pid: Option<u32>, input: &str) -> Result<u8> {
     let id = resolve_id(input, crate::user_actions::installed)?;
     if pid.is_none()

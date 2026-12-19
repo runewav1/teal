@@ -1,7 +1,7 @@
 //! Local CLI control of a running GUI.
 //!
 //! Every process serves a private per-PID endpoint used by `+action`,
-//! `+new-tab`, `+list-actions --available`, and `+quit` from a pane. The first
+//! `+list-actions --available`, and `+quit` from a pane. The first
 //! GUI process additionally claims a per-user resident endpoint so a plain
 //! `teal` launch can reopen the resident workspace and `+quit --no-persist` can
 //! exit it. Both endpoints use the same framing and dispatch path.
