@@ -197,12 +197,54 @@ pub fn send_updates(
     Ok(())
 }
 
-fn write_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<()> {
-    match update {
-        TerminalUpdate::Output(bytes) => write_bytes(writer, &bytes)?,
-        TerminalUpdate::Resize(size) => write_resize(writer, size)?,
+/// Send queued updates, flushing only when no update is immediately
+/// available. Waiting happens only for the first update of a batch, so
+/// coalescing bursts adds no latency.
+pub(crate) fn send_queued_updates(
+    mut writer: impl Write,
+    barrier: Option<TerminalUpdate>,
+    updates: &mut UpdateReceiver,
+) -> io::Result<()> {
+    const MAX_BATCH_UPDATES: usize = 16;
+    const MAX_BATCH_BYTES: usize = 256 * 1024;
+    let mut first = barrier;
+    loop {
+        let Some(mut update) = first.take().or_else(|| updates.next()) else {
+            return Ok(());
+        };
+        let mut batch_bytes = 0;
+        for count in 0..MAX_BATCH_UPDATES {
+            batch_bytes += encoded_update_len(&update);
+            encode_update(&mut writer, update)?;
+            if count + 1 == MAX_BATCH_UPDATES || batch_bytes >= MAX_BATCH_BYTES {
+                break;
+            }
+            let Some(next) = updates.try_next() else {
+                break;
+            };
+            update = next;
+        }
+        writer.flush()?;
     }
+}
+
+fn encoded_update_len(update: &TerminalUpdate) -> usize {
+    match update {
+        TerminalUpdate::Output(bytes) => bytes.len() + 3,
+        TerminalUpdate::Resize(_) => 14,
+    }
+}
+
+fn write_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<()> {
+    encode_update(writer, update)?;
     writer.flush()
+}
+
+fn encode_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<()> {
+    match update {
+        TerminalUpdate::Output(bytes) => write_bytes(writer, &bytes),
+        TerminalUpdate::Resize(size) => write_resize(writer, size),
+    }
 }
 
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -359,6 +401,59 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_updates_share_one_flush_and_preserve_order() {
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let (sender, mut updates) = queue::channel(8);
+        sender.push(|| TerminalUpdate::Output(Box::from(&b"one"[..])));
+        sender.push(|| TerminalUpdate::Output(Box::from(&b"two"[..])));
+        drop(sender);
+        let barrier = Resize {
+            cols: 90,
+            rows: 30,
+            cell_size_px: None,
+        };
+        let mut writer = CountingWriter {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        send_queued_updates(
+            &mut writer,
+            Some(TerminalUpdate::Resize(barrier)),
+            &mut updates,
+        )
+        .unwrap();
+        assert_eq!(writer.flushes, 1);
+        let mut source = writer.bytes.as_slice();
+        assert!(matches!(
+            read_update(&mut source).unwrap(),
+            Some(TerminalUpdate::Resize(actual)) if actual == barrier
+        ));
+        assert!(matches!(
+            read_update(&mut source).unwrap(),
+            Some(TerminalUpdate::Output(bytes)) if &*bytes == b"one"
+        ));
+        assert!(matches!(
+            read_update(&mut source).unwrap(),
+            Some(TerminalUpdate::Output(bytes)) if &*bytes == b"two"
+        ));
+        assert!(read_update(&mut source).unwrap().is_none());
+    }
 
     #[test]
     fn large_output_survives_partial_writes() {

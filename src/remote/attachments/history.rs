@@ -69,7 +69,7 @@ pub(super) fn send(
                     barrier = Some(update);
                     break;
                 }
-                super::write_update(writer, update)?;
+                super::encode_update(writer, update)?;
             }
         }
         super::write_tagged_bytes(writer, TAG_HISTORY, chunk)?;

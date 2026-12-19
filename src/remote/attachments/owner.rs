@@ -134,7 +134,7 @@ fn send_history_and_updates(
                 attachment::history::send(&mut stream, &snapshot[ready_len..], cols, &mut updates);
             drop(snapshot);
             let result = result.and_then(|barrier| {
-                attachment::send_updates(&mut stream, barrier.into_iter().chain(updates))
+                attachment::send_queued_updates(&mut stream, barrier, &mut updates)
             });
             shutdown();
             result
