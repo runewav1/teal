@@ -14,7 +14,9 @@ use super::{AttachError, Guard, Process, Prompt, Transport, auth, target::Target
 
 use crate::remote::runtime;
 
-struct Session {
+const MAX_BOOTSTRAP_RESPONSE: usize = 4096;
+
+pub(super) struct Session {
     target: Arc<Target>,
     client: AsyncMutex<Option<client::Handle<Verify>>>,
 }
@@ -41,7 +43,7 @@ impl Session {
         session
     }
 
-    async fn channel(
+    async fn open_channel(
         &self,
         command: String,
         prompt: Prompt,
@@ -72,6 +74,33 @@ impl Session {
         channel.exec(true, command).await?;
         Ok(channel)
     }
+
+    async fn request(&self, command: String, input: &[u8], prompt: Prompt) -> Result<Vec<u8>> {
+        let mut channel = self.open_channel(command, prompt).await?;
+        channel.data_bytes(input.to_vec()).await?;
+        channel.eof().await?;
+        let mut response = Vec::new();
+        let mut status = None;
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => {
+                    anyhow::ensure!(
+                        response.len().saturating_add(data.len()) <= MAX_BOOTSTRAP_RESPONSE,
+                        "bootstrap response is too large"
+                    );
+                    response.extend_from_slice(&data);
+                }
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Failure => anyhow::bail!("SSH bootstrap command failed"),
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            status == Some(0),
+            "SSH bootstrap command exited with status {status:?}"
+        );
+        Ok(response)
+    }
 }
 
 pub(super) fn open(host: &str, command: String, prompt: Prompt) -> Result<Transport> {
@@ -80,11 +109,22 @@ pub(super) fn open(host: &str, command: String, prompt: Prompt) -> Result<Transp
 }
 
 fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transport> {
-    let session = Session::acquire(target);
+    transport(Session::acquire(target), command, prompt)
+}
+
+pub(super) fn transport(
+    session: Arc<Session>,
+    command: String,
+    prompt: Prompt,
+) -> Result<Transport> {
     let rt = runtime()?;
     let channel = rt
         .block_on(async {
-            tokio::time::timeout(Duration::from_secs(120), session.channel(command, prompt)).await
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                session.open_channel(command, prompt),
+            )
+            .await
         })
         .map_err(|_| AttachError::TimedOut)??;
     let (read, write) = channel.split();
@@ -113,6 +153,79 @@ fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transp
             _session: session,
         })),
     })
+}
+
+pub(super) struct Bootstrap {
+    pub(super) address: String,
+    pub(super) server: String,
+    pub(super) session: Arc<Session>,
+    pub(super) prompt: Prompt,
+}
+
+pub(super) fn bootstrap_quic(
+    host: &str,
+    command: String,
+    client_token: &str,
+    prompt: Prompt,
+) -> Result<Bootstrap> {
+    let target = Target::load(host).context(AttachError::Unsupported)?;
+    bootstrap_target(target, command, client_token, prompt)
+}
+
+fn bootstrap_target(
+    target: Target,
+    command: String,
+    client_token: &str,
+    prompt: Prompt,
+) -> Result<Bootstrap> {
+    let connect_host = target.host.clone();
+    let session = Session::acquire(target);
+    let rt = runtime()?;
+    let mut input = client_token.as_bytes().to_vec();
+    input.push(b'\n');
+    let response = rt
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                session.request(command, &input, prompt.clone()),
+            )
+            .await
+        })
+        .map_err(|_| AttachError::TimedOut)??;
+    let (address, server) = parse_bootstrap_response(&response, &connect_host)?;
+    Ok(Bootstrap {
+        address,
+        server,
+        session,
+        prompt,
+    })
+}
+
+fn parse_bootstrap_response(response: &[u8], host: &str) -> Result<(String, String)> {
+    let text = std::str::from_utf8(response).context("invalid bootstrap response")?;
+    let mut lines = text.trim_end().lines();
+    let bound: std::net::SocketAddr = lines
+        .next()
+        .context("missing QUIC address")?
+        .trim()
+        .parse()
+        .context("invalid QUIC address")?;
+    let server = lines
+        .next()
+        .context("missing server identity")?
+        .trim()
+        .to_owned();
+    anyhow::ensure!(lines.next().is_none(), "unexpected bootstrap response");
+    let address = if bound.ip().is_unspecified() {
+        if host.contains(':') {
+            format!("[{host}]:{}", bound.port())
+        } else {
+            format!("{host}:{}", bound.port())
+        }
+    } else {
+        bound.to_string()
+    };
+    Ok((address, server))
 }
 
 #[cfg(test)]

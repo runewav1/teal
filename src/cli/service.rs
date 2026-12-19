@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::attachment::{PtyId, Selection, SessionName};
 use crate::config::Config;
@@ -105,6 +105,7 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             service_request(&format!("kill\n{name}"))?;
         }
         ["--run-child"] => run_child()?,
+        ["__bootstrap"] => bootstrap_remote()?,
         #[cfg(unix)]
         ["bridge"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]
@@ -146,6 +147,44 @@ fn usage(command: &str) -> Option<&'static str> {
         "--run-child" => "teal +service --run-child",
         _ => return None,
     })
+}
+
+// Hidden SSH bootstrap entry point: reads the client's public identity from
+// stdin and prints the bound QUIC address and server identity on stdout.
+fn bootstrap_remote() -> Result<()> {
+    let mut input = String::new();
+    io::stdin().lock().take(4097).read_to_string(&mut input)?;
+    ensure!(input.len() <= 4096, "bootstrap request is too large");
+    let token = input.trim();
+    ensure!(!token.is_empty(), "missing client identity");
+    crate::remote::quic::identity::decode(token)?;
+    let _ = start()?;
+    let reply = service_request(&format!(
+        "quic-bootstrap\n{}\n{token}",
+        bootstrap_bind_address()
+    ))?;
+    println!("{reply}");
+    Ok(())
+}
+
+fn bootstrap_bind_address() -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    // Bind on the same address family the SSH connection arrived over.
+    let ipv6 = std::env::var("SSH_CONNECTION")
+        .ok()
+        .and_then(|value| {
+            value
+                .split_whitespace()
+                .nth(2)
+                .and_then(|value| value.parse::<IpAddr>().ok())
+        })
+        .is_some_and(|ip| ip.is_ipv6());
+    if ipv6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    }
 }
 
 #[cfg(unix)]

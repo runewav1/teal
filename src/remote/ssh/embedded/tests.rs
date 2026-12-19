@@ -8,7 +8,10 @@ use russh::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Echo(russh::keys::PublicKey);
+struct Echo {
+    key: russh::keys::PublicKey,
+    bootstrap: bool,
+}
 
 impl server::Handler for Echo {
     type Error = russh::Error;
@@ -19,7 +22,7 @@ impl server::Handler for Echo {
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(
-            if user == "tester" && key.public_key.key_data() == self.0.key_data() {
+            if user == "tester" && key.public_key.key_data() == self.key.key_data() {
                 server::Auth::Accept
             } else {
                 server::Auth::reject()
@@ -48,6 +51,11 @@ impl server::Handler for Echo {
             session.eof(id)?;
             session.exit_status_request(id, 127)?;
             session.close(id)?;
+        } else if command
+            .windows(b"__bootstrap".len())
+            .any(|window| window == b"__bootstrap")
+        {
+            self.bootstrap = true;
         } else {
             session.data(id, Bytes::copy_from_slice(command))?;
         }
@@ -60,7 +68,15 @@ impl server::Handler for Echo {
         data: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        session.data(id, Bytes::copy_from_slice(data))
+        if self.bootstrap {
+            session.data(id, Bytes::from_static(b"127.0.0.1:4242\nteal1:server\n"))?;
+            session.eof(id)?;
+            session.exit_status_request(id, 0)?;
+            session.close(id)?;
+        } else {
+            session.data(id, Bytes::copy_from_slice(data))?;
+        }
+        Ok(())
     }
 }
 
@@ -83,6 +99,10 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         t.options.identity_agent = Some("none".into());
         t
     };
+    let make_echo = |public| Echo {
+        key: public,
+        bootstrap: false,
+    };
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let public = identity.public_key().clone();
@@ -102,7 +122,7 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         while let Ok((stream, _)) = socket.accept().await {
             count.fetch_add(1, Ordering::SeqCst);
             let config = config.clone();
-            let handler = Echo(public.clone());
+            let handler = make_echo(public.clone());
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(config, stream, handler).await {
                     let _ = session.await;
@@ -135,6 +155,12 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     );
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     drop((missing, second));
+
+    let bootstrap = bootstrap_target(target(), "__bootstrap".into(), "token", Prompt::Terminal)?;
+    assert_eq!(bootstrap.address, "127.0.0.1:4242");
+    assert_eq!(bootstrap.server, "teal1:server");
+    drop(bootstrap);
+
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     std::fs::write(
         path,
@@ -142,5 +168,24 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     )?;
     assert!(open_target(target(), "changed".into()).is_err());
     server.abort();
+    Ok(())
+}
+
+#[test]
+fn parses_bootstrap_responses() -> Result<()> {
+    let (address, server) = parse_bootstrap_response(b"0.0.0.0:4433\nteal1:server\n", "host")?;
+    assert_eq!(address, "host:4433");
+    assert_eq!(server, "teal1:server");
+
+    let (address, server) = parse_bootstrap_response(b"127.0.0.1:4433\nteal1:server\n", "host")?;
+    assert_eq!(address, "127.0.0.1:4433");
+    assert_eq!(server, "teal1:server");
+
+    let (address, _) = parse_bootstrap_response(b"[::]:4433\nteal1:server\n", "2001:db8::1")?;
+    assert_eq!(address, "[2001:db8::1]:4433");
+
+    assert!(parse_bootstrap_response(b"host:4433\n", "host").is_err());
+    assert!(parse_bootstrap_response(b"127.0.0.1:4433\nteal1:server\nextra\n", "host").is_err());
+    assert!(parse_bootstrap_response(b"not-an-address\nteal1:server\n", "host").is_err());
     Ok(())
 }

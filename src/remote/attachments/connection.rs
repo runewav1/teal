@@ -52,6 +52,19 @@ impl std::fmt::Display for AttachError {
 
 impl std::error::Error for AttachError {}
 
+fn fatal_ssh_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AttachError>(),
+        Some(
+            AttachError::HostKey
+                | AttachError::Authentication
+                | AttachError::Unsupported
+                | AttachError::Unreachable
+                | AttachError::TimedOut
+        )
+    )
+}
+
 /// One viewer and the two halves of its attachment stream.
 pub struct Connection {
     pub process: Process,
@@ -91,11 +104,62 @@ impl Connection {
         });
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
-        Transport::open(host, selection, backend, prompt)
-            .and_then(|transport| {
+        let result = match backend {
+            SshBackend::Embedded => Self::open_embedded(host, &selection, prompt, start, timeout),
+            SshBackend::OpenSsh => {
+                Self::attach_ssh(host, selection, backend, prompt, start, timeout)
+            }
+        };
+        result.with_context(|| format!("could not attach to the Teal service on {host}"))
+    }
+
+    fn open_embedded(
+        host: &str,
+        selection: &attachment::Selection,
+        prompt: Prompt,
+        start: std::time::Instant,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let store = crate::remote::quic::Store::local()?;
+        let identity = store.identity()?;
+        let bootstrap =
+            match crate::remote::ssh::bootstrap_quic(host, &identity.token(), prompt.clone()) {
+                Ok(bootstrap) => bootstrap,
+                Err(error) if fatal_ssh_error(&error) => return Err(error),
+                Err(_) => {
+                    return Self::attach_ssh(
+                        host,
+                        selection.clone(),
+                        SshBackend::Embedded,
+                        prompt,
+                        start,
+                        timeout,
+                    );
+                }
+            };
+        let quic = crate::remote::quic::identity::decode(&bootstrap.server).and_then(|server| {
+            let client = crate::remote::quic::Client::new(&bootstrap.address, identity, server);
+            let transport = client.attach(selection.clone())?;
+            Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
+        });
+        match quic {
+            Ok(connection) => Ok(connection),
+            Err(_) => bootstrap.open_ssh(selection.clone()).and_then(|transport| {
                 Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
-            })
-            .with_context(|| format!("could not attach to the Teal service on {host}"))
+            }),
+        }
+    }
+
+    fn attach_ssh(
+        host: &str,
+        selection: attachment::Selection,
+        backend: SshBackend,
+        prompt: Prompt,
+        start: std::time::Instant,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let transport = Transport::open(host, selection, backend, prompt)?;
+        Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
     }
 
     #[cfg(all(test, unix))]

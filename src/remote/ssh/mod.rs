@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::attachments::{Selection, connection::AttachError};
@@ -29,14 +30,18 @@ pub(crate) fn validate(host: &str) -> Result<()> {
 }
 
 // Both clients send this exact command to the remote login shell. Session
-// names must remain positional arguments outside the fixed bootstrap script.
-fn bootstrap(selection: Selection) -> String {
+// names must remain positional arguments outside the fixed script.
+fn service_command(subcommand: &str) -> String {
     let missing = AttachError::MissingTeal;
-    let mut script = format!(
+    format!(
         "/bin/sh -c 'bin=$(command -v teal); \
          [ -f \"$bin\" ] && [ -x \"$bin\" ] || {{ echo \"{missing}\" >&2; exit {MISSING_TEAL}; }}; \
-         exec \"$bin\" +service bridge \"$@\"' teal"
-    );
+         exec \"$bin\" +service {subcommand} \"$@\"' teal"
+    )
+}
+
+fn bridge_command(selection: Selection) -> String {
+    let mut script = service_command("bridge");
     match selection {
         Selection::Existing(Some(name)) => {
             script.push_str(" --id '");
@@ -59,9 +64,33 @@ pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
         "RemoteCommand=none",
         "--",
         host,
-        &bootstrap(selection),
+        &bridge_command(selection),
     ]);
     Ok(ssh)
+}
+
+pub(crate) struct Bootstrap {
+    pub(crate) address: String,
+    pub(crate) server: String,
+    session: Arc<embedded::Session>,
+    prompt: Prompt,
+}
+
+impl Bootstrap {
+    pub(crate) fn open_ssh(self, selection: Selection) -> Result<Transport> {
+        embedded::transport(self.session, bridge_command(selection), self.prompt)
+    }
+}
+
+pub(crate) fn bootstrap_quic(host: &str, client_token: &str, prompt: Prompt) -> Result<Bootstrap> {
+    validate(host)?;
+    let raw = embedded::bootstrap_quic(host, service_command("__bootstrap"), client_token, prompt)?;
+    Ok(Bootstrap {
+        address: raw.address,
+        server: raw.server,
+        session: raw.session,
+        prompt: raw.prompt,
+    })
 }
 
 /// Binary diagnostic CLI. Keep stdout free of prompts and bootstrap messages.
@@ -109,7 +138,7 @@ impl Transport {
             SshBackend::OpenSsh => Self::system(command(host, selection)?),
             SshBackend::Embedded => {
                 validate(host)?;
-                embedded::open(host, bootstrap(selection), prompt)
+                embedded::open(host, bridge_command(selection), prompt)
             }
         }
     }
