@@ -164,13 +164,7 @@ mod tests {
     use super::*;
     use crate::remote::quic::{SERVER_NAME, Store};
 
-    async fn handshake(
-        host: &Identity,
-        peer: &Identity,
-        pin: &Cert,
-        allowed: Authorizer,
-    ) -> Result<()> {
-        let server = quinn::Endpoint::server(server(host, &allowed)?, "127.0.0.1:0".parse()?)?;
+    async fn handshake_at(server: &quinn::Endpoint, peer: &Identity, pin: &Cert) -> Result<()> {
         let client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
         let connecting =
             client_endpoint.connect_with(client(peer, pin)?, server.local_addr()?, SERVER_NAME)?;
@@ -187,6 +181,16 @@ mod tests {
         )?;
         drop((outbound, inbound));
         Ok(())
+    }
+
+    async fn handshake(
+        host: &Identity,
+        peer: &Identity,
+        pin: &Cert,
+        allowed: Authorizer,
+    ) -> Result<()> {
+        let server = quinn::Endpoint::server(server(host, &allowed)?, "127.0.0.1:0".parse()?)?;
+        handshake_at(&server, peer, pin).await
     }
 
     #[test]
@@ -213,6 +217,30 @@ mod tests {
                         .await
                         .is_err()
                 );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?
+        })
+    }
+
+    #[test]
+    fn authorizer_updates_apply_without_rebinding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = Store::at(dir.path().join("a"))?;
+        let b = Store::at(dir.path().join("b"))?;
+        let c = Store::at(dir.path().join("c"))?;
+        let host = a.identity()?;
+        let peer = b.identity()?;
+        let added = c.identity()?;
+        let allowed = Authorizer::new([peer.cert.clone()]);
+        crate::remote::runtime()?.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let endpoint =
+                    quinn::Endpoint::server(server(&host, &allowed)?, "127.0.0.1:0".parse()?)?;
+                handshake_at(&endpoint, &peer, &host.cert).await?;
+                assert!(handshake_at(&endpoint, &added, &host.cert).await.is_err());
+                allowed.authorize(added.cert.clone());
+                handshake_at(&endpoint, &added, &host.cert).await?;
                 Ok::<_, anyhow::Error>(())
             })
             .await?

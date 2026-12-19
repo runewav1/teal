@@ -18,6 +18,42 @@ const READY: &str = "ready\n";
 mod sessions;
 use sessions::Sessions;
 
+struct QuicBinding {
+    listener: crate::remote::quic::Listener,
+    authorizer: crate::remote::quic::Authorizer,
+    _lock: Option<std::fs::File>,
+}
+
+fn bootstrap_quic(
+    binding: &mut Option<QuicBinding>,
+    address: std::net::SocketAddr,
+    token: &str,
+    events: SessionEvents,
+    store: &crate::remote::quic::Store,
+) -> Result<String> {
+    let cert = crate::remote::quic::identity::decode(token)?;
+    let identity = store.identity()?;
+    if let Some(binding) = binding.as_ref() {
+        binding.authorizer.authorize(cert);
+    } else {
+        let authorizer = crate::remote::quic::Authorizer::default();
+        authorizer.authorize(cert);
+        let listener =
+            crate::remote::quic::Listener::bind(address, events, &identity, authorizer.clone())?;
+        *binding = Some(QuicBinding {
+            listener,
+            authorizer,
+            _lock: None,
+        });
+    }
+    let binding = binding.as_ref().expect("QUIC binding exists");
+    Ok(format!(
+        "{}\n{}",
+        binding.listener.address()?,
+        identity.token()
+    ))
+}
+
 pub(super) fn run(args: &[String]) -> Result<u8> {
     use crate::remote::quic::Store;
     match super::args::command_args(args).as_slice() {
@@ -297,8 +333,7 @@ fn run_child() -> Result<()> {
         stdout.flush()?;
     }
     let pid = std::process::id();
-    let mut listener: Option<crate::remote::quic::Listener> = None;
-    let mut listener_lock: Option<std::fs::File> = None;
+    let mut quic: Option<QuicBinding> = None;
     let mut shutdowns = Vec::new();
     for event in receiver {
         match event {
@@ -392,20 +427,21 @@ fn run_child() -> Result<()> {
                 let result = match request.command.as_str() {
                     "status" => (|| {
                         let mut status = format!("Teal service running (PID {pid})");
-                        if let Some(listener) = &listener {
-                            status
-                                .push_str(&format!("; QUIC listening on {}", listener.address()?));
+                        if let Some(binding) = &quic {
+                            status.push_str(&format!(
+                                "; QUIC listening on {}",
+                                binding.listener.address()?
+                            ));
                         }
                         Ok(status)
                     })(),
                     "unlisten" => {
-                        listener = None;
-                        listener_lock = None;
+                        quic = None;
                         Ok(String::new())
                     }
                     command if command.starts_with("listen\n") => (|| {
                         anyhow::ensure!(
-                            listener.is_none(),
+                            quic.is_none(),
                             "already listening; run `teal +service unlisten` first"
                         );
                         let events = SessionEvents::Headless {
@@ -415,16 +451,37 @@ fn run_child() -> Result<()> {
                         let store = crate::remote::quic::Store::local()?;
                         let lock = store.lock_clients()?;
                         let authorizer = crate::remote::quic::Authorizer::new(store.clients()?);
-                        let bound = crate::remote::quic::Listener::bind(
+                        let listener = crate::remote::quic::Listener::bind(
                             command[7..].parse()?,
                             events,
                             &store.identity()?,
-                            authorizer,
+                            authorizer.clone(),
                         )?;
-                        let message = format!("QUIC listening on {}", bound.address()?);
-                        listener = Some(bound);
-                        listener_lock = Some(lock);
+                        let message = format!("QUIC listening on {}", listener.address()?);
+                        quic = Some(QuicBinding {
+                            listener,
+                            authorizer,
+                            _lock: Some(lock),
+                        });
                         Ok(message)
+                    })(),
+                    // Internal bootstrap over SSH: "<address>\n<client identity>".
+                    // Returns "<bound address>\n<server identity>".
+                    command if command.starts_with("quic-bootstrap\n") => (|| {
+                        let mut lines = command.splitn(3, '\n');
+                        let _ = lines.next();
+                        let address: std::net::SocketAddr = lines
+                            .next()
+                            .context("missing bind address")?
+                            .parse()
+                            .context("expected IP:PORT")?;
+                        let token = lines.next().context("missing client identity")?;
+                        let events = SessionEvents::Headless {
+                            sender: sender.clone(),
+                            id: None,
+                        };
+                        let store = crate::remote::quic::Store::local()?;
+                        bootstrap_quic(&mut quic, address, token, events, &store)
                     })(),
                     "stop" => Ok(String::new()),
                     "new" => new_pane(&mut panes, &sender, &config, &mut sessions)
@@ -438,7 +495,7 @@ fn run_child() -> Result<()> {
             _ => {}
         }
     }
-    drop(listener);
+    drop(quic);
     close_all(&mut panes);
     for thread in shutdowns {
         let _ = thread.join();
@@ -627,5 +684,59 @@ mod tests {
     fn listen_rejects_invalid_addresses_before_starting_service() {
         let error = run(&words("+service listen 4433")).unwrap_err();
         assert!(format!("{error:#}").contains("expected IP:PORT"));
+    }
+
+    #[test]
+    fn bootstrap_authorizes_clients_and_reuses_the_listener() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = crate::remote::quic::Store::at(dir.path().join("host"))?;
+        let first = crate::remote::quic::Store::at(dir.path().join("first"))?;
+        let second = crate::remote::quic::Store::at(dir.path().join("second"))?;
+
+        let (sender, _events) = mpsc::channel();
+        let events = || SessionEvents::Headless {
+            sender: sender.clone(),
+            id: None,
+        };
+        let mut binding = None;
+        let response = bootstrap_quic(
+            &mut binding,
+            "127.0.0.1:0".parse()?,
+            &first.public()?,
+            events(),
+            &host,
+        )?;
+        let (address, server_token) = response
+            .split_once('\n')
+            .context("missing server identity")?;
+        assert!(address.parse::<std::net::SocketAddr>().is_ok());
+        assert_eq!(server_token, host.public()?);
+        assert!(
+            binding
+                .as_ref()
+                .expect("listener bound")
+                .authorizer
+                .contains(crate::remote::quic::identity::decode(&first.public()?)?.as_ref())
+        );
+
+        let again = bootstrap_quic(
+            &mut binding,
+            "127.0.0.1:0".parse()?,
+            &second.public()?,
+            events(),
+            &host,
+        )?;
+        let (again_address, again_token) =
+            again.split_once('\n').context("missing server identity")?;
+        assert_eq!(again_address, address);
+        assert_eq!(again_token, server_token);
+        assert!(
+            binding
+                .as_ref()
+                .expect("listener bound")
+                .authorizer
+                .contains(crate::remote::quic::identity::decode(&second.public()?)?.as_ref())
+        );
+        Ok(())
     }
 }

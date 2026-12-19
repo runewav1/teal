@@ -1,6 +1,6 @@
 //! Dynamic set of client certificates authorized to attach.
 
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::identity::Cert;
 
@@ -20,6 +20,16 @@ impl Authorizer {
         self.read().is_empty()
     }
 
+    pub(crate) fn authorize(&self, cert: Cert) {
+        let mut certs = self.write();
+        if !certs
+            .iter()
+            .any(|allowed| allowed.as_ref() == cert.as_ref())
+        {
+            certs.push(cert);
+        }
+    }
+
     pub(crate) fn contains(&self, cert: &[u8]) -> bool {
         self.read().iter().any(|allowed| allowed.as_ref() == cert)
     }
@@ -27,6 +37,12 @@ impl Authorizer {
     fn read(&self) -> RwLockReadGuard<'_, Vec<Cert>> {
         self.certs
             .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Vec<Cert>> {
+        self.certs
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -44,7 +60,13 @@ mod tests {
         assert!(!authorizer.is_empty());
         assert!(authorizer.contains(client.cert.as_ref()));
         assert!(!authorizer.contains(other.cert.as_ref()));
-        assert!(Authorizer::default().is_empty());
+
+        let added = Authorizer::default();
+        assert!(added.is_empty());
+        added.authorize(client.cert.clone());
+        added.authorize(client.cert.clone());
+        assert!(added.contains(client.cert.as_ref()));
+        assert!(!added.contains(other.cert.as_ref()));
         Ok(())
     }
 }

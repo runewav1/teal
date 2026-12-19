@@ -27,7 +27,7 @@ impl Identity {
         })
     }
 
-    pub(super) fn token(&self) -> String {
+    pub(crate) fn token(&self) -> String {
         encode(&self.cert)
     }
 }
@@ -36,7 +36,7 @@ fn encode(cert: &Cert) -> String {
     format!("teal1:{}", BASE64URL_NOPAD.encode(cert.as_ref()))
 }
 
-pub(super) fn decode(token: &str) -> Result<Cert> {
+pub(crate) fn decode(token: &str) -> Result<Cert> {
     ensure!(token.len() <= 2048, "oversize Teal identity");
     let text = token
         .strip_prefix("teal1:")

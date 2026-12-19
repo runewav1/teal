@@ -2,7 +2,7 @@
 
 mod authorizer;
 mod client;
-mod identity;
+pub(crate) mod identity;
 mod server;
 mod store;
 mod stream;

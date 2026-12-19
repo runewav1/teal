@@ -24,7 +24,7 @@ impl Store {
         Self::at(root.join("remote"))
     }
 
-    pub(super) fn at(dir: PathBuf) -> Result<Self> {
+    pub(crate) fn at(dir: PathBuf) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
