@@ -269,14 +269,45 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ValidateConfig => validate_config::run(args),
         Action::Ssh => {
             let args = args::command_args(args);
-            let (host, id) = remote_target(&args)?;
-            if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
-                let token: u64 = token.parse()?;
-                let id = id.map(|id| id.to_string()).unwrap_or_default();
-                crate::control::request(None, &format!("attach-ssh\n{token}\n{host}\n{id}"))?;
-            } else {
-                let target = crate::remote::Target::Ssh(host.into());
-                crate::app::run_remote(target, id)?;
+            match parse_remote_command(&args)? {
+                RemoteCommand::Attach { host, id } => {
+                    if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
+                        let token: u64 = token.parse()?;
+                        let id = id.map(|id| id.to_string()).unwrap_or_default();
+                        crate::control::request(
+                            None,
+                            &format!("attach-ssh\n{token}\n{host}\n{id}"),
+                        )?;
+                    } else {
+                        let target = crate::remote::Target::Ssh(host.into());
+                        crate::app::run_remote(target, id)?;
+                    }
+                }
+                RemoteCommand::List { host } => {
+                    let backend = crate::config::Config::load().app.ssh_backend;
+                    let output = crate::remote::ssh::request(
+                        host,
+                        "__list",
+                        &[],
+                        backend,
+                        crate::remote::prompt::Prompt::Terminal,
+                    )?;
+                    std::io::Write::write_all(&mut std::io::stdout(), &output)?;
+                }
+                RemoteCommand::Kill { host, target } => {
+                    let backend = crate::config::Config::load().app.ssh_backend;
+                    let input = match target {
+                        Some(name) => format!("{name}\n"),
+                        None => "*\n".to_owned(),
+                    };
+                    crate::remote::ssh::request(
+                        host,
+                        "__kill",
+                        input.as_bytes(),
+                        backend,
+                        crate::remote::prompt::Prompt::Terminal,
+                    )?;
+                }
             }
             Ok(0)
         }
@@ -288,20 +319,68 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     }
 }
 
+const SSH_USAGE: &str = "usage: teal +ssh HOST [--id NAME | --list | --kill <NAME|*>]";
+
+pub(crate) enum RemoteCommand<'a> {
+    Attach {
+        host: &'a str,
+        id: Option<crate::attachment::SessionName>,
+    },
+    List {
+        host: &'a str,
+    },
+    Kill {
+        host: &'a str,
+        target: Option<crate::attachment::SessionName>,
+    },
+}
+
+fn parse_kill_target(target: &str) -> Result<Option<crate::attachment::SessionName>> {
+    if target == "*" {
+        Ok(None)
+    } else {
+        Ok(Some(target.parse()?))
+    }
+}
+
+fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
+    let command = match args {
+        [host] => RemoteCommand::Attach { host, id: None },
+        [host, "--id", id] | ["--id", id, host] => RemoteCommand::Attach {
+            host,
+            id: Some(id.parse()?),
+        },
+        [host, flag] if flag.starts_with("--id=") => RemoteCommand::Attach {
+            host,
+            id: Some(flag[5..].parse()?),
+        },
+        [host, "--list"] | ["--list", host] => RemoteCommand::List { host },
+        [host, "--kill", target] | ["--kill", target, host] => RemoteCommand::Kill {
+            host,
+            target: parse_kill_target(target)?,
+        },
+        [host, flag] if flag.starts_with("--kill=") => RemoteCommand::Kill {
+            host,
+            target: parse_kill_target(&flag[7..])?,
+        },
+        _ => anyhow::bail!("{SSH_USAGE}"),
+    };
+    let host = match &command {
+        RemoteCommand::Attach { host, .. }
+        | RemoteCommand::List { host }
+        | RemoteCommand::Kill { host, .. } => *host,
+    };
+    crate::remote::ssh::validate(host)?;
+    Ok(command)
+}
+
 pub(crate) fn remote_target<'a>(
     args: &[&'a str],
 ) -> Result<(&'a str, Option<crate::attachment::SessionName>)> {
-    let target = match args {
-        [host] => (host, None),
-        [host, "--id", id] | ["--id", id, host] => (host, Some(id.parse()?)),
-        [host, flag] if flag.starts_with("--id=") => (host, Some(flag[5..].parse()?)),
-        _ => anyhow::bail!("usage: teal +ssh HOST [--id NAME]"),
-    };
-    anyhow::ensure!(
-        !target.0.chars().any(char::is_control),
-        "invalid remote address"
-    );
-    Ok((*target.0, target.1))
+    match parse_remote_command(args)? {
+        RemoteCommand::Attach { host, id } => Ok((host, id)),
+        _ => anyhow::bail!("{SSH_USAGE}"),
+    }
 }
 
 fn not_implemented(action: Action) -> Result<u8> {
@@ -315,4 +394,64 @@ fn not_implemented(action: Action) -> Result<u8> {
 /// launch to start normally.
 pub fn reopen_resident() -> Result<bool> {
     Ok(crate::control::request_resident("reopen")?.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ssh_commands() -> Result<()> {
+        let words = |raw: &str| {
+            raw.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        let argv = words("mango");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(matches!(
+            parse_remote_command(&refs)?,
+            RemoteCommand::Attach {
+                host: "mango",
+                id: None
+            }
+        ));
+
+        let argv = words("mango --id first");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(matches!(
+            parse_remote_command(&refs)?,
+            RemoteCommand::Attach { host: "mango", id: Some(name) } if name.to_string() == "first"
+        ));
+
+        let argv = words("mango --list");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(matches!(
+            parse_remote_command(&refs)?,
+            RemoteCommand::List { host: "mango" }
+        ));
+
+        let argv = words("mango --kill *");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(matches!(
+            parse_remote_command(&refs)?,
+            RemoteCommand::Kill {
+                host: "mango",
+                target: None
+            }
+        ));
+
+        let argv = words("mango --kill first");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(matches!(
+            parse_remote_command(&refs)?,
+            RemoteCommand::Kill { host: "mango", target: Some(name) } if name.to_string() == "first"
+        ));
+
+        let argv = words("mango --kill");
+        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        assert!(parse_remote_command(&refs).is_err());
+        Ok(())
+    }
 }

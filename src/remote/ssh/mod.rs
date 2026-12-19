@@ -9,7 +9,7 @@ use super::attachments::{Selection, connection::AttachError};
 use super::transport::{Process, Transport};
 use crate::config::app::SshBackend;
 use crate::remote::prompt::Prompt;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 mod auth;
 mod embedded;
@@ -17,6 +17,7 @@ mod target;
 mod trust;
 
 pub(crate) const START_FAILED: u8 = 125;
+pub(crate) const MAX_RESPONSE: usize = 64 * 1024;
 const MISSING_TEAL: i32 = 127;
 
 pub(crate) fn validate(host: &str) -> Result<()> {
@@ -54,19 +55,57 @@ fn bridge_command(selection: Selection) -> String {
     script
 }
 
-pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
+fn ssh_command(host: &str, script: &str) -> Result<Command> {
     validate(host)?;
     let mut ssh = Command::new("ssh");
-    ssh.args([
-        "-T",
-        "-C",
-        "-o",
-        "RemoteCommand=none",
-        "--",
-        host,
-        &bridge_command(selection),
-    ]);
+    ssh.args(["-T", "-C", "-o", "RemoteCommand=none", "--", host, script]);
     Ok(ssh)
+}
+
+pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
+    ssh_command(host, &bridge_command(selection))
+}
+
+pub(crate) fn request(
+    host: &str,
+    subcommand: &str,
+    input: &[u8],
+    backend: SshBackend,
+    prompt: Prompt,
+) -> Result<Vec<u8>> {
+    validate(host)?;
+    let command = service_command(subcommand);
+    match backend {
+        SshBackend::Embedded => embedded::request(host, command, input, prompt),
+        SshBackend::OpenSsh => system_request(host, &command, input),
+    }
+}
+
+fn system_request(host: &str, script: &str, input: &[u8]) -> Result<Vec<u8>> {
+    let mut command = ssh_command(host, script)?;
+    configure_no_window(&mut command);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to start system ssh")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)?;
+    }
+    let output = child
+        .wait_with_output()
+        .context("failed to wait for system ssh")?;
+    ensure!(
+        output.status.success(),
+        "SSH command failed with {}",
+        output.status
+    );
+    ensure!(
+        output.stdout.len() <= MAX_RESPONSE,
+        "SSH response is too large"
+    );
+    Ok(output.stdout)
 }
 
 pub(crate) struct Bootstrap {
@@ -144,16 +183,7 @@ impl Transport {
     }
 
     pub(crate) fn system(mut command: Command) -> Result<Self> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::System::Console::GetConsoleCP;
-            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-            // SAFETY: This only queries the calling process's console.
-            if unsafe { GetConsoleCP() } == 0 {
-                command.creation_flags(CREATE_NO_WINDOW.0);
-            }
-        }
+        configure_no_window(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -164,6 +194,19 @@ impl Transport {
             output: Box::new(child.stdout.take().expect("ssh stdout is piped")),
             process: Process::ssh(Guard::System(child)),
         })
+    }
+}
+
+fn configure_no_window(_command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Console::GetConsoleCP;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        // SAFETY: This only queries the calling process's console.
+        if unsafe { GetConsoleCP() } == 0 {
+            _command.creation_flags(CREATE_NO_WINDOW.0);
+        }
     }
 }
 

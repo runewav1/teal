@@ -104,11 +104,15 @@ impl Sessions {
     }
 
     pub(super) fn name_at(&self, lines: &[&str], id: PtyId) -> String {
-        let value = lines.get(id.0 - 1).copied().unwrap_or_default();
+        let value = lines
+            .get(id.0 - 1)
+            .copied()
+            .unwrap_or_default()
+            .replace('*', "");
         if value.parse::<SessionName>().is_ok()
-            && self.canonical_id(value).is_none_or(|slot| slot == id)
+            && self.canonical_id(&value).is_none_or(|slot| slot == id)
         {
-            value.to_owned()
+            value
         } else {
             self.default_name(id)
         }
@@ -165,4 +169,27 @@ fn host_account() -> Result<(String, String)> {
         std::env::var("COMPUTERNAME").context("cannot determine the service hostname")?,
         std::env::var("USERNAME").context("cannot determine the service account")?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sessions() -> Sessions {
+        Sessions {
+            path: PathBuf::from("unused"),
+            prefix: "user@host::".to_owned(),
+            last_slot: 0,
+        }
+    }
+
+    #[test]
+    fn strips_stars_from_session_names() {
+        let sessions = sessions();
+        let lines = ["user@host::1", "*", "my*session", "user@host::4*"];
+        assert_eq!(sessions.name_at(&lines, PtyId(1)), "user@host::1");
+        assert_eq!(sessions.name_at(&lines, PtyId(2)), "user@host::2");
+        assert_eq!(sessions.name_at(&lines, PtyId(3)), "mysession");
+        assert_eq!(sessions.name_at(&lines, PtyId(4)), "user@host::4");
+    }
 }

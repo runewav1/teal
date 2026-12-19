@@ -92,8 +92,8 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             control::request_service("stop")?.context("Teal service is not running")?;
         }
         ["new"] => println!("{}", service_request("new")?),
-        ["list"] => list()?,
-        ["kill", "-A"] => {
+        ["list"] => list_service(true)?,
+        ["kill", "*"] => {
             service_request("kill-all")?;
         }
         ["kill", "--", name] => {
@@ -106,6 +106,8 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         ["--run-child"] => run_child()?,
         ["__bootstrap"] => bootstrap_remote()?,
+        ["__list"] => list_service(false)?,
+        ["__kill"] => kill_remote()?,
         #[cfg(unix)]
         ["bridge"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]
@@ -140,7 +142,7 @@ fn usage(command: &str) -> Option<&'static str> {
         "stop" => "teal +service stop",
         "new" => "teal +service new",
         "list" => "teal +service list",
-        "kill" => "teal +service kill NAME | -A",
+        "kill" => "teal +service kill NAME | *",
         "connect" => "teal +service connect HOST [--id NAME]",
         #[cfg(unix)]
         "bridge" => "teal +service bridge [--id NAME | --new-if-busy]",
@@ -187,6 +189,21 @@ fn bootstrap_bind_address() -> std::net::SocketAddr {
     }
 }
 
+fn kill_remote() -> Result<()> {
+    let mut input = String::new();
+    io::stdin().lock().take(258).read_to_string(&mut input)?;
+    ensure!(input.len() <= 257, "session target is too long");
+    let target = input.trim_end_matches(['\r', '\n']);
+    ensure!(!target.is_empty(), "missing session target");
+    if target == "*" {
+        service_request("kill-all")?;
+    } else {
+        let name: SessionName = target.parse()?;
+        service_request(&format!("kill\n{name}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn bridge(selection: Selection) -> Result<u8> {
     use crate::remote::attachments::unix;
@@ -210,10 +227,14 @@ fn service_request(command: &str) -> Result<String> {
     control::request_service(command)?.context("Teal service is not running")
 }
 
-fn list() -> Result<()> {
+fn list_service(require_running: bool) -> Result<()> {
     let mut cursor = String::new();
     loop {
-        let page = service_request(&format!("list\n{cursor}"))?;
+        let page = match control::request_service(&format!("list\n{cursor}"))? {
+            Some(page) => page,
+            None if require_running => bail!("Teal service is not running"),
+            None => return Ok(()),
+        };
         let (next, rows) = page.split_once('\n').context("invalid PTY list reply")?;
         print!("{rows}");
         if next.is_empty() {
@@ -705,7 +726,7 @@ mod tests {
                 "+service trust host:1",
                 "usage: teal +service trust HOST:PORT SERVER_IDENTITY",
             ),
-            ("+service kill", "usage: teal +service kill NAME | -A"),
+            ("+service kill", "usage: teal +service kill NAME | *"),
         ] {
             assert_eq!(run(&words(raw)).unwrap_err().to_string(), expected);
         }

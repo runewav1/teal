@@ -283,10 +283,12 @@ Profile keys:
         Action::Ssh => {
             "\
 Usage: teal +ssh HOST [--id NAME]
+       teal +ssh HOST --list
+       teal +ssh HOST --kill <NAME|*>
 
-Attach to a remote Teal service over SSH. From a Teal pane, this
-attaches in that pane; closing the connection returns to the local shell.
-From outside Teal, this opens a standalone window.
+Attach to a remote Teal service over SSH, or manage its sessions.
+From a Teal pane, attaching replaces that pane; closing the connection
+returns to the local shell. From outside Teal, attaching opens a window.
 HOST is an SSH alias or user@hostname. The Unix target must have teal with
 bridge support on the SSH command path. The remote bridge starts the service
 as the SSH user if needed. No sudo is required.
@@ -300,7 +302,8 @@ The initial snapshot must arrive within two minutes. Remote shell startup
 scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
-Use --id with a session name from teal +service list on the target.
+Use --list to see session names on HOST, --id to attach to one, or --kill to
+end one session; --kill '*' ends all sessions and clears their names.
 Closing the window disconnects the viewer and leaves the remote shell running."
         }
         Action::SshCache => {
@@ -332,7 +335,7 @@ Teal's quick terminal is not implemented yet."
 Usage: teal +service COMMAND
 Alias: teal +s
 
-Local: start | status | stop | new | list | kill NAME | kill -A
+Local: start | status | stop | new | list | kill NAME | kill *
 SSH relay: connect HOST [--id NAME]
 Native QUIC: identity | authorize CLIENT_IDENTITY | authorized | revoke FINGERPRINT
              listen IP:PORT | unlisten | trust HOST:PORT SERVER_IDENTITY | untrust HOST:PORT
@@ -345,7 +348,7 @@ Authorization grants shell access.
 Start, inspect, or stop a local headless Teal process.
 Stopping the service ends all of its PTYs.
 Use new to start another PTY and list to show active session names.
-Use kill NAME to end one session or kill -A to end all sessions and keep
+Use kill NAME to end one session or kill * to end all sessions and keep
 the service running. A name beginning with a dash must follow kill --.
 Default names are user@hostname::N. Rename by editing the matching line in
 sessions/HOST/USER/list under the service host's Teal config directory.

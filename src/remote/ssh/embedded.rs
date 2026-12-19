@@ -10,11 +10,12 @@ use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client, compression};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::{AttachError, Guard, Process, Prompt, Transport, auth, target::Target, trust::Verify};
+use super::{
+    AttachError, Guard, MAX_RESPONSE, Process, Prompt, Transport, auth, target::Target,
+    trust::Verify,
+};
 
 use crate::remote::runtime;
-
-const MAX_BOOTSTRAP_RESPONSE: usize = 4096;
 
 pub(super) struct Session {
     target: Arc<Target>,
@@ -85,8 +86,8 @@ impl Session {
             match message {
                 ChannelMsg::Data { data } => {
                     anyhow::ensure!(
-                        response.len().saturating_add(data.len()) <= MAX_BOOTSTRAP_RESPONSE,
-                        "bootstrap response is too large"
+                        response.len().saturating_add(data.len()) <= MAX_RESPONSE,
+                        "SSH response is too large"
                     );
                     response.extend_from_slice(&data);
                 }
@@ -162,6 +163,43 @@ pub(super) struct Bootstrap {
     pub(super) prompt: Prompt,
 }
 
+pub(super) fn request(
+    host: &str,
+    command: String,
+    input: &[u8],
+    prompt: Prompt,
+) -> Result<Vec<u8>> {
+    let target = Target::load(host).context(AttachError::Unsupported)?;
+    request_target(target, command, input, prompt)
+}
+
+fn request_target(
+    target: Target,
+    command: String,
+    input: &[u8],
+    prompt: Prompt,
+) -> Result<Vec<u8>> {
+    let session = Session::acquire(target);
+    run_request(&session, command, input, prompt)
+}
+
+fn run_request(
+    session: &Arc<Session>,
+    command: String,
+    input: &[u8],
+    prompt: Prompt,
+) -> Result<Vec<u8>> {
+    let rt = runtime()?;
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            session.request(command, input, prompt),
+        )
+        .await
+    })
+    .map_err(|_| AttachError::TimedOut)?
+}
+
 pub(super) fn bootstrap_quic(
     host: &str,
     command: String,
@@ -180,18 +218,9 @@ fn bootstrap_target(
 ) -> Result<Bootstrap> {
     let connect_host = target.host.clone();
     let session = Session::acquire(target);
-    let rt = runtime()?;
     let mut input = client_token.as_bytes().to_vec();
     input.push(b'\n');
-    let response = rt
-        .block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                session.request(command, &input, prompt.clone()),
-            )
-            .await
-        })
-        .map_err(|_| AttachError::TimedOut)??;
+    let response = run_request(&session, command, &input, prompt.clone())?;
     let (address, server) = parse_bootstrap_response(&response, &connect_host)?;
     Ok(Bootstrap {
         address,
