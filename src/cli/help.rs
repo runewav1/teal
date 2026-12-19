@@ -356,9 +356,10 @@ SSH relay: connect HOST [--id NAME]
 Native QUIC: identity | authorize CLIENT_IDENTITY | authorized | revoke FINGERPRINT
              listen IP:PORT | unlisten | trust HOST:PORT SERVER_IDENTITY | untrust HOST:PORT
 
-Listening is opt-in until unlisten or service shutdown. Use unlisten before
-changing authorized clients. This disconnects native viewers and keeps PTYs
-alive. Authorization grants shell access. See teal +connect --help for pairing.
+Listening is opt-in until unlisten or service shutdown. Authorize at least
+one client before listening. Use unlisten before changing authorized
+clients; this disconnects native viewers and keeps PTYs alive.
+Authorization grants shell access. See teal +connect --help for pairing.
 
 Start, inspect, or stop a local headless Teal process.
 Stopping the service ends all of its PTYs.

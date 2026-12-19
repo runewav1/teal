@@ -33,6 +33,11 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["untrust", address] => Store::local()?.untrust(address)?,
         ["listen", address] => {
             let address: std::net::SocketAddr = address.parse().context("expected IP:PORT")?;
+            let store = Store::local()?;
+            anyhow::ensure!(
+                !store.authorized()?.is_empty(),
+                "authorize at least one client before listening"
+            );
             start()?;
             println!("{}", service_request(&format!("listen\n{address}"))?);
         }
@@ -74,9 +79,37 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["bridge", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
         ["connect", host] => return connect(host, None),
         ["connect", host, "--id", id] => return connect(host, Some(id.parse()?)),
-        _ => bail!("usage: teal +service COMMAND (see teal +service --help)"),
+        [] => bail!("usage: teal +service COMMAND (see teal +service --help)"),
+        [command, ..] => match usage(command) {
+            Some(usage) => bail!("usage: {usage}"),
+            None => bail!("unknown +service command `{command}` (see teal +service --help)"),
+        },
     }
     Ok(0)
+}
+
+fn usage(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "identity" => "teal +service identity",
+        "authorize" => "teal +service authorize CLIENT_IDENTITY",
+        "authorized" => "teal +service authorized",
+        "revoke" => "teal +service revoke FINGERPRINT",
+        "trust" => "teal +service trust HOST:PORT SERVER_IDENTITY",
+        "untrust" => "teal +service untrust HOST:PORT",
+        "listen" => "teal +service listen IP:PORT",
+        "unlisten" => "teal +service unlisten",
+        "start" => "teal +service start",
+        "status" => "teal +service status",
+        "stop" => "teal +service stop",
+        "new" => "teal +service new",
+        "list" => "teal +service list",
+        "kill" => "teal +service kill NAME | -A",
+        "connect" => "teal +service connect HOST [--id NAME]",
+        #[cfg(unix)]
+        "bridge" => "teal +service bridge [--id NAME | --new-if-busy]",
+        "--run-child" => "teal +service --run-child",
+        _ => return None,
+    })
 }
 
 #[cfg(unix)]
@@ -548,4 +581,45 @@ fn pane_command(
         return Ok(format!("{next}\n{rows}"));
     }
     bail!("unknown service request")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(raw: &str) -> Vec<String> {
+        raw.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn missing_arguments_report_subcommand_usage() {
+        for (raw, expected) in [
+            ("+service listen", "usage: teal +service listen IP:PORT"),
+            (
+                "+service authorize",
+                "usage: teal +service authorize CLIENT_IDENTITY",
+            ),
+            (
+                "+service trust host:1",
+                "usage: teal +service trust HOST:PORT SERVER_IDENTITY",
+            ),
+            ("+service kill", "usage: teal +service kill NAME | -A"),
+        ] {
+            assert_eq!(run(&words(raw)).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn unknown_service_commands_are_named() {
+        assert_eq!(
+            run(&words("+service frobnicate")).unwrap_err().to_string(),
+            "unknown +service command `frobnicate` (see teal +service --help)"
+        );
+    }
+
+    #[test]
+    fn listen_rejects_invalid_addresses_before_starting_service() {
+        let error = run(&words("+service listen 4433")).unwrap_err();
+        assert!(format!("{error:#}").contains("expected IP:PORT"));
+    }
 }
