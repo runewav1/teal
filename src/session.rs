@@ -22,6 +22,7 @@ use crate::io_thread::{IoEvent, IoThread};
 use crate::pty::{CommandBuilder, Pty, PtySize};
 use crate::terminal::csi;
 use crate::terminal::cursor;
+use crate::terminal::kitty::dnd;
 use crate::terminal::modes::Mode;
 use crate::terminal::pagelist::{MemoryUsage, Pin};
 use crate::terminal::point::{Coordinate, Point, Tag};
@@ -1615,7 +1616,59 @@ impl Session {
         self.paste_path_syntax.quote_paths(&[path]).map(Some)
     }
 
-    pub(crate) fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
+    pub(crate) fn file_hover(&self, event: Option<dnd::MoveEvent>) {
+        if self.is_remote_viewer() {
+            return;
+        }
+        let mut out = Vec::new();
+        if let Some(state) = self.lock_termio().terminal_mut().kitty_dnd.as_mut() {
+            match event {
+                Some(event) => state.drag_move(&mut out, event, &[b"text/uri-list"]),
+                None => state.drag_leave(&mut out),
+            }
+        }
+        if !out.is_empty()
+            && let Err(err) = self.write_owned_input(out)
+        {
+            eprintln!("teal: drag notification failed: {err}");
+        }
+    }
+
+    pub(crate) fn drop_files(&mut self, event: dnd::MoveEvent, paths: &[PathBuf]) -> Result<()> {
+        anyhow::ensure!(!self.is_remote_viewer(), "remote file drops unavailable");
+        let mut out = Vec::new();
+        if let Some(state) = self.lock_termio().terminal_mut().kitty_dnd.as_mut() {
+            if state.drop.hovered
+                && matches!(
+                    state.client_accepted(),
+                    Some(dnd::Operation::None | dnd::Operation::Move)
+                )
+            {
+                state.drag_leave(&mut out);
+            } else {
+                let uris = crate::input::clipboard::file_uris(paths);
+                anyhow::ensure!(!uris.is_empty(), "no valid file URIs");
+                state.drag_drop(
+                    &mut out,
+                    event,
+                    &[dnd::Item {
+                        mime: b"text/uri-list",
+                        data: uris.as_bytes(),
+                    }],
+                );
+            }
+        }
+        if out.is_empty() {
+            let mut text = self.quote_paste_paths(paths)?;
+            text.push(' ');
+            self.write_action_paste(text)?;
+        } else {
+            self.write_owned_input(out)?;
+        }
+        Ok(())
+    }
+
+    fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
         self.paste_path_syntax.quote_paths(paths)
     }
 
@@ -2388,6 +2441,40 @@ mod tests {
             "first\nwrapped text\nlast"
         );
         assert!(terminal.screens.active().selection.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_file_drop_keeps_one_uri_list_until_requested() -> Result<()> {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let command = ["/bin/sh".into(), "-c".into(), "read -r line".into()];
+        let mut session =
+            Session::spawn_headless(80, 24, sender, &Config::default(), Some(&command))?;
+        session.lock_termio().terminal_mut().kitty_dnd = Some(Box::default());
+        let event = dnd::MoveEvent {
+            cell_x: 1,
+            cell_y: 2,
+            pixel_x: 10,
+            pixel_y: 40,
+            operations: dnd::Operations {
+                copy: true,
+                ..Default::default()
+            },
+        };
+        session.file_hover(Some(event));
+        session.file_hover(None);
+        session.with_terminal(|t| assert!(!t.kitty_dnd.as_ref().unwrap().drop.hovered));
+        session.drop_files(event, &["/tmp/a b".into(), "/tmp/#é".into()])?;
+        session.with_terminal(|t| {
+            let items = t.kitty_dnd.as_ref().unwrap().drop.items.as_ref().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].mime, b"text/uri-list");
+            assert_eq!(
+                items[0].data,
+                b"file:///tmp/a%20b\r\nfile:///tmp/%23%C3%A9\r\n"
+            );
+        });
+        Ok(())
     }
 
     #[cfg(unix)]

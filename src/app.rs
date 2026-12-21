@@ -37,6 +37,7 @@ use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{ClosedPane, FontMotion, LayoutMotion, PaneExit, PaneVisual};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, Workspace};
 
+mod file_drop;
 pub(crate) mod pane_spawn;
 
 const INITIAL_WIDTH: f64 = 960.0;
@@ -496,6 +497,7 @@ struct App {
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
+    file_drag: file_drop::Drag,
     link_hover: Option<LinkHover>,
     link_press: Option<LinkPress>,
     /// The pane that owns the held left button during local text selection.
@@ -626,6 +628,7 @@ impl App {
             proxy,
             modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
+            file_drag: Default::default(),
             selection_pane: None,
             selection_clock: Instant::now(),
             pressed_buttons: Vec::new(),
@@ -2997,6 +3000,7 @@ impl ApplicationHandler<SessionEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.finish_file_drop();
         // Drive touchpad momentum: wake when the gesture is released and then
         // once per inertia frame until the glide stops.
         let now = Instant::now();
@@ -3161,18 +3165,9 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.request_redraw();
                 }
             }
-            WindowEvent::DroppedFile(path) => {
-                if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut) {
-                    match session.quote_paste_paths(&[path]) {
-                        Ok(mut text) => {
-                            // winit can deliver one event per file in a drop.
-                            text.push(' ');
-                            action::paste_text(session, &self.config.terminal, text);
-                        }
-                        Err(error) => eprintln!("teal: could not paste dropped path: {error}"),
-                    }
-                }
-            }
+            WindowEvent::HoveredFile(_) => self.file_hover(),
+            WindowEvent::HoveredFileCancelled => self.file_leave(),
+            WindowEvent::DroppedFile(path) => self.file_dropped(path),
             WindowEvent::Focused(focused) => {
                 if self.key_debug {
                     eprintln!("teal: focus={focused}");
@@ -3256,6 +3251,10 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
+                if self.file_drag.hovering {
+                    self.file_drag.position = Some(position);
+                    self.file_hover();
+                }
                 if self.link_press.is_some() {
                     let target = self.link_pointer();
                     if let Some(press) = &mut self.link_press {
