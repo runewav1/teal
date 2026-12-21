@@ -245,6 +245,31 @@ pub(crate) enum Guard {
 }
 
 impl Guard {
+    pub(crate) fn transfer(&self, host: &str) -> super::transport::OpenTransfer {
+        let script = service_command("__upload");
+        match self {
+            Self::Embedded(channel) => channel.transfer(script),
+            Self::System(_) => {
+                let host = host.to_owned();
+                Arc::new(move || {
+                    validate(&host)?;
+                    let mut command = Command::new("ssh");
+                    command.args([
+                        "-T",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "RemoteCommand=none",
+                        "--",
+                        &host,
+                        &script,
+                    ]);
+                    Transport::system(command)
+                })
+            }
+        }
+    }
+
     pub(crate) fn startup_error(&mut self, grace: Duration) -> std::io::Result<AttachError> {
         // EOF can precede the SSH exit status, or a stuck child may close
         // stdout without exiting at all.

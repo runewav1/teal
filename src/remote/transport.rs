@@ -7,6 +7,7 @@ use super::{attachments::connection::AttachError, quic, ssh};
 
 pub(crate) type Reader = Box<dyn Read + Send>;
 pub(crate) type Writer = Box<dyn Write + Send>;
+pub(crate) type OpenTransfer = std::sync::Arc<dyn Fn() -> anyhow::Result<Transport> + Send + Sync>;
 
 pub(crate) struct Transport {
     pub process: Process,
@@ -23,6 +24,13 @@ enum Guard {
 }
 
 impl Process {
+    pub(crate) fn transfer(&self, host: &str) -> OpenTransfer {
+        match &self.0 {
+            Guard::Ssh(guard) => guard.transfer(host),
+            Guard::Native { _channel } => _channel.transfer(),
+        }
+    }
+
     pub(crate) fn native(channel: quic::Channel) -> Self {
         Self(Guard::Native { _channel: channel })
     }

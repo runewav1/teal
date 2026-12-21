@@ -130,6 +130,11 @@ pub(super) fn transport(
             .await
         })
         .map_err(|_| AttachError::TimedOut)??;
+    wrap_channel(session, channel)
+}
+
+fn wrap_channel(session: Arc<Session>, channel: russh::Channel<client::Msg>) -> Result<Transport> {
+    let rt = runtime()?;
     let (read, write) = channel.split();
     let (cancel, cancelled) = watch::channel(());
     let (status, exit) = std::sync::mpsc::sync_channel(1);
@@ -267,6 +272,24 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
+    pub(super) fn transfer(&self, script: String) -> crate::remote::transport::OpenTransfer {
+        let session = self._session.clone();
+        Arc::new(move || {
+            let channel = runtime()?.block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let slot = session.client.lock().await;
+                    let client = slot.as_ref().context("SSH connection closed")?;
+                    let channel = client.channel_open_session().await?;
+                    drop(slot);
+                    channel.exec(true, script.clone()).await?;
+                    anyhow::Ok(channel)
+                })
+                .await
+            })??;
+            wrap_channel(session.clone(), channel)
+        })
+    }
+
     pub fn status(&self) -> Option<i32> {
         self.exit.try_recv().ok()
     }

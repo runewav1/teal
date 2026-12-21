@@ -30,7 +30,7 @@ pub(crate) fn selection(command: &str) -> Result<Option<Selection>> {
     ))
 }
 
-fn write_frame(writer: &mut impl Write, message: &[u8]) -> io::Result<()> {
+pub(crate) fn write_frame(writer: &mut impl Write, message: &[u8]) -> io::Result<()> {
     writer.write_all(&(message.len() as u32).to_le_bytes())?;
     writer.write_all(message)?;
     writer.flush()
@@ -44,7 +44,11 @@ pub(crate) fn serve(
     selection: Selection,
     state: attachment::state::State,
 ) -> Result<()> {
-    let version = if state.file_drops {
+    let ticket = state
+        .file_drops
+        .then(attachment::files::Ticket::new)
+        .transpose()?;
+    let version = if ticket.is_some() {
         attachment::FILE_VERSION
     } else {
         attachment::INTERLEAVED_VERSION
@@ -52,6 +56,7 @@ pub(crate) fn serve(
     let (progress, responses) = mpsc::channel();
     ensure!(
         events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
+            ticket,
             selection,
             state,
             expires_at: std::time::Instant::now() + ATTACH_TIMEOUT,
@@ -71,7 +76,7 @@ pub(crate) fn serve(
     // Even if the viewer disappears during the prefix, collect the completed
     // attachment so its owner gets the matching detach.
     let prefix = write_frame(&mut stream, b"ok\n").and_then(|()| {
-        attachment::write_snapshot_prefix_with_version(&mut stream, &ready, version)
+        attachment::write_snapshot_prefix_with_version(&mut stream, &ready, version, ticket)
     });
     match responses.recv().context("service closed during attach")? {
         AttachProgress::Done(Ok((id, attached))) => {
@@ -83,15 +88,7 @@ pub(crate) fn serve(
                 detach(&events, id, attached.viewer);
                 bail!("terminal snapshot prefix length mismatch");
             }
-            send_history_and_updates(
-                reader,
-                stream,
-                shutdown,
-                events,
-                id,
-                attached,
-                version == attachment::FILE_VERSION,
-            )
+            send_history_and_updates(reader, stream, shutdown, events, id, attached)
         }
         AttachProgress::Done(Err(error)) => Err(error).context("failed to encode terminal history"),
         AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
@@ -112,7 +109,6 @@ fn send_history_and_updates(
     events: SessionEvents,
     id: PtyId,
     attached: AttachedTerminal,
-    file_drops: bool,
 ) -> Result<()> {
     let AttachedTerminal {
         viewer,
@@ -128,15 +124,7 @@ fn send_history_and_updates(
             let stop = &shutdown;
             scope.spawn(move || {
                 let mut input = io::BufReader::new(reader);
-                let mut uploads = attachment::files::Receiver::default();
-                let mut next = || {
-                    if file_drops {
-                        uploads.read(&mut input)
-                    } else {
-                        attachment::read_request(&mut input)
-                    }
-                };
-                'input: while let Ok(Some(mut request)) = next() {
+                'input: while let Ok(Some(mut request)) = attachment::read_request(&mut input) {
                     loop {
                         let (reply, response) = mpsc::channel();
                         if !reader_events.send_event(SessionEvent::Attachment(

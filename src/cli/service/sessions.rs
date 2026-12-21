@@ -11,6 +11,7 @@ use crate::session::{Session, Viewer};
 pub(super) type Panes = BTreeMap<PtyId, Pane>;
 
 pub(super) struct Pane {
+    pub transfer: Option<(crate::attachment::files::Ticket, Viewer)>,
     pub session: Session,
     pub name: SessionName,
     created: Instant,
@@ -27,6 +28,7 @@ fn revision() -> Result<u64> {
 impl Pane {
     pub fn new(id: PtyId, session: Session) -> Result<Self> {
         Ok(Self {
+            transfer: None,
             session,
             name: id.to_string().parse()?,
             created: Instant::now(),
@@ -68,6 +70,13 @@ impl Pane {
     }
 
     pub fn discard_on_detach(&mut self, viewer: &Viewer) -> bool {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|(_, current)| current.same_as(viewer))
+        {
+            self.transfer = None;
+        }
         self.session.detach_viewer(viewer);
         !self.renamed && self.last_input.is_none() && !self.session.has_viewer()
     }

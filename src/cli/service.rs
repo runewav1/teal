@@ -73,6 +73,17 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             control::request_service("stop")?;
         }
         #[cfg(unix)]
+        ["__upload"] => {
+            let stream = crate::control::open_service_attachment(
+                crate::attachment::files::COMMAND,
+                &[],
+                crate::attachment::owner::ATTACH_TIMEOUT,
+            )?
+            .context("Teal service is not running")?;
+            crate::attachment::unix::bridge(stream)?;
+            return Ok(0);
+        }
+        #[cfg(unix)]
         ["bridge", "--v2"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]
         ["bridge", "--v2", "--id", id] => {
@@ -348,6 +359,7 @@ fn run_child() -> Result<()> {
                 use crate::attachment::{AttachProgress, OwnerRequest};
                 match request {
                     OwnerRequest::Attach {
+                        ticket,
                         selection,
                         state,
                         expires_at,
@@ -375,7 +387,8 @@ fn run_child() -> Result<()> {
                             Selection::NewIfBusy => Ok(*panes.last_key_value().unwrap().0),
                         };
                         let result = id.and_then(|id| {
-                            let result = panes.get_mut(&id).unwrap().session.deliver_attachment(
+                            let pane = panes.get_mut(&id).unwrap();
+                            let result = pane.session.deliver_attachment(
                                 (!create).then_some(&state),
                                 |bytes| {
                                     let _ = progress.send(AttachProgress::Ready(bytes));
@@ -387,11 +400,14 @@ fn run_child() -> Result<()> {
                                             && attached.snapshot.len() - attached.ready_len <= max,
                                         "terminal snapshot exceeds attachment limits"
                                     );
+                                    let transfer = ticket.map(|key| (key, attached.viewer.clone()));
                                     progress
                                         .send(AttachProgress::Done(Ok((id, attached))))
                                         .map_err(|_| {
                                             anyhow::anyhow!("attachment worker disconnected")
-                                        })
+                                        })?;
+                                    pane.transfer = transfer;
+                                    Ok(())
                                 },
                             );
                             if result.is_err() && create {
@@ -402,6 +418,14 @@ fn run_child() -> Result<()> {
                         if let Err(error) = result {
                             let _ = progress.send(AttachProgress::Done(Err(error)));
                         }
+                    }
+                    OwnerRequest::Transfer { ticket, reply } => {
+                        let target = panes.iter().find_map(|(&id, pane)| {
+                            let (key, viewer) = pane.transfer.as_ref()?;
+                            (*key == ticket && pane.session.has_viewer())
+                                .then(|| (id, viewer.clone()))
+                        });
+                        let _ = reply.send(target);
                     }
                     OwnerRequest::Control {
                         id,

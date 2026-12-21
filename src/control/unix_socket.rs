@@ -408,6 +408,17 @@ fn accept_loop(
 fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result<()> {
     configure_stream(&stream)?;
     let command = read_frame(&mut stream, MAX_REQUEST)?;
+    if service && command == crate::attachment::files::COMMAND {
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(120)))?;
+        let events = proxy.clone();
+        std::thread::Builder::new()
+            .name("teal-upload".into())
+            .spawn(move || {
+                let _ = crate::attachment::files::serve(&stream, &stream, events);
+            })?;
+        return Ok(());
+    }
     if service && let Some(selection) = attachment::selection(&command)? {
         return attachment::spawn(stream, proxy.clone(), selection);
     }

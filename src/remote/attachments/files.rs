@@ -1,112 +1,127 @@
-//! File drops share the viewer's authenticated attachment. Each frame is
-//! independent so input and resizes can pass between chunks. Only the final
-//! frame publishes the staged paths to the service's session loop.
+//! One independent bidirectional stream per drop. A viewer ticket selects
+//! the PTY, never a name or a destination path supplied by the sender.
+//! After the ticket and position, each entry is (u8 name length, UTF-8
+//! basename, u64 byte count, raw bytes). A zero name length commits the batch.
 
-use super::{ViewerRequest, connection::RemoteSink, invalid, read_payload, read_tag};
+use super::{OwnerRequest, ViewerRequest, owner};
+use crate::remote::transport::OpenTransfer;
+use crate::session::{SessionEvent, SessionEvents};
 use crate::terminal::kitty::dnd::{MoveEvent, Operations};
+use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak, mpsc};
 
-const FILE: u8 = 4;
-const DATA: u8 = 5;
-const FINISH: u8 = 6;
-const CANCEL: u8 = 7;
-const CHUNK: usize = 32 * 1024;
+pub(crate) const COMMAND: &str = "upload-v1";
+const CHUNK: usize = 64 * 1024;
+// Bound metadata and the eventual terminal input, independently of file sizes.
 const MAX_FILES: usize = 64;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+// Leave worker capacity for terminal attachments even during bulk uploads.
+static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
-fn basename(name: &str) -> io::Result<&str> {
-    if name.len() > 255
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name)
-    {
-        return Err(invalid("invalid dropped filename"));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ticket(pub(super) [u8; 16]);
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ticket(..)")
     }
+}
+
+impl Ticket {
+    pub(super) fn new() -> Result<Self> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("cannot issue viewer ticket: {e}"))?;
+        Ok(Self(bytes))
+    }
+
+    pub(super) fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut bytes = [0; 16];
+        reader.read_exact(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+fn basename(name: &str) -> Result<&str> {
+    ensure!(
+        name.len() <= 255
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control)
+            && !(cfg!(windows) && name.contains(':'))
+            && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name),
+        "invalid dropped filename"
+    );
     Ok(name)
 }
 
-fn send(
-    paths: &[PathBuf],
-    event: MoveEvent,
-    mut frame: impl FnMut(u8, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    super::check_size(paths.len(), MAX_FILES)?;
-    let mut remaining = MAX_BYTES;
-    let mut buf = vec![0; CHUNK];
-    for path in paths {
-        let name = basename(
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default(),
-        )?;
-        if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
-            return Err(invalid("only regular files can be uploaded"));
-        }
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options
-                .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
-        }
-        let mut input = options.open(path)?;
-        let meta = input.metadata()?;
-        if !meta.is_file() || meta.len() > remaining as u64 {
-            return Err(invalid("expected regular files totaling at most 64 MiB"));
-        }
-        frame(FILE, name.as_bytes())?;
-        let mut left = meta.len() as usize;
-        remaining -= left;
-        while left > 0 {
-            let n = left.min(CHUNK);
-            input.read_exact(&mut buf[..n])?;
-            frame(DATA, &buf[..n])?;
-            left -= n;
-        }
+fn source(path: &Path) -> Result<File> {
+    ensure!(
+        path.is_absolute() && path.symlink_metadata()?.is_file(),
+        "only regular files can be uploaded"
+    );
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut position = Vec::with_capacity(16);
-    position.extend(event.cell_x.to_le_bytes());
-    position.extend(event.cell_y.to_le_bytes());
-    position.extend(event.pixel_x.to_le_bytes());
-    position.extend(event.pixel_y.to_le_bytes());
-    frame(FINISH, &position)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = options.open(path)?;
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    Ok(file)
 }
 
-/// Only one batch at a time may use a viewer's upload stream.
 pub(crate) struct Uploader {
-    sink: RemoteSink,
+    open: OpenTransfer,
+    ticket: Ticket,
+    alive: Arc<()>,
     active: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Uploader {
-    pub(crate) fn new(sink: RemoteSink) -> Self {
-        Self { sink, active: None }
+    pub(crate) fn new(ticket: Ticket, open: OpenTransfer) -> Self {
+        Self {
+            ticket,
+            open,
+            alive: Arc::new(()),
+            active: None,
+        }
     }
 
-    pub(crate) fn start(&mut self, paths: &[PathBuf], event: MoveEvent) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub(crate) fn start(&mut self, paths: &[PathBuf], event: MoveEvent) -> Result<()> {
+        ensure!(
             self.active.as_ref().is_none_or(|t| t.is_finished()),
             "another file drop is in progress"
         );
+        ensure!(
+            (1..=MAX_FILES).contains(&paths.len()),
+            "drop 1 to {MAX_FILES} files at a time"
+        );
+        let (open, ticket, alive) = (self.open.clone(), self.ticket, Arc::downgrade(&self.alive));
         let paths = paths.to_owned();
-        let sink = self.sink.clone();
         self.active = Some(
             std::thread::Builder::new()
                 .name("teal-file-drop".into())
                 .spawn(move || {
-                    if let Err(err) = send(&paths, event, |tag, bytes| sink.file_frame(tag, bytes))
-                    {
-                        let _ = sink.file_frame(CANCEL, &[]);
-                        eprintln!("teal: upload failed: {err}");
+                    let result = open().and_then(|mut stream| {
+                        send(
+                            &mut stream.input,
+                            &mut stream.output,
+                            ticket,
+                            &paths,
+                            event,
+                            alive,
+                        )
+                    });
+                    if let Err(err) = result {
+                        eprintln!("teal: file transfer failed: {err:#}");
                     }
                 })?,
         );
@@ -114,141 +129,203 @@ impl Uploader {
     }
 }
 
+fn ack(reader: &mut impl Read) -> Result<()> {
+    let mut code = [0];
+    reader
+        .read_exact(&mut code)
+        .context("host closed the transfer")?;
+    match code[0] {
+        1 => Ok(()),
+        2 => anyhow::bail!("insufficient space on the host"),
+        _ => anyhow::bail!("host rejected the file drop"),
+    }
+}
+
+fn send(
+    out: &mut impl Write,
+    reply: &mut impl Read,
+    ticket: Ticket,
+    paths: &[PathBuf],
+    event: MoveEvent,
+    alive: Weak<()>,
+) -> Result<()> {
+    out.write_all(&ticket.0)?;
+    out.flush()?;
+    ack(reply)?;
+    out.write_all(&event.cell_x.to_le_bytes())?;
+    out.write_all(&event.cell_y.to_le_bytes())?;
+    out.write_all(&event.pixel_x.to_le_bytes())?;
+    out.write_all(&event.pixel_y.to_le_bytes())?;
+    let mut buf = vec![0; CHUNK];
+    for path in paths {
+        let name = basename(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        )?;
+        let mut file = source(path)?;
+        let mut left = file.metadata()?.len();
+        out.write_all(&[name.len() as u8])?;
+        out.write_all(name.as_bytes())?;
+        out.write_all(&left.to_le_bytes())?;
+        out.flush()?;
+        ack(reply)?;
+        while left > 0 {
+            ensure!(alive.strong_count() != 0, "viewer closed");
+            let n = left.min(CHUNK as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            // The QUIC writer batches writes until flush.
+            out.flush()?;
+            left -= n as u64;
+        }
+    }
+    ensure!(alive.strong_count() != 0, "viewer closed");
+    out.write_all(&[0])?;
+    out.flush()?;
+    ack(reply)
+}
+
 #[derive(Debug)]
 pub struct Staged {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     pub(crate) paths: Vec<PathBuf>,
-    bytes: usize,
     pub(crate) event: MoveEvent,
 }
 
-#[derive(Default)]
-pub(crate) struct Store(Vec<Arc<Staged>>);
-
-impl Store {
-    pub(crate) fn retain(&mut self, batch: Arc<Staged>) -> bool {
-        let files: usize = self.0.iter().map(|b| b.paths.len()).sum();
-        let bytes: usize = self.0.iter().map(|b| b.bytes).sum();
-        if files + batch.paths.len() > 4 * MAX_FILES || bytes + batch.bytes > 4 * MAX_BYTES {
-            return false;
-        }
-        self.0.push(batch);
-        true
-    }
+fn respond(writer: &mut impl Write, code: u8) -> io::Result<()> {
+    writer.write_all(&[code])?;
+    writer.flush()
 }
 
-#[derive(Default)]
-pub(super) struct Receiver {
-    file: Option<File>,
-    batch: Option<Staged>,
-    failed: bool,
+#[cfg(unix)]
+fn available(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: file owns a live descriptor and success initializes stat.
+    let stat = unsafe {
+        if libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stat.assume_init()
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
-impl Receiver {
-    pub(super) fn read(
-        &mut self,
-        reader: &mut impl Read,
-    ) -> io::Result<Option<ViewerRequest<'static>>> {
-        while let Some(tag) = read_tag(reader)? {
-            if !matches!(tag, FILE | DATA | FINISH | CANCEL) {
-                return super::request_with_tag(reader, tag).map(Some);
-            }
-            let mut len = [0; 2];
-            reader.read_exact(&mut len)?;
-            if tag == CANCEL {
-                if len != [0, 0] {
-                    return Err(invalid("invalid file drop cancellation"));
-                }
-                *self = Self::default();
-                continue;
-            }
-            let bytes = read_payload(reader, u16::from_le_bytes(len).into(), CHUNK)?;
-            match tag {
-                FINISH => {
-                    self.file = None;
-                    let pending = std::mem::take(self);
-                    if let Some(mut batch) = pending.batch
-                        && bytes.len() == 16
-                    {
-                        batch.event.cell_x = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-                        batch.event.cell_y = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                        batch.event.pixel_x =
-                            i32::from_le_bytes(bytes[8..12].try_into().unwrap()).max(0);
-                        batch.event.pixel_y =
-                            i32::from_le_bytes(bytes[12..16].try_into().unwrap()).max(0);
-                        return Ok(Some(ViewerRequest::Files(Arc::new(batch))));
-                    }
-                }
-                _ if self.failed => {}
-                _ => {
-                    if let Err(err) = self.append(tag, &bytes) {
-                        // Drain the failed batch without losing the attached shell.
-                        *self = Self {
-                            failed: true,
-                            ..Default::default()
-                        };
-                        eprintln!("teal: could not stage file drop: {err}");
-                    }
-                }
-            }
-        }
-        Ok(None)
+fn receive(input: &mut impl Read, reply: &mut impl Write) -> Result<Staged> {
+    let mut position = [0; 16];
+    input.read_exact(&mut position)?;
+    let event = MoveEvent {
+        cell_x: u32::from_le_bytes(position[..4].try_into().unwrap()),
+        cell_y: u32::from_le_bytes(position[4..8].try_into().unwrap()),
+        pixel_x: i32::from_le_bytes(position[8..12].try_into().unwrap()).max(0),
+        pixel_y: i32::from_le_bytes(position[12..].try_into().unwrap()).max(0),
+        operations: Operations {
+            copy: true,
+            ..Default::default()
+        },
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("teal-drop-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-
-    fn append(&mut self, tag: u8, bytes: &[u8]) -> io::Result<()> {
-        if tag == DATA {
-            let batch = self
-                .batch
-                .as_mut()
-                .ok_or_else(|| invalid("missing filename"))?;
-            batch.bytes += bytes.len();
-            super::check_size(batch.bytes, MAX_BYTES)?;
-            return self.file.as_mut().unwrap().write_all(bytes);
-        }
-        let name = basename(std::str::from_utf8(bytes).map_err(|_| invalid("invalid filename"))?)?;
-        if self.batch.is_none() {
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("teal-drop-");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            self.batch = Some(Staged {
-                dir: builder.tempdir()?,
-                paths: Vec::new(),
-                bytes: 0,
-                event: MoveEvent {
-                    cell_x: 0,
-                    cell_y: 0,
-                    pixel_x: 0,
-                    pixel_y: 0,
-                    operations: Operations {
-                        copy: true,
-                        ..Default::default()
-                    },
-                },
+    let dir = builder.tempdir()?;
+    let mut paths = Vec::new();
+    loop {
+        let mut len = [0];
+        input.read_exact(&mut len)?;
+        if len[0] == 0 {
+            ensure!(!paths.is_empty(), "empty file drop");
+            return Ok(Staged {
+                _dir: dir,
+                paths,
+                event,
             });
         }
-        let batch = self.batch.as_mut().unwrap();
-        super::check_size(batch.paths.len() + 1, MAX_FILES)?;
+        ensure!(paths.len() < MAX_FILES, "too many files in drop");
+        let mut name = vec![0; usize::from(len[0])];
+        input.read_exact(&mut name)?;
+        let name = basename(std::str::from_utf8(&name)?)?;
+        let mut size = [0; 8];
+        input.read_exact(&mut size)?;
+        let size = u64::from_le_bytes(size);
         // Separate directories preserve duplicate basenames without overwriting.
-        let parent = batch.dir.path().join(batch.paths.len().to_string());
+        let parent = dir.path().join(paths.len().to_string());
         std::fs::create_dir(&parent)?;
         let path = parent.join(name);
-        self.file = Some(File::create_new(&path)?);
-        batch.paths.push(path);
-        Ok(())
+        let mut file = File::create_new(&path)?;
+        #[cfg(unix)]
+        if size > available(&file)? {
+            respond(reply, 2)?;
+            anyhow::bail!("insufficient disk space");
+        }
+        respond(reply, 1)?;
+        ensure!(
+            io::copy(&mut input.take(size), &mut file)? == size,
+            "truncated file"
+        );
+        paths.push(path);
     }
+}
+
+pub(crate) fn serve(
+    mut input: impl Read,
+    mut output: impl Write,
+    events: SessionEvents,
+) -> Result<()> {
+    let _permit = TRANSFERS
+        .try_acquire()
+        .context("too many simultaneous uploads")?;
+    owner::write_frame(&mut output, b"ok\n")?;
+    let ticket = Ticket::read(&mut input)?;
+    let (reply, response) = mpsc::channel();
+    ensure!(
+        events.send_event(SessionEvent::Attachment(OwnerRequest::Transfer {
+            ticket,
+            reply
+        })),
+        "service closed"
+    );
+    let (id, viewer) = response
+        .recv_timeout(owner::ATTACH_TIMEOUT)?
+        .context("viewer disconnected")?;
+    respond(&mut output, 1)?;
+    let batch = receive(&mut input, &mut output)?;
+    let (reply, response) = mpsc::channel();
+    ensure!(
+        events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
+            id,
+            viewer,
+            request: ViewerRequest::Files(Arc::new(batch)),
+            reply,
+        })),
+        "service closed"
+    );
+    ensure!(
+        response.recv_timeout(owner::ATTACH_TIMEOUT)??.is_none(),
+        "unexpected deferred drop"
+    );
+    respond(&mut output, 1)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachment::{write_request, write_tagged_bytes};
 
-    fn position() -> MoveEvent {
-        MoveEvent {
+    #[test]
+    fn arbitrary_binary_files_keep_names_and_lifetime() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("hello '日本語'.unknown");
+        let empty = source.path().join("no-extension");
+        let data: Vec<_> = (0..=255u8).cycle().take(CHUNK + 7).collect();
+        std::fs::write(&path, &data)?;
+        std::fs::write(&empty, [])?;
+        let event = MoveEvent {
             cell_x: 2,
             cell_y: 4,
             pixel_x: 21,
@@ -257,78 +334,55 @@ mod tests {
                 copy: true,
                 ..Default::default()
             },
-        }
-    }
-
-    #[test]
-    fn staged_batch_preserves_binary_data_and_interleaved_input() -> io::Result<()> {
-        let source = tempfile::tempdir()?;
-        let path = source.path().join("hello '日本語'.png");
-        let empty = source.path().join("empty");
-        let data = vec![0xff; CHUNK + 7];
-        std::fs::write(&path, &data)?;
-        std::fs::write(&empty, [])?;
-        let mut wire = Vec::new();
-        let mut interrupt = true;
-        send(
-            &[path.clone(), empty, path.clone()],
-            position(),
-            |tag, bytes| {
-                write_tagged_bytes(&mut wire, tag, bytes)?;
-                if tag == DATA && interrupt {
-                    interrupt = false;
-                    write_request(&mut wire, ViewerRequest::Input(b"key"[..].into()))?;
-                }
-                Ok(())
-            },
-        )?;
-        let mut receiver = Receiver::default();
-        let mut stream = wire.as_slice();
-        assert!(
-            matches!(receiver.read(&mut stream)?, Some(ViewerRequest::Input(key)) if key.as_ref() == b"key")
-        );
-        let Some(ViewerRequest::Files(batch)) = receiver.read(&mut stream)? else {
-            panic!()
         };
-        assert_eq!(batch.event, position());
+        let ticket = Ticket::new()?;
+        let mut wire = Vec::new();
+        let alive = Arc::new(());
+        send(
+            &mut wire,
+            &mut &[1; 5][..],
+            ticket,
+            &[path.clone(), empty, path.clone()],
+            event,
+            Arc::downgrade(&alive),
+        )?;
+        let mut input = wire.as_slice();
+        assert_eq!(Ticket::read(&mut input)?, ticket);
+        let batch = receive(&mut input, &mut io::sink())?;
+        assert_eq!(batch.event, event);
         assert_eq!(batch.paths.len(), 3);
         assert_ne!(batch.paths[0], batch.paths[2]);
         assert_eq!(batch.paths[0].file_name(), path.file_name());
         assert_eq!(std::fs::read(&batch.paths[0])?, data);
         assert_eq!(std::fs::metadata(&batch.paths[1])?.len(), 0);
         let staged = batch.paths[2].clone();
-        let mut store = Store::default();
-        assert!(store.retain(batch));
         assert_eq!(std::fs::read(&staged)?, data);
-        drop(store);
+        drop(batch);
         assert!(!staged.exists());
+        assert!(receive(&mut &wire[16..wire.len() - 1], &mut io::sink()).is_err());
         Ok(())
     }
 
     #[test]
-    fn unsafe_and_cancelled_drops_do_not_publish_or_break_input() -> io::Result<()> {
-        for name in [
-            "", ".", "..", "../x", "a\\b", "/tmp/x", "a:b", "a\nb", "\x1b",
-        ] {
+    fn unsafe_names_and_incomplete_files_are_rejected() {
+        for name in ["", ".", "..", "../x", "a\\b", "/tmp/x", "a\nb", "\x1b"] {
             assert!(basename(name).is_err());
         }
-        let mut wire = Vec::new();
-        for (tag, data) in [
-            (FILE, &b"ok"[..]),
-            (CANCEL, b""),
-            (FILE, b"../bad"),
-            (DATA, b"abc"),
-            (FINISH, &[0; 16]),
-        ] {
-            write_tagged_bytes(&mut wire, tag, data)?;
-        }
-        write_request(&mut wire, ViewerRequest::Input(b"x"[..].into()))?;
-        let mut receiver = Receiver::default();
-        assert!(matches!(
-            receiver.read(&mut wire.as_slice())?,
-            Some(ViewerRequest::Input(_))
-        ));
-        assert!(receiver.batch.is_none());
-        Ok(())
+        let mut wire = vec![0; 16];
+        wire.extend(b"\x01a");
+        wire.extend(10u64.to_le_bytes());
+        wire.extend(b"short");
+        assert!(receive(&mut wire.as_slice(), &mut io::sink()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_declared_file_is_rejected_before_reading_contents() {
+        let mut wire = vec![0; 16];
+        wire.extend(b"\x01a");
+        wire.extend(u64::MAX.to_le_bytes());
+        let mut reply = Vec::new();
+        assert!(receive(&mut wire.as_slice(), &mut reply).is_err());
+        assert_eq!(reply, [2]);
     }
 }

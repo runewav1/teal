@@ -1,7 +1,7 @@
 //! Transport-independent streams for a service-owned terminal.
 //!
 //! An attachment starts with a version marker and the renderable snapshot.
-//! TEALATT4 adds opt-in file drops to the viewer-to-service stream.
+//! TEALATT5 issues a viewer ticket for independent transfer streams.
 //! TEALATT3 multiplexes history chunks with ordered output and resize frames;
 //! TEALATT2 sends history before any live updates. In the reverse direction,
 //! the viewer sends input bytes, resize requests and theme changes. EOF ends the attachment,
@@ -29,7 +29,7 @@ pub use viewer::ViewerTerminal;
 
 const VERSION: &[u8; 8] = b"TEALATT2";
 const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
-const FILE_VERSION: &[u8; 8] = b"TEALATT4";
+const FILE_VERSION: &[u8; 8] = b"TEALATT5";
 pub(crate) const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 /// Frame tags on the attachment stream in both directions.
@@ -116,10 +116,15 @@ pub enum AttachProgress {
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
     Attach {
+        ticket: Option<files::Ticket>,
         selection: Selection,
         state: state::State,
         expires_at: std::time::Instant,
         progress: std::sync::mpsc::Sender<AttachProgress>,
+    },
+    Transfer {
+        ticket: files::Ticket,
+        reply: std::sync::mpsc::Sender<Option<(PtyId, crate::session::Viewer)>>,
     },
     Control {
         id: PtyId,
@@ -184,16 +189,20 @@ pub fn send(
 
 /// Send the renderable prefix through READY.
 pub fn write_snapshot_prefix(writer: &mut impl Write, ready: &[u8]) -> io::Result<()> {
-    write_snapshot_prefix_with_version(writer, ready, VERSION)
+    write_snapshot_prefix_with_version(writer, ready, VERSION, None)
 }
 
 fn write_snapshot_prefix_with_version(
     writer: &mut impl Write,
     ready: &[u8],
     version: &[u8; 8],
+    ticket: Option<files::Ticket>,
 ) -> io::Result<()> {
     check_size(ready.len(), MAX_SNAPSHOT)?;
     writer.write_all(version)?;
+    if let Some(ticket) = ticket {
+        writer.write_all(&ticket.0)?;
+    }
     writer.write_all(&(ready.len() as u32).to_le_bytes())?;
     writer.write_all(ready)?;
     writer.flush()
@@ -319,24 +328,37 @@ fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
 /// The history payload follows on the same stream; read it with
 /// [`read_snapshot_history`] before consuming updates.
 pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    let (ready, version) = read_snapshot_prefix_with_mode(reader)?;
-    if &version != VERSION {
+    let (ready, mode) = read_snapshot_prefix_with_mode(reader)?;
+    if mode.interleaved {
         return Err(invalid("expected a non-interleaved attachment"));
     }
     Ok(ready)
 }
 
-fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, [u8; 8])> {
+struct Mode {
+    interleaved: bool,
+    ticket: Option<files::Ticket>,
+}
+
+fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, Mode)> {
     let mut version = [0; VERSION.len()];
     reader.read_exact(&mut version)?;
     if &version != VERSION && &version != INTERLEAVED_VERSION && &version != FILE_VERSION {
         return Err(invalid("unsupported Teal attachment version"));
     }
+    let ticket = if &version == FILE_VERSION {
+        Some(files::Ticket::read(reader)?)
+    } else {
+        None
+    };
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
     Ok((
         read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)?,
-        version,
+        Mode {
+            interleaved: &version != VERSION,
+            ticket,
+        },
     ))
 }
 

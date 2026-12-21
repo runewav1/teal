@@ -232,9 +232,9 @@ fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
     {
         return Ok(None);
     }
-    let (snapshot, version) = attachment::read_snapshot_prefix_with_mode(&mut reader)
+    let (snapshot, mode) = attachment::read_snapshot_prefix_with_mode(&mut reader)
         .context(AttachError::InvalidSnapshot)?;
-    Ok(Some((snapshot, Updates(reader, version))))
+    Ok(Some((snapshot, Updates(reader, mode))))
 }
 
 #[cfg(all(test, unix))]
@@ -425,11 +425,18 @@ impl Write for Input {
 }
 
 /// The read half. EOF means the viewer is disconnected.
-pub struct Updates(BufReader<Reader>, [u8; 8]);
+pub struct Updates(BufReader<Reader>, attachment::Mode);
 
 impl Updates {
-    pub(crate) fn supports_file_drops(&self) -> bool {
-        &self.1 == attachment::FILE_VERSION
+    pub(crate) fn uploader(
+        &self,
+        process: &Process,
+        host: &str,
+    ) -> Option<attachment::files::Uploader> {
+        Some(attachment::files::Uploader::new(
+            self.1.ticket?,
+            process.transfer(host),
+        ))
     }
 
     pub(crate) fn spawn_reader(
@@ -469,7 +476,7 @@ impl Updates {
                 remaining: length,
                 chunk_remaining: 0,
             };
-            let source: &mut dyn std::io::Read = if &self.1 != attachment::VERSION {
+            let source: &mut dyn std::io::Read = if self.1.interleaved {
                 &mut interleaved
             } else {
                 interleaved.source
@@ -496,7 +503,7 @@ impl Updates {
 
     /// Read the history payload that follows the ready snapshot prefix.
     pub fn read_history(&mut self) -> std::io::Result<Vec<u8>> {
-        if &self.1 != attachment::VERSION {
+        if self.1.interleaved {
             return Err(attachment::invalid(
                 "history contains interleaved live updates",
             ));
@@ -533,14 +540,6 @@ fn apply_live_update(
 /// Both handles are used by the same IO worker.
 #[derive(Clone)]
 pub(crate) struct RemoteSink(Arc<Mutex<Input>>);
-
-impl RemoteSink {
-    pub(super) fn file_frame(&self, tag: u8, bytes: &[u8]) -> std::io::Result<()> {
-        let mut input = self.0.lock().unwrap();
-        attachment::write_tagged_bytes(&mut input.0, tag, bytes)?;
-        input.flush()
-    }
-}
 
 impl Write for RemoteSink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

@@ -87,8 +87,20 @@ async fn attach(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     use crate::attachment::state;
+    let command = timeout(HANDSHAKE, stream::frame(&mut recv, 512)).await??;
+    if command == crate::attachment::files::COMMAND {
+        let (reader, writer, stop) = stream::split(send, recv);
+        return tokio::task::spawn_blocking(move || {
+            let _guard = (permit, stop);
+            crate::attachment::files::serve(
+                reader.with_timeout(Duration::from_secs(120)),
+                writer,
+                events,
+            )
+        })
+        .await?;
+    }
     let (selection, state) = timeout(HANDSHAKE, async {
-        let command = stream::frame(&mut recv, 512).await?;
         let selection = owner::selection(&command)?.context("expected an attachment request")?;
         let mut len = [0; 2];
         recv.read_exact(&mut len).await?;

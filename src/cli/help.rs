@@ -332,8 +332,9 @@ Untouched shells are discarded. New sessions have numeric names.
 Drop regular files into an attached pane to copy them to a private temporary
 directory on the host. Teal offers the host paths to Kitty drop targets or
 pastes quoted paths without pressing Enter. Files last until the session ends.
-Requires an updated viewer and service. Limits: 64 files and 64 MiB per drop,
-256 files and 256 MiB per session. Directories and symlinks are not uploaded.
+Requires an updated viewer and service. Up to 64 regular files per drop, of
+any type or size, subject to available host storage. Directories and symlinks
+are excluded. System OpenSSH needs connection sharing or noninteractive login.
 
 Session management:
   --list       List sessions on HOST

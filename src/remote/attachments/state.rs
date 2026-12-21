@@ -14,7 +14,8 @@ const COLORS: u8 = 2;
 const PALETTE: u8 = 3;
 const CURSOR: u8 = 4;
 const CWD: u8 = 5;
-const FILE_DROPS: u8 = 6;
+// Tag 6 was the experimental inline upload protocol.
+const FILE_DROPS: u8 = 7;
 
 pub type Grid = (u16, u16, u32, u32);
 

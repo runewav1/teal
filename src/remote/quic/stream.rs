@@ -5,7 +5,12 @@ use std::io::{self, IoSlice, Read, Write};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-pub(super) struct Reader(Handle, quinn::RecvStream, watch::Receiver<()>);
+pub(super) struct Reader {
+    handle: Handle,
+    stream: quinn::RecvStream,
+    cancelled: watch::Receiver<()>,
+    timeout: Option<std::time::Duration>,
+}
 pub(super) struct Writer {
     handle: Handle,
     stream: quinn::SendStream,
@@ -31,7 +36,12 @@ pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader
     let (cancel, cancelled) = watch::channel(());
     let handle = Handle::current();
     (
-        Reader(handle.clone(), recv, cancelled.clone()),
+        Reader {
+            handle: handle.clone(),
+            stream: recv,
+            cancelled: cancelled.clone(),
+            timeout: None,
+        },
         Writer {
             handle,
             stream: send,
@@ -42,13 +52,26 @@ pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader
     )
 }
 
+impl Reader {
+    pub(super) fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.block_on(async {
+        self.handle.block_on(async {
             tokio::select! {
                 biased;
-                _ = self.2.changed() => Ok(0),
-                read = self.1.read(buf) => Ok(read?.unwrap_or(0)),
+                _ = self.cancelled.changed() => Ok(0),
+                read = async {
+                    let read = self.stream.read(buf);
+                    match self.timeout {
+                        Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| io::ErrorKind::TimedOut)?,
+                        None => read.await,
+                    }.map_err(io::Error::from)
+                } => Ok(read?.unwrap_or(0)),
             }
         })
     }

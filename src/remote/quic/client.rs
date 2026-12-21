@@ -20,6 +20,22 @@ use crate::remote::{
 pub(crate) struct Channel {
     _stop: stream::Stop,
     _peer: Arc<Peer>,
+    connection: quinn::Connection,
+}
+
+impl Channel {
+    pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
+        let peer = self._peer.clone();
+        let connection = self.connection.clone();
+        Arc::new(move || {
+            runtime()?.block_on(open(
+                &peer,
+                &connection,
+                crate::attachment::files::COMMAND,
+                &[],
+            ))
+        })
+    }
 }
 
 /// One destination, local identity, and pinned server certificate.
@@ -119,29 +135,41 @@ impl Peer {
 fn attach(peer: &Arc<Peer>, selection: Selection, state: &[u8]) -> Result<Transport> {
     runtime()?.block_on(async {
         let conn = timeout(Duration::from_secs(15), peer.connect()).await??;
-        timeout(owner::ATTACH_TIMEOUT, async {
-            let (mut send, mut recv) = conn.open_bi().await?;
-            let command = owner::command(&selection);
-            let mut request = Vec::with_capacity(4 + command.len() + state.len());
-            request.extend((command.len() as u32).to_le_bytes());
-            request.extend(command.as_bytes());
-            request.extend(state);
-            send.write_chunk(request.into()).await?;
-            let reply = stream::frame(&mut recv, 4096).await?;
-            ensure!(reply == "ok\n", "Teal attachment rejected: {reply:?}");
-            let (reader, writer, stop) = stream::split(send, recv);
-            Ok(Transport {
-                input: Box::new(writer),
-                output: Box::new(reader),
-                process: Process::native(Channel {
-                    _stop: stop,
-                    _peer: peer.clone(),
-                }),
-            })
-        })
-        .await
-        .context("Teal attachment timed out")?
+        open(peer, &conn, &owner::command(&selection), state).await
     })
+}
+
+async fn open(
+    peer: &Arc<Peer>,
+    conn: &quinn::Connection,
+    command: &str,
+    state: &[u8],
+) -> Result<Transport> {
+    timeout(owner::ATTACH_TIMEOUT, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        if command == crate::attachment::files::COMMAND {
+            send.set_priority(-1)?;
+        }
+        let mut request = Vec::with_capacity(4 + command.len() + state.len());
+        request.extend((command.len() as u32).to_le_bytes());
+        request.extend(command.as_bytes());
+        request.extend(state);
+        send.write_chunk(request.into()).await?;
+        let reply = stream::frame(&mut recv, 4096).await?;
+        ensure!(reply == "ok\n", "Teal attachment rejected: {reply:?}");
+        let (reader, writer, stop) = stream::split(send, recv);
+        Ok(Transport {
+            input: Box::new(writer),
+            output: Box::new(reader),
+            process: Process::native(Channel {
+                _stop: stop,
+                _peer: peer.clone(),
+                connection: conn.clone(),
+            }),
+        })
+    })
+    .await
+    .context("Teal attachment timed out")?
 }
 
 #[cfg(test)]
@@ -199,13 +227,14 @@ mod tests {
             config.colors.selection_background =
                 Some(crate::terminal::color::TerminalColor::CellForeground);
             let expected_state = attachment::state::State::new((122, 38, 9, 17), &config);
-            let transport = std::thread::scope(|scope| -> Result<_> {
+            let (transport, ticket, target) = std::thread::scope(|scope| -> Result<_> {
                 let frame = expected_state.frame()?;
                 let client = &client;
                 let task = scope.spawn(move || client.attach(selection, &frame));
-                let (progress, state) = loop {
+                let (progress, state, ticket) = loop {
                     match next()? {
                         OwnerRequest::Attach {
+                            ticket,
                             progress,
                             selection,
                             state,
@@ -213,7 +242,7 @@ mod tests {
                         } => {
                             assert_eq!(owner::command(&selection), expected);
                             assert_eq!(state, expected_state);
-                            break (progress, state);
+                            break (progress, state, ticket.unwrap());
                         }
                         OwnerRequest::Detach { id: PtyId(1), .. } => continue,
                         _ => anyhow::bail!("expected attach"),
@@ -224,10 +253,11 @@ mod tests {
                     |ready| progress.send(AttachProgress::Ready(ready)).unwrap(),
                     Ok,
                 )?;
+                let target = attached.viewer.clone();
                 progress
                     .send(AttachProgress::Done(Ok((PtyId(id), attached))))
                     .unwrap();
-                task.join().unwrap()
+                Ok((task.join().unwrap()?, ticket, target))
             })?;
             let viewer = crate::remote::Connection::handshake(transport, Duration::from_secs(5))?;
             let replica = attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
@@ -242,7 +272,7 @@ mod tests {
                 config.colors.selection_background
             );
             assert_eq!((terminal.width_px, terminal.height_px), (122 * 9, 38 * 17));
-            Ok(viewer)
+            Ok((viewer, ticket, target))
         };
         let mut one = spawn()?;
         let mut two = spawn()?;
@@ -255,7 +285,7 @@ mod tests {
                 .stable_id()
         };
         let original = connection();
-        let mut second = connect(&mut two, 2, Selection::NewIfBusy)?;
+        let (mut second, expected_ticket, target) = connect(&mut two, 2, Selection::NewIfBusy)?;
         assert_eq!(original, connection());
         drop(first);
         let OwnerRequest::Detach {
@@ -285,10 +315,9 @@ mod tests {
             }
         }
         assert!(!one.has_viewer());
-        assert!(second.updates.supports_file_drops());
         let source = dir.path().join("drop file.bin");
         std::fs::write(&source, bytes)?;
-        let mut uploader = attachment::files::Uploader::new(second.input.into_sink());
+        let mut uploader = second.updates.uploader(&second.process, "unused").unwrap();
         uploader.start(
             &[source],
             crate::terminal::kitty::dnd::MoveEvent {
@@ -302,6 +331,27 @@ mod tests {
                 },
             },
         )?;
+        let OwnerRequest::Transfer {
+            ticket,
+            reply: permit,
+        } = next()?
+        else {
+            anyhow::bail!("expected transfer on independent stream")
+        };
+        assert_eq!(ticket, expected_ticket);
+        // Hold the upload handshake open while input uses the original stream.
+        std::io::Write::write_all(&mut second.input, b"typing")?;
+        let OwnerRequest::Control {
+            request: ViewerRequest::Input(input),
+            reply,
+            ..
+        } = next()?
+        else {
+            anyhow::bail!("upload blocked terminal input")
+        };
+        assert_eq!(input.as_ref(), b"typing");
+        reply.send(Ok(None)).unwrap();
+        permit.send(Some((PtyId(2), target))).unwrap();
         let OwnerRequest::Control {
             id: PtyId(2),
             viewer,
@@ -315,6 +365,7 @@ mod tests {
         two.apply_viewer_request(&viewer, ViewerRequest::Files(batch))?;
         reply.send(Ok(None)).unwrap();
         assert_eq!(std::fs::read(&staged)?, bytes);
+        assert_eq!(original, connection());
         let _resumed = connect(&mut one, 1, Selection::Existing(Some("first".parse()?)))?;
         assert!(one.has_viewer());
         drop(uploader);

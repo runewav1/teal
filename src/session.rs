@@ -194,7 +194,7 @@ pub struct Session {
     is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
-    dropped_files: crate::attachment::files::Store,
+    dropped_files: Vec<Arc<crate::attachment::files::Staged>>,
 }
 
 enum SessionBackend {
@@ -429,11 +429,8 @@ impl Session {
         match request {
             crate::attachment::ViewerRequest::Files(batch) => {
                 drop(terminal);
-                if self.dropped_files.retain(Arc::clone(batch)) {
-                    self.drop_files(batch.event, &batch.paths)?;
-                } else {
-                    eprintln!("teal: session file drop limit reached");
-                }
+                self.drop_files(batch.event, &batch.paths)?;
+                self.dropped_files.push(Arc::clone(batch));
             }
             crate::attachment::ViewerRequest::Input(bytes) => {
                 drop(terminal);
@@ -766,9 +763,7 @@ impl Session {
         let cell_height = (terminal.height_px / u32::from(rows)).max(1);
         let (wakeup_pending, wake) = session_wakeup(proxy.clone());
         let sink = input.into_sink();
-        let uploader = updates
-            .supports_file_drops()
-            .then(|| crate::attachment::files::Uploader::new(sink.clone()));
+        let uploader = updates.uploader(&process, host);
         let io = IoThread::spawn(Box::new(sink.clone()), sink, wake.clone())
             .context("failed to start remote terminal IO")?;
         let mut render_state = RenderState::new();
