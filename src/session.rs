@@ -429,7 +429,11 @@ impl Session {
         match request {
             crate::attachment::ViewerRequest::Files(batch) => {
                 drop(terminal);
-                self.drop_files(batch.event, &batch.paths)?;
+                if let Some(event) = batch.event {
+                    self.drop_files(event, &batch.paths)?;
+                } else {
+                    self.write_action_paste(self.quote_paste_paths(&batch.paths)?)?;
+                }
                 self.dropped_files.push(Arc::clone(batch));
             }
             crate::attachment::ViewerRequest::Input(bytes) => {
@@ -1600,9 +1604,19 @@ impl Session {
         self.io.write_action_paste(text)
     }
 
-    /// Return text for ordinary paste, or `None` if a Kitty paste event was sent.
+    /// Return text for ordinary paste, or `None` if the paste was handled.
     pub(crate) fn clipboard_paste(&mut self) -> Result<Option<String>> {
         use crate::input::clipboard::{self, PasteOffer};
+
+        // File managers often also publish the display name as text. Only a
+        // native file list authorizes an upload; never resolve clipboard text.
+        if self.is_remote_viewer() && self.ssh_prompt.is_none() && !self.ssh_pending {
+            let files = clipboard::read_files()?;
+            if !files.is_empty() {
+                self.upload_files(&files, None)?;
+                return Ok(None);
+            }
+        }
 
         if self.with_terminal(|terminal| terminal.modes.get(Mode::KittyPasteEvents))
             && let Some(offer) = PasteOffer::capture()?
@@ -1612,6 +1626,10 @@ impl Session {
         }
         if let Some(text) = clipboard::paste_text()? {
             return Ok(Some(text));
+        }
+        if self.is_remote_viewer() {
+            // A second clipboard read could expose a newly copied local path.
+            return Ok(Some(String::new()));
         }
         // An empty string still reaches the bracketed encoder. Applications
         // may use its empty frame as a signal to read the native clipboard.
@@ -1714,12 +1732,18 @@ impl Session {
         self.dropped_files.push(Arc::new(batch));
     }
 
+    fn upload_files(&mut self, paths: &[PathBuf], event: Option<dnd::MoveEvent>) -> Result<()> {
+        let SessionBackend::Remote { uploader, .. } = &mut self.backend else {
+            anyhow::bail!("file uploads require a remote pane");
+        };
+        uploader.as_mut().context(
+            "The remote Teal service does not support file transfers. Update the remote binary, restart the service when safe, and reconnect.",
+        )?.start(paths, event)
+    }
+
     pub(crate) fn drop_files(&mut self, event: dnd::MoveEvent, paths: &[PathBuf]) -> Result<()> {
-        if let SessionBackend::Remote { uploader, .. } = &mut self.backend {
-            return uploader
-                .as_mut()
-                .context("update the remote Teal service to enable file drops")?
-                .start(paths, event);
+        if self.is_remote_viewer() {
+            return self.upload_files(paths, Some(event));
         }
         let mut out = Vec::new();
         if let Some(state) = self.lock_termio().terminal_mut().kitty_dnd.as_mut() {

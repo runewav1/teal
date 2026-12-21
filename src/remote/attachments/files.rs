@@ -121,7 +121,7 @@ impl Uploader {
         }
     }
 
-    pub(crate) fn start(&mut self, paths: &[PathBuf], event: MoveEvent) -> Result<()> {
+    pub(crate) fn start(&mut self, paths: &[PathBuf], event: Option<MoveEvent>) -> Result<()> {
         ensure!(
             self.active.as_ref().is_none_or(|t| t.is_finished()),
             "another file drop is in progress"
@@ -172,13 +172,19 @@ fn send(
     reply: &mut impl Read,
     ticket: Ticket,
     paths: &[PathBuf],
-    event: MoveEvent,
+    event: Option<MoveEvent>,
     alive: Weak<()>,
 ) -> Result<()> {
     out.write_all(&ticket.0)?;
     out.flush()?;
     ack(reply)?;
-    write_position(out, event)?;
+    if let Some(event) = event {
+        write_position(out, event)?;
+    } else {
+        // Clipboard pastes have no pointer. Reserve an impossible position
+        // in upload-v1 so a paste never synthesizes a Kitty drop at (0, 0).
+        out.write_all(&PASTE_POSITION)?;
+    }
     send_files(out, reply, paths, || alive.strong_count() != 0)?;
     ack(reply)
 }
@@ -232,7 +238,7 @@ fn send_files(
 pub struct Staged {
     _dir: tempfile::TempDir,
     pub(crate) paths: Vec<PathBuf>,
-    pub(crate) event: MoveEvent,
+    pub(crate) event: Option<MoveEvent>,
 }
 
 fn respond(writer: &mut impl Write, code: u8) -> io::Result<()> {
@@ -255,15 +261,24 @@ fn available(file: &File) -> io::Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
+// Zero cells and negative pixels. Older upload-v1 readers clamp this to
+// the origin, preserving their normal drop behavior.
+const PASTE_POSITION: [u8; 16] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
 fn receive(input: &mut impl Read, reply: &mut impl Write) -> Result<Staged> {
     let event = read_position(input)?;
     receive_files(input, reply, event)
 }
 
-fn read_position(input: &mut impl Read) -> io::Result<MoveEvent> {
+fn read_position(input: &mut impl Read) -> io::Result<Option<MoveEvent>> {
     let mut position = [0; 16];
     input.read_exact(&mut position)?;
-    Ok(MoveEvent {
+    if position == PASTE_POSITION {
+        return Ok(None);
+    }
+    Ok(Some(MoveEvent {
         cell_x: u32::from_le_bytes(position[..4].try_into().unwrap()),
         cell_y: u32::from_le_bytes(position[4..8].try_into().unwrap()),
         pixel_x: i32::from_le_bytes(position[8..12].try_into().unwrap()).max(0),
@@ -272,13 +287,13 @@ fn read_position(input: &mut impl Read) -> io::Result<MoveEvent> {
             copy: true,
             ..Default::default()
         },
-    })
+    }))
 }
 
 fn receive_files(
     input: &mut impl Read,
     reply: &mut impl Write,
-    event: MoveEvent,
+    event: Option<MoveEvent>,
 ) -> Result<Staged> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("teal-drop-");
@@ -350,7 +365,7 @@ pub(crate) fn serve(
         .context("viewer disconnected")?;
     respond(&mut output, 1)?;
     if direction == Direction::Download {
-        let position = read_position(&mut input)?;
+        let position = read_position(&mut input)?.context("drag requires a pointer position")?;
         let (reply, response) = mpsc::channel();
         ensure!(
             events.send_event(SessionEvent::Attachment(OwnerRequest::Drag {
@@ -388,6 +403,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_upload_preserves_files_without_a_drop_target() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("report '日本語'.bin");
+        std::fs::write(&path, b"\0\xff")?;
+        let ticket = Ticket::new()?;
+        let mut wire = Vec::new();
+        let alive = Arc::new(());
+        send(
+            &mut wire,
+            &mut &[1; 3][..],
+            ticket,
+            std::slice::from_ref(&path),
+            None,
+            Arc::downgrade(&alive),
+        )?;
+        let mut input = wire.as_slice();
+        assert_eq!(Ticket::read(&mut input)?, ticket);
+        let batch = receive(&mut input, &mut io::sink())?;
+        assert_eq!(batch.event, None);
+        assert_ne!(batch.paths[0], path);
+        assert_eq!(batch.paths[0].file_name(), path.file_name());
+        assert_eq!(std::fs::read(&batch.paths[0])?, b"\0\xff");
+        Ok(())
+    }
+
+    #[test]
     fn arbitrary_binary_files_keep_names_and_lifetime() -> Result<()> {
         let source = tempfile::tempdir()?;
         let path = source.path().join("hello '日本語'.unknown");
@@ -413,13 +454,13 @@ mod tests {
             &mut &[1; 5][..],
             ticket,
             &[path.clone(), empty, path.clone()],
-            event,
+            Some(event),
             Arc::downgrade(&alive),
         )?;
         let mut input = wire.as_slice();
         assert_eq!(Ticket::read(&mut input)?, ticket);
         let batch = receive(&mut input, &mut io::sink())?;
-        assert_eq!(batch.event, event);
+        assert_eq!(batch.event, Some(event));
         assert_eq!(batch.paths.len(), 3);
         assert_ne!(batch.paths[0], batch.paths[2]);
         assert_eq!(batch.paths[0].file_name(), path.file_name());

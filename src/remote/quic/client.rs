@@ -317,7 +317,7 @@ mod tests {
         let mut uploader = second.updates.uploader(&second.process, "unused").unwrap();
         uploader.start(
             &[source],
-            crate::terminal::kitty::dnd::MoveEvent {
+            Some(crate::terminal::kitty::dnd::MoveEvent {
                 cell_x: 1,
                 cell_y: 2,
                 pixel_x: 9,
@@ -326,7 +326,7 @@ mod tests {
                     copy: true,
                     ..Default::default()
                 },
-            },
+            }),
         )?;
         let OwnerRequest::Transfer {
             ticket,

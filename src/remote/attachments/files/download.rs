@@ -153,7 +153,7 @@ fn read_offer(
         ensure!(dnd_source::valid_mime(&mime), "invalid MIME name");
         let data = if mime.eq_ignore_ascii_case(URIS) {
             ensure!(staged.is_none(), "duplicate URI list");
-            let batch = receive_files(input, output, position)?;
+            let batch = receive_files(input, output, Some(position))?;
             let uris = crate::input::clipboard::file_uris(&batch.paths);
             staged = Some(batch);
             mime = URIS.to_vec();
