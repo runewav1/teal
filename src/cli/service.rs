@@ -54,8 +54,18 @@ fn bootstrap_quic(
 pub(super) fn run(args: &[String]) -> Result<u8> {
     match super::args::command_args(args).as_slice() {
         ["--run-child"] => run_child()?,
+        ["edit"] => super::edit_sessions::run(None)?,
         ["__bootstrap"] => bootstrap_remote()?,
         ["__list"] => list_service()?,
+        ["__sessions"] => print!("{}", describe_sessions()?),
+        ["__rename"] => {
+            let mut input = String::new();
+            io::stdin()
+                .lock()
+                .take(control::MAX_REQUEST as u64 + 1)
+                .read_to_string(&mut input)?;
+            print!("{}", rename_sessions(&input)?);
+        }
         ["__kill"] => kill_remote()?,
         ["__stop"] => {
             // An absent service is already stopped. Never bootstrap it here.
@@ -152,14 +162,43 @@ fn service_request(command: &str) -> Result<String> {
     control::request_service(command)?.context("Teal service is not running")
 }
 
+pub(super) fn describe_sessions() -> Result<String> {
+    let mut output = String::new();
+    pages("describe", |rows| {
+        output.push_str(rows);
+        ensure!(
+            output.len() <= crate::remote::ssh::MAX_RESPONSE,
+            "session list is too large"
+        );
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+pub(super) fn rename_sessions(input: &str) -> Result<String> {
+    let request = format!("rename\n{input}");
+    ensure!(
+        request.len() <= control::MAX_REQUEST,
+        "too many renames in one edit"
+    );
+    service_request(&request)
+}
+
 fn list_service() -> Result<()> {
+    pages("list", |rows| {
+        print!("{rows}");
+        Ok(())
+    })
+}
+
+fn pages(command: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Result<()> {
     let mut cursor = String::new();
     loop {
-        let Some(page) = control::request_service(&format!("list\n{cursor}"))? else {
+        let Some(page) = control::request_service(&format!("{command}\n{cursor}"))? else {
             return Ok(());
         };
         let (next, rows) = page.split_once('\n').context("invalid PTY list reply")?;
-        print!("{rows}");
+        emit(rows)?;
         if next.is_empty() {
             break;
         }
@@ -476,7 +515,7 @@ fn new_pane(
     let id = sessions::allocate(last_id, panes)?;
     let session =
         Session::spawn_headless_with_id(grid, events.clone(), config, None, Some(id), Some(theme))?;
-    panes.insert(id, Pane::new(id, session));
+    panes.insert(id, Pane::new(id, session)?);
     Ok(id)
 }
 
@@ -505,20 +544,27 @@ fn pane_command(
         close_pane(panes, id);
         return Ok(String::new());
     }
-    if let Some(cursor) = command.strip_prefix("list\n") {
+    if let Some(input) = command.strip_prefix("rename\n") {
+        return Ok(sessions::rename(panes, input)?.to_string());
+    }
+    if let Some((kind @ ("list" | "describe"), cursor)) = command.split_once('\n') {
         let lower = if cursor.is_empty() {
             Unbounded
         } else {
             Excluded(cursor.parse::<PtyId>()?)
         };
         // Keep each reply under the private control protocol's frame limit.
-        const PAGE_SIZE: usize = 48;
+        const PAGE_SIZE: usize = 40;
         let mut page = panes.range((lower, Unbounded)).peekable();
         let mut rows = String::new();
         let mut last = None;
         for (id, pane) in page.by_ref().take(PAGE_SIZE) {
             use std::fmt::Write as _;
-            let _ = writeln!(rows, "{}", pane.name);
+            if kind == "describe" {
+                let _ = writeln!(rows, "{}", pane.describe(*id));
+            } else {
+                let _ = writeln!(rows, "{}", pane.name);
+            }
             last = Some(id);
         }
         let next = if page.peek().is_some() {

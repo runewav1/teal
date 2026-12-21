@@ -283,6 +283,7 @@ Profile keys:
             "\
 Usage: teal +ssh HOST [--id NAME]
        teal +ssh HOST --list
+       teal +ssh HOST --edit
        teal +ssh HOST --kill <NAME|*>
        teal +ssh HOST --stop
 
@@ -302,10 +303,15 @@ The initial snapshot must arrive within two minutes. Remote shell startup
 scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
-Closing the window disconnects the viewer and leaves the remote shell running.
+When you disconnect, shells that received input or were renamed stay running.
+Untouched shells are discarded. New sessions have numeric names.
 
 Session management:
   --list       List sessions on HOST
+  --edit       Rename sessions in your local editor without attaching.
+               Edit name fields, save and exit. Use a waiting editor command
+               (editor setting, VISUAL or EDITOR). Deleting a section does
+               not end a session. Use the new name with --id or --kill.
   --kill NAME  End one session
   --kill '*'   End all sessions and leave the service running
   --stop       Stop the SSH user's service and end all its sessions"
@@ -336,8 +342,8 @@ Teal's quick terminal is not implemented yet."
         }
         Action::Service => {
             "\
-Usage: teal +service
-Internal headless service control for Teal's +ssh path."
+Usage: teal +service edit
+Edit this machine's running session names. For a remote host use +ssh HOST --edit."
         }
         Action::Quit => {
             "\

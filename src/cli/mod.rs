@@ -25,6 +25,7 @@
 pub mod args;
 
 mod edit_config;
+mod edit_sessions;
 mod exec;
 mod explain_config;
 mod help;
@@ -285,18 +286,19 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
                     }
                 }
                 RemoteCommand::List { host } => {
-                    let output = remote_request(host, "__list", &[])?;
+                    let output = management(host)?.request("__list", &[])?;
                     std::io::Write::write_all(&mut std::io::stdout(), &output)?;
                 }
+                RemoteCommand::Edit { host } => edit_sessions::run(Some(host))?,
                 RemoteCommand::Kill { host, target } => {
                     let input = match target {
                         Some(name) => format!("{name}\n"),
                         None => "*\n".to_owned(),
                     };
-                    remote_request(host, "__kill", input.as_bytes())?;
+                    management(host)?.request("__kill", input.as_bytes())?;
                 }
                 RemoteCommand::Stop { host } => {
-                    remote_request(host, "__stop", &[])?;
+                    management(host)?.request("__stop", &[])?;
                 }
             }
             Ok(0)
@@ -309,17 +311,12 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     }
 }
 
-fn remote_request(host: &str, command: &str, input: &[u8]) -> Result<Vec<u8>> {
-    crate::remote::ssh::request(
-        host,
-        command,
-        input,
-        crate::config::Config::load().app.ssh_backend,
-        crate::remote::prompt::Prompt::Terminal,
-    )
+fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {
+    crate::remote::ssh::Management::new(host, crate::config::Config::load().app.ssh_backend)
 }
 
-const SSH_USAGE: &str = "usage: teal +ssh HOST [--id NAME | --list | --kill <NAME|*> | --stop]";
+const SSH_USAGE: &str =
+    "usage: teal +ssh HOST [--id NAME | --list | --edit | --kill <NAME|*> | --stop]";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {
@@ -327,6 +324,9 @@ pub(crate) enum RemoteCommand<'a> {
         id: Option<crate::attachment::SessionName>,
     },
     List {
+        host: &'a str,
+    },
+    Edit {
         host: &'a str,
     },
     Stop {
@@ -358,6 +358,7 @@ fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
             id: Some(flag[5..].parse()?),
         },
         [host, "--list"] | ["--list", host] => RemoteCommand::List { host },
+        [host, "--edit"] | ["--edit", host] => RemoteCommand::Edit { host },
         [host, "--stop"] | ["--stop", host] => RemoteCommand::Stop { host },
         [host, "--kill", target] | ["--kill", target, host] => RemoteCommand::Kill {
             host,
@@ -372,6 +373,7 @@ fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
     let host = match &command {
         RemoteCommand::Attach { host, .. }
         | RemoteCommand::List { host }
+        | RemoteCommand::Edit { host }
         | RemoteCommand::Stop { host }
         | RemoteCommand::Kill { host, .. } => *host,
     };

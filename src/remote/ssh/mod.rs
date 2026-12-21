@@ -69,18 +69,28 @@ pub(crate) fn command(host: &str, selection: Selection) -> Result<Command> {
     ssh_command(host, &bridge_command(selection))
 }
 
-pub(crate) fn request(
-    host: &str,
-    subcommand: &str,
-    input: &[u8],
-    backend: SshBackend,
-    prompt: Prompt,
-) -> Result<Vec<u8>> {
-    validate(host)?;
-    let command = service_command(subcommand);
-    match backend {
-        SshBackend::Embedded => embedded::request(host, command, input, prompt),
-        SshBackend::OpenSsh => system_request(host, &command, input),
+/// Keep the authenticated client alive between fetching a list and saving it.
+pub(crate) struct Management<'a> {
+    host: &'a str,
+    session: Option<Arc<embedded::Session>>,
+}
+
+impl<'a> Management<'a> {
+    pub fn new(host: &'a str, backend: SshBackend) -> Result<Self> {
+        validate(host)?;
+        let session = match backend {
+            SshBackend::Embedded => Some(embedded::management_session(host)?),
+            SshBackend::OpenSsh => None,
+        };
+        Ok(Self { host, session })
+    }
+
+    pub fn request(&self, subcommand: &'static str, input: &[u8]) -> Result<Vec<u8>> {
+        let command = service_command(subcommand);
+        match &self.session {
+            Some(session) => embedded::run_request(session, command, input, Prompt::Terminal),
+            None => system_request(self.host, &command, input),
+        }
     }
 }
 

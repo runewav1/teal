@@ -163,27 +163,12 @@ pub(super) struct Bootstrap {
     pub(super) prompt: Prompt,
 }
 
-pub(super) fn request(
-    host: &str,
-    command: String,
-    input: &[u8],
-    prompt: Prompt,
-) -> Result<Vec<u8>> {
+pub(super) fn management_session(host: &str) -> Result<Arc<Session>> {
     let target = Target::load(host).context(AttachError::Unsupported)?;
-    request_target(target, command, input, prompt)
+    Ok(Session::acquire(target))
 }
 
-fn request_target(
-    target: Target,
-    command: String,
-    input: &[u8],
-    prompt: Prompt,
-) -> Result<Vec<u8>> {
-    let session = Session::acquire(target);
-    run_request(&session, command, input, prompt)
-}
-
-fn run_request(
+pub(super) fn run_request(
     session: &Arc<Session>,
     command: String,
     input: &[u8],
