@@ -26,8 +26,8 @@ Teal's configuration and resource directory is `~/.config/teal/`.
 
 On Windows, this directory is `~/.teal/` instead.
 
-Other than that, the structure and organization of the directories across
-all platforms are (and likely will be) the same. 
+Other than that, the structure and organization of the subdirectories within
+that directory across all platforms are (and likely will be) the same. 
 
 Complete documentation of Teal's configuration options and their effects
 is coming soon (I promise). 
@@ -84,13 +84,16 @@ and/or modified/re-implemented):
 - bash
 - Powershell
 
+Using this shell integration, we also get working directory inheritance (configurable)
+for terminal splits, and the future, we can even show notifications, status, etc.
+
 #### Action Terminals
 
 One of the more unique features of Teal are action terminals (which can also be known
 as or addressed as pop-ups, if you come from `tmux`, which is similar). 
 
 Action terminals can run any shell script (which means it can pretty much run anything
-else through that script), and can be used to design custom keybinds for any sort of action.
+else through that script), and can be used to design custom key-binds for any sort of action.
 
 A couple of such use cases, as I tend to use (since I have avoided implementing additionally
 GUI components) is creating a command palette by piping the Teal CLI's actions list
@@ -113,22 +116,129 @@ Or, render an image using `chafa`, presenting your `fastfetch`, run a specific c
 ### +ssh
 
 `teal +ssh` is a sort of complex mechanism you can use in place of regular OpenSSH.
-Of course, as a terminal emulator Teal works perfectly fine when you use OpenSSH, so 
-no worries there. 
+Of course, as a terminal emulator Teal works perfectly fine when you use whatever else, so 
+no worries there if you want to stick with what you have.
 
 Teal's ssh utility, given that both the host and the client device have Teal installed, provides
 persistent PTYs that can be detached from and reconnected to, *without* the need
-for an intermediate multiplexer like tmuxCa n or [zellij](https://github.com/zellij-org/zellij). 
+for an intermediate multiplexer like [tmux](https://github.com/tmux/tmux) or [zellij](https://github.com/zellij-org/zellij). 
 
 Teal implements it's own ssh client and server embedded within the same binary. It does
-so using [[
+so using [russh](https://github.com/Eugeny/russh). Teal will try using QUIC (via [quinn](https://github.com/quinn-rs/quinn)) as the transport protocol if possible,
+but will fallback to using TCP (wrapping system SSH if available) when it's not. 
+
+The PTY will send bytes directly to the client of that connection. The terminal parses and
+renders as usual, so practically speaking, it's just like the regular old ssh you know. The 
+difference is in that you can *detach* from this session by either closing the terminal
+or using a key-bind. When you do so, the connection is closed, but the service on the host
+still holds the PTYs, so you're able to simply drop back in.
+
+Now, a common concern (and valid, might I add) is that if the PTY has output *after*
+the client detaches, you have to flood the bytes back into the client unchanged,
+which is... not very performant, and quite fragile. In order to keep future attachments
+fast, Teal's service runs a headless terminal core (mirroring the client's own VT parser
+and state machine) that consumes a duplicate byte stream at all times. 
+
+When a client needs to connect again, the service provides a snapshot of the
+viewport that the client needs to render so you drop in exactly where the PTY is
+and without delay of additional parsing. 
+
+Now of course, this would mean we lose the intermediate scroll-back, right? Absolutely
+not. Teal will lazily fill the scroll-back history in increments, which prevents
+responsiveness regressions after fresh reconnections, and gives you the history
+you might want to see pretty quickly. 
+
+We also support tmp scaffolding of drag/drops on remotes, which allows
+you to drag a file onto a remote terminal and work with that file
+using it's path remotely (transfers the file automatically and
+pastes the path). I won't get into the details there.
+
+## Development
+
+Development is rather straightforward. To build the application:
+
+```shell
+cargo build --release
+```
+
+There are thousands of tests, and a few benchmarks. You can run them targeted of course, but for the most part we tend to run all tests to ensure one thing that might effect something else doesn't cause
+a domino effect (and in the case that it does, where it shouldn't, we should fix it):
+
+```shell
+cargo test
+```
+
+There are quite a few environment variables you can use to help debug issues related to specific domains:
+
+```shell 
+TEAL_KEY_DEBUG=1 # All platforms
+TEAL_SCROLL_DEBUG=1 # All platforms
+TEAL_SCROLLBACK_DEBUG=1 # All platforms
+TEAL_RENDER_DEBUG=1 # Windows
+TEAL_DX12_DEBUG=1 # Windows
+TEAL_VULKAN_DEBUG=1 # Linux
+TEAL_VULKAN_VALIDATION=1 # Linux
+```
+
+These are presence based flags. Setting to 0 will still enable them, so the variables must be removed to disable them.
+
+There are also performance/behavior overrides:
+
+```shell
+TEAL_SIMD=0 # All platforms; forces scalar scanning for perf comparisons
+TEAL_RENDER_CACHE=0 # All platforms; disables pane geometry caching (forces rebuilds)
+TEAL_IME=0 # All platforms; disables input method handling
+TEAL_WIDE_ZOOM=1 # All platforms; expands font zoom from 6-32 to 2-128
+TEAL_FRAME_DUMP=<path> # Linux; Saves the first frame containing glyphs as PPM
+TEAL_LINUX_FORCE_COMPOSITE=1 # Linux; forces isolated-layer compositing for every pane
+```
+
+There are also various config overrides for specific keys (cursor trail and associated configurable options, backdrop, opacity, tint, theme, etc.). 
+
+You can also override the configuration path, runtime directory (Unix), and the installed resources directory:
+
+``` shell
+TEAL_CONFIG # override the configuration file path
+TEAL_RESOURCES_DIR # override the installed resources directory
+TEAL_RUNTIME_DIR # Override the Unix runtime directory used for local sockets.
+```
 
 
+### OpenConsole
 
+As you might know, on Windows the inbox host for PTYs is sort of slow; in order to perform well (and even receive throughput to parse quickly), Teal needs OpenConsole.exe and ConPTY.dll beside it. The Scoop installation method (not published yet) would handle this, but if you're developing locally there's a nice script to drop in the necessary binaries in the release profile build directory:
 
+```shell
+# from the repository root
+./scripts/fetch-conpty.ps1
+```
 
+The vendored portable-pty crate is compatible *with and without* those binaries, so if you launch the application without those binaries you might not find anything wrong unless your use case is particularly
+stressful. It's suggested to use them, though. 
 
+## Why (and Philosophy)
 
+I wouldn't say there is anything particularly wrong, bad, or slow about any of the mature terminals that exist and are available today. Kitty is great, Ghostty is great, Alacritty is very fast (I dare not speak further), and WezTerm is a very good example of a capable, extensible, malleable cross-platform terminal.
 
+But they weren't for me, and (no offense), their teams have their own vision and prioritize different
+features over others.
 
+Teal began as a 1:1 semantic and logical port of Ghostty to Rust. When you see the repository structure,
+you will see that it has very familiar file names and implementation patterns, because, well, that's what it is. Agent-driven, nonetheless, so it likely has much room to improve.
 
+Since then a lot of work has been put in, and a lot of design decisions, structural changes, refinements, improvements, so on and so forth. But at the core is the idea of minimalism, that the terminal
+can and should be self-sufficient. A GUI is not necessary in order to provide additional features. 
+
+I really do like Rex's idea of removing multiplexers in favor of directly rendered persistent sessions, and
+perhaps that was my motivation to implement the same here. 
+
+You'll also notice that Teal has no separate binaries for things like a client or server. That's because it's designed to function as both, regardless. My belief is if you can get everything in within a reasonable size,
+there's no point designing additional repositories or build paths for various clients/servers, and both can be one. Plus, that means you won't have to go out of your way to install either one when it's missing (it can't be missing). 
+
+## What's Next?
+
+To be honest, I'm not entirely sure. It's interesting to see new ideas and new protocols come out, and I will
+try to support them all (if they make sense and gain any traction). There's a lot to finish up in terms of more common things, like Sixel, or getting Kitty's protocols finished up (drag and drop especially, which sort of works right now).. 
+
+But I intend to continue to polish, improve, and strengthen Teal, such that it is deserving to be a daily
+driver for most, if not all people.
