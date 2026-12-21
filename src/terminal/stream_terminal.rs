@@ -2084,7 +2084,11 @@ impl Handler {
         let mut out = Vec::new();
         let event = {
             let terminal = self.terminal_mut();
-            kitty_dnd::handle_command(&mut terminal.kitty_dnd, &mut out, &value)
+            if terminal.drag_source.command(&value, &mut out) {
+                None
+            } else {
+                kitty_dnd::handle_command(&mut terminal.kitty_dnd, &mut out, &value)
+            }
         };
 
         if !out.is_empty() {
@@ -6496,6 +6500,36 @@ mod tests {
     }
 
     // ---- Drag and drop ---------------------------------------------------
+
+    #[test]
+    fn kitty_drag_source_requires_a_gesture_and_serves_multiple_types() {
+        reset();
+        let mut t = terminal(80, 24);
+        let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
+        s.next_slice(b"\x1b]72;t=o:x=1:i=9\x1b\\");
+        let (_, request, rx) = t
+            .drag_source
+            .begin(kitty_dnd::MoveEvent {
+                cell_x: 1,
+                cell_y: 2,
+                pixel_x: 10,
+                pixel_y: 40,
+                operations: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(request, b"\x1b]72;t=o:x=1:y=2:X=10:Y=40:i=9\x1b\\");
+        s.next_slice(b"\x1b]72;t=o:o=3:m=1;text/pl\x1b\\\x1b]72;t=o:m=0;ain image/png\x1b\\");
+        s.next_slice(b"\x1b]72;t=p:x=0;YWJj\x1b\\\x1b]72;t=p:x=0\x1b\\\x1b]72;t=P:x=-1\x1b\\");
+        expect_write("\x1b]72;t=E:i=9:m=0;OK\x1b\\\x1b]72;t=e:x=5:y=1:i=9\x1b\\");
+        assert!(rx.try_recv().is_err());
+        s.next_slice(b"\x1b]72;t=e:y=1;AP8\x1b\\\x1b]72;t=e:y=1\x1b\\");
+        let offer = rx.try_recv().unwrap();
+        assert_eq!(offer.operations.protocol_value(), 3);
+        assert_eq!(offer.items[0].data, b"abc");
+        assert_eq!(offer.items[1].data, [0, 255]);
+        s.next_slice(b"\x1b]72;t=o:x=2\x1b\\");
+        assert!(!t.drag_source.registered());
+    }
 
     #[test]
     fn kitty_dnd_query_response() {

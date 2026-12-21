@@ -13,6 +13,7 @@ pub mod dnd;
 mod dnd_command;
 mod dnd_drop;
 mod dnd_response;
+pub(crate) mod dnd_source;
 #[cfg(test)]
 mod dnd_test;
 pub mod graphics;

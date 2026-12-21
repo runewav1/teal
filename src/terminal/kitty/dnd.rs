@@ -28,11 +28,8 @@
 //!     keys) are answered with EINVAL. A remote client (e.g. over
 //!     ssh) can still receive text drops; only file-content transfer
 //!     is unavailable.
-//!   * The terminal never initiates drags (drag out): enabling and
-//!     disabling offers (t=o:x=1, t=o:x=2) are accepted and ignored,
-//!     and since the terminal never sends a drag start request a
-//!     conforming client never offers a drag. Direct offers (t=o:x=0)
-//!     and drag data/start commands (t=p, t=P) are refused with EPERM.
+//!   * Drag offers are handled separately by `dnd_source`. Teal's remote
+//!     service stages files over its authenticated transfer channel.
 //!
 //! These are on purpose forever:
 //!

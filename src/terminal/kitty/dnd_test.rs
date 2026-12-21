@@ -500,7 +500,7 @@ fn remote_transfer_requests_refused() {
 }
 
 #[test]
-fn drag_out_refused() {
+fn unsolicited_drag_out_refused() {
     let mut h = Harness::new();
 
     // Enabling and disabling offers is accepted silently and allocates
@@ -513,11 +513,11 @@ fn drag_out_refused() {
     // Offering a drag is refused.
     assert_eq!(None, h.command(b"t=o:x=1", None));
     assert_eq!(None, h.command(b"t=o:o=3", Some(b"text/plain")));
-    h.expect_output("\x1b]72;t=E:m=0;EPERM:drag out is not supported by this terminal\x1b\\");
+    h.expect_output("\x1b]72;t=E:m=0;EPERM:no active drag gesture\x1b\\");
 
     // Starting a drag is refused, echoing the command's client id.
     assert_eq!(None, h.command(b"t=P:x=-1:i=9", None));
-    h.expect_output("\x1b]72;t=E:i=9:m=0;EPERM:drag out is not supported by this terminal\x1b\\");
+    h.expect_output("\x1b]72;t=E:i=9:m=0;EPERM:no active drag gesture\x1b\\");
     assert!(h.state.is_none());
 }
 

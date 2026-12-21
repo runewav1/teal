@@ -133,6 +133,7 @@ pub struct Terminal {
     /// Kitty drag and drop protocol state. Allocated when a client registers
     /// with `t=a` and freed when it unregisters.
     pub kitty_dnd: Option<Box<kitty::dnd::State>>,
+    pub(crate) drag_source: kitty::dnd_source::Source,
 
     /// Packed terminal flags.
     pub flags: Flags,
@@ -636,6 +637,7 @@ impl Terminal {
             mouse_shape: mouse::Shape::Text,
             glyph_glossary: glyph::Glossary::new(),
             kitty_dnd: None,
+            drag_source: Default::default(),
             flags: Flags::default(),
             cursor_positioned_by_client: 0,
         };
@@ -3883,6 +3885,7 @@ impl Terminal {
         self.title_stack.clear();
         self.rendition_stack.clear();
         self.glyph_glossary.clear_and_free();
+        self.drag_source = Default::default();
         if let Some(dnd) = self.kitty_dnd.as_mut() {
             dnd.chunking = kitty::dnd::Chunking::default();
         }

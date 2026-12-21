@@ -87,11 +87,8 @@ pub fn handle_command(slot: &mut Option<Box<State>>, out: &mut Vec<u8>, v: &OSC)
 
         command::EventType::Request => data_request(slot.as_deref_mut(), out, meta, v.terminator),
 
-        // Drag source control. Enabling (x=1, with an optional
-        // machine ID payload) and disabling (x=2) offers are
-        // accepted and ignored since the terminal never requests a
-        // drag start. Offering a MIME list (x=0) for a new drag is
-        // refused since drag-out is not implemented.
+        // The independent source state handles authorized gestures first.
+        // Reject unsolicited source commands, including after button-up.
         command::EventType::Offer => {
             if meta.cell_x == 0 {
                 refuse_drag_out(out, meta, v.terminator);
@@ -99,15 +96,11 @@ pub fn handle_command(slot: &mut Option<Box<State>>, out: &mut Vec<u8>, v: &OSC)
             None
         }
 
-        // Drag-out data and start commands. A conforming client
-        // never sends these because the terminal never requests a
-        // drag start, but refuse them properly if one does.
         command::EventType::Present | command::EventType::StartDrag => {
             refuse_drag_out(out, meta, v.terminator);
             None
         }
 
-        // Responses to drag-out requests the terminal never makes.
         command::EventType::DragEvent
         | command::EventType::DragError
         | command::EventType::RemoteData => None,
@@ -253,8 +246,7 @@ fn data_request(
     }
 }
 
-/// Refuse a drag-out command with an error, since ghostty does not
-/// implement the terminal side of client-initiated drags yet.
+/// No matching native gesture.
 fn refuse_drag_out(out: &mut Vec<u8>, meta: Metadata, terminator: Terminator) {
     response::encode_error(
         out,
@@ -262,7 +254,7 @@ fn refuse_drag_out(out: &mut Vec<u8>, meta: Metadata, terminator: Terminator) {
         RequestKeys::default(),
         meta.client_id,
         Errno::Eperm,
-        b"drag out is not supported by this terminal",
+        b"no active drag gesture",
         terminator,
     );
 }
