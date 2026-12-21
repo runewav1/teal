@@ -206,7 +206,14 @@ By default the action uses the calling pane's Teal process and that window's cur
 Inside an action terminal, it submits one result for the originating pane on successful exit.
 Use --paste to return UTF-8 text (up to 1 MiB) without submitting it.
 Text with line breaks or tabs requires bracketed paste in the originating application.
-Scripts can use TEAL_EXE, TEAL_ACTION_SHELL, and TEAL_ACTION_CWD (when known).
+Action scripts run locally. Use TEAL_EXE to call the same Teal executable.
+TEAL_ACTION_NAME and TEAL_ACTION_DIR identify the script.
+TEAL_ACTION_ORIGIN and TEAL_ACTION_TAB are pane and tab IDs within the window.
+TEAL_ACTION_COLS and TEAL_ACTION_ROWS describe the original pane.
+TEAL_ACTION_SHELL identifies a local program; TEAL_ACTION_HOST identifies an SSH target.
+TEAL_ACTION_CWD is the original directory when known (possibly remote).
+TEAL_ACTION_TITLE and TEAL_ACTION_LINK contain the title and hovered link when available
+  (up to 4096 bytes each). Treat terminal-provided values as data; quote them in scripts.
 In PowerShell, use a pipeline or pipe a direct submission to Out-Null so it finishes before the script exits."
         }
         Action::EditConfig => {

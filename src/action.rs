@@ -553,10 +553,19 @@ impl Context<'_> {
                             focused.is_remote_viewer().then(|| focused.program.clone())
                         }))
                     } else if let Action::RunAction(name) = action {
-                        launch.cwd = focused.cwd();
+                        let cwd = focused.cwd();
+                        let remote = focused.is_remote_viewer();
+                        // Remote paths are metadata only; scripts run locally.
+                        launch.cwd = if remote { None } else { cwd.clone() };
                         Launch::Script(Script {
                             name: name.clone(),
                             program: focused.program.clone(),
+                            remote,
+                            cwd,
+                            tab: workspace.tabs()[workspace.active_tab_index()].id.get(),
+                            grid: focused.grid_size(),
+                            title: focused.title(),
+                            link: self.link_text.map(str::to_owned),
                             available: available_ids(
                                 workspace,
                                 self.renderer.is_some(),

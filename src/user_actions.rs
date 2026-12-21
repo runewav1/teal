@@ -20,6 +20,12 @@ const DIR_ENV: &str = "TEAL_ACTION_DIR";
 const ORIGIN_ENV: &str = "TEAL_ACTION_ORIGIN";
 const SHELL_ENV: &str = "TEAL_ACTION_SHELL";
 const CWD_ENV: &str = "TEAL_ACTION_CWD";
+const HOST_ENV: &str = "TEAL_ACTION_HOST";
+const TAB_ENV: &str = "TEAL_ACTION_TAB";
+const COLS_ENV: &str = "TEAL_ACTION_COLS";
+const ROWS_ENV: &str = "TEAL_ACTION_ROWS";
+const TITLE_ENV: &str = "TEAL_ACTION_TITLE";
+const LINK_ENV: &str = "TEAL_ACTION_LINK";
 const EXE_ENV: &str = "TEAL_EXE";
 
 pub(crate) fn clear_context(builder: &mut CommandBuilder) {
@@ -32,6 +38,12 @@ pub(crate) fn clear_context(builder: &mut CommandBuilder) {
             ORIGIN_ENV,
             SHELL_ENV,
             CWD_ENV,
+            HOST_ENV,
+            TAB_ENV,
+            COLS_ENV,
+            ROWS_ENV,
+            TITLE_ENV,
+            LINK_ENV,
             EXE_ENV,
         ] {
             builder.env_remove(key);
@@ -110,20 +122,25 @@ pub(crate) struct Script {
     pub(crate) name: String,
     pub(crate) program: OsString,
     pub(crate) available: String,
+    pub(crate) remote: bool,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) tab: u64,
+    pub(crate) grid: (u16, u16),
+    pub(crate) title: Option<String>,
+    pub(crate) link: Option<String>,
 }
 
 impl Launch {
     pub(crate) fn build(
         self,
         origin: PaneId,
-        cwd: Option<&Path>,
         configure: impl FnOnce(CommandBuilder) -> CommandBuilder,
     ) -> Result<(CommandBuilder, Running)> {
         match self {
             Self::Script(script) => {
                 let (builder, dir) = script.command()?;
                 let mut builder = configure(builder);
-                let action = script.prepare(&mut builder, dir, origin, cwd)?;
+                let action = script.prepare(&mut builder, dir, origin)?;
                 Ok((builder, action))
             }
             Self::EditSessions(host) => {
@@ -177,7 +194,6 @@ impl Script {
         builder: &mut CommandBuilder,
         dir: PathBuf,
         origin: PaneId,
-        cwd: Option<&Path>,
     ) -> Result<Running> {
         let result = tempfile::Builder::new().prefix("teal-action-").tempdir()?;
         builder.env(RESULT_ENV, result.path().join("result"));
@@ -185,9 +201,26 @@ impl Script {
         builder.env(NAME_ENV, self.name);
         builder.env(DIR_ENV, dir);
         builder.env(ORIGIN_ENV, origin.get().to_string());
-        builder.env(SHELL_ENV, self.program);
+        builder.env(TAB_ENV, self.tab.to_string());
+        builder.env(COLS_ENV, self.grid.0.to_string());
+        builder.env(ROWS_ENV, self.grid.1.to_string());
+        if self.remote {
+            builder.env(HOST_ENV, self.program);
+            builder.env_remove(SHELL_ENV);
+        } else {
+            builder.env(SHELL_ENV, self.program);
+            builder.env_remove(HOST_ENV);
+        }
+        for (key, value) in [(TITLE_ENV, self.title), (LINK_ENV, self.link)] {
+            // Terminal output can contain arbitrary, very large strings.
+            if let Some(value) = value.filter(|s| s.len() <= 4096 && !s.contains('\0')) {
+                builder.env(key, value);
+            } else {
+                builder.env_remove(key);
+            }
+        }
         builder.env(EXE_ENV, std::env::current_exe()?);
-        if let Some(cwd) = cwd {
+        if let Some(cwd) = self.cwd {
             builder.env(CWD_ENV, cwd);
         } else {
             builder.env_remove(CWD_ENV);
@@ -276,6 +309,40 @@ fn persist_result(path: &Path, parts: &[&[u8]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_receive_origin_metadata_without_inheriting_stale_values() {
+        let mut cmd = CommandBuilder::new("demo");
+        cmd.env(SHELL_ENV, "stale");
+        cmd.env(LINK_ENV, "stale");
+        let script = Script {
+            name: "demo".into(),
+            program: "user@host".into(),
+            remote: true,
+            cwd: Some("/remote/path".into()),
+            tab: 3,
+            grid: (110, 42),
+            title: Some("日本語".into()),
+            link: Some("x".repeat(4097)),
+            available: String::new(),
+        };
+        let _running = script
+            .prepare(&mut cmd, "demo".into(), PaneId::FIRST)
+            .unwrap();
+        for (key, value) in [
+            (HOST_ENV, "user@host"),
+            (CWD_ENV, "/remote/path"),
+            (TAB_ENV, "3"),
+            (COLS_ENV, "110"),
+            (ROWS_ENV, "42"),
+            (TITLE_ENV, "日本語"),
+        ] {
+            assert_eq!(cmd.get_env(key), Some(std::ffi::OsStr::new(value)));
+        }
+        assert!(cmd.get_env(SHELL_ENV).is_none() && cmd.get_env(LINK_ENV).is_none());
+        clear_context(&mut cmd);
+        assert!(cmd.get_env(HOST_ENV).is_none() && cmd.get_env(TITLE_ENV).is_none());
+    }
 
     #[test]
     fn session_editor_is_a_builtin_action() {
