@@ -21,6 +21,7 @@ pub(crate) use embedded::{benchmark_host, parse_bootstrap_response};
 
 pub(crate) const START_FAILED: u8 = 125;
 pub(crate) const MAX_RESPONSE: usize = 64 * 1024;
+const MAX_DIAGNOSTIC: usize = 2048;
 const MISSING_TEAL: i32 = 127;
 
 pub(crate) fn validate(host: &str) -> Result<()> {
@@ -87,11 +88,64 @@ impl<'a> Management<'a> {
 
     pub fn request(&self, subcommand: &'static str, input: &[u8]) -> Result<Vec<u8>> {
         let command = service_command(subcommand);
-        match &self.session {
+        let result = match &self.session {
             Some(session) => embedded::run_request(session, command, input, Prompt::Terminal),
             None => system_request(self.host, &command, input),
+        };
+        if matches!(subcommand, "__sessions" | "__rename")
+            && let Err(error) = &result
+            && let Some(failure) = error.downcast_ref::<CommandFailure>()
+        {
+            if failure.detail.contains("unknown service request") {
+                anyhow::bail!(
+                    "The running Teal service on {} is too old to edit sessions. \
+                     Check `teal +ssh {} --list` and save any work before running \
+                     `teal +ssh {} --stop` (ends all sessions). Reconnect to start the updated service.",
+                    self.host,
+                    self.host,
+                    self.host
+                );
+            }
+            if failure.detail.contains("unknown +service command") {
+                anyhow::bail!("Update Teal on {} to edit sessions.", self.host);
+            }
         }
+        result
     }
+}
+
+#[derive(Debug)]
+struct CommandFailure {
+    status: Option<i32>,
+    detail: String,
+}
+
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(code) => write!(f, "SSH command exited with status {code}")?,
+            None => f.write_str("SSH command closed without an exit status")?,
+        }
+        if !self.detail.is_empty() {
+            write!(f, ": {}", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CommandFailure {}
+
+fn check_status(status: Option<i32>, stderr: &[u8]) -> Result<()> {
+    if status == Some(0) {
+        return Ok(());
+    }
+    // Remote diagnostics may be printed directly in an action terminal.
+    let detail = String::from_utf8_lossy(&stderr[..stderr.len().min(MAX_DIAGNOSTIC)])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(char::is_control, "");
+    Err(CommandFailure { status, detail }.into())
 }
 
 fn system_request(host: &str, script: &str, input: &[u8]) -> Result<Vec<u8>> {
@@ -100,7 +154,7 @@ fn system_request(host: &str, script: &str, input: &[u8]) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("failed to start system ssh")?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -109,11 +163,7 @@ fn system_request(host: &str, script: &str, input: &[u8]) -> Result<Vec<u8>> {
     let output = child
         .wait_with_output()
         .context("failed to wait for system ssh")?;
-    ensure!(
-        output.status.success(),
-        "SSH command failed with {}",
-        output.status
-    );
+    check_status(output.status.code(), &output.stderr)?;
     ensure!(
         output.stdout.len() <= MAX_RESPONSE,
         "SSH response is too large"

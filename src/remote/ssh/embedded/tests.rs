@@ -47,7 +47,16 @@ impl server::Handler for Echo {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(id)?;
-        if command == b"missing" {
+        if command.windows(10).any(|part| part == b"__sessions") {
+            session.extended_data(
+                id,
+                1,
+                Bytes::from_static(b"Error: unknown service request\n"),
+            )?;
+            session.exit_status_request(id, 1)?;
+            session.eof(id)?;
+            session.close(id)?;
+        } else if command == b"missing" {
             session.eof(id)?;
             session.exit_status_request(id, 127)?;
             session.close(id)?;
@@ -154,6 +163,19 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         AttachError::MissingTeal
     );
     assert_eq!(connections.load(Ordering::SeqCst), 2);
+    let management = crate::remote::ssh::Management {
+        host: "demo",
+        session: Some(Session::acquire(target())),
+    };
+    let error = management
+        .request("__sessions", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("too old") && error.contains("ends all sessions"),
+        "{error}"
+    );
+    drop(management);
     drop((missing, second));
 
     let bootstrap = bootstrap_target(target(), "__bootstrap".into(), "token", Prompt::Terminal)?;

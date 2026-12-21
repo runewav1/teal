@@ -81,6 +81,7 @@ impl Session {
         channel.data_bytes(input.to_vec()).await?;
         channel.eof().await?;
         let mut response = Vec::new();
+        let mut stderr = Vec::new();
         let mut status = None;
         while let Some(message) = channel.wait().await {
             match message {
@@ -91,15 +92,16 @@ impl Session {
                     );
                     response.extend_from_slice(&data);
                 }
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                ChannelMsg::Failure => anyhow::bail!("SSH bootstrap command failed"),
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    let remaining = super::MAX_DIAGNOSTIC - stderr.len();
+                    stderr.extend_from_slice(&data[..data.len().min(remaining)]);
+                }
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status as i32),
+                ChannelMsg::Failure => anyhow::bail!("SSH command rejected"),
                 _ => {}
             }
         }
-        anyhow::ensure!(
-            status == Some(0),
-            "SSH bootstrap command exited with status {status:?}"
-        );
+        super::check_status(status, &stderr)?;
         Ok(response)
     }
 }
