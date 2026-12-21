@@ -88,11 +88,12 @@ async fn attach(
 ) -> Result<()> {
     use crate::attachment::state;
     let command = timeout(HANDSHAKE, stream::frame(&mut recv, 512)).await??;
-    if command == crate::attachment::files::COMMAND {
+    if let Some(direction) = crate::attachment::files::Direction::parse(&command) {
         let (reader, writer, stop) = stream::split(send, recv);
         return tokio::task::spawn_blocking(move || {
             let _guard = (permit, stop);
             crate::attachment::files::serve(
+                direction,
                 reader.with_timeout(Duration::from_secs(120)),
                 writer,
                 events,

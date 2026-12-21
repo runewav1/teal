@@ -46,6 +46,8 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 ash-window = "0.13"
 raw-window-handle = "0.6"
+x11rb = "0.13"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 
 [target.'cfg(not(windows))'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
@@ -84,6 +86,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -97,6 +100,9 @@ exclude = ["vendor/portable-pty", "vendor/filedescriptor"]
 
 [dev-dependencies]
 rand = "0.10"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
 
 [profile.release]
 strip = true

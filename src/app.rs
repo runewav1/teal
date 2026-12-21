@@ -37,6 +37,7 @@ use crate::workspace::layout::{Divider, FloatDrag};
 use crate::workspace::motion::{ClosedPane, FontMotion, LayoutMotion, PaneExit, PaneVisual};
 use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, Workspace};
 
+mod drag_out;
 mod file_drop;
 pub(crate) mod pane_spawn;
 
@@ -459,6 +460,8 @@ struct App {
     // Fields drop in declaration order. The renderer owns a native graphics
     // surface for the window, so it must be released before the window itself.
     renderer: Option<Renderer>,
+    desktop_drag: crate::drag::Desktop,
+    drag_out: Option<drag_out::Gesture>,
     window: Option<Arc<Window>>,
     can_detach: bool,
     detached_size: Option<PhysicalSize<u32>>,
@@ -602,6 +605,8 @@ impl App {
             can_detach: false,
             detached_size: None,
             renderer: None,
+            desktop_drag: Default::default(),
+            drag_out: None,
             workspace: None,
             layout: None,
             layout_motion: None,
@@ -2928,6 +2933,7 @@ impl App {
         window.set_visible(false);
         self.finish_layout_motion();
         self.renderer = None;
+        self.desktop_drag = Default::default();
         self.window = None;
         self.layout = None;
         self.image_frame_at = None;
@@ -2941,6 +2947,7 @@ impl App {
         }
         let (window, renderer, workspace) = self.initialize(event_loop)?;
         let window_id = window.id();
+        self.desktop_drag.attach(&window);
         self.window = Some(window);
         self.renderer = Some(renderer);
         if let Some(workspace) = workspace {
@@ -3001,6 +3008,8 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.finish_file_drop();
+        self.desktop_drag.pump();
+        self.dispatch_drag();
         // Drive touchpad momentum: wake when the gesture is released and then
         // once per inertia frame until the glide stops.
         let now = Instant::now();
@@ -3169,6 +3178,9 @@ impl ApplicationHandler<SessionEvent> for App {
             WindowEvent::HoveredFileCancelled => self.file_leave(),
             WindowEvent::DroppedFile(path) => self.file_dropped(path),
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.cancel_drag();
+                }
                 if self.key_debug {
                     eprintln!("teal: focus={focused}");
                 }
@@ -3251,6 +3263,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.show_cursor_after_typing();
                 let moved = self.mouse_position != position;
                 self.mouse_position = position;
+                if moved {
+                    self.move_drag();
+                }
                 if self.file_drag.hovering {
                     self.file_drag.position = Some(position);
                     self.file_hover();
@@ -3295,6 +3310,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(mouse::Action::Motion, button);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == winit::event::MouseButton::Left && state == ElementState::Released {
+                    self.cancel_drag();
+                }
                 let Some(button) = winit_bridge::mouse_button_from_winit(button) else {
                     return;
                 };
@@ -3359,6 +3377,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             self.focus_pane_at_pointer();
                         }
                         if button == mouse::Button::Left {
+                            self.arm_drag();
                             if !self.mouse_reporting() {
                                 if self.pressed_buttons.is_empty() {
                                     self.begin_selection();

@@ -3480,8 +3480,10 @@ dependencies = [
  "swash",
  "tempfile",
  "tokio",
+ "wayland-client",
  "windows 0.101.0",
  "winit",
+ "x11rb",
  "zeroize",
 ]
 

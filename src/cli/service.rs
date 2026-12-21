@@ -73,9 +73,15 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             control::request_service("stop")?;
         }
         #[cfg(unix)]
-        ["__upload"] => {
+        [command @ ("__upload" | "__download")] => {
+            use crate::attachment::files::Direction;
+            let direction = if *command == "__upload" {
+                Direction::Upload
+            } else {
+                Direction::Download
+            };
             let stream = crate::control::open_service_attachment(
-                crate::attachment::files::COMMAND,
+                direction.command(),
                 &[],
                 crate::attachment::owner::ATTACH_TIMEOUT,
             )?
@@ -426,6 +432,18 @@ fn run_child() -> Result<()> {
                                 .then(|| (id, viewer.clone()))
                         });
                         let _ = reply.send(target);
+                    }
+                    OwnerRequest::Drag {
+                        id,
+                        viewer,
+                        position,
+                        reply,
+                    } => {
+                        let request = panes
+                            .get(&id)
+                            .context("session closed")
+                            .and_then(|pane| pane.session.start_viewer_source(&viewer, position));
+                        let _ = reply.send(request);
                     }
                     OwnerRequest::Control {
                         id,

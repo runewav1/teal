@@ -7,7 +7,9 @@ use super::{attachments::connection::AttachError, quic, ssh};
 
 pub(crate) type Reader = Box<dyn Read + Send>;
 pub(crate) type Writer = Box<dyn Write + Send>;
-pub(crate) type OpenTransfer = std::sync::Arc<dyn Fn() -> anyhow::Result<Transport> + Send + Sync>;
+pub(crate) type OpenTransfer = std::sync::Arc<
+    dyn Fn(super::attachments::files::Direction) -> anyhow::Result<Transport> + Send + Sync,
+>;
 
 pub(crate) struct Transport {
     pub process: Process,

@@ -15,7 +15,6 @@ pub(super) struct Drag {
 
 impl App {
     fn file_target(&self) -> Option<(PaneId, u64, MoveEvent)> {
-        let workspace = self.workspace.as_ref()?;
         #[cfg(not(windows))]
         let position = self.file_drag.position;
         // Windows OLE takes over pointer events during a drag.
@@ -30,6 +29,14 @@ impl App {
                 f64::from(point.y - origin.y),
             ))
         };
+        self.drag_target(position)
+    }
+
+    pub(super) fn drag_target(
+        &self,
+        position: Option<PhysicalPosition<f64>>,
+    ) -> Option<(PaneId, u64, MoveEvent)> {
+        let workspace = self.workspace.as_ref()?;
         // Some backends provide no drag coordinates. Never use a stale
         // pre-drag mouse position to select a different host.
         let (id, x, y) = if let Some(position) = position {

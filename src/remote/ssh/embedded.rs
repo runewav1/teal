@@ -272,16 +272,18 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
-    pub(super) fn transfer(&self, script: String) -> crate::remote::transport::OpenTransfer {
+    pub(super) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
         let session = self._session.clone();
-        Arc::new(move || {
+        Arc::new(move |direction| {
             let channel = runtime()?.block_on(async {
                 tokio::time::timeout(Duration::from_secs(30), async {
                     let slot = session.client.lock().await;
                     let client = slot.as_ref().context("SSH connection closed")?;
                     let channel = client.channel_open_session().await?;
                     drop(slot);
-                    channel.exec(true, script.clone()).await?;
+                    channel
+                        .exec(true, super::service_command(direction.subcommand()))
+                        .await?;
                     anyhow::Ok(channel)
                 })
                 .await

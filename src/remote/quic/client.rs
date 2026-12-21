@@ -27,13 +27,8 @@ impl Channel {
     pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
         let peer = self._peer.clone();
         let connection = self.connection.clone();
-        Arc::new(move || {
-            runtime()?.block_on(open(
-                &peer,
-                &connection,
-                crate::attachment::files::COMMAND,
-                &[],
-            ))
+        Arc::new(move |direction| {
+            runtime()?.block_on(open(&peer, &connection, direction.command(), &[]))
         })
     }
 }
@@ -147,7 +142,7 @@ async fn open(
 ) -> Result<Transport> {
     timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        if command == crate::attachment::files::COMMAND {
+        if crate::attachment::files::Direction::parse(command).is_some() {
             send.set_priority(-1)?;
         }
         let mut request = Vec::with_capacity(4 + command.len() + state.len());
@@ -262,6 +257,7 @@ mod tests {
             let viewer = crate::remote::Connection::handshake(transport, Duration::from_secs(5))?;
             let replica = attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
             let terminal = replica.terminal();
+            assert_eq!(session.drag_registered(), terminal.drag_source.registered());
             assert_eq!((terminal.cols, terminal.rows), (122, 38));
             assert_eq!(
                 terminal.colors.background.default,
@@ -285,6 +281,7 @@ mod tests {
                 .stable_id()
         };
         let original = connection();
+        two.feed_output(b"\x1b]72;t=o:x=1:i=4\x1b\\");
         let (mut second, expected_ticket, target) = connect(&mut two, 2, Selection::NewIfBusy)?;
         assert_eq!(original, connection());
         drop(first);
@@ -365,6 +362,50 @@ mod tests {
         two.apply_viewer_request(&viewer, ViewerRequest::Files(batch))?;
         reply.send(Ok(None)).unwrap();
         assert_eq!(std::fs::read(&staged)?, bytes);
+        // Export the same file back through a separate stream. Only the
+        // source PTY knows the staged path.
+        let held = Arc::new(());
+        let (send, receive) = mpsc::channel();
+        let position = crate::terminal::kitty::dnd::MoveEvent {
+            cell_x: 1,
+            cell_y: 2,
+            pixel_x: 9,
+            pixel_y: 34,
+            operations: Default::default(),
+        };
+        uploader.download(
+            position,
+            Arc::downgrade(&held),
+            Box::new(move |offer, batch| {
+                send.send((offer, batch)).unwrap();
+                crate::drag::Outcome::confirmed(crate::terminal::kitty::dnd::Operation::Copy, 0)
+            }),
+        )?;
+        let OwnerRequest::Transfer { ticket, reply } = next()? else {
+            anyhow::bail!("expected download handshake")
+        };
+        assert_eq!(ticket, expected_ticket);
+        reply.send(Some((PtyId(2), viewer))).unwrap();
+        let OwnerRequest::Drag {
+            viewer,
+            position,
+            reply,
+            ..
+        } = next()?
+        else {
+            anyhow::bail!("expected source gesture")
+        };
+        reply
+            .send(two.start_viewer_source(&viewer, position))
+            .unwrap();
+        let uri = crate::input::clipboard::file_uris(&[staged]);
+        let payload = data_encoding::BASE64_NOPAD.encode(uri.as_bytes());
+        two.feed_output(format!("\x1b]72;t=o:o=1;text/uri-list\x1b\\\x1b]72;t=p;{payload}\x1b\\\x1b]72;t=p\x1b\\\x1b]72;t=P:x=-1\x1b\\").as_bytes());
+        let (offer, batch) = receive.recv_timeout(Duration::from_secs(5))?;
+        let batch = batch.unwrap();
+        assert_eq!(std::fs::read(&batch.paths[0])?, bytes);
+        assert_ne!(offer.items[0].data, uri.as_bytes());
+        assert_eq!(crate::drag::paths(&offer.items[0].data)?, batch.paths);
         assert_eq!(original, connection());
         let _resumed = connect(&mut one, 1, Selection::Existing(Some("first".parse()?)))?;
         assert!(one.has_viewer());

@@ -246,12 +246,12 @@ pub(crate) enum Guard {
 
 impl Guard {
     pub(crate) fn transfer(&self, host: &str) -> super::transport::OpenTransfer {
-        let script = service_command("__upload");
         match self {
-            Self::Embedded(channel) => channel.transfer(script),
+            Self::Embedded(channel) => channel.transfer(),
             Self::System(_) => {
                 let host = host.to_owned();
-                Arc::new(move || {
+                Arc::new(move |direction| {
+                    let script = service_command(direction.subcommand());
                     validate(&host)?;
                     let mut command = Command::new("ssh");
                     command.args([

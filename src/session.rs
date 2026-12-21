@@ -1644,6 +1644,73 @@ impl Session {
         }
     }
 
+    pub(crate) fn drag_registered(&self) -> bool {
+        self.with_terminal(|t| t.drag_source.registered())
+    }
+
+    fn start_source(
+        &self,
+        pos: dnd::MoveEvent,
+        viewer: Option<&Viewer>,
+    ) -> Result<crate::drag::Request> {
+        let mut termio = self.lock_termio();
+        if let Some(viewer) = viewer {
+            anyhow::ensure!(termio.has_viewer(viewer), "viewer disconnected");
+        }
+        let (id, bytes, offer) = termio
+            .terminal_mut()
+            .drag_source
+            .begin(pos)
+            .context("no drag source registered")?;
+        let writer = self.io.writer();
+        writer.write_raw(&bytes)?;
+        Ok(crate::drag::Request {
+            id,
+            writer,
+            offer,
+            owner: viewer.map(|v| (Arc::downgrade(&self.termio), v.clone())),
+        })
+    }
+
+    pub(crate) fn start_viewer_source(
+        &self,
+        viewer: &Viewer,
+        pos: dnd::MoveEvent,
+    ) -> Result<crate::drag::Request> {
+        self.start_source(pos, Some(viewer))
+    }
+
+    pub(crate) fn cancel_source(&self) {
+        self.lock_termio().terminal_mut().drag_source.cancel();
+    }
+
+    pub(crate) fn begin_drag(
+        &self,
+        pos: dnd::MoveEvent,
+        gesture: Weak<()>,
+        publish: crate::drag::Publish,
+    ) -> Result<()> {
+        if let SessionBackend::Remote { uploader, .. } = &self.backend {
+            return uploader
+                .as_ref()
+                .context("update the remote service for drag-out")?
+                .download(pos, gesture, publish);
+        }
+        let request = self.start_source(pos, None)?;
+        std::thread::Builder::new()
+            .name("teal-drag".into())
+            .spawn(move || {
+                if let Ok(offer) = request.wait() {
+                    request.finish(publish(offer, None));
+                }
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn retain_download(&mut self, batch: crate::attachment::files::Staged) {
+        self.dropped_files.push(Arc::new(batch));
+    }
+
     pub(crate) fn drop_files(&mut self, event: dnd::MoveEvent, paths: &[PathBuf]) -> Result<()> {
         if let SessionBackend::Remote { uploader, .. } = &mut self.backend {
             return uploader

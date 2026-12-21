@@ -126,6 +126,12 @@ pub enum OwnerRequest {
         ticket: files::Ticket,
         reply: std::sync::mpsc::Sender<Option<(PtyId, crate::session::Viewer)>>,
     },
+    Drag {
+        id: PtyId,
+        viewer: crate::session::Viewer,
+        position: crate::terminal::kitty::dnd::MoveEvent,
+        reply: std::sync::mpsc::Sender<anyhow::Result<crate::drag::Request>>,
+    },
     Control {
         id: PtyId,
         viewer: crate::session::Viewer,

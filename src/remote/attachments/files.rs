@@ -13,7 +13,33 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak, mpsc};
 
-pub(crate) const COMMAND: &str = "upload-v1";
+mod download;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Upload,
+    Download,
+}
+
+impl Direction {
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Upload => "upload-v1",
+            Self::Download => "download-v1",
+        }
+    }
+    pub(crate) fn parse(command: &str) -> Option<Self> {
+        [Self::Upload, Self::Download]
+            .into_iter()
+            .find(|d| d.command() == command)
+    }
+    pub(crate) fn subcommand(self) -> &'static str {
+        match self {
+            Self::Upload => "__upload",
+            Self::Download => "__download",
+        }
+    }
+}
 const CHUNK: usize = 64 * 1024;
 // Bound metadata and the eventual terminal input, independently of file sizes.
 const MAX_FILES: usize = 64;
@@ -59,7 +85,7 @@ fn basename(name: &str) -> Result<&str> {
 fn source(path: &Path) -> Result<File> {
     ensure!(
         path.is_absolute() && path.symlink_metadata()?.is_file(),
-        "only regular files can be uploaded"
+        "only regular files can be transferred"
     );
     let mut options = File::options();
     options.read(true);
@@ -110,7 +136,7 @@ impl Uploader {
             std::thread::Builder::new()
                 .name("teal-file-drop".into())
                 .spawn(move || {
-                    let result = open().and_then(|mut stream| {
+                    let result = open(Direction::Upload).and_then(|mut stream| {
                         send(
                             &mut stream.input,
                             &mut stream.output,
@@ -152,10 +178,26 @@ fn send(
     out.write_all(&ticket.0)?;
     out.flush()?;
     ack(reply)?;
+    write_position(out, event)?;
+    send_files(out, reply, paths, || alive.strong_count() != 0)?;
+    ack(reply)
+}
+
+fn write_position(out: &mut impl Write, event: MoveEvent) -> io::Result<()> {
     out.write_all(&event.cell_x.to_le_bytes())?;
     out.write_all(&event.cell_y.to_le_bytes())?;
     out.write_all(&event.pixel_x.to_le_bytes())?;
     out.write_all(&event.pixel_y.to_le_bytes())?;
+    out.flush()
+}
+
+fn send_files(
+    out: &mut impl Write,
+    reply: &mut impl Read,
+    paths: &[PathBuf],
+    active: impl Fn() -> bool,
+) -> Result<()> {
+    ensure!((1..=MAX_FILES).contains(&paths.len()), "invalid file count");
     let mut buf = vec![0; CHUNK];
     for path in paths {
         let name = basename(
@@ -171,7 +213,7 @@ fn send(
         out.flush()?;
         ack(reply)?;
         while left > 0 {
-            ensure!(alive.strong_count() != 0, "viewer closed");
+            ensure!(active(), "viewer closed");
             let n = left.min(CHUNK as u64) as usize;
             file.read_exact(&mut buf[..n])?;
             out.write_all(&buf[..n])?;
@@ -180,10 +222,10 @@ fn send(
             left -= n as u64;
         }
     }
-    ensure!(alive.strong_count() != 0, "viewer closed");
+    ensure!(active(), "viewer closed");
     out.write_all(&[0])?;
     out.flush()?;
-    ack(reply)
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -214,9 +256,14 @@ fn available(file: &File) -> io::Result<u64> {
 }
 
 fn receive(input: &mut impl Read, reply: &mut impl Write) -> Result<Staged> {
+    let event = read_position(input)?;
+    receive_files(input, reply, event)
+}
+
+fn read_position(input: &mut impl Read) -> io::Result<MoveEvent> {
     let mut position = [0; 16];
     input.read_exact(&mut position)?;
-    let event = MoveEvent {
+    Ok(MoveEvent {
         cell_x: u32::from_le_bytes(position[..4].try_into().unwrap()),
         cell_y: u32::from_le_bytes(position[4..8].try_into().unwrap()),
         pixel_x: i32::from_le_bytes(position[8..12].try_into().unwrap()).max(0),
@@ -225,7 +272,14 @@ fn receive(input: &mut impl Read, reply: &mut impl Write) -> Result<Staged> {
             copy: true,
             ..Default::default()
         },
-    };
+    })
+}
+
+fn receive_files(
+    input: &mut impl Read,
+    reply: &mut impl Write,
+    event: MoveEvent,
+) -> Result<Staged> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("teal-drop-");
     #[cfg(unix)]
@@ -273,13 +327,14 @@ fn receive(input: &mut impl Read, reply: &mut impl Write) -> Result<Staged> {
 }
 
 pub(crate) fn serve(
+    direction: Direction,
     mut input: impl Read,
     mut output: impl Write,
     events: SessionEvents,
 ) -> Result<()> {
     let _permit = TRANSFERS
         .try_acquire()
-        .context("too many simultaneous uploads")?;
+        .context("too many simultaneous transfers")?;
     owner::write_frame(&mut output, b"ok\n")?;
     let ticket = Ticket::read(&mut input)?;
     let (reply, response) = mpsc::channel();
@@ -294,6 +349,21 @@ pub(crate) fn serve(
         .recv_timeout(owner::ATTACH_TIMEOUT)?
         .context("viewer disconnected")?;
     respond(&mut output, 1)?;
+    if direction == Direction::Download {
+        let position = read_position(&mut input)?;
+        let (reply, response) = mpsc::channel();
+        ensure!(
+            events.send_event(SessionEvent::Attachment(OwnerRequest::Drag {
+                id,
+                viewer,
+                position,
+                reply
+            })),
+            "service closed"
+        );
+        let request = response.recv_timeout(owner::ATTACH_TIMEOUT)??;
+        return download::serve(&mut input, &mut output, request);
+    }
     let batch = receive(&mut input, &mut output)?;
     let (reply, response) = mpsc::channel();
     ensure!(
