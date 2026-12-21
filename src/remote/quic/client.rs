@@ -126,7 +126,7 @@ fn attach(peer: &Arc<Peer>, selection: Selection, state: &[u8]) -> Result<Transp
             request.extend((command.len() as u32).to_le_bytes());
             request.extend(command.as_bytes());
             request.extend(state);
-            send.write_all(&request).await?;
+            send.write_chunk(request.into()).await?;
             let reply = stream::frame(&mut recv, 4096).await?;
             ensure!(reply == "ok\n", "Teal attachment rejected: {reply:?}");
             let (reader, writer, stop) = stream::split(send, recv);

@@ -61,12 +61,7 @@ impl Write for Writer {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let mut total = 0;
-        for buf in bufs {
-            self.pending.extend_from_slice(buf);
-            total += buf.len();
-        }
-        Ok(total)
+        self.pending.write_vectored(bufs)
     }
 
     /// Commit buffered bytes as one stream write so a frame header and its
@@ -75,17 +70,15 @@ impl Write for Writer {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut data = std::mem::take(&mut self.pending);
-        let result: io::Result<()> = self.handle.block_on(async {
+        // Quinn can retain the batch for retransmission without copying it.
+        let data = std::mem::take(&mut self.pending).into();
+        self.handle.block_on(async {
             tokio::select! {
                 biased;
                 _ = self.cancelled.changed() => Err(io::ErrorKind::BrokenPipe.into()),
-                written = self.stream.write_all(&data) => written.map_err(io::Error::from),
+                written = self.stream.write_chunk(data) => written.map_err(io::Error::from),
             }
-        });
-        data.clear();
-        self.pending = data;
-        result
+        })
     }
 }
 
