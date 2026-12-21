@@ -13,8 +13,7 @@ use crate::workspace::PaneId;
 
 pub(crate) const RESULT_ENV: &str = "TEAL_ACTION_RESULT";
 pub(crate) const AVAILABLE_ENV: &str = "TEAL_ACTION_AVAILABLE";
-pub(crate) const MAX_PASTE_BYTES: usize = 1024 * 1024;
-const PASTE_RESULT_PREFIX: &str = "paste\n";
+pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const NAME_ENV: &str = "TEAL_ACTION_NAME";
 const DIR_ENV: &str = "TEAL_ACTION_DIR";
 const ORIGIN_ENV: &str = "TEAL_ACTION_ORIGIN";
@@ -239,7 +238,42 @@ pub(crate) struct Running {
 
 pub(crate) enum ActionResult {
     Binding(Action),
-    Paste(String),
+    Text(TextTarget, String),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TextTarget {
+    Paste,
+    Copy,
+}
+
+impl TextTarget {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Paste => "paste\n",
+            Self::Copy => "copy\n",
+        }
+    }
+
+    fn validate(self, text: &str) -> Result<()> {
+        ensure!(text.len() <= MAX_TEXT_BYTES, "action text exceeds 1 MiB");
+        match self {
+            Self::Paste => ensure!(
+                crate::input::paste::is_action_paste_text(text),
+                "action paste contains control characters"
+            ),
+            Self::Copy => ensure!(!text.contains('\0'), "clipboard text contains NUL"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit(self, path: &Path, text: &str) -> Result<()> {
+        self.validate(text)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        persist_result(path, &[self.prefix().as_bytes(), text.as_bytes()])
+    }
 }
 
 impl Running {
@@ -258,16 +292,14 @@ impl Running {
 
 fn read_result_file(file: File) -> Result<Option<ActionResult>> {
     let mut data = String::new();
-    file.take((PASTE_RESULT_PREFIX.len() + MAX_PASTE_BYTES + 1) as u64)
+    file.take((TextTarget::Paste.prefix().len() + MAX_TEXT_BYTES + 1) as u64)
         .read_to_string(&mut data)?;
-    if data.starts_with(PASTE_RESULT_PREFIX) {
-        let text = data.split_off(PASTE_RESULT_PREFIX.len());
-        ensure!(text.len() <= MAX_PASTE_BYTES, "action paste exceeds 1 MiB");
-        ensure!(
-            crate::input::paste::is_action_paste_text(&text),
-            "action paste contains control characters"
-        );
-        return Ok((!text.is_empty()).then_some(ActionResult::Paste(text)));
+    for target in [TextTarget::Paste, TextTarget::Copy] {
+        if data.starts_with(target.prefix()) {
+            let text = data.split_off(target.prefix().len());
+            target.validate(&text)?;
+            return Ok((!text.is_empty()).then_some(ActionResult::Text(target, text)));
+        }
     }
     ensure!(
         data.len() <= crate::control::MAX_REQUEST,
@@ -282,18 +314,6 @@ pub(crate) fn submit_result(path: &Path, id: &str) -> Result<()> {
         "action result is too long"
     );
     persist_result(path, &[id.as_bytes()])
-}
-
-pub(crate) fn submit_paste(path: &Path, text: &str) -> Result<()> {
-    ensure!(text.len() <= MAX_PASTE_BYTES, "action paste exceeds 1 MiB");
-    ensure!(
-        crate::input::paste::is_action_paste_text(text),
-        "action paste contains control characters"
-    );
-    if text.is_empty() {
-        return Ok(());
-    }
-    persist_result(path, &[PASTE_RESULT_PREFIX.as_bytes(), text.as_bytes()])
 }
 
 fn persist_result(path: &Path, parts: &[&[u8]]) -> Result<()> {
@@ -367,17 +387,38 @@ mod tests {
     fn paste_result_is_distinct_from_a_binding_and_preserves_the_input() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        submit_paste(&path, "").unwrap();
+        TextTarget::Paste.submit(&path, "").unwrap();
         assert!(!path.exists());
-        assert!(submit_paste(&path, "bad\x1b[201~").is_err());
+        assert!(TextTarget::Paste.submit(&path, "bad\x1b[201~").is_err());
         assert!(!path.exists());
 
         let text = "  line 1\r\n\tline 2\n\n";
-        submit_paste(&path, text).unwrap();
+        TextTarget::Paste.submit(&path, text).unwrap();
         assert!(submit_result(&path, "quit").is_err());
         assert!(
-            matches!(read_result_file(File::open(path).unwrap()).unwrap(), Some(ActionResult::Paste(value)) if value == text)
+            matches!(read_result_file(File::open(path).unwrap()).unwrap(), Some(ActionResult::Text(TextTarget::Paste, value)) if value == text)
         );
+    }
+
+    #[test]
+    fn clipboard_result_is_literal_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result");
+        assert!(TextTarget::Copy.submit(&path, "bad\0text").is_err());
+        assert!(
+            TextTarget::Copy
+                .submit(&path, &"x".repeat(MAX_TEXT_BYTES + 1))
+                .is_err()
+        );
+        let text = "paste\nquit\n日本語\r\n";
+        TextTarget::Copy.submit(&path, text).unwrap();
+        assert!(TextTarget::Paste.submit(&path, "second").is_err());
+        assert!(
+            matches!(read_result_file(File::open(&path).unwrap()).unwrap(),
+            Some(ActionResult::Text(TextTarget::Copy, value)) if value == text)
+        );
+        fs::write(&path, "copy\nbad\0text").unwrap();
+        assert!(read_result_file(File::open(path).unwrap()).is_err());
     }
 
     #[test]

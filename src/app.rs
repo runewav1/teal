@@ -2681,9 +2681,16 @@ impl App {
                 continue;
             }
             self.pane_focus_changed(before);
+            use crate::user_actions::{ActionResult, TextTarget};
             let result = match result {
-                crate::user_actions::ActionResult::Binding(action) => action,
-                crate::user_actions::ActionResult::Paste(text) => {
+                ActionResult::Binding(action) => action,
+                ActionResult::Text(TextTarget::Copy, text) => {
+                    if let Err(err) = crate::input::clipboard::write_text(&text) {
+                        eprintln!("teal: action copy failed: {err}");
+                    }
+                    continue;
+                }
+                ActionResult::Text(TextTarget::Paste, text) => {
                     if let Some(workspace) = self.workspace.as_mut()
                         && let Err(err) = workspace.focused_mut().write_action_paste(text)
                     {

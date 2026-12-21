@@ -7,50 +7,56 @@ use anyhow::{Context, Result, bail, ensure};
 use super::args;
 use crate::control;
 use crate::input::binding::Action;
+use crate::user_actions::TextTarget;
 
 pub(super) fn run(argv: &[String]) -> Result<u8> {
     let mut pid = None;
     let mut words = Vec::new();
     let mut stdin = false;
-    let mut paste = None;
+    let mut output = None;
     for arg in args::command_args(argv) {
         if let Some(value) = arg.strip_prefix("--pid=") {
             pid = Some(parse_pid(value)?);
         } else if arg == "--stdin" {
             stdin = true;
-        } else if arg == "--paste" {
-            paste = Some(None);
-        } else if let Some(text) = arg.strip_prefix("--paste=") {
-            paste = Some(Some(text));
         } else if arg.starts_with('-') {
-            bail!("usage: teal +action [--pid=PID] <ACTION | --stdin>");
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let target = match flag {
+                "--paste" => TextTarget::Paste,
+                "--copy" => TextTarget::Copy,
+                _ => bail!("unknown +action option: {flag}"),
+            };
+            ensure!(output.is_none(), "choose one text destination");
+            output = Some((target, value));
         } else {
             words.push(arg);
         }
     }
 
-    if let Some(paste) = paste {
+    if let Some((target, value)) = output {
         ensure!(
             pid.is_none(),
-            "--paste returns text to the originating pane; omit --pid"
+            "text results belong to the originating pane; omit --pid"
         );
         ensure!(
-            words.is_empty() && stdin == paste.is_none(),
-            "use --paste --stdin or --paste=TEXT"
+            words.is_empty() && stdin == value.is_none(),
+            "use --paste or --copy with --stdin or =TEXT"
         );
         let path = std::env::var_os(crate::user_actions::RESULT_ENV)
-            .context("--paste is only available inside an action terminal")?;
-        let text = if let Some(text) = paste {
+            .context("text results are only available inside an action terminal")?;
+        let text = if let Some(text) = value {
             Cow::Borrowed(text)
         } else {
             let mut text = String::new();
             io::stdin()
                 .lock()
-                .take((crate::user_actions::MAX_PASTE_BYTES + 1) as u64)
+                .take((crate::user_actions::MAX_TEXT_BYTES + 1) as u64)
                 .read_to_string(&mut text)?;
             Cow::Owned(text)
         };
-        crate::user_actions::submit_paste(std::path::Path::new(&path), &text)?;
+        target.submit(std::path::Path::new(&path), &text)?;
         return Ok(0);
     }
 
