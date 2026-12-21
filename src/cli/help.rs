@@ -284,6 +284,7 @@ Profile keys:
 Usage: teal +ssh HOST [--id NAME]
        teal +ssh HOST --list
        teal +ssh HOST --kill <NAME|*>
+       teal +ssh HOST --stop
 
 Attach to a remote Teal service over SSH, or manage its sessions.
 From a Teal pane, attaching replaces that pane; closing the connection
@@ -301,9 +302,13 @@ The initial snapshot must arrive within two minutes. Remote shell startup
 scripts must keep stdout clear for the binary attachment stream.
 Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
-Use --list to see session names on HOST, --id to attach to one, or --kill to
-end one session; --kill '*' ends all sessions and clears their names.
-Closing the window disconnects the viewer and leaves the remote shell running."
+Closing the window disconnects the viewer and leaves the remote shell running.
+
+Session management:
+  --list       List sessions on HOST
+  --kill NAME  End one session
+  --kill '*'   End all sessions and leave the service running
+  --stop       Stop the SSH user's service and end all its sessions"
         }
         Action::SshCache => {
             "\

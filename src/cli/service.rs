@@ -58,6 +58,10 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["__bootstrap"] => bootstrap_remote()?,
         ["__list"] => list_service()?,
         ["__kill"] => kill_remote()?,
+        ["__stop"] => {
+            // An absent service is already stopped. Never bootstrap it here.
+            control::request_service("stop")?;
+        }
         #[cfg(unix)]
         ["bridge", "--v2"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]

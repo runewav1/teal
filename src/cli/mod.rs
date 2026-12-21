@@ -285,29 +285,18 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
                     }
                 }
                 RemoteCommand::List { host } => {
-                    let backend = crate::config::Config::load().app.ssh_backend;
-                    let output = crate::remote::ssh::request(
-                        host,
-                        "__list",
-                        &[],
-                        backend,
-                        crate::remote::prompt::Prompt::Terminal,
-                    )?;
+                    let output = remote_request(host, "__list", &[])?;
                     std::io::Write::write_all(&mut std::io::stdout(), &output)?;
                 }
                 RemoteCommand::Kill { host, target } => {
-                    let backend = crate::config::Config::load().app.ssh_backend;
                     let input = match target {
                         Some(name) => format!("{name}\n"),
                         None => "*\n".to_owned(),
                     };
-                    crate::remote::ssh::request(
-                        host,
-                        "__kill",
-                        input.as_bytes(),
-                        backend,
-                        crate::remote::prompt::Prompt::Terminal,
-                    )?;
+                    remote_request(host, "__kill", input.as_bytes())?;
+                }
+                RemoteCommand::Stop { host } => {
+                    remote_request(host, "__stop", &[])?;
                 }
             }
             Ok(0)
@@ -320,7 +309,17 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     }
 }
 
-const SSH_USAGE: &str = "usage: teal +ssh HOST [--id NAME | --list | --kill <NAME|*>]";
+fn remote_request(host: &str, command: &str, input: &[u8]) -> Result<Vec<u8>> {
+    crate::remote::ssh::request(
+        host,
+        command,
+        input,
+        crate::config::Config::load().app.ssh_backend,
+        crate::remote::prompt::Prompt::Terminal,
+    )
+}
+
+const SSH_USAGE: &str = "usage: teal +ssh HOST [--id NAME | --list | --kill <NAME|*> | --stop]";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {
@@ -328,6 +327,9 @@ pub(crate) enum RemoteCommand<'a> {
         id: Option<crate::attachment::SessionName>,
     },
     List {
+        host: &'a str,
+    },
+    Stop {
         host: &'a str,
     },
     Kill {
@@ -356,6 +358,7 @@ fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
             id: Some(flag[5..].parse()?),
         },
         [host, "--list"] | ["--list", host] => RemoteCommand::List { host },
+        [host, "--stop"] | ["--stop", host] => RemoteCommand::Stop { host },
         [host, "--kill", target] | ["--kill", target, host] => RemoteCommand::Kill {
             host,
             target: parse_kill_target(target)?,
@@ -369,6 +372,7 @@ fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
     let host = match &command {
         RemoteCommand::Attach { host, .. }
         | RemoteCommand::List { host }
+        | RemoteCommand::Stop { host }
         | RemoteCommand::Kill { host, .. } => *host,
     };
     crate::remote::ssh::validate(host)?;
@@ -400,6 +404,20 @@ pub fn reopen_resident() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_requires_only_a_host_and_cannot_launch_a_pane() {
+        for args in [["mango", "--stop"], ["--stop", "mango"]] {
+            assert!(matches!(
+                parse_remote_command(&args),
+                Ok(RemoteCommand::Stop { host: "mango" })
+            ));
+            assert!(remote_target(&args).is_err());
+        }
+        assert!(parse_remote_command(&["--stop"]).is_err());
+        assert!(parse_remote_command(&["mango", "--stop", "--list"]).is_err());
+        assert!(parse_remote_command(&["mango", "--stop", "first"]).is_err());
+    }
 
     #[test]
     fn parses_ssh_commands() -> Result<()> {
