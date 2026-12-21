@@ -99,6 +99,21 @@ impl Source {
         self.pending = None;
     }
 
+    /// Once OK has been sent, the client is waiting for a terminal event
+    /// even if it has not finished answering the data requests.
+    pub(crate) fn release(&mut self) -> Option<Vec<u8>> {
+        let pending = self.pending.take()?;
+        let id = self.id?;
+        pending.started.then(|| finish(id, None))
+    }
+
+    pub(crate) fn expire(&mut self) -> Option<Vec<u8>> {
+        if Instant::now() < self.pending.as_ref()?.deadline {
+            return None;
+        }
+        self.release()
+    }
+
     pub(crate) fn command(&mut self, osc: &OSC, out: &mut Vec<u8>) -> bool {
         let Some(raw) = Metadata::parse(&osc.metadata) else {
             return false;
@@ -108,12 +123,8 @@ impl Source {
             self.cancel();
             return true;
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| Instant::now() >= p.deadline)
-        {
-            self.cancel();
+        if let Some(cancelled) = self.expire() {
+            out.extend(cancelled);
         }
         let Some(p) = self.pending.as_mut() else {
             return false;
@@ -307,5 +318,11 @@ mod tests {
         assert!(rx.recv().is_err());
         assert!(source.registered());
         assert!(source.pending.is_none());
+        let (_, _, rx) = source.begin(position).unwrap();
+        command(&mut source, "t=o:o=1", "text/plain");
+        command(&mut source, "t=P:x=-1", "");
+        assert_eq!(source.release().unwrap(), finish(0, None));
+        assert!(rx.recv().is_err());
+        assert!(source.release().is_none());
     }
 }

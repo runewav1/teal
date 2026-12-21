@@ -1668,7 +1668,8 @@ impl Session {
             id,
             writer,
             offer,
-            owner: viewer.map(|v| (Arc::downgrade(&self.termio), v.clone())),
+            pty: Arc::downgrade(&self.termio),
+            viewer: viewer.cloned(),
         })
     }
 
@@ -1681,7 +1682,9 @@ impl Session {
     }
 
     pub(crate) fn cancel_source(&self) {
-        self.lock_termio().terminal_mut().drag_source.cancel();
+        if let Some(bytes) = self.lock_termio().terminal_mut().drag_source.release() {
+            let _ = self.io.writer().write_raw(&bytes);
+        }
     }
 
     pub(crate) fn begin_drag(

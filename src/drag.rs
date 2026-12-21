@@ -77,21 +77,31 @@ pub struct Request {
     pub(crate) id: u32,
     pub(crate) writer: IoWriter,
     pub(crate) offer: mpsc::Receiver<Offer>,
-    pub(crate) owner: Option<(Weak<Mutex<crate::termio::Termio>>, crate::session::Viewer)>,
+    pub(crate) pty: Weak<Mutex<crate::termio::Termio>>,
+    pub(crate) viewer: Option<crate::session::Viewer>,
 }
 
 impl Request {
     pub(crate) fn active(&self) -> bool {
-        self.owner.as_ref().is_none_or(|(pty, viewer)| {
-            pty.upgrade()
+        self.viewer.as_ref().is_none_or(|viewer| {
+            self.pty
+                .upgrade()
                 .is_some_and(|pty| crate::termio::lock(&pty).has_viewer(viewer))
         })
     }
 
     pub(crate) fn wait(&self) -> Result<Offer> {
-        self.offer
-            .recv_timeout(dnd_source::TIMEOUT)
-            .context("drag offer withdrawn or timed out")
+        let result = self.offer.recv_timeout(dnd_source::TIMEOUT);
+        if matches!(result, Err(mpsc::RecvTimeoutError::Timeout))
+            && let Some(pty) = self.pty.upgrade()
+            && let Some(bytes) = crate::termio::lock(&pty)
+                .terminal_mut()
+                .drag_source
+                .expire()
+        {
+            let _ = self.writer.write_raw(&bytes);
+        }
+        result.context("drag offer withdrawn or timed out")
     }
 
     pub(crate) fn finish(&self, outcome: Outcome) {
