@@ -14,7 +14,14 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
     let mut words = Vec::new();
     let mut stdin = false;
     let mut output = None;
-    for arg in args::command_args(argv) {
+    let args = args::command_args(argv);
+    if let [arg] = args.as_slice()
+        && let Some(name) = arg.strip_prefix("--read=")
+    {
+        crate::user_actions::read_capture(name)?;
+        return Ok(0);
+    }
+    for arg in args {
         if let Some(value) = arg.strip_prefix("--pid=") {
             pid = Some(parse_pid(value)?);
         } else if arg == "--stdin" {

@@ -11,6 +11,9 @@ use crate::input::binding::Action;
 use crate::pty::CommandBuilder;
 use crate::workspace::PaneId;
 
+mod capture;
+pub(crate) use capture::{Capture, read_capture, start_capture};
+
 pub(crate) const RESULT_ENV: &str = "TEAL_ACTION_RESULT";
 pub(crate) const AVAILABLE_ENV: &str = "TEAL_ACTION_AVAILABLE";
 pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;

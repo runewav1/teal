@@ -3091,10 +3091,27 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {
-                let result = if Instant::now() < request.expires_at {
-                    self.control_command(event_loop, &request.command)
-                } else {
+                let result = if Instant::now() >= request.expires_at {
                     Err(anyhow::anyhow!("action request expired"))
+                } else if let Some(body) = request.command.strip_prefix("capture\n") {
+                    let started = self
+                        .workspace
+                        .as_mut()
+                        .context("Teal is not ready")
+                        .and_then(|workspace| {
+                            crate::user_actions::start_capture(
+                                workspace,
+                                body,
+                                self.config.terminal.clipboard_trim_trailing_spaces,
+                                request.reply.clone(),
+                            )
+                        });
+                    match started {
+                        Ok(()) => return,
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.control_command(event_loop, &request.command)
                 };
                 let _ = request.reply.send(result);
             }

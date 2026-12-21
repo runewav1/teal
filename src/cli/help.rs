@@ -200,6 +200,7 @@ Usage: teal +action [--pid=PID] <ACTION | --stdin>
        teal +action --paste=TEXT
        teal +action --copy --stdin
        teal +action --copy=TEXT
+       teal +action --read=selection|screen|scrollback|buffer
 
 Run an action in a running Teal window. +exec is an alias.
 Use an ID (new_split:right) or a display label (Split Right).
@@ -210,6 +211,16 @@ Use --paste to return UTF-8 text (up to 1 MiB) without submitting it.
 Text with line breaks or tabs requires bracketed paste in the originating application.
 Use --copy to put UTF-8 text (up to 1 MiB) on the local clipboard.
 Both preserve whitespace. Empty text leaves the result unset.
+
+Inside a script, --read prints the originating pane's current plain text to stdout.
+  selection   Selected text, or empty if nothing is selected
+  screen      Visible viewport, including when scrolled up
+  scrollback  History before the active rows
+  buffer      All retained history and active rows
+Soft wraps are joined. Reads do not consume the script's result.
+Shell:      \"$TEAL_EXE\" +action --read=buffer | grep -i error
+PowerShell: & $env:TEAL_EXE +action --read=buffer | Select-String error
+
 Action scripts run locally. Use TEAL_EXE to call the same Teal executable.
 TEAL_ACTION_NAME and TEAL_ACTION_DIR identify the script.
 TEAL_ACTION_ORIGIN and TEAL_ACTION_TAB are pane and tab IDs within the window.

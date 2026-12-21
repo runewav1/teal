@@ -1526,6 +1526,30 @@ impl Session {
         Some(screen.selection_string(SelectionString { sel, trim }))
     }
 
+    pub(crate) fn capture_text(
+        &self,
+        source: crate::user_actions::Capture,
+        trim: bool,
+    ) -> impl FnOnce() -> String + Send + 'static + use<> {
+        let handle = Arc::clone(&self.termio);
+        move || Self::capture_terminal(termio::lock(&handle).terminal_mut(), source, trim)
+    }
+
+    fn capture_terminal(
+        terminal: &mut Terminal,
+        source: crate::user_actions::Capture,
+        trim: bool,
+    ) -> String {
+        use crate::user_actions::Capture;
+        match source {
+            Capture::Selection => Self::read_selection(terminal, trim).unwrap_or_default(),
+            Capture::Region(tag) => terminal
+                .screens
+                .active_mut()
+                .dump_string_alloc_unwrapped(tag),
+        }
+    }
+
     /// Clear the active screen's selection, if any.
     pub fn clear_selection(&mut self) {
         self.clear_selection_if_present();
@@ -2320,6 +2344,50 @@ mod tests {
         bulk.sort_unstable();
         eprintln!("child output: {:.2} MiB/s", 1.0 / bulk[3].as_secs_f64());
         Ok(())
+    }
+
+    #[test]
+    fn action_reads_distinguish_history_viewport_and_selection() {
+        use crate::user_actions::Capture;
+        let mut terminal = Terminal::init(TerminalOptions {
+            cols: 6,
+            rows: 2,
+            max_scrollback_bytes: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let read =
+            |terminal: &mut Terminal, source| Session::capture_terminal(terminal, source, true);
+        assert_eq!(read(&mut terminal, Capture::Selection), "");
+        assert_eq!(read(&mut terminal, Capture::Region(Tag::History)), "");
+        terminal
+            .print_string("first\nwrapped text\nlast".as_bytes())
+            .unwrap();
+        assert_eq!(
+            read(&mut terminal, Capture::Region(Tag::Screen)),
+            "first\nwrapped text\nlast"
+        );
+        assert_eq!(
+            read(&mut terminal, Capture::Region(Tag::History)),
+            "first\nwrappe"
+        );
+        assert_eq!(
+            read(&mut terminal, Capture::Region(Tag::Viewport)),
+            "d text\nlast"
+        );
+        terminal.scroll_viewport(ScrollViewport::Top);
+        assert_eq!(
+            read(&mut terminal, Capture::Region(Tag::Viewport)),
+            "first\nwrappe"
+        );
+        let screen = terminal.screens.active_mut();
+        let selection = screen.select_all();
+        screen.select(selection);
+        assert_eq!(
+            read(&mut terminal, Capture::Selection),
+            "first\nwrapped text\nlast"
+        );
+        assert!(terminal.screens.active().selection.is_some());
     }
 
     #[cfg(unix)]
