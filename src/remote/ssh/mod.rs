@@ -42,7 +42,7 @@ fn service_command(subcommand: &str) -> String {
 }
 
 fn bridge_command(selection: Selection) -> String {
-    let mut script = service_command("bridge");
+    let mut script = service_command("bridge --v2");
     match selection {
         Selection::Existing(Some(name)) => {
             script.push_str(" --id '");

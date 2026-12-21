@@ -77,7 +77,8 @@ impl Connection {
     /// Connect and wait for the remote terminal snapshot. Call on a
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
-        Self::open_with_backend(host, id, SshBackend::default(), Prompt::Terminal)
+        let state = attachment::state::State::new((80, 24, 1, 1), &Default::default());
+        Self::open_with_backend(host, id, SshBackend::default(), Prompt::Terminal, &state)
     }
 
     pub(crate) fn open_with_backend(
@@ -85,16 +86,20 @@ impl Connection {
         id: Option<attachment::SessionName>,
         backend: SshBackend,
         prompt: Prompt,
+        state: &attachment::state::State,
     ) -> Result<Self> {
+        let frame = state.frame()?;
         let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
             attachment::Selection::Existing(Some(id))
         });
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
         let result = match backend {
-            SshBackend::Embedded => Self::open_embedded(host, &selection, prompt, start, timeout),
+            SshBackend::Embedded => {
+                Self::open_embedded(host, &selection, prompt, start, timeout, &frame)
+            }
             SshBackend::OpenSsh => {
-                Self::attach_ssh(host, selection, backend, prompt, start, timeout)
+                Self::attach_ssh(host, selection, backend, prompt, start, timeout, &frame)
             }
         };
         result.with_context(|| format!("could not attach to the Teal service on {host}"))
@@ -106,6 +111,7 @@ impl Connection {
         prompt: Prompt,
         start: std::time::Instant,
         timeout: Duration,
+        frame: &[u8],
     ) -> Result<Self> {
         let store = crate::remote::quic::Store::local()?;
         let identity = store.identity()?;
@@ -121,18 +127,19 @@ impl Connection {
                         prompt,
                         start,
                         timeout,
+                        frame,
                     );
                 }
             };
         let quic = crate::remote::quic::identity::decode(&bootstrap.server).and_then(|server| {
             let client = crate::remote::quic::Client::new(&bootstrap.address, identity, server);
-            let transport = client.attach(selection.clone())?;
+            let transport = client.attach(selection.clone(), frame)?;
             Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
         });
         match quic {
             Ok(connection) => Ok(connection),
             Err(_) => bootstrap.open_ssh(selection.clone()).and_then(|transport| {
-                Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
+                Self::ssh_handshake(transport, frame, timeout.saturating_sub(start.elapsed()))
             }),
         }
     }
@@ -144,9 +151,25 @@ impl Connection {
         prompt: Prompt,
         start: std::time::Instant,
         timeout: Duration,
+        frame: &[u8],
     ) -> Result<Self> {
         let transport = Transport::open(host, selection, backend, prompt)?;
-        Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
+        Self::ssh_handshake(transport, frame, timeout.saturating_sub(start.elapsed()))
+    }
+
+    fn ssh_handshake(mut transport: Transport, frame: &[u8], timeout: Duration) -> Result<Self> {
+        if transport
+            .input
+            .write_all(frame)
+            .and_then(|_| transport.input.flush())
+            .is_err()
+        {
+            return Err(transport
+                .process
+                .startup_error(timeout.min(Duration::from_secs(1)))?
+                .into());
+        }
+        Self::handshake(transport, timeout)
     }
 
     #[cfg(all(test, unix))]
@@ -282,10 +305,10 @@ esac
         let selection = Selection::Existing(Some(name.parse().unwrap()));
         let output = remote(dir.path(), selection).output().unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, format!("--id\n{name}\n").as_bytes());
+        assert_eq!(output.stdout, format!("--v2\n--id\n{name}\n").as_bytes());
 
         let mut shell = remote(dir.path(), Selection::NewIfBusy);
-        assert_eq!(shell.output().unwrap().stdout, b"--new-if-busy\n");
+        assert_eq!(shell.output().unwrap().stdout, b"--v2\n--new-if-busy\n");
         let failed = shell.env("FAIL", "1").output().unwrap();
         assert_eq!(failed.status.code(), Some(i32::from(START_FAILED)));
         assert!(failed.stdout.is_empty());

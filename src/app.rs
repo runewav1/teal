@@ -1823,6 +1823,8 @@ impl App {
             !session.ssh_pending && session.ssh_prompt.is_none(),
             "this pane is already connecting"
         );
+        let (cols, rows) = session.grid_size();
+        let (width, height) = session.cell_size();
         let proxy = self.proxy.clone();
         let config = self.config.clone();
         std::thread::Builder::new()
@@ -1830,8 +1832,15 @@ impl App {
             .spawn(move || {
                 let (sender, result) = std::sync::mpsc::channel();
                 let _ = sender.send(
-                    Session::attach_remote(&target, id, proxy.clone(), &config, Some(token))
-                        .map(Box::new),
+                    Session::attach_remote(
+                        &target,
+                        id,
+                        proxy.clone(),
+                        &config,
+                        Some(token),
+                        (cols, rows, width, height),
+                    )
+                    .map(Box::new),
                 );
                 let _ = proxy.send_event(SessionEvent::SshAttached { token, result });
             })
@@ -2825,6 +2834,7 @@ impl App {
                                     proxy,
                                     config,
                                     None,
+                                    (cols, rows, cell.0, cell.1),
                                 );
                             }
                             Session::spawn_with_config_command(

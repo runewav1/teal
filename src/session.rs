@@ -494,7 +494,7 @@ impl Session {
             let target = crate::remote::Target::Ssh(host.into());
             // A sibling must not take over the parent's specifically selected PTY.
             let id = if inherited { None } else { id };
-            let mut session = Self::attach_remote(&target, id, proxy, config, None)?;
+            let mut session = Self::attach_remote(&target, id, proxy, config, None, grid)?;
             session.profile = Some(profile);
             return Ok(session);
         }
@@ -667,12 +667,19 @@ impl Session {
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
         pane: Option<u64>,
+        grid: crate::attachment::state::Grid,
     ) -> Result<Self> {
         use crate::remote::prompt::Prompt;
         let crate::remote::Target::Ssh(host) = target;
         let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
-        let connection =
-            crate::remote::Connection::open_with_backend(host, id, config.app.ssh_backend, prompt)?;
+        let state = crate::attachment::state::State::new(grid, config);
+        let connection = crate::remote::Connection::open_with_backend(
+            host,
+            id,
+            config.app.ssh_backend,
+            prompt,
+            &state,
+        )?;
         let crate::remote::Connection {
             process,
             input,

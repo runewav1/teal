@@ -59,13 +59,13 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         ["__list"] => list_service()?,
         ["__kill"] => kill_remote()?,
         #[cfg(unix)]
-        ["bridge"] => return bridge(Selection::Existing(None)),
+        ["bridge", "--v2"] => return bridge(Selection::Existing(None)),
         #[cfg(unix)]
-        ["bridge", "--id", id] => {
+        ["bridge", "--v2", "--id", id] => {
             return bridge(Selection::Existing(Some(id.parse()?)));
         }
         #[cfg(unix)]
-        ["bridge", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
+        ["bridge", "--v2", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
         [] => bail!("usage: teal +service"),
         [command, ..] => bail!("unknown +service command `{command}`"),
     }
@@ -128,16 +128,17 @@ fn kill_remote() -> Result<()> {
 #[cfg(unix)]
 fn bridge(selection: Selection) -> Result<u8> {
     use crate::remote::attachments::unix;
+    let frame = crate::attachment::state::State::read(&mut io::stdin().lock())?.frame()?;
     // Only an absent endpoint permits startup. A rejected attach (e.g. an
     // unknown session name) must never start a second service or be replayed.
-    let stream = match unix::connect(&selection)? {
+    let stream = match unix::connect(&selection, &frame)? {
         Some(stream) => stream,
         None => {
             if let Err(err) = start() {
                 eprintln!("teal: {err:#}");
                 return Ok(crate::remote::ssh::START_FAILED);
             }
-            unix::connect(&selection)?.context("Teal service exited during startup")?
+            unix::connect(&selection, &frame)?.context("Teal service exited during startup")?
         }
     };
     unix::bridge(stream)?;
@@ -312,6 +313,7 @@ fn run_child() -> Result<()> {
                 match request {
                     OwnerRequest::Attach {
                         selection,
+                        state: _,
                         expires_at,
                         progress,
                     } => {

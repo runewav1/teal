@@ -38,8 +38,8 @@ impl Client {
         }
     }
 
-    pub(crate) fn attach(&self, selection: Selection) -> Result<Transport> {
-        attach(&self.peer, selection)
+    pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
+        attach(&self.peer, selection, state)
     }
 }
 
@@ -106,15 +106,17 @@ impl Peer {
     }
 }
 
-fn attach(peer: &Arc<Peer>, selection: Selection) -> Result<Transport> {
+fn attach(peer: &Arc<Peer>, selection: Selection, state: &[u8]) -> Result<Transport> {
     runtime()?.block_on(async {
         let conn = timeout(Duration::from_secs(15), peer.connect()).await??;
         timeout(owner::ATTACH_TIMEOUT, async {
             let (mut send, mut recv) = conn.open_bi().await?;
             let command = owner::command(&selection);
-            send.write_all(&(command.len() as u32).to_le_bytes())
-                .await?;
-            send.write_all(command.as_bytes()).await?;
+            let mut request = Vec::with_capacity(4 + command.len() + state.len());
+            request.extend((command.len() as u32).to_le_bytes());
+            request.extend(command.as_bytes());
+            request.extend(state);
+            send.write_all(&request).await?;
             let reply = stream::frame(&mut recv, 4096).await?;
             ensure!(reply == "ok\n", "Teal attachment rejected: {reply:?}");
             let (reader, writer, stop) = stream::split(send, recv);
@@ -183,15 +185,21 @@ mod tests {
         let connect = |session: &mut Session, id, selection: Selection| -> Result<_> {
             let expected = owner::command(&selection);
             let transport = std::thread::scope(|scope| -> Result<_> {
-                let task = scope.spawn(|| client.attach(selection));
+                let expected_state =
+                    attachment::state::State::new((122, 38, 9, 17), &Default::default());
+                let frame = expected_state.frame()?;
+                let client = &client;
+                let task = scope.spawn(move || client.attach(selection, &frame));
                 let progress = loop {
                     match next()? {
                         OwnerRequest::Attach {
                             progress,
                             selection,
+                            state,
                             ..
                         } => {
                             assert_eq!(owner::command(&selection), expected);
+                            assert_eq!(state, expected_state);
                             break progress;
                         }
                         OwnerRequest::Detach { id: PtyId(1), .. } => continue,

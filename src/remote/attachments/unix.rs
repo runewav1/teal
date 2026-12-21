@@ -11,7 +11,12 @@ use crate::session::SessionEvents;
 use anyhow::Result;
 pub(crate) use owner::selection;
 
-pub(crate) fn spawn(stream: UnixStream, events: SessionEvents, selection: Selection) -> Result<()> {
+pub(crate) fn spawn(
+    mut stream: UnixStream,
+    events: SessionEvents,
+    selection: Selection,
+) -> Result<()> {
+    let state = super::state::State::read(&mut stream)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     std::thread::Builder::new()
@@ -20,13 +25,17 @@ pub(crate) fn spawn(stream: UnixStream, events: SessionEvents, selection: Select
             let shutdown = || {
                 let _ = stream.shutdown(Shutdown::Both);
             };
-            let _ = owner::serve(&stream, &stream, shutdown, events, selection);
+            let _ = owner::serve(&stream, &stream, shutdown, events, selection, state);
         })?;
     Ok(())
 }
 
-pub(crate) fn connect(selection: &Selection) -> Result<Option<UnixStream>> {
-    crate::control::open_service_attachment(&owner::command(selection), owner::ATTACH_TIMEOUT)
+pub(crate) fn connect(selection: &Selection, frame: &[u8]) -> Result<Option<UnixStream>> {
+    crate::control::open_service_attachment(
+        &owner::command(selection),
+        frame,
+        owner::ATTACH_TIMEOUT,
+    )
 }
 
 pub(crate) fn bridge(mut stream: UnixStream) -> Result<()> {

@@ -86,12 +86,23 @@ async fn attach(
     events: SessionEvents,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
-    let command = timeout(HANDSHAKE, stream::frame(&mut recv, 512)).await??;
-    let selection = owner::selection(&command)?.context("expected an attachment request")?;
+    use crate::attachment::state;
+    let (selection, state) = timeout(HANDSHAKE, async {
+        let command = stream::frame(&mut recv, 512).await?;
+        let selection = owner::selection(&command)?.context("expected an attachment request")?;
+        let mut len = [0; 2];
+        recv.read_exact(&mut len).await?;
+        let len = usize::from(u16::from_le_bytes(len));
+        anyhow::ensure!(len <= state::LIMIT, "oversize viewer state");
+        let mut bytes = vec![0; len];
+        recv.read_exact(&mut bytes).await?;
+        anyhow::Ok((selection, state::State::decode(&bytes)?))
+    })
+    .await??;
     let (reader, writer, stop) = stream::split(send, recv);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        owner::serve(reader, writer, || stop.cancel(), events, selection)
+        owner::serve(reader, writer, || stop.cancel(), events, selection, state)
     })
     .await?
 }

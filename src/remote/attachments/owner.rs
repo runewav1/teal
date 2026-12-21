@@ -9,20 +9,25 @@ use anyhow::{Context, Result, bail, ensure};
 use super::{self as attachment, AttachProgress, OwnerRequest, PtyId, Selection};
 use crate::session::{AttachedTerminal, SessionEvent, SessionEvents, Viewer};
 
-const ATTACH: &str = "attach-v1";
+const ATTACH: &str = "attach-v2";
 pub(crate) const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn selection(command: &str) -> Result<Option<Selection>> {
-    Ok(Some(match command.strip_prefix("attach-v1\n") {
-        Some("new-if-busy") => Selection::NewIfBusy,
-        Some(name) => Selection::Existing(Some(
-            name.strip_prefix("name\n")
-                .context("invalid session selector")?
-                .parse()?,
-        )),
-        None if command == ATTACH => Selection::Existing(None),
-        None => return Ok(None),
-    }))
+    Ok(Some(
+        match command
+            .strip_prefix(ATTACH)
+            .and_then(|s| s.strip_prefix('\n'))
+        {
+            Some("new-if-busy") => Selection::NewIfBusy,
+            Some(name) => Selection::Existing(Some(
+                name.strip_prefix("name\n")
+                    .context("invalid session selector")?
+                    .parse()?,
+            )),
+            None if command == ATTACH => Selection::Existing(None),
+            None => return Ok(None),
+        },
+    ))
 }
 
 fn write_frame(writer: &mut impl Write, message: &[u8]) -> io::Result<()> {
@@ -37,11 +42,13 @@ pub(crate) fn serve(
     shutdown: impl Fn() + Sync,
     events: SessionEvents,
     selection: Selection,
+    state: attachment::state::State,
 ) -> Result<()> {
     let (progress, responses) = mpsc::channel();
     ensure!(
         events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
             selection,
+            state,
             expires_at: std::time::Instant::now() + ATTACH_TIMEOUT,
             progress,
         })),

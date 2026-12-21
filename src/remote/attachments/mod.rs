@@ -108,6 +108,7 @@ pub enum AttachProgress {
 pub enum OwnerRequest {
     Attach {
         selection: Selection,
+        state: state::State,
         expires_at: std::time::Instant,
         progress: std::sync::mpsc::Sender<AttachProgress>,
     },

@@ -419,6 +419,7 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result
 
 pub(crate) fn open_service_attachment(
     command: &str,
+    state: &[u8],
     timeout: std::time::Duration,
 ) -> Result<Option<UnixStream>> {
     let Some(dir) = existing_runtime_dir()? else {
@@ -439,6 +440,7 @@ pub(crate) fn open_service_attachment(
     configure_stream(&stream)?;
     stream.set_read_timeout(Some(timeout))?;
     write_frame(&mut stream, command.as_bytes())?;
+    write_all_stream(&mut stream, state)?;
     parse_response(read_frame(&mut stream, MAX_REPLY)?)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;

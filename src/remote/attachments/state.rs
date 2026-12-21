@@ -23,6 +23,22 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn frame(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.encode()?;
+        let mut frame = Vec::with_capacity(bytes.len() + 2);
+        frame.extend((bytes.len() as u16).to_le_bytes());
+        frame.extend(bytes);
+        Ok(frame)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut len = [0; 2];
+        reader.read_exact(&mut len)?;
+        let bytes = super::read_payload(reader, u16::from_le_bytes(len).into(), LIMIT)?;
+        Self::decode(&bytes)
+    }
+
     pub fn new(grid: Grid, config: &Config) -> Self {
         Self {
             grid: Some(grid),
