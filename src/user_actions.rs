@@ -127,8 +127,7 @@ impl Launch {
                 Ok((builder, action))
             }
             Self::EditSessions(host) => {
-                let mut builder = CommandBuilder::new(std::env::current_exe()?);
-                builder.args(["+service", "__edit"]);
+                let builder = crate::pty::session_editor_command(&std::env::current_exe()?);
                 let mut builder = configure(builder);
                 if let Some(host) = host {
                     builder.env("TEAL_EDIT_HOST", host);

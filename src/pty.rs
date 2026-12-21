@@ -17,6 +17,22 @@ use portable_pty::{Child, ChildKiller, MasterPty, native_pty_system};
 
 pub use portable_pty::{CommandBuilder, ExitStatus, PtySize};
 
+/// Run Teal's GUI-subsystem executable inside an action PTY. On Windows a
+/// console process must own ConPTY so Teal can attach to its parent's console.
+pub fn session_editor_command(exe: &std::path::Path) -> CommandBuilder {
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/d", "/v:off", "/c", "%TEAL_POPUP_EXE%"]);
+        cmd.env("TEAL_POPUP_EXE", format!("\"{}\"", exe.display()));
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut command = CommandBuilder::new(exe);
+    command.args(["+service", "__edit"]);
+    command
+}
+
 /// A spawned process attached to a pseudo-terminal.
 ///
 /// The child is killed on drop if it has not already exited, matching the
