@@ -147,7 +147,7 @@ impl Uploader {
                         )
                     });
                     if let Err(err) = result {
-                        eprintln!("teal: file transfer failed: {err:#}");
+                        crate::drag::upload_error(&err);
                     }
                 })?,
         );

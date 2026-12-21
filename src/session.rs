@@ -1613,7 +1613,9 @@ impl Session {
         if self.is_remote_viewer() && self.ssh_prompt.is_none() && !self.ssh_pending {
             let files = clipboard::read_files()?;
             if !files.is_empty() {
-                self.upload_files(&files, None)?;
+                if let Err(err) = self.upload_files(&files, None) {
+                    crate::drag::upload_error(&err);
+                }
                 return Ok(None);
             }
         }

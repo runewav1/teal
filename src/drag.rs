@@ -15,6 +15,51 @@ mod windows;
 #[cfg(target_os = "linux")]
 mod x11;
 
+/// A windowed Windows process normally has no stderr. Keep errors out of
+/// the terminal stream: a remote viewer is a replica of the host's screen.
+pub(crate) fn upload_error(error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    eprintln!("teal: file upload failed: {message}");
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SHOWING: AtomicBool = AtomicBool::new(false);
+        if SHOWING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let result = std::thread::Builder::new()
+            .name("teal-upload-error".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use ::windows::Win32::UI::WindowsAndMessaging::{
+                        MB_ICONWARNING, MB_OK, MessageBoxW,
+                    };
+                    use ::windows::core::{HSTRING, w};
+                    // SAFETY: the dialog borrows both strings only for this call.
+                    unsafe {
+                        MessageBoxW(
+                            None,
+                            &HSTRING::from(message),
+                            w!("Teal: file upload failed"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("notify-send")
+                        .args(["--app-name=Teal", "--", "File upload failed", &message])
+                        .status();
+                }
+                SHOWING.store(false, Ordering::Relaxed);
+            });
+        if result.is_err() {
+            SHOWING.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Desktop {
     #[cfg(target_os = "linux")]

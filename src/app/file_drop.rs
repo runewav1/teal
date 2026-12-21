@@ -134,7 +134,11 @@ impl App {
             && session.token == token
             && let Err(err) = session.drop_files(event, &drag.paths)
         {
-            eprintln!("teal: file drop failed: {err:#}");
+            if session.is_remote_viewer() {
+                crate::drag::upload_error(&err);
+            } else {
+                eprintln!("teal: file drop failed: {err:#}");
+            }
         }
     }
 }
