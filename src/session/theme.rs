@@ -23,6 +23,21 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub(crate) fn changes_since(&self, previous: &Self) -> Option<Self> {
+        if self == previous {
+            return None;
+        }
+        Some(Self {
+            colors: self.colors.filter(|_| self.colors != previous.colors),
+            palette: self
+                .palette
+                .as_ref()
+                .filter(|_| self.palette != previous.palette)
+                .cloned(),
+            cursor: self.cursor.filter(|_| self.cursor != previous.cursor),
+        })
+    }
+
     pub(crate) fn from_config(config: &Config) -> Self {
         let colors = &config.colors;
         Self {

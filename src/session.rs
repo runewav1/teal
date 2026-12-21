@@ -87,6 +87,8 @@ pub enum TerminalUpdate {
     Output(Box<[u8]>),
     /// A size change applied by the owner.
     Resize(TerminalResize),
+    /// Defaults applied between two PTY output frames.
+    Theme(Theme),
 }
 
 /// Identifies the viewer currently allowed to control a headless session.
@@ -198,6 +200,7 @@ enum SessionBackend {
     Remote {
         _process: crate::attachment::connection::Process,
         closed: Arc<AtomicU8>,
+        requested_theme: Theme,
     },
 }
 
@@ -390,21 +393,21 @@ impl Session {
         viewer: &Viewer,
         request: crate::attachment::ViewerRequest<'_>,
     ) -> Result<()> {
-        while let Some((wait, _)) = self.try_viewer_request(viewer, &request)? {
+        while let Some(wait) = self.try_viewer_request(viewer, &request)? {
             wait.wait();
         }
         Ok(())
     }
 
     /// Never wait on a viewer's queue in the shared service loop. Check room
-    /// and commit a resize under the same lock so PTY output cannot race it.
+    /// and commit each change under the same lock so PTY output cannot race it.
     pub(crate) fn try_viewer_request(
         &mut self,
         viewer: &Viewer,
         request: &crate::attachment::ViewerRequest<'_>,
-    ) -> Result<Option<(crate::attachment::queue::Backpressure, TerminalResize)>> {
+    ) -> Result<Option<crate::attachment::queue::Backpressure>> {
         let handle = Arc::clone(&self.termio);
-        let terminal = termio::lock(&handle);
+        let mut terminal = termio::lock(&handle);
         anyhow::ensure!(
             terminal.has_viewer(viewer),
             "terminal viewer is no longer attached"
@@ -414,9 +417,15 @@ impl Session {
                 drop(terminal);
                 self.io.writer().write_raw(bytes)?;
             }
+            crate::attachment::ViewerRequest::Theme(theme) => {
+                if let Some(wait) = terminal.backpressure() {
+                    return Ok(Some(wait));
+                }
+                terminal.update_theme(theme);
+            }
             crate::attachment::ViewerRequest::Resize(size) => {
                 if let Some(wait) = terminal.backpressure() {
-                    return Ok(Some((wait, *size)));
+                    return Ok(Some(wait));
                 }
                 let cell = size.cell_size_px.unwrap_or(CellSizePx {
                     width: self.cell_width,
@@ -744,6 +753,7 @@ impl Session {
             SessionBackend::Remote {
                 _process: process,
                 closed,
+                requested_theme: state.theme,
             },
             host.into(),
             render_state,
@@ -1362,7 +1372,17 @@ impl Session {
         self.render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
-        if self.is_remote_viewer() {
+        if let SessionBackend::Remote {
+            requested_theme, ..
+        } = &mut self.backend
+        {
+            // Compare with the last request, even if its echo is still in flight.
+            let next = Theme::from_config(config);
+            if let Some(changes) = next.changes_since(requested_theme)
+                && self.io.writer().theme(changes).is_ok()
+            {
+                *requested_theme = next;
+            }
             self.update_render_state_locked(&mut termio);
             return;
         }
@@ -2154,6 +2174,42 @@ mod tests {
         );
         assert_eq!(terminal.colors.cursor_text.override_color, custom);
         assert_eq!(terminal.cursor.default_style, cursor::Style::Underline);
+        let initial = Theme::from_config(&config);
+        config.colors.background = RGB::new(10, 20, 30);
+        let delta = Theme::from_config(&config).changes_since(&initial).unwrap();
+        assert!(delta.palette.is_none() && delta.cursor.is_none());
+        session.apply_viewer_request(
+            &attached.viewer,
+            crate::attachment::ViewerRequest::Theme(delta.clone()),
+        )?;
+        let mut viewer = viewer;
+        let mut updates = attached.updates;
+        loop {
+            let update = updates.try_next().expect("missing ordered theme update");
+            let changed = matches!(&update, TerminalUpdate::Theme(_));
+            viewer.apply(update)?;
+            if changed {
+                break;
+            }
+        }
+        assert_eq!(
+            viewer.terminal().colors.background.default,
+            Some(config.colors.background)
+        );
+        assert_eq!(viewer.terminal().colors.cursor_text.override_color, custom);
+        assert_eq!(
+            session.with_terminal(|t| t.colors.background.default),
+            Some(config.colors.background)
+        );
+        session.detach_viewer(&attached.viewer);
+        assert!(
+            session
+                .apply_viewer_request(
+                    &attached.viewer,
+                    crate::attachment::ViewerRequest::Theme(delta)
+                )
+                .is_err()
+        );
         Ok(())
     }
 
@@ -2302,6 +2358,7 @@ mod tests {
             {
                 TerminalUpdate::Output(bytes) => output.extend_from_slice(&bytes),
                 TerminalUpdate::Resize(_) => panic!("unexpected resize"),
+                TerminalUpdate::Theme(_) => panic!("unexpected theme"),
             }
         }
 
@@ -2387,7 +2444,7 @@ mod tests {
         for _ in 0..64 {
             termio::lock_for_update(&session.termio).feed(b"x");
         }
-        let (wait, deferred) = session
+        let wait = session
             .try_viewer_request(&viewer, &ViewerRequest::Resize(size))
             .unwrap()
             .expect("a full viewer must not block the service loop");
@@ -2395,7 +2452,7 @@ mod tests {
         wait.wait();
         assert!(
             session
-                .try_viewer_request(&viewer, &ViewerRequest::Resize(deferred))
+                .try_viewer_request(&viewer, &ViewerRequest::Resize(size))
                 .unwrap()
                 .is_none()
         );

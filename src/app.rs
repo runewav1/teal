@@ -1889,6 +1889,8 @@ impl App {
         if remote.try_wait().ok().flatten().is_some() {
             return;
         }
+        // The theme may have changed while SSH authentication was pending.
+        remote.apply_config(&self.config);
         session.show_ssh(remote);
         self.reset_selection_gesture(Some(id));
         self.apply_layout();

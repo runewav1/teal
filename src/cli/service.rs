@@ -382,7 +382,8 @@ fn run_child() -> Result<()> {
                         let result = panes
                             .get_mut(&id)
                             .context("the remote PTY has exited")
-                            .and_then(|session| session.try_viewer_request(&viewer, &request));
+                            .and_then(|session| session.try_viewer_request(&viewer, &request))
+                            .map(|wait| wait.map(|wait| (wait, request)));
                         let _ = reply.send(result);
                     }
                     OwnerRequest::Detach { id, viewer } => {

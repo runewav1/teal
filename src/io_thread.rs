@@ -103,6 +103,11 @@ pub enum IoEvent {
 pub trait ResizeSink: Send + 'static {
     /// Resize the child's terminal.
     fn resize(&self, size: PtySize) -> anyhow::Result<()>;
+
+    /// Only remote terminals need to forward defaults to another process.
+    fn theme(&self, _theme: crate::session::Theme) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl ResizeSink for crate::pty::PtyResize {
@@ -156,6 +161,7 @@ enum Message {
     InstallTermio(Arc<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
     Resize(PtySize),
+    Theme(crate::session::Theme),
     /// (Re)arm the synchronized-output watchdog.
     StartSynchronizedOutput,
     /// Start or stop the selection auto-scroll timer.
@@ -194,6 +200,10 @@ impl IoWriter {
     /// Queue a coalesced resize.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
         self.send(Message::Resize(size))
+    }
+
+    pub(crate) fn theme(&self, theme: crate::session::Theme) -> io::Result<()> {
+        self.send(Message::Theme(theme))
     }
 
     /// Arm the synchronized-output watchdog.
@@ -434,6 +444,12 @@ fn run(
                                 emit(&events, &wake, IoEvent::WriteFailed(err.to_string()));
                             }
                         }
+                    }
+                }
+                Message::Theme(theme) => {
+                    if !exited && let Err(err) = resize.theme(theme) {
+                        exited = true;
+                        emit(&events, &wake, IoEvent::WriteFailed(err.to_string()));
                     }
                 }
                 Message::Resize(size) => {
@@ -704,6 +720,34 @@ mod tests {
         termio.feed(b"c\x1b[0c\x1b[1c\x1b[>c\x1b[=c\x1b[?62;22c");
         drop(io);
         assert_eq!(buffer.take(), b"\x1b[?62;22c\x1b[?62;22c");
+    }
+
+    #[test]
+    fn scheme_queries_and_notifications_follow_theme_defaults() {
+        use crate::terminal::terminal::Terminal;
+        let buffer = SharedBuffer::default();
+        let io = IoThread::spawn(
+            Box::new(buffer.clone()),
+            SharedResize(Arc::default()),
+            || {},
+        )
+        .unwrap();
+        let mut config = crate::config::Config::default();
+        let mut termio = Termio::new(
+            Box::new(Terminal::init(Default::default()).unwrap()),
+            io.writer(),
+            None,
+            Some(&config),
+            false,
+        );
+        termio.apply_theme(&crate::session::Theme::from_config(&config));
+        termio.feed(b"\x1b[?996n\x1b[?2031h");
+        config.colors.background = crate::terminal::color::RGB::new(255, 255, 255);
+        let theme = crate::session::Theme::from_config(&config);
+        termio.apply_theme(&theme);
+        termio.apply_theme(&theme);
+        drop(io);
+        assert_eq!(buffer.take(), b"\x1b[?997;1n\x1b[?997;2n");
     }
 
     #[test]

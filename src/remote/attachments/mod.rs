@@ -3,7 +3,7 @@
 //! An attachment starts with a version marker and the renderable snapshot.
 //! TEALATT3 multiplexes history chunks with ordered output and resize frames;
 //! TEALATT2 sends history before any live updates. In the reverse direction,
-//! the viewer sends input bytes and resize requests. EOF ends the attachment,
+//! the viewer sends input bytes, resize requests and theme changes. EOF ends the attachment,
 //! not the PTY.
 //! `connection` handles viewer IO, `owner` serves attachment requests and
 //! stdio relay, and `viewer` restores terminal state from this protocol.
@@ -33,6 +33,7 @@ const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 const TAG_OUTPUT: u8 = 0;
 const TAG_RESIZE: u8 = 1;
 const TAG_HISTORY: u8 = 2;
+const TAG_THEME: u8 = 3;
 
 /// One encoded snapshot, split at the READY record.
 pub struct EncodedSnapshot {
@@ -95,7 +96,10 @@ pub enum ViewerRequest<'a> {
     Input(std::borrow::Cow<'a, [u8]>),
     /// Request a new terminal size.
     Resize(Resize),
+    Theme(crate::session::Theme),
 }
+
+pub type DeferredRequest = (queue::Backpressure, ViewerRequest<'static>);
 
 /// Progress of an attach request from the service's owner loop.
 pub enum AttachProgress {
@@ -116,7 +120,7 @@ pub enum OwnerRequest {
         id: PtyId,
         viewer: crate::session::Viewer,
         request: ViewerRequest<'static>,
-        reply: std::sync::mpsc::Sender<anyhow::Result<Option<(queue::Backpressure, Resize)>>>,
+        reply: std::sync::mpsc::Sender<anyhow::Result<Option<DeferredRequest>>>,
     },
     Detach {
         id: PtyId,
@@ -133,6 +137,7 @@ pub fn write_request(mut writer: impl Write, request: ViewerRequest<'_>) -> io::
             }
         }
         ViewerRequest::Resize(size) => write_resize(&mut writer, size)?,
+        ViewerRequest::Theme(theme) => write_theme(&mut writer, theme)?,
     }
     writer.flush()
 }
@@ -142,6 +147,7 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<ViewerRequest<'
     Ok(read_update(reader)?.map(|frame| match frame {
         TerminalUpdate::Output(bytes) => ViewerRequest::Input(bytes.into_vec().into()),
         TerminalUpdate::Resize(size) => ViewerRequest::Resize(size),
+        TerminalUpdate::Theme(theme) => ViewerRequest::Theme(theme),
     }))
 }
 
@@ -234,6 +240,7 @@ fn encoded_update_len(update: &TerminalUpdate) -> usize {
     match update {
         TerminalUpdate::Output(bytes) => bytes.len() + 3,
         TerminalUpdate::Resize(_) => 14,
+        TerminalUpdate::Theme(_) => state::LIMIT + 3,
     }
 }
 
@@ -246,7 +253,13 @@ fn encode_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<
     match update {
         TerminalUpdate::Output(bytes) => write_bytes(writer, &bytes),
         TerminalUpdate::Resize(size) => write_resize(writer, size),
+        TerminalUpdate::Theme(theme) => write_theme(writer, theme),
     }
+}
+
+fn write_theme(writer: &mut impl Write, theme: crate::session::Theme) -> io::Result<()> {
+    let bytes = state::State { grid: None, theme }.encode()?;
+    write_tagged_bytes(writer, TAG_THEME, &bytes)
 }
 
 fn write_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -365,6 +378,13 @@ fn read_update_with_tag(reader: &mut impl Read, tag: u8) -> io::Result<TerminalU
             check_resize(size)?;
             TerminalUpdate::Resize(size)
         }
+        TAG_THEME => {
+            let state = state::State::read(reader)?;
+            if state.grid.is_some() {
+                return Err(invalid("unexpected geometry in theme update"));
+            }
+            TerminalUpdate::Theme(state.theme)
+        }
         _ => return Err(invalid("unknown Teal attachment update")),
     };
     Ok(update)
@@ -403,6 +423,32 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_deltas_only_send_changed_groups() {
+        use crate::session::Theme;
+        let mut config = crate::config::Config::default();
+        let initial = Theme::from_config(&config);
+        assert!(initial.changes_since(&initial).is_none());
+        config.cursor.blink = Some(true);
+        let next = Theme::from_config(&config);
+        let delta = next.changes_since(&initial).unwrap();
+        let mut frame = Vec::new();
+        write_request(&mut frame, ViewerRequest::Theme(delta.clone())).unwrap();
+        assert_eq!(frame.len(), 8);
+        let Some(ViewerRequest::Theme(decoded)) = read_request(&mut frame.as_slice()).unwrap()
+        else {
+            panic!("expected a theme request")
+        };
+        assert_eq!(decoded, delta);
+        let mut echo = Vec::new();
+        send_updates(&mut echo, [TerminalUpdate::Theme(decoded)]).unwrap();
+        assert_eq!(echo, frame);
+
+        let mut invalid = vec![TAG_THEME];
+        invalid.extend(state::State::new((80, 24, 7, 16), &config).frame().unwrap());
+        assert!(read_request(&mut invalid.as_slice()).is_err());
+    }
 
     #[test]
     fn queued_updates_share_one_flush_and_preserve_order() {

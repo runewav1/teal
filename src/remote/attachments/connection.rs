@@ -515,6 +515,7 @@ fn apply_live_update(
     };
     let mut termio = termio::lock(&handle);
     match update {
+        TerminalUpdate::Theme(theme) => termio.apply_viewer_theme(&theme),
         TerminalUpdate::Output(bytes) => termio.feed(&bytes),
         TerminalUpdate::Resize(size) => termio.resize_viewer(size).map_err(|error| {
             std::io::Error::other(format!("invalid remote terminal resize: {error:?}"))
@@ -540,6 +541,11 @@ impl Write for RemoteSink {
 }
 
 impl crate::io_thread::ResizeSink for RemoteSink {
+    fn theme(&self, theme: crate::session::Theme) -> Result<()> {
+        attachment::write_request(&mut self.0.lock().unwrap().0, ViewerRequest::Theme(theme))?;
+        Ok(())
+    }
+
     fn resize(&self, size: crate::pty::PtySize) -> Result<()> {
         use crate::terminal::terminal::CellSizePx;
         self.0.lock().unwrap().resize(Resize {

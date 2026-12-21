@@ -126,9 +126,9 @@ fn send_history_and_updates(
                         }
                         match response.recv() {
                             Ok(Ok(None)) => break,
-                            Ok(Ok(Some((wait, size)))) => {
+                            Ok(Ok(Some((wait, deferred)))) => {
                                 wait.wait();
-                                request = attachment::ViewerRequest::Resize(size);
+                                request = deferred;
                             }
                             _ => break 'input,
                         }

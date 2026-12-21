@@ -365,10 +365,19 @@ impl Termio {
         self.scrollback_compression = config.terminal.scrollback_compression;
     }
 
-    pub(crate) fn apply_theme(&mut self, theme: &crate::session::Theme) {
-        let before = color_scheme(&self.terminal);
+    pub(crate) fn update_theme(&mut self, theme: &crate::session::Theme) {
+        self.apply_theme(theme);
+        self.publish_update(|| TerminalUpdate::Theme(theme.clone()));
+    }
+
+    pub(crate) fn apply_viewer_theme(&mut self, theme: &crate::session::Theme) {
         theme.apply(&mut self.terminal);
         self.dirty = true;
+    }
+
+    pub(crate) fn apply_theme(&mut self, theme: &crate::session::Theme) {
+        let before = color_scheme(&self.terminal);
+        self.apply_viewer_theme(theme);
         if self.terminal.modes.get(Mode::ReportColorScheme)
             && let Some(after) = color_scheme(&self.terminal)
             && Some(after) != before

@@ -31,7 +31,6 @@ impl State {
         Ok(frame)
     }
 
-    #[cfg(unix)]
     pub(crate) fn read(reader: &mut impl Read) -> io::Result<Self> {
         let mut len = [0; 2];
         reader.read_exact(&mut len)?;

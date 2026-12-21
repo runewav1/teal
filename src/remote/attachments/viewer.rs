@@ -58,6 +58,7 @@ impl ViewerTerminal {
     /// Apply an update in the order it arrived from the owner.
     pub fn apply(&mut self, update: TerminalUpdate) -> anyhow::Result<()> {
         match update {
+            TerminalUpdate::Theme(theme) => theme.apply(&mut self.terminal),
             TerminalUpdate::Output(bytes) => {
                 self.stream.next_slice_with(&bytes, &mut self.terminal);
             }
