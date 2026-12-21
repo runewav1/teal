@@ -1,57 +1,134 @@
 # Teal
 
-A fast, cross-platform, feature-rich, GPU accelerated terminal in pure Rust.
+A fast, cross-platform, feature-rich, GPU accelerated terminal.
 
-## Why?
-Originally, Teal was a quick, agent-driven port of Ghostty to Rust. For much of the
-terminal core, it still is. However, for sake of optimizing the Rust implementation
-and having day-one support of the Windows platform as well as the others,
-Teal is now more than just a Ghostty port. 
+## Getting Started
 
-Teal aims to introduce a greater feature set, compatibility and behavioral parity with
-the most mature and battle tested terminals on the market. It's predecessor, Partty,
-utilized the WebView2 rendering target (was a Tauri application), and supported only
-Windows.
+> As of 12-20-26, no built binaries have been released;
+> MacOS is also unsupported for the time being (I don't have a Mac).
 
-There are some other reasons for rewriting in Rust (trying to minimize memory bugs via
-the compiler's checks), but the main benefit is language maturity (Zig is still sub-1.0),
-community support, and language *tooling*. 
+Teal is designed to be pretty configurable and customizable.
+It has little to no graphical user interface components (yet),
+*on purpose* (see [[#Action Terminals]] in features), but is fast, resource efficient,
+and malleable. 
 
-## Compatibility
+You will find that the config is similar to Ghostty's config, in that it uses a
+flat key-value structure. As such, you will also be pleased to know that Teal
+natively supports loading Ghostty's themes (which means there are hundreds
+of themes you can install and use immediately, rather than having to wait
+for Teal to establish a community). 
 
-The first thing you'll be happy to hear is that teal can read and load all of Ghostty's
-themes; so any custom ones you may have, or the hundreds you can easily find, can work
-seamlessly here.
+### Configuration 
 
-As this is a work in progress, there are many basic or non-basic features not implemented
-yet, but an example of one often important feature is Kitty Image Protocol support.
+Teal's configuration and resource directory is the same on all platforms,
+*except* Windows. On Linux (and eventually, when I get to it, MacOS), 
+Teal's configuration and resource directory is `~/.config/teal/`. 
 
-## Features
-One of the features I thought I would miss from Partty was floating terminals.
-So of course, the floating terminal had to be reimplemented. 
+On Windows, this directory is `~/.teal/` instead.
 
-You can pop it in or out (which means existing terminals can be set to float, or popped
-back in); you can resize them arbitrarily, the same being possible for tiled terminals.
+Other than that, the structure and organization of the directories across
+all platforms are (and likely will be) the same. 
 
-Tabs, with a numerical index for quick, intuitive switching. 
+Complete documentation of Teal's configuration options and their effects
+is coming soon (I promise). 
 
-Native cursor trail (we'll expand this to support custom shaders...) with configurable
-options.
+## Supported Features
 
-Window management bindings, binding configuration. 
+> As of 12-20-26; Teal is an actively maintained/developed and fast-moving
+> project, and this README document may not be up to date with newer
+> features and or feature completion.
+### Basic Features
 
-## Building
+Teal has many basic features that most terminals do, with a good few missing
+(they can be implemented, but much of it is simply not wired to the renderers yet);
 
-Windows release bundles (teal.exe, OpenConsole.exe, conpty.dll, and a Scoop
-manifest) are produced with:
+Tabs, splits, and floating terminals (floating terminals are not basic, of course) 
+-- in the future, we will also support *follow* terminals like Partty does 
+(floating terminals set to follow will remain visible across tab changes so you 
+can keep an eye on logs or any other content while moving around). 
 
-```powershell
-pwsh scripts/bundle-windows.ps1
-```
+Size management for terminal sizes, selection, scroll-back, font controls, 
+appearance controls, and other common configuration options.
 
-See [BUILDING.md](BUILDING.md) for prerequisites, artifact layout, and the
-Scoop install/update flow.
+### Additional Features
 
-## Roadmap?
+Additional features (for me) is defined as features that not all terminals support, and 
+features that are not really "required" (as in, a terminal is still easily considered a complete
+terminal emulator and a *use-able* terminal emulator even if it does not support these
+features). 
 
-A *whole* lot. Keep watching.
+Kitty Image Protocol is supported, and functions reasonably correct (has not been stress
+tested in various use cases interactively). 
+
+Kitty Keyboard Protocol is also supported, as is OSC 66 Text Sizing (variable size text inline). 
+
+A native cursor trail (which will be extended to support custom trail shaders in the future),
+which can also render the trail when moving focus across terminals. 
+
+Persistent remote shell sessions natively integrated within the terminal surface is
+currently up and running (see [[#+ssh]], which will explain the architecture and behavior), 
+which means you no longer need a multiplexer on remotes to double parse PTY 
+output (you might know this sort of thing from Rex, by Superlogical). It is, however,
+constantly changing and updating. 
+
+Background opacity/appearance controls and focus-based dimming/opacity variability.
+
+Profiles that define a name and environment of a shell or program for specific terminal
+types. You can, for example, set up a profile for the Python REPL for quick invocation.
+
+Shell integration for the following shell programs (much of which is sourced from Ghostty
+and/or modified/re-implemented):
+- elvish
+- fish
+- zsh
+- bash
+- Powershell
+
+#### Action Terminals
+
+One of the more unique features of Teal are action terminals (which can also be known
+as or addressed as pop-ups, if you come from `tmux`, which is similar). 
+
+Action terminals can run any shell script (which means it can pretty much run anything
+else through that script), and can be used to design custom keybinds for any sort of action.
+
+A couple of such use cases, as I tend to use (since I have avoided implementing additionally
+GUI components) is creating a command palette by piping the Teal CLI's actions list
+into `fzf`, then passing the selection to be executed by Teal, based on environment
+variables that are dynamically set by the current state of the application (for example, what
+terminal is currently focused). You can execute commands, then, like splitting a pane, closing
+it, and additionally, opening other actions from there. 
+
+I also have a theme picker using a similar approach using `fzf`, which reads and lists all the
+installed themes and overwrites the theme line in my config.
+
+You can, however, do a lot more. You can also paste the output to the current terminal,
+which means you can use it as a popup in place of something like `nvim $(fzf)` to do 
+the same thing (I don't, because I already have a pretty good function for this in my shell 
+directly). 
+
+Or, render an image using `chafa`, presenting your `fastfetch`, run a specific command 
+(in the working directory of the terminal of origin), and more.
+
+### +ssh
+
+`teal +ssh` is a sort of complex mechanism you can use in place of regular OpenSSH.
+Of course, as a terminal emulator Teal works perfectly fine when you use OpenSSH, so 
+no worries there. 
+
+Teal's ssh utility, given that both the host and the client device have Teal installed, provides
+persistent PTYs that can be detached from and reconnected to, *without* the need
+for an intermediate multiplexer like tmuxCa n or [zellij](https://github.com/zellij-org/zellij). 
+
+Teal implements it's own ssh client and server embedded within the same binary. It does
+so using [[
+
+
+
+
+
+
+
+
+
+
