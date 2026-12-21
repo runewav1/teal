@@ -367,6 +367,8 @@ impl Session {
             self.queue_resize(cols, rows, width, height)?;
         }
         if let Some(state) = state {
+            // Even an unchanged grid may still be pending from the last viewer.
+            self.io.writer().flush_resize()?;
             termio.apply_theme(&state.theme);
         }
         let snapshot = termio.attach_snapshot_with(on_ready)?;

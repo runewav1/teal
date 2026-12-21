@@ -161,6 +161,8 @@ enum Message {
     InstallTermio(Arc<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
     Resize(PtySize),
+    /// Apply the latest pending resize before processing more input.
+    FlushResize,
     Theme(crate::session::Theme),
     /// (Re)arm the synchronized-output watchdog.
     StartSynchronizedOutput,
@@ -200,6 +202,10 @@ impl IoWriter {
     /// Queue a coalesced resize.
     pub fn resize(&self, size: PtySize) -> io::Result<()> {
         self.send(Message::Resize(size))
+    }
+
+    pub(crate) fn flush_resize(&self) -> io::Result<()> {
+        self.send(Message::FlushResize)
     }
 
     pub(crate) fn theme(&self, theme: crate::session::Theme) -> io::Result<()> {
@@ -459,6 +465,12 @@ fn run(
                         resize_at = Some(Instant::now() + timings.resize_coalesce);
                     }
                 }
+                Message::FlushResize => {
+                    if pending_resize.is_some() {
+                        resize_at = Some(Instant::now());
+                        break;
+                    }
+                }
                 Message::StartSynchronizedOutput => {
                     sync_at = Some(Instant::now() + timings.sync_reset);
                 }
@@ -666,6 +678,26 @@ mod tests {
         let applied = sizes.lock().unwrap().clone();
         assert_eq!(applied, [size(5)]);
         drop(thread);
+    }
+
+    #[test]
+    fn attachment_flushes_the_latest_size_before_the_next_message() {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let thread = IoThread::spawn_with_timings(
+            Box::new(SharedBuffer::default()),
+            SharedResize(Arc::clone(&sizes)),
+            || {},
+            Timings {
+                resize_coalesce: Duration::from_secs(60),
+                ..Timings::default()
+            },
+        )
+        .unwrap();
+        thread.writer().resize(size(113)).unwrap();
+        thread.writer().resize(size(91)).unwrap();
+        thread.writer().flush_resize().unwrap();
+        drop(thread);
+        assert_eq!(*sizes.lock().unwrap(), [size(91)]);
     }
 
     #[test]
