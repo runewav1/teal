@@ -16,6 +16,21 @@ private service with temporary sockets, identity, config and session names.
 The SSH channel supervises cleanup. Only QUIC carries measurements; a failed
 QUIC attachment fails the test. Each run uses one fresh 120×40 PTY in raw mode.
 
+## QUIC stream control
+
+```sh
+cargo test --release --lib remote::quic::benchmark::loopback_stream -- --ignored --exact --nocapture
+```
+
+This runs both peers in one process on loopback using Teal's TLS configuration,
+runtime and synchronous stream adapters. It requires no SSH, Python or installed
+service. After 10 warmups it times 200 one-byte round trips. For each flush
+size (4 KiB and the PTY read size), it reports the median of seven 4 MiB
+transfers after one warmup. The receiver checks every byte before replying.
+The timings exclude connection setup, attachment framing and terminal processing.
+Use this to compare adapter changes on the same machine; it shares one runtime
+between peers and cannot predict WAN throughput.
+
 ## Service-host control
 
 On the Unix service host, with the same `teal` and `python3` on `PATH`, run:

@@ -1,6 +1,8 @@
 //! Native transport for mutually authorized Teal installations.
 
 mod authorizer;
+#[cfg(test)]
+mod benchmark;
 mod client;
 pub(crate) mod identity;
 mod server;
