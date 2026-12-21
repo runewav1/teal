@@ -18,6 +18,7 @@ pub use connection as ssh;
 mod history;
 pub(crate) mod owner;
 pub(crate) mod queue;
+pub mod state;
 #[cfg(unix)]
 pub(crate) mod unix;
 mod viewer;
