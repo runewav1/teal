@@ -348,7 +348,9 @@ mod tests {
         };
         assert_eq!(input.as_ref(), b"typing");
         reply.send(Ok(None)).unwrap();
-        permit.send(Some((PtyId(2), target))).unwrap();
+        permit
+            .send(Some((PtyId(2), target, two.file_store())))
+            .unwrap();
         let OwnerRequest::Control {
             id: PtyId(2),
             viewer,
@@ -385,7 +387,9 @@ mod tests {
             anyhow::bail!("expected download handshake")
         };
         assert_eq!(ticket, expected_ticket);
-        reply.send(Some((PtyId(2), viewer))).unwrap();
+        reply
+            .send(Some((PtyId(2), viewer, two.file_store())))
+            .unwrap();
         let OwnerRequest::Drag {
             viewer,
             position,

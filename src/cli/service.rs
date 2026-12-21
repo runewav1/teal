@@ -429,7 +429,7 @@ fn run_child() -> Result<()> {
                         let target = panes.iter().find_map(|(&id, pane)| {
                             let (key, viewer) = pane.transfer.as_ref()?;
                             (*key == ticket && pane.session.has_viewer())
-                                .then(|| (id, viewer.clone()))
+                                .then(|| (id, viewer.clone(), pane.session.file_store()))
                         });
                         let _ = reply.send(target);
                     }

@@ -112,6 +112,8 @@ pub enum AttachProgress {
     Done(anyhow::Result<(PtyId, crate::session::AttachedTerminal)>),
 }
 
+pub type TransferTarget = (PtyId, crate::session::Viewer, std::sync::Arc<files::Store>);
+
 /// Requests delivered by the private bridge to the service's owner loop.
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
@@ -124,7 +126,7 @@ pub enum OwnerRequest {
     },
     Transfer {
         ticket: files::Ticket,
-        reply: std::sync::mpsc::Sender<Option<(PtyId, crate::session::Viewer)>>,
+        reply: std::sync::mpsc::Sender<Option<TransferTarget>>,
     },
     Drag {
         id: PtyId,

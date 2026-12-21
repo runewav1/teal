@@ -195,6 +195,7 @@ pub struct Session {
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
     dropped_files: Vec<Arc<crate::attachment::files::Staged>>,
+    file_store: Arc<crate::attachment::files::Store>,
 }
 
 enum SessionBackend {
@@ -429,6 +430,7 @@ impl Session {
         match request {
             crate::attachment::ViewerRequest::Files(batch) => {
                 drop(terminal);
+                self.file_store.commit(batch.entries());
                 if let Some(event) = batch.event {
                     self.drop_files(event, &batch.paths)?;
                 } else {
@@ -854,7 +856,12 @@ impl Session {
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
             dropped_files: Default::default(),
+            file_store: Default::default(),
         }
+    }
+
+    pub(crate) fn file_store(&self) -> Arc<crate::attachment::files::Store> {
+        Arc::clone(&self.file_store)
     }
 
     pub(crate) fn show_ssh(&mut self, mut remote: Box<Self>) {
