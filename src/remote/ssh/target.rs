@@ -40,7 +40,14 @@ impl Target {
             !alias.is_empty() && user != Some(""),
             "invalid SSH destination"
         );
-        let local = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok();
+        // Windows OpenSSH lowercases the implicit account name. SSH usernames
+        // on the target are case-sensitive, so preserve explicit overrides.
+        #[cfg(windows)]
+        let local = std::env::var("USERNAME")
+            .ok()
+            .map(|name| name.to_ascii_lowercase());
+        #[cfg(not(windows))]
+        let local = std::env::var("USER").ok();
         let mut query = HostQuery::new(alias);
         if let Some(user) = user {
             query = query.user(user);
@@ -141,10 +148,10 @@ mod tests {
         let config = SshConfig::default().home_dir(dir.path()).parse(
             &mut &b"Host demo\n HostName example.org\n User alice\n Port 2222\n IdentityFile ~/.ssh/demo\nHost private\n ProxyJump bastion\n"[..],
             ParseRule::STRICT).unwrap();
-        let target = Target::resolve("bob@demo", dir.path(), config.clone()).unwrap();
+        let target = Target::resolve("Bob@demo", dir.path(), config.clone()).unwrap();
         assert_eq!(target.host, "example.org");
         assert_eq!(target.port, 2222);
-        assert_eq!(target.user, "bob");
+        assert_eq!(target.user, "Bob");
         assert_eq!(target.keys, [dir.path().join(".ssh/demo")]);
         assert!(Target::resolve("bob@private", dir.path(), config).is_err());
     }
