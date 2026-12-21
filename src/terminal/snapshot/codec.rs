@@ -125,6 +125,10 @@ pub fn encode_split_with(
 
     let mut stream = record::Writer::new(out);
     terminal::encode(terminal, &mut stream)?;
+    if let Some(id) = terminal.drag_source.id {
+        stream.begin(Tag::DRAG_SOURCE).extend(id.to_le_bytes());
+        stream.finish()?;
+    }
 
     // Plan each screen's Kitty graphics before writing its records.
     let mut plans: [Option<kitty::Plan>; 2] = [None, None];
@@ -597,6 +601,15 @@ impl<'a> Decoder<'a> {
         let mut routed = [false; 2];
         let mut history_rows = [None; 2];
         let mut header = self.reader.next_header()?;
+        if header.tag == Tag::DRAG_SOURCE {
+            let bytes = self
+                .reader
+                .payload()
+                .try_into()
+                .map_err(|_| Error::PayloadNotExhausted)?;
+            result.drag_source.id = Some(u32::from_le_bytes(bytes));
+            header = self.reader.next_header()?;
+        }
         for _ in 0..screen_count {
             let decoded = screen::decode(&mut self.reader, header, screen_options)?;
             let key = decoded.key;

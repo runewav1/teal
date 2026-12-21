@@ -15,7 +15,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 pub(crate) struct Source {
-    id: Option<u32>,
+    pub(in crate::terminal) id: Option<u32>,
     pending: Option<Box<Pending>>,
 }
 
@@ -51,15 +51,17 @@ pub(crate) fn message(id: u32, header: &str, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn finish(id: u32, op: Operation, index: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(crate) fn finish(id: u32, dropped: Option<(Operation, usize)>) -> Vec<u8> {
+    let Some((op, index)) = dropped else {
+        return message(id, "t=e:x=4:y=1", b"");
+    };
+    let mut out = message(id, &format!("t=e:x=1:y={index}"), b"");
     if op != Operation::None {
-        out.extend(message(id, &format!("t=e:x=1:y={index}"), b""));
         out.extend(message(id, &format!("t=e:x=2:o={}", op as u8), b""));
-        out.extend(message(id, "t=e:x=3", b""));
     }
+    out.extend(message(id, "t=e:x=3", b""));
     let end = match op {
-        Operation::None => "t=e:x=4:y=1",
+        Operation::None => "t=e:x=4:y=0",
         Operation::Copy => "t=e:x=4:y=0:o=1",
         Operation::Move => "t=e:x=4:y=0:o=2",
     };
@@ -260,6 +262,15 @@ pub(crate) fn valid_mime(mime: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_drop_never_reports_a_move() {
+        assert_eq!(
+            finish(0, Some((Operation::None, 1))),
+            b"\x1b]72;t=e:x=1:y=1\x1b\\\x1b]72;t=e:x=3\x1b\\\x1b]72;t=e:x=4:y=0\x1b\\"
+        );
+        assert_eq!(finish(0, None), b"\x1b]72;t=e:x=4:y=1\x1b\\");
+    }
 
     #[test]
     fn invalid_offer_cannot_be_replayed_or_complete_after_release() {

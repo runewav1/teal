@@ -151,10 +151,12 @@ impl Tag {
     pub const KITTY_IMAGE_PAYLOAD: Self = Self(9);
     /// Kitty placements pinned to the preceding history page.
     pub const KITTY_IMAGE_PAGE_PLACEMENTS: Self = Self(10);
+    /// Registered drag source client ID, without any live gesture or data.
+    pub const DRAG_SOURCE: Self = Self(11);
 
     /// True if this build decodes records with this tag.
     pub const fn known(self) -> bool {
-        matches!(self.0, 1..=10)
+        matches!(self.0, 1..=11)
     }
 
     /// The numeric wire value.
