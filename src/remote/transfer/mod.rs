@@ -1,3 +1,5 @@
+//! Remote file transfers for pasting, dropping, and dragging files.
+//!
 //! One independent bidirectional stream per transfer. A viewer ticket selects
 //! the PTY, never a name or a destination path supplied by the sender.
 //!
@@ -7,7 +9,7 @@
 //! basename length commits the batch. Download staging keeps the simpler
 //! (basename, length, raw bytes) stream.
 
-use super::{OwnerRequest, ViewerRequest, owner};
+use crate::remote::attachments::{OwnerRequest, ViewerRequest, owner};
 use crate::remote::transport::OpenTransfer;
 use crate::session::{SessionEvent, SessionEvents};
 use crate::terminal::kitty::dnd::{MoveEvent, Operations};
@@ -561,7 +563,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remote_staged_paths_use_bracketed_paste_when_enabled() -> Result<()> {
-        use crate::attachment::ViewerRequest;
+        use crate::remote::attachments::ViewerRequest;
         use crate::session::Session;
         use std::time::{Duration, Instant};
 

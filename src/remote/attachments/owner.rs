@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{self as attachment, AttachProgress, OwnerRequest, PtyId, Selection};
+use crate::remote::transfer;
 use crate::session::{AttachedTerminal, SessionEvent, SessionEvents, Viewer};
 
 const ATTACH: &str = "attach-v2";
@@ -44,10 +45,7 @@ pub(crate) fn serve(
     selection: Selection,
     state: attachment::state::State,
 ) -> Result<()> {
-    let ticket = state
-        .file_drops
-        .then(attachment::files::Ticket::new)
-        .transpose()?;
+    let ticket = state.file_drops.then(transfer::Ticket::new).transpose()?;
     let version = if ticket.is_some() {
         attachment::FILE_VERSION
     } else {

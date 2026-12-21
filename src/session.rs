@@ -194,15 +194,15 @@ pub struct Session {
     is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
-    dropped_files: Vec<Arc<crate::attachment::files::Staged>>,
-    file_store: Arc<crate::attachment::files::Store>,
+    dropped_files: Vec<Arc<crate::remote::transfer::Staged>>,
+    file_store: Arc<crate::remote::transfer::Store>,
 }
 
 enum SessionBackend {
     Local(Pty),
     Remote {
         _process: crate::attachment::connection::Process,
-        uploader: Option<crate::attachment::files::Uploader>,
+        uploader: Option<crate::remote::transfer::Uploader>,
         closed: Arc<AtomicU8>,
         requested_theme: Theme,
     },
@@ -860,7 +860,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn file_store(&self) -> Arc<crate::attachment::files::Store> {
+    pub(crate) fn file_store(&self) -> Arc<crate::remote::transfer::Store> {
         Arc::clone(&self.file_store)
     }
 
@@ -1737,7 +1737,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn retain_download(&mut self, batch: crate::attachment::files::Staged) {
+    pub(crate) fn retain_download(&mut self, batch: crate::remote::transfer::Staged) {
         self.dropped_files.push(Arc::new(batch));
     }
 

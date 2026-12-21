@@ -11,7 +11,7 @@ use crate::session::{Session, Viewer};
 pub(super) type Panes = BTreeMap<PtyId, Pane>;
 
 pub(super) struct Pane {
-    pub transfer: Option<(crate::attachment::files::Ticket, Viewer)>,
+    pub transfer: Option<(crate::remote::transfer::Ticket, Viewer)>,
     pub session: Session,
     pub name: SessionName,
     created: Instant,

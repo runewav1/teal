@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use super::{self as attachment, ViewerRequest};
 use crate::config::app::SshBackend;
 use crate::remote::prompt::Prompt;
+use crate::remote::transfer;
 pub use crate::remote::transport::Process;
 use crate::remote::transport::{Reader, Transport, Writer};
 use crate::session::{SessionEvent, SessionEvents, TerminalUpdate};
@@ -428,12 +429,8 @@ impl Write for Input {
 pub struct Updates(BufReader<Reader>, attachment::Mode);
 
 impl Updates {
-    pub(crate) fn uploader(
-        &self,
-        process: &Process,
-        host: &str,
-    ) -> Option<attachment::files::Uploader> {
-        Some(attachment::files::Uploader::new(
+    pub(crate) fn uploader(&self, process: &Process, host: &str) -> Option<transfer::Uploader> {
+        Some(transfer::Uploader::new(
             self.1.ticket?,
             process.transfer(host),
         ))

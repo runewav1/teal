@@ -74,7 +74,7 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         #[cfg(unix)]
         [command @ ("__upload" | "__download")] => {
-            use crate::attachment::files::Direction;
+            use crate::remote::transfer::Direction;
             let direction = if *command == "__upload" {
                 Direction::Upload
             } else {

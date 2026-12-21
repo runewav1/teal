@@ -6,6 +6,7 @@ mod benchmark;
 pub(crate) mod prompt;
 pub(crate) mod quic;
 pub(crate) mod ssh;
+pub mod transfer;
 
 mod transport;
 pub use attachments::connection::Connection;

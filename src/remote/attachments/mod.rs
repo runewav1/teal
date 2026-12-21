@@ -11,12 +11,12 @@
 
 use std::io::{self, IoSlice, Read, Write};
 
+use super::transfer;
 use crate::session::TerminalUpdate;
 use crate::terminal::terminal::{CellSizePx, Resize};
 
 pub mod connection;
 pub use connection as ssh;
-pub mod files;
 mod history;
 pub(crate) mod owner;
 pub(crate) mod queue;
@@ -98,7 +98,7 @@ pub enum ViewerRequest<'a> {
     /// Terminal input bytes, already encoded by the viewer.
     Input(std::borrow::Cow<'a, [u8]>),
     /// Already staged by the attachment reader on the PTY host.
-    Files(std::sync::Arc<files::Staged>),
+    Files(std::sync::Arc<transfer::Staged>),
     /// Request a new terminal size.
     Resize(Resize),
     Theme(crate::session::Theme),
@@ -112,20 +112,24 @@ pub enum AttachProgress {
     Done(anyhow::Result<(PtyId, crate::session::AttachedTerminal)>),
 }
 
-pub type TransferTarget = (PtyId, crate::session::Viewer, std::sync::Arc<files::Store>);
+pub type TransferTarget = (
+    PtyId,
+    crate::session::Viewer,
+    std::sync::Arc<transfer::Store>,
+);
 
 /// Requests delivered by the private bridge to the service's owner loop.
 #[derive(Debug, Clone)]
 pub enum OwnerRequest {
     Attach {
-        ticket: Option<files::Ticket>,
+        ticket: Option<transfer::Ticket>,
         selection: Selection,
         state: state::State,
         expires_at: std::time::Instant,
         progress: std::sync::mpsc::Sender<AttachProgress>,
     },
     Transfer {
-        ticket: files::Ticket,
+        ticket: transfer::Ticket,
         reply: std::sync::mpsc::Sender<Option<TransferTarget>>,
     },
     Drag {
@@ -204,7 +208,7 @@ fn write_snapshot_prefix_with_version(
     writer: &mut impl Write,
     ready: &[u8],
     version: &[u8; 8],
-    ticket: Option<files::Ticket>,
+    ticket: Option<transfer::Ticket>,
 ) -> io::Result<()> {
     check_size(ready.len(), MAX_SNAPSHOT)?;
     writer.write_all(version)?;
@@ -345,7 +349,7 @@ pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
 
 struct Mode {
     interleaved: bool,
-    ticket: Option<files::Ticket>,
+    ticket: Option<transfer::Ticket>,
 }
 
 fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, Mode)> {
@@ -355,7 +359,7 @@ fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>
         return Err(invalid("unsupported Teal attachment version"));
     }
     let ticket = if &version == FILE_VERSION {
-        Some(files::Ticket::read(reader)?)
+        Some(transfer::Ticket::read(reader)?)
     } else {
         None
     };

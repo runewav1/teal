@@ -142,7 +142,7 @@ async fn open(
 ) -> Result<Transport> {
     timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        if crate::attachment::files::Direction::parse(command).is_some() {
+        if crate::remote::transfer::Direction::parse(command).is_some() {
             send.set_priority(-1)?;
         }
         let mut request = Vec::with_capacity(4 + command.len() + state.len());

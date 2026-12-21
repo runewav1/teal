@@ -160,12 +160,12 @@ impl Request {
 
 pub(crate) struct Prepared {
     pub offer: Offer,
-    pub staged: Option<crate::attachment::files::Staged>,
+    pub staged: Option<crate::remote::transfer::Staged>,
     pub done: mpsc::Sender<Outcome>,
 }
 
 pub(crate) type Publish =
-    Box<dyn FnOnce(Offer, Option<crate::attachment::files::Staged>) -> Outcome + Send>;
+    Box<dyn FnOnce(Offer, Option<crate::remote::transfer::Staged>) -> Outcome + Send>;
 
 pub(crate) fn paths(data: &[u8]) -> Result<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
