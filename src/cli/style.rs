@@ -139,7 +139,8 @@ mod tests {
 
     #[test]
     fn detection_follows_color_conventions() {
-        assert!(should_style(true, None, None, None, None));
+        assert_eq!(should_style(true, None, None, None, None), cfg!(windows));
+        assert!(should_style(true, None, None, None, s("xterm-256color")));
         assert!(!should_style(false, None, None, None, None));
         assert!(!should_style(true, s("1"), None, s("1"), None));
         assert!(should_style(true, s(""), None, s("1"), None));
