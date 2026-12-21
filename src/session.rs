@@ -432,7 +432,7 @@ impl Session {
                 if let Some(event) = batch.event {
                     self.drop_files(event, &batch.paths)?;
                 } else {
-                    self.write_action_paste(self.quote_paste_paths(&batch.paths)?)?;
+                    self.paste_paths(&batch.paths, false)?;
                 }
                 self.dropped_files.push(Arc::clone(batch));
             }
@@ -1770,9 +1770,7 @@ impl Session {
             }
         }
         if out.is_empty() {
-            let mut text = self.quote_paste_paths(paths)?;
-            text.push(' ');
-            self.write_action_paste(text)?;
+            self.paste_paths(paths, true)?;
         } else {
             self.write_owned_input(out)?;
         }
@@ -1781,6 +1779,18 @@ impl Session {
 
     fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
         self.paste_path_syntax.quote_paths(paths)
+    }
+
+    /// Synthesize a user paste of local paths. The IO thread reads the
+    /// terminal's bracketed-paste mode at write time, so remote service
+    /// sessions frame this exactly like a viewer-originated paste.
+    fn paste_paths(&mut self, paths: &[PathBuf], trailing_space: bool) -> Result<()> {
+        let mut text = self.quote_paste_paths(paths)?;
+        if trailing_space {
+            text.push(' ');
+        }
+        self.write_action_paste(text)?;
+        Ok(())
     }
 
     /// Encode and queue a key using one snapshot of the terminal's input

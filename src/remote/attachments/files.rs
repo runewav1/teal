@@ -402,6 +402,75 @@ pub(crate) fn serve(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn remote_staged_paths_use_bracketed_paste_when_enabled() -> Result<()> {
+        use crate::attachment::ViewerRequest;
+        use crate::session::Session;
+        use std::time::{Duration, Instant};
+
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("photo 日本.png");
+        let drop_event = MoveEvent {
+            cell_x: 1,
+            cell_y: 2,
+            pixel_x: 9,
+            pixel_y: 34,
+            operations: Operations {
+                copy: true,
+                ..Default::default()
+            },
+        };
+        for (event, bracketed) in [(None, true), (Some(drop_event), true), (None, false)] {
+            let capture = tempfile::tempdir()?;
+            let input = capture.path().join("pty-input");
+            let mut text = format!("'{}'", path.display());
+            if event.is_some() {
+                text.push(' ');
+            }
+            let expected = if bracketed {
+                format!("\x1b[200~{text}\x1b[201~")
+            } else {
+                text
+            };
+            let script = format!(
+                "stty raw -echo; head -c {} > '{}'",
+                expected.len(),
+                input.display()
+            );
+            let (sender, _receiver) = mpsc::channel();
+            let mut session = Session::spawn_headless(
+                80,
+                24,
+                sender,
+                &Default::default(),
+                Some(&["/bin/sh".into(), "-c".into(), script]),
+            )?;
+            let attached = session.attach()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !input.exists() {
+                anyhow::ensure!(Instant::now() < deadline, "child did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if bracketed {
+                session.feed_output(b"\x1b[?2004h");
+            }
+            let staged_dir = tempfile::tempdir()?;
+            let batch = Arc::new(Staged {
+                _dir: staged_dir,
+                paths: vec![path.clone()],
+                event,
+            });
+            session.apply_viewer_request(&attached.viewer, ViewerRequest::Files(batch))?;
+            while input.metadata()?.len() < expected.len() as u64 {
+                anyhow::ensure!(Instant::now() < deadline, "paste did not reach the PTY");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(std::fs::read(&input)?, expected.as_bytes());
+        }
+        Ok(())
+    }
+
     #[test]
     fn clipboard_upload_preserves_files_without_a_drop_target() -> Result<()> {
         let source = tempfile::tempdir()?;
