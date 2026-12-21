@@ -232,9 +232,9 @@ fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
     {
         return Ok(None);
     }
-    let (snapshot, interleaved) = attachment::read_snapshot_prefix_with_mode(&mut reader)
+    let (snapshot, version) = attachment::read_snapshot_prefix_with_mode(&mut reader)
         .context(AttachError::InvalidSnapshot)?;
-    Ok(Some((snapshot, Updates(reader, interleaved))))
+    Ok(Some((snapshot, Updates(reader, version))))
 }
 
 #[cfg(all(test, unix))]
@@ -425,9 +425,13 @@ impl Write for Input {
 }
 
 /// The read half. EOF means the viewer is disconnected.
-pub struct Updates(BufReader<Reader>, bool);
+pub struct Updates(BufReader<Reader>, [u8; 8]);
 
 impl Updates {
+    pub(crate) fn supports_file_drops(&self) -> bool {
+        &self.1 == attachment::FILE_VERSION
+    }
+
     pub(crate) fn spawn_reader(
         mut self,
         termio: Weak<Mutex<Termio>>,
@@ -465,7 +469,7 @@ impl Updates {
                 remaining: length,
                 chunk_remaining: 0,
             };
-            let source: &mut dyn std::io::Read = if self.1 {
+            let source: &mut dyn std::io::Read = if &self.1 != attachment::VERSION {
                 &mut interleaved
             } else {
                 interleaved.source
@@ -492,7 +496,7 @@ impl Updates {
 
     /// Read the history payload that follows the ready snapshot prefix.
     pub fn read_history(&mut self) -> std::io::Result<Vec<u8>> {
-        if self.1 {
+        if &self.1 != attachment::VERSION {
             return Err(attachment::invalid(
                 "history contains interleaved live updates",
             ));
@@ -529,6 +533,14 @@ fn apply_live_update(
 /// Both handles are used by the same IO worker.
 #[derive(Clone)]
 pub(crate) struct RemoteSink(Arc<Mutex<Input>>);
+
+impl RemoteSink {
+    pub(super) fn file_frame(&self, tag: u8, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.0.lock().unwrap();
+        attachment::write_tagged_bytes(&mut input.0, tag, bytes)?;
+        input.flush()
+    }
+}
 
 impl Write for RemoteSink {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

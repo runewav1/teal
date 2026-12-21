@@ -1,6 +1,7 @@
 //! Transport-independent streams for a service-owned terminal.
 //!
 //! An attachment starts with a version marker and the renderable snapshot.
+//! TEALATT4 adds opt-in file drops to the viewer-to-service stream.
 //! TEALATT3 multiplexes history chunks with ordered output and resize frames;
 //! TEALATT2 sends history before any live updates. In the reverse direction,
 //! the viewer sends input bytes, resize requests and theme changes. EOF ends the attachment,
@@ -15,6 +16,7 @@ use crate::terminal::terminal::{CellSizePx, Resize};
 
 pub mod connection;
 pub use connection as ssh;
+pub mod files;
 mod history;
 pub(crate) mod owner;
 pub(crate) mod queue;
@@ -27,6 +29,7 @@ pub use viewer::ViewerTerminal;
 
 const VERSION: &[u8; 8] = b"TEALATT2";
 const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
+const FILE_VERSION: &[u8; 8] = b"TEALATT4";
 pub(crate) const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 /// Frame tags on the attachment stream in both directions.
@@ -94,6 +97,8 @@ pub enum Selection {
 pub enum ViewerRequest<'a> {
     /// Terminal input bytes, already encoded by the viewer.
     Input(std::borrow::Cow<'a, [u8]>),
+    /// Already staged by the attachment reader on the PTY host.
+    Files(std::sync::Arc<files::Staged>),
     /// Request a new terminal size.
     Resize(Resize),
     Theme(crate::session::Theme),
@@ -131,6 +136,7 @@ pub enum OwnerRequest {
 /// Write a viewer request. Split large input into independently bounded frames.
 pub fn write_request(mut writer: impl Write, request: ViewerRequest<'_>) -> io::Result<()> {
     match request {
+        ViewerRequest::Files(_) => return Err(invalid("files are already staged")),
         ViewerRequest::Input(bytes) => {
             for chunk in bytes.chunks(MAX_OUTPUT) {
                 write_bytes(&mut writer, chunk)?;
@@ -144,11 +150,18 @@ pub fn write_request(mut writer: impl Write, request: ViewerRequest<'_>) -> io::
 
 /// Read the next viewer request, or `None` on an orderly disconnect.
 pub fn read_request(reader: &mut impl Read) -> io::Result<Option<ViewerRequest<'static>>> {
-    Ok(read_update(reader)?.map(|frame| match frame {
+    let Some(tag) = read_tag(reader)? else {
+        return Ok(None);
+    };
+    request_with_tag(reader, tag).map(Some)
+}
+
+fn request_with_tag(reader: &mut impl Read, tag: u8) -> io::Result<ViewerRequest<'static>> {
+    Ok(match read_update_with_tag(reader, tag)? {
         TerminalUpdate::Output(bytes) => ViewerRequest::Input(bytes.into_vec().into()),
         TerminalUpdate::Resize(size) => ViewerRequest::Resize(size),
         TerminalUpdate::Theme(theme) => ViewerRequest::Theme(theme),
-    }))
+    })
 }
 
 /// Send the snapshot and its updates until the viewer or subscription closes.
@@ -306,24 +319,24 @@ fn write_resize(writer: &mut impl Write, size: Resize) -> io::Result<()> {
 /// The history payload follows on the same stream; read it with
 /// [`read_snapshot_history`] before consuming updates.
 pub fn read_snapshot_prefix(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    let (ready, interleaved) = read_snapshot_prefix_with_mode(reader)?;
-    if interleaved {
+    let (ready, version) = read_snapshot_prefix_with_mode(reader)?;
+    if &version != VERSION {
         return Err(invalid("expected a non-interleaved attachment"));
     }
     Ok(ready)
 }
 
-fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, bool)> {
+fn read_snapshot_prefix_with_mode(reader: &mut impl Read) -> io::Result<(Vec<u8>, [u8; 8])> {
     let mut version = [0; VERSION.len()];
     reader.read_exact(&mut version)?;
-    if &version != VERSION && &version != INTERLEAVED_VERSION {
+    if &version != VERSION && &version != INTERLEAVED_VERSION && &version != FILE_VERSION {
         return Err(invalid("unsupported Teal attachment version"));
     }
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
     Ok((
         read_payload(reader, u32::from_le_bytes(length) as usize, MAX_SNAPSHOT)?,
-        &version == INTERLEAVED_VERSION,
+        version,
     ))
 }
 

@@ -44,6 +44,11 @@ pub(crate) fn serve(
     selection: Selection,
     state: attachment::state::State,
 ) -> Result<()> {
+    let version = if state.file_drops {
+        attachment::FILE_VERSION
+    } else {
+        attachment::INTERLEAVED_VERSION
+    };
     let (progress, responses) = mpsc::channel();
     ensure!(
         events.send_event(SessionEvent::Attachment(OwnerRequest::Attach {
@@ -66,11 +71,7 @@ pub(crate) fn serve(
     // Even if the viewer disappears during the prefix, collect the completed
     // attachment so its owner gets the matching detach.
     let prefix = write_frame(&mut stream, b"ok\n").and_then(|()| {
-        attachment::write_snapshot_prefix_with_version(
-            &mut stream,
-            &ready,
-            attachment::INTERLEAVED_VERSION,
-        )
+        attachment::write_snapshot_prefix_with_version(&mut stream, &ready, version)
     });
     match responses.recv().context("service closed during attach")? {
         AttachProgress::Done(Ok((id, attached))) => {
@@ -82,7 +83,15 @@ pub(crate) fn serve(
                 detach(&events, id, attached.viewer);
                 bail!("terminal snapshot prefix length mismatch");
             }
-            send_history_and_updates(reader, stream, shutdown, events, id, attached)
+            send_history_and_updates(
+                reader,
+                stream,
+                shutdown,
+                events,
+                id,
+                attached,
+                version == attachment::FILE_VERSION,
+            )
         }
         AttachProgress::Done(Err(error)) => Err(error).context("failed to encode terminal history"),
         AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
@@ -103,6 +112,7 @@ fn send_history_and_updates(
     events: SessionEvents,
     id: PtyId,
     attached: AttachedTerminal,
+    file_drops: bool,
 ) -> Result<()> {
     let AttachedTerminal {
         viewer,
@@ -118,7 +128,15 @@ fn send_history_and_updates(
             let stop = &shutdown;
             scope.spawn(move || {
                 let mut input = io::BufReader::new(reader);
-                'input: while let Ok(Some(mut request)) = attachment::read_request(&mut input) {
+                let mut uploads = attachment::files::Receiver::default();
+                let mut next = || {
+                    if file_drops {
+                        uploads.read(&mut input)
+                    } else {
+                        attachment::read_request(&mut input)
+                    }
+                };
+                'input: while let Ok(Some(mut request)) = next() {
                     loop {
                         let (reply, response) = mpsc::channel();
                         if !reader_events.send_event(SessionEvent::Attachment(

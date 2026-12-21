@@ -194,12 +194,14 @@ pub struct Session {
     is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
+    dropped_files: crate::attachment::files::Store,
 }
 
 enum SessionBackend {
     Local(Pty),
     Remote {
         _process: crate::attachment::connection::Process,
+        uploader: Option<crate::attachment::files::Uploader>,
         closed: Arc<AtomicU8>,
         requested_theme: Theme,
     },
@@ -425,6 +427,14 @@ impl Session {
             "terminal viewer is no longer attached"
         );
         match request {
+            crate::attachment::ViewerRequest::Files(batch) => {
+                drop(terminal);
+                if self.dropped_files.retain(Arc::clone(batch)) {
+                    self.drop_files(batch.event, &batch.paths)?;
+                } else {
+                    eprintln!("teal: session file drop limit reached");
+                }
+            }
             crate::attachment::ViewerRequest::Input(bytes) => {
                 drop(terminal);
                 self.io.writer().write_raw(bytes)?;
@@ -756,6 +766,9 @@ impl Session {
         let cell_height = (terminal.height_px / u32::from(rows)).max(1);
         let (wakeup_pending, wake) = session_wakeup(proxy.clone());
         let sink = input.into_sink();
+        let uploader = updates
+            .supports_file_drops()
+            .then(|| crate::attachment::files::Uploader::new(sink.clone()));
         let io = IoThread::spawn(Box::new(sink.clone()), sink, wake.clone())
             .context("failed to start remote terminal IO")?;
         let mut render_state = RenderState::new();
@@ -777,6 +790,7 @@ impl Session {
         Ok(Self::from_parts(
             SessionBackend::Remote {
                 _process: process,
+                uploader,
                 closed,
                 requested_theme,
             },
@@ -840,6 +854,7 @@ impl Session {
             is_config_editor: false,
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
+            dropped_files: Default::default(),
         }
     }
 
@@ -1635,7 +1650,12 @@ impl Session {
     }
 
     pub(crate) fn drop_files(&mut self, event: dnd::MoveEvent, paths: &[PathBuf]) -> Result<()> {
-        anyhow::ensure!(!self.is_remote_viewer(), "remote file drops unavailable");
+        if let SessionBackend::Remote { uploader, .. } = &mut self.backend {
+            return uploader
+                .as_mut()
+                .context("update the remote Teal service to enable file drops")?
+                .start(paths, event);
+        }
         let mut out = Vec::new();
         if let Some(state) = self.lock_termio().terminal_mut().kitty_dnd.as_mut() {
             if state.drop.hovered

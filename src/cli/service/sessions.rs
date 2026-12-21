@@ -60,6 +60,7 @@ impl Pane {
     ) -> Result<Option<crate::attachment::queue::Backpressure>> {
         let wait = self.session.try_viewer_request(viewer, request)?;
         if matches!(request, ViewerRequest::Input(bytes) if !matches!(bytes.as_ref(), b"" | b"\x1b[I" | b"\x1b[O"))
+            || matches!(request, ViewerRequest::Files(_))
         {
             self.last_input = Some(Instant::now());
         }

@@ -317,6 +317,7 @@ bridge support on the SSH command path. The remote bridge starts the service
 as the SSH user if needed. No sudo is required.
 Teal uses embedded SSH by default. Set ssh-backend = openssh in Teal's
 config for system SSH, including jump hosts and advanced OpenSSH options.
+
 The embedded client reads ~/.ssh/config and verifies ~/.ssh/known_hosts.
 It supports key files, agents, passwords and keyboard-interactive login.
 In a Teal pane, type your response to the hidden prompt and press Enter,
@@ -327,6 +328,12 @@ Without --id, Teal starts a new PTY when any session has a viewer or no session
 is running. Otherwise it resumes the most recently created running session.
 When you disconnect, shells that received input or were renamed stay running.
 Untouched shells are discarded. New sessions have numeric names.
+
+Drop regular files into an attached pane to copy them to a private temporary
+directory on the host. Teal offers the host paths to Kitty drop targets or
+pastes quoted paths without pressing Enter. Files last until the session ends.
+Requires an updated viewer and service. Limits: 64 files and 64 MiB per drop,
+256 files and 256 MiB per session. Directories and symlinks are not uploaded.
 
 Session management:
   --list       List sessions on HOST

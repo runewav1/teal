@@ -40,7 +40,13 @@ impl App {
             (workspace.focused_id(), 0, 0)
         };
         let session = workspace.session(id)?;
-        if session.ssh_prompt.is_some() {
+        if session.ssh_prompt.is_some() || session.ssh_pending {
+            return None;
+        }
+        // A focused remote pane may be beside the actual drop target. Do
+        // not send bytes off-machine if the destination is ambiguous.
+        if position.is_none() && session.is_remote_viewer() && self.layout.as_ref()?.panes.len() > 1
+        {
             return None;
         }
         let (rect, size) = self.mouse_geometry(session, id)?;

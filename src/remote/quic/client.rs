@@ -285,8 +285,39 @@ mod tests {
             }
         }
         assert!(!one.has_viewer());
+        assert!(second.updates.supports_file_drops());
+        let source = dir.path().join("drop file.bin");
+        std::fs::write(&source, bytes)?;
+        let mut uploader = attachment::files::Uploader::new(second.input.into_sink());
+        uploader.start(
+            &[source],
+            crate::terminal::kitty::dnd::MoveEvent {
+                cell_x: 1,
+                cell_y: 2,
+                pixel_x: 9,
+                pixel_y: 34,
+                operations: crate::terminal::kitty::dnd::Operations {
+                    copy: true,
+                    ..Default::default()
+                },
+            },
+        )?;
+        let OwnerRequest::Control {
+            id: PtyId(2),
+            viewer,
+            request: ViewerRequest::Files(batch),
+            reply,
+        } = next()?
+        else {
+            anyhow::bail!("expected a file drop on the second stream")
+        };
+        let staged = batch.paths[0].clone();
+        two.apply_viewer_request(&viewer, ViewerRequest::Files(batch))?;
+        reply.send(Ok(None)).unwrap();
+        assert_eq!(std::fs::read(&staged)?, bytes);
         let _resumed = connect(&mut one, 1, Selection::Existing(Some("first".parse()?)))?;
         assert!(one.has_viewer());
+        drop(uploader);
         drop(listener);
         while !matches!(next()?, OwnerRequest::Detach { id: PtyId(2), .. }) {}
         Ok(())
