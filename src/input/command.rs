@@ -528,7 +528,7 @@ fn build_defaults() -> Vec<Command> {
     );
 
     command!(
-        Action::EditSessions,
+        Action::EditSessions(None),
         "Edit Session Names",
         "Edit the focused host's session names in a local action terminal."
     );

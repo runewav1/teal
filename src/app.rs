@@ -355,6 +355,23 @@ pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> 
     run_event_loop(build_event_loop()?, config, command, None)
 }
 
+enum InitialPane {
+    Remote(
+        crate::remote::Target,
+        Option<crate::attachment::SessionName>,
+    ),
+    SessionEditor(Option<String>),
+}
+
+pub(crate) fn run_session_editor(host: Option<&str>) -> Result<()> {
+    run_event_loop(
+        build_event_loop()?,
+        Config::load(),
+        None,
+        Some(InitialPane::SessionEditor(host.map(str::to_owned))),
+    )
+}
+
 pub(crate) fn run_remote(
     target: crate::remote::Target,
     id: Option<crate::attachment::SessionName>,
@@ -363,7 +380,7 @@ pub(crate) fn run_remote(
         build_event_loop()?,
         Config::load(),
         None,
-        Some((target, id)),
+        Some(InitialPane::Remote(target, id)),
     )
 }
 
@@ -396,10 +413,7 @@ fn run_event_loop(
     event_loop: EventLoop<SessionEvent>,
     config: Config,
     command: Option<Vec<String>>,
-    remote_target: Option<(
-        crate::remote::Target,
-        Option<crate::attachment::SessionName>,
-    )>,
+    initial_pane: Option<InitialPane>,
 ) -> Result<()> {
     for diagnostic in config.diagnostics() {
         eprintln!("teal: config: {diagnostic}");
@@ -408,7 +422,7 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let control = match crate::control::Server::start(proxy.clone(), remote_target.is_none()) {
+    let control = match crate::control::Server::start(proxy.clone(), initial_pane.is_none()) {
         Ok(server) => Some(server),
         Err(err) => {
             eprintln!("teal: could not start CLI control: {err}");
@@ -416,8 +430,8 @@ fn run_event_loop(
         }
     };
     let mut app = App::new(proxy, config, command);
-    app.can_detach = control.is_some() && remote_target.is_none();
-    app.remote_target = remote_target;
+    app.can_detach = control.is_some() && initial_pane.is_none();
+    app.initial_pane = initial_pane;
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -477,10 +491,7 @@ struct App {
     config_reload_at: Option<Instant>,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
-    remote_target: Option<(
-        crate::remote::Target,
-        Option<crate::attachment::SessionName>,
-    )>,
+    initial_pane: Option<InitialPane>,
     startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
@@ -610,7 +621,7 @@ impl App {
             config_watch,
             config_reload_at,
             initial_command,
-            remote_target: None,
+            initial_pane: None,
             startup_error: None,
             proxy,
             modifiers: ModifiersState::empty(),
@@ -1791,6 +1802,16 @@ impl App {
                 link,
             ));
         }
+        let command = if let Some(request) = command.strip_prefix("pane\n") {
+            let (token, command) = request.split_once('\n').context("missing pane command")?;
+            anyhow::ensure!(
+                workspace.focused().token == token.parse::<u64>()?,
+                "the invoking pane is no longer focused"
+            );
+            command
+        } else {
+            command
+        };
         let id = command
             .strip_prefix("exec\n")
             .context("unknown control request")?;
@@ -2824,12 +2845,24 @@ impl App {
                     .grid_size();
                     let config = &self.config;
                     let command = self.initial_command.as_deref();
-                    let remote_target = self.remote_target.as_ref();
+                    let initial_pane = self.initial_pane.as_ref();
                     let proxy = self.proxy.clone();
                     std::thread::Builder::new()
                         .name("teal-first-pane".into())
                         .spawn_scoped(scope, move || {
-                            if let Some((target, id)) = remote_target {
+                            if let Some(InitialPane::SessionEditor(host)) = initial_pane {
+                                return Session::spawn_action(
+                                    (cols, rows, cell.0, cell.1),
+                                    proxy,
+                                    config,
+                                    crate::user_actions::Launch::EditSessions(
+                                        host.as_ref().map(Into::into),
+                                    ),
+                                    PaneId::FIRST,
+                                    None,
+                                );
+                            }
+                            if let Some(InitialPane::Remote(target, id)) = initial_pane {
                                 return Session::attach_remote(
                                     target,
                                     id.clone(),
@@ -2943,7 +2976,7 @@ impl ApplicationHandler<SessionEvent> for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(err) = self.open_window(event_loop) {
-            if self.remote_target.is_some() {
+            if self.initial_pane.is_some() {
                 self.startup_error = Some(err);
             } else {
                 eprintln!("teal: startup failed: {err:#}");

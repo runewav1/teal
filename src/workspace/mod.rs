@@ -24,6 +24,8 @@ use crate::session::Session;
 pub struct PaneId(u64);
 
 impl PaneId {
+    pub(crate) const FIRST: Self = Self(1);
+
     /// Numeric value for logging and debugging.
     #[must_use]
     pub const fn get(self) -> u64 {
@@ -162,7 +164,7 @@ impl Workspace {
     /// Start with a single tab containing `session`.
     #[must_use]
     pub fn new(session: Session) -> Self {
-        let pane_id = PaneId(1);
+        let pane_id = PaneId::FIRST;
         let tab_id = TabId(1);
         let mut panes = HashMap::new();
         panes.insert(

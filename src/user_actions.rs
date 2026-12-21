@@ -280,9 +280,11 @@ mod tests {
     #[test]
     fn session_editor_is_a_builtin_action() {
         let action = Action::parse("edit_sessions").unwrap();
-        assert_eq!(action, Action::EditSessions);
+        assert_eq!(action, Action::EditSessions(None));
         assert_eq!(action.to_string(), "edit_sessions");
-        assert!(Action::parse("edit_sessions:other").is_err());
+        let named = Action::parse("edit_sessions:rune@kiwi").unwrap();
+        assert_eq!(named.to_string(), "edit_sessions:rune@kiwi");
+        assert!(Action::parse("edit_sessions:-bad").is_err());
     }
 
     #[test]

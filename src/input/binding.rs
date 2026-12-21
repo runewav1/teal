@@ -724,7 +724,7 @@ pub enum Action {
     /// Create a new floating pane (Teal / Partty).
     NewFloatingPane,
     /// Edit session names on the focused pane's host.
-    EditSessions,
+    EditSessions(Option<String>),
     /// Run an action from the user's actions directory in a temporary pane.
     RunAction(String),
 
@@ -1089,8 +1089,10 @@ impl Action {
                 Ok(Self::NewFloatingPane)
             }
             "edit_sessions" => {
-                no_param(param)?;
-                Ok(Self::EditSessions)
+                if let Some(host) = param {
+                    crate::remote::ssh::validate(host).map_err(|_| Error::InvalidFormat)?;
+                }
+                Ok(Self::EditSessions(param.map(str::to_owned)))
             }
             "run_action" => {
                 let name = required(param)?;
@@ -1339,7 +1341,7 @@ impl Action {
             | Self::ToggleFloat
             | Self::NewFloatingPane
             | Self::RunAction(_)
-            | Self::EditSessions
+            | Self::EditSessions(_)
             | Self::ToggleFloatFollow
             | Self::Inspector(_) => Scope::Surface,
         }
@@ -1415,7 +1417,7 @@ impl Action {
             Self::ToggleFloat => "toggle_float",
             Self::NewFloatingPane => "new_floating_pane",
             Self::RunAction(_) => "run_action",
-            Self::EditSessions => "edit_sessions",
+            Self::EditSessions(_) => "edit_sessions",
             Self::ToggleFloatFollow => "toggle_float_follow",
             Self::ResetWindowSize => "reset_window_size",
             Self::Inspector(_) => "inspector",
@@ -1494,7 +1496,7 @@ impl fmt::Display for Action {
             | Self::EqualizeSplits
             | Self::ToggleFloat
             | Self::NewFloatingPane
-            | Self::EditSessions
+            | Self::EditSessions(None)
             | Self::ToggleFloatFollow
             | Self::ResetWindowSize
             | Self::ShowGtkInspector
@@ -1540,7 +1542,7 @@ impl fmt::Display for Action {
             Self::ScrollToRow(v) | Self::GotoTab(v) => write!(f, ":{v}"),
             Self::ScrollPageLines(v) | Self::JumpToPrompt(v) => write!(f, ":{v}"),
             Self::MoveTab(v) => write!(f, ":{v}"),
-            Self::RunAction(name) => write!(f, ":{name}"),
+            Self::RunAction(name) | Self::EditSessions(Some(name)) => write!(f, ":{name}"),
 
             Self::CopyToClipboard(v) => write!(f, ":{v}"),
             Self::NavigateSearch(v) => write!(f, ":{v}"),

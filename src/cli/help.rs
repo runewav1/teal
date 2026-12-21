@@ -308,12 +308,13 @@ Untouched shells are discarded. New sessions have numeric names.
 
 Session management:
   --list       List sessions on HOST
-  --edit       Rename sessions in your local editor without attaching.
+  --edit       Open a local action terminal for HOST without attaching.
+               Outside Teal this opens a dedicated editor window.
                Edit name fields, save and exit. Use a waiting editor command
                (editor setting, VISUAL or EDITOR). Deleting a section does
                not end a session. Use the new name with --id or --kill.
-               In a remote pane, use the edit_sessions action to open a
-               local popup for that host. The name * is reserved.
+               Bind edit_sessions for the focused host or edit_sessions:HOST
+               for a specific host. The name * is reserved.
   --kill NAME  End one session
   --kill '*'   End all sessions and leave the service running
   --stop       Stop the SSH user's service and end all its sessions"

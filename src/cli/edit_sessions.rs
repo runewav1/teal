@@ -160,9 +160,15 @@ pub(super) fn popup() -> Result<()> {
 }
 
 pub(super) fn run(host: Option<&str>) -> Result<()> {
-    if let Some(message) = edit(host)? {
-        eprintln!("{message}");
+    let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) else {
+        return crate::app::run_session_editor(host);
+    };
+    let action = crate::input::binding::Action::EditSessions(host.map(str::to_owned));
+    if let Some(path) = std::env::var_os(crate::user_actions::RESULT_ENV) {
+        return crate::user_actions::submit_result(Path::new(&path), &action.to_string());
     }
+    let token: u64 = token.parse()?;
+    crate::control::request(None, &format!("pane\n{token}\nexec\n{action}"))?;
     Ok(())
 }
 
