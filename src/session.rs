@@ -20,7 +20,6 @@ use crate::effects::HostEvent;
 use crate::input::{key, key_encode};
 use crate::io_thread::{IoEvent, IoThread};
 use crate::pty::{CommandBuilder, Pty, PtySize};
-use crate::terminal::color::{DynamicPalette, DynamicRGB};
 use crate::terminal::csi;
 use crate::terminal::cursor;
 use crate::terminal::modes::Mode;
@@ -40,6 +39,9 @@ use crate::terminal::terminal::{
 use crate::terminal::terminfo::DEFAULT_TERM;
 use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
+
+pub(crate) mod theme;
+pub use theme::Theme;
 
 /// Event sent from the session's background threads to the application loop.
 #[derive(Debug)]
@@ -1321,18 +1323,7 @@ impl Session {
         }
         termio.apply_config(config);
         let terminal = termio.terminal_mut();
-        let mut colors = terminal_colors(config);
-        colors.cursor_text.override_color = terminal.colors.cursor_text.override_color;
-        colors.selection_background.override_color =
-            terminal.colors.selection_background.override_color;
-        colors.selection_foreground.override_color =
-            terminal.colors.selection_foreground.override_color;
-        terminal.colors = colors;
-        // Existing ANSI-colored cells still reference palette indices. Refresh
-        // the render snapshot's palette even when none of those rows changed.
-        terminal.flags.dirty.palette = true;
-        terminal.set_default_cursor_style(cursor_style(config.cursor.style));
-        terminal.set_default_cursor_blink(cursor_blink(config));
+        Theme::from_config(config).apply(terminal);
         terminal.set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
         terminal.set_scrollback_max_lines(scrollback_limit(config.terminal.scrollback_limit_lines));
         self.update_render_state_locked(&mut termio);
@@ -1679,15 +1670,7 @@ impl Session {
 /// colors are resolved by the renderer for each selected cell.
 fn terminal_colors(config: &Config) -> TerminalColors {
     let mut colors = TerminalColors::default_colors();
-    colors.background = DynamicRGB::init(config.colors.background);
-    colors.foreground = DynamicRGB::init(config.colors.foreground);
-    if let Some(color) = config.colors.cursor_color.and_then(|color| color.to_rgb()) {
-        colors.cursor = DynamicRGB::init(color);
-    }
-    colors.selection_background.default = config.colors.selection_background;
-    colors.selection_foreground.default = config.colors.selection_foreground;
-    colors.cursor_text.default = config.colors.cursor_text;
-    colors.palette = DynamicPalette::new(config.colors.palette.colors);
+    Theme::from_config(config).apply_colors(&mut colors);
     colors
 }
 
