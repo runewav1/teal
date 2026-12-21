@@ -82,9 +82,9 @@ pub enum ServicePaneEvent {
 
 /// A change in the order it is applied to the authoritative terminal.
 #[derive(Debug)]
-pub enum TerminalUpdate {
+pub enum TerminalUpdate<Output = Box<[u8]>> {
     /// Unmodified bytes read from the PTY.
-    Output(Box<[u8]>),
+    Output(Output),
     /// A size change applied by the owner.
     Resize(TerminalResize),
     /// Defaults applied between two PTY output frames.

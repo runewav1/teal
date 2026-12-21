@@ -339,26 +339,70 @@ fn read_history_length(reader: &mut impl Read) -> io::Result<usize> {
 
 /// Read one update, returning `None` on EOF between frames.
 pub fn read_update(reader: &mut impl Read) -> io::Result<Option<TerminalUpdate>> {
+    read_tag(reader)?
+        .map(|tag| read_update_with_tag(reader, tag))
+        .transpose()
+}
+
+fn read_tag(reader: &mut impl Read) -> io::Result<Option<u8>> {
     let mut tag = [0];
     loop {
         match reader.read(&mut tag) {
             Ok(0) => return Ok(None),
-            Ok(_) => break,
+            Ok(_) => return Ok(Some(tag[0])),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
-    read_update_with_tag(reader, tag[0]).map(Some)
 }
 
 fn read_update_with_tag(reader: &mut impl Read, tag: u8) -> io::Result<TerminalUpdate> {
-    let update = match tag {
-        TAG_OUTPUT => {
-            let mut length = [0; 2];
-            reader.read_exact(&mut length)?;
-            let bytes = read_payload(reader, usize::from(u16::from_le_bytes(length)), MAX_OUTPUT)?;
-            TerminalUpdate::Output(bytes.into_boxed_slice())
+    if tag != TAG_OUTPUT {
+        return read_control(reader, tag);
+    }
+    let mut bytes = vec![0; read_output_length(reader)?];
+    reader.read_exact(&mut bytes)?;
+    Ok(TerminalUpdate::Output(bytes.into_boxed_slice()))
+}
+
+fn read_output_length(reader: &mut impl Read) -> io::Result<usize> {
+    let mut length = [0; 2];
+    reader.read_exact(&mut length)?;
+    let length = usize::from(u16::from_le_bytes(length));
+    check_size(length, MAX_OUTPUT)?;
+    Ok(length)
+}
+
+/// Borrow complete output frames directly. Assemble fragmented frames in
+/// reusable storage before the viewer takes its terminal lock.
+fn read_live<R: Read>(
+    reader: &mut io::BufReader<R>,
+    mut apply: impl FnMut(TerminalUpdate<&[u8]>) -> io::Result<()>,
+) -> io::Result<()> {
+    use io::BufRead;
+    let mut scratch = Vec::new();
+    while let Some(tag) = read_tag(reader)? {
+        if tag != TAG_OUTPUT {
+            apply(read_control(reader, tag)?)?;
+            continue;
         }
+        let len = read_output_length(reader)?;
+        if let Some(bytes) = reader.buffer().get(..len) {
+            apply(TerminalUpdate::Output(bytes))?;
+            reader.consume(len);
+        } else {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            reader.read_exact(&mut scratch[..len])?;
+            apply(TerminalUpdate::Output(&scratch[..len]))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_control<T>(reader: &mut impl Read, tag: u8) -> io::Result<TerminalUpdate<T>> {
+    let update = match tag {
         TAG_RESIZE => {
             let mut frame = [0; 13];
             reader.read_exact(&mut frame)?;
@@ -448,6 +492,58 @@ mod tests {
         let mut invalid = vec![TAG_THEME];
         invalid.extend(state::State::new((80, 24, 7, 16), &config).frame().unwrap());
         assert!(read_request(&mut invalid.as_slice()).is_err());
+    }
+
+    #[test]
+    fn live_frames_preserve_order_across_buffer_boundaries() {
+        let mut stream = Vec::new();
+        write_bytes(&mut stream, b"before").unwrap();
+        write_resize(
+            &mut stream,
+            Resize {
+                cols: 80,
+                rows: 24,
+                cell_size_px: None,
+            },
+        )
+        .unwrap();
+        write_bytes(&mut stream, b"after").unwrap();
+        for capacity in 1..=stream.len() {
+            let mut reader = io::BufReader::with_capacity(capacity, stream.as_slice());
+            let mut seen = Vec::new();
+            read_live(&mut reader, |frame| {
+                match frame {
+                    TerminalUpdate::Output(bytes) => seen.extend_from_slice(bytes),
+                    TerminalUpdate::Resize(size) => {
+                        assert_eq!((size.cols, size.rows), (80, 24));
+                        seen.push(b'|');
+                    }
+                    TerminalUpdate::Theme(_) => panic!("unexpected theme"),
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, b"before|after");
+        }
+    }
+
+    #[test]
+    fn live_output_borrows_buffered_bytes_and_rejects_incomplete_frames() {
+        let mut reader = io::BufReader::new(&b"\0\x03\0abc\0\x02\0z"[..]);
+        use io::BufRead;
+        let payload = reader.fill_buf().unwrap()[3..].as_ptr();
+        let mut count = 0;
+        let err = read_live(&mut reader, |frame| {
+            let TerminalUpdate::Output(bytes) = frame else {
+                panic!("expected output")
+            };
+            assert_eq!(bytes.as_ptr(), payload);
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(count, 1);
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

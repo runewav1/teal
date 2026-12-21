@@ -484,9 +484,9 @@ impl Updates {
                 }
             }
         }
-        while let Some(update) = self.read()? {
-            apply_live_update(&termio, &wake, update)?;
-        }
+        attachment::read_live(&mut self.0, |update| {
+            apply_live_update(&termio, &wake, update)
+        })?;
         Ok(())
     }
 
@@ -508,7 +508,7 @@ impl Updates {
 fn apply_live_update(
     termio: &Weak<Mutex<Termio>>,
     wake: &impl Fn(),
-    update: TerminalUpdate,
+    update: TerminalUpdate<impl AsRef<[u8]>>,
 ) -> std::io::Result<()> {
     let Some(handle) = termio.upgrade() else {
         return Ok(());
@@ -516,7 +516,7 @@ fn apply_live_update(
     let mut termio = termio::lock(&handle);
     match update {
         TerminalUpdate::Theme(theme) => termio.apply_viewer_theme(&theme),
-        TerminalUpdate::Output(bytes) => termio.feed(&bytes),
+        TerminalUpdate::Output(bytes) => termio.feed(bytes.as_ref()),
         TerminalUpdate::Resize(size) => termio.resize_viewer(size).map_err(|error| {
             std::io::Error::other(format!("invalid remote terminal resize: {error:?}"))
         })?,
