@@ -184,13 +184,16 @@ mod tests {
         };
         let connect = |session: &mut Session, id, selection: Selection| -> Result<_> {
             let expected = owner::command(&selection);
+            let mut config = crate::config::Config::default();
+            config.colors.background = crate::terminal::color::RGB::new(240, 245, id as u8);
+            config.colors.selection_background =
+                Some(crate::terminal::color::TerminalColor::CellForeground);
+            let expected_state = attachment::state::State::new((122, 38, 9, 17), &config);
             let transport = std::thread::scope(|scope| -> Result<_> {
-                let expected_state =
-                    attachment::state::State::new((122, 38, 9, 17), &Default::default());
                 let frame = expected_state.frame()?;
                 let client = &client;
                 let task = scope.spawn(move || client.attach(selection, &frame));
-                let progress = loop {
+                let (progress, state) = loop {
                     match next()? {
                         OwnerRequest::Attach {
                             progress,
@@ -200,14 +203,14 @@ mod tests {
                         } => {
                             assert_eq!(owner::command(&selection), expected);
                             assert_eq!(state, expected_state);
-                            break progress;
+                            break (progress, state);
                         }
                         OwnerRequest::Detach { id: PtyId(1), .. } => continue,
                         _ => anyhow::bail!("expected attach"),
                     }
                 };
                 let attached = session.deliver_attachment(
-                    expected_state.grid,
+                    Some(&state),
                     |ready| progress.send(AttachProgress::Ready(ready)).unwrap(),
                     Ok,
                 )?;
@@ -220,6 +223,14 @@ mod tests {
             let replica = attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
             let terminal = replica.terminal();
             assert_eq!((terminal.cols, terminal.rows), (122, 38));
+            assert_eq!(
+                terminal.colors.background.default,
+                Some(config.colors.background)
+            );
+            assert_eq!(
+                terminal.colors.selection_background.default,
+                config.colors.selection_background
+            );
             assert_eq!((terminal.width_px, terminal.height_px), (122 * 9, 38 * 17));
             Ok(viewer)
         };

@@ -331,16 +331,21 @@ fn run_child() -> Result<()> {
                             && (panes.is_empty() || panes.values().any(Session::has_viewer));
                         let id = match selection {
                             Selection::Existing(name) => select_pane(&panes, &sessions, name),
-                            Selection::NewIfBusy if create => {
-                                new_pane(&mut panes, &sender, &config, &mut sessions, grid)
-                            }
+                            Selection::NewIfBusy if create => new_pane(
+                                &mut panes,
+                                &sender,
+                                &config,
+                                &mut sessions,
+                                grid,
+                                &state.theme,
+                            ),
                             // No attached viewer: resume the most recently
                             // allocated surviving session when no name was given.
                             Selection::NewIfBusy => Ok(*panes.last_key_value().unwrap().0),
                         };
                         let result = id.and_then(|id| {
                             let result = panes.get_mut(&id).unwrap().deliver_attachment(
-                                Some(grid),
+                                (!create).then_some(&state),
                                 |bytes| {
                                     let _ = progress.send(AttachProgress::Ready(bytes));
                                 },
@@ -481,10 +486,12 @@ fn new_pane(
     config: &Config,
     sessions: &mut Sessions,
     grid: crate::attachment::state::Grid,
+    theme: &crate::session::Theme,
 ) -> Result<PtyId> {
     let id = sessions.allocate()?;
-    let session = Session::spawn_headless_with_id(grid, events.clone(), config, None, Some(id))
-        .inspect_err(|_| remove_inactive_names(panes, sessions))?;
+    let session =
+        Session::spawn_headless_with_id(grid, events.clone(), config, None, Some(id), Some(theme))
+            .inspect_err(|_| remove_inactive_names(panes, sessions))?;
     panes.insert(id, session);
     Ok(id)
 }

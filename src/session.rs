@@ -290,7 +290,7 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
     ) -> Result<Self> {
-        Self::spawn_headless_with_id((cols, rows, 1, 1), events, config, command, None)
+        Self::spawn_headless_with_id((cols, rows, 1, 1), events, config, command, None, None)
     }
 
     pub(crate) fn spawn_headless_with_id(
@@ -299,14 +299,23 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
         id: Option<crate::attachment::PtyId>,
+        theme: Option<&Theme>,
     ) -> Result<Self> {
+        let mut options = terminal_options(config);
+        if let Some(theme) = theme {
+            theme.apply_colors(&mut options.colors);
+            if let Some((style, blink)) = theme.cursor {
+                options.default_cursor_style = cursor_style(style);
+                options.default_cursor_blink = Some(blink);
+            }
+        }
         Self::spawn_inner(
             cols,
             rows,
             width,
             height,
             SessionEvents::Headless { sender: events, id },
-            terminal_options(config),
+            options,
             launch_command(config, command, None),
             Some(config),
         )
@@ -330,7 +339,7 @@ impl Session {
     /// worker must not evict a healthy attachment. Delivery must not block.
     pub(crate) fn deliver_attachment<T>(
         &mut self,
-        grid: Option<crate::attachment::state::Grid>,
+        state: Option<&crate::attachment::state::State>,
         on_ready: impl FnMut(Vec<u8>),
         deliver: impl FnOnce(AttachedTerminal) -> Result<T>,
     ) -> Result<T> {
@@ -339,7 +348,7 @@ impl Session {
         let (sender, receiver) = crate::attachment::queue::channel(64);
         let handle = Arc::clone(&self.termio);
         let mut termio = termio::lock(&handle);
-        if let Some((cols, rows, width, height)) = grid
+        if let Some((cols, rows, width, height)) = state.and_then(|s| s.grid)
             && (cols, rows, width, height)
                 != (self.cols, self.rows, self.cell_width, self.cell_height)
         {
@@ -353,6 +362,9 @@ impl Session {
                 })
                 .map_err(|err| anyhow!("failed to resize attached terminal: {err:?}"))?;
             self.queue_resize(cols, rows, width, height)?;
+        }
+        if let Some(state) = state {
+            termio.apply_theme(&state.theme);
         }
         let snapshot = termio.attach_snapshot_with(on_ready)?;
         let viewer = Viewer(Arc::new(()));
@@ -1355,8 +1367,8 @@ impl Session {
             return;
         }
         termio.apply_config(config);
+        termio.apply_theme(&Theme::from_config(config));
         let terminal = termio.terminal_mut();
-        Theme::from_config(config).apply(terminal);
         terminal.set_scrollback_max_bytes(scrollback_limit(config.terminal.scrollback_limit_bytes));
         terminal.set_scrollback_max_lines(scrollback_limit(config.terminal.scrollback_limit_lines));
         self.update_render_state_locked(&mut termio);
@@ -2099,6 +2111,51 @@ fn read_pty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_defaults_are_applied_before_the_first_snapshot() -> Result<()> {
+        use crate::terminal::color::{CellColorOverride, RGB, TerminalColor};
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let mut config = Config::default();
+        let color = RGB::new(240, 231, 222);
+        config.colors.background = color;
+        config.colors.cursor_text = Some(TerminalColor::CellBackground);
+        config.cursor.style = CursorStyle::Underline;
+        let command = if cfg!(windows) {
+            vec!["cmd.exe".into(), "/d".into(), "/q".into()]
+        } else {
+            vec!["/bin/sh".into()]
+        };
+        let mut session = Session::spawn_headless_with_id(
+            (107, 32, 8, 18),
+            sender,
+            &Config::default(),
+            Some(&command),
+            None,
+            Some(&Theme::from_config(&config)),
+        )?;
+        let custom = CellColorOverride::Rgb(RGB::new(4, 5, 6));
+        termio::lock(&session.termio)
+            .terminal_mut()
+            .colors
+            .cursor_text
+            .override_color = custom;
+        let attached = session.attach()?;
+        let viewer = crate::attachment::ViewerTerminal::restore_ready(
+            &attached.snapshot[..attached.ready_len],
+        )?;
+        let terminal = viewer.terminal();
+        assert_eq!((terminal.cols, terminal.rows), (107, 32));
+        assert_eq!((terminal.width_px, terminal.height_px), (856, 576));
+        assert_eq!(terminal.colors.background.default, Some(color));
+        assert_eq!(
+            terminal.colors.cursor_text.default,
+            config.colors.cursor_text
+        );
+        assert_eq!(terminal.colors.cursor_text.override_color, custom);
+        assert_eq!(terminal.cursor.default_style, cursor::Style::Underline);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "release PTY round-trip benchmark"]

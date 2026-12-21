@@ -22,6 +22,7 @@ use crate::effects::{self, HostEvent};
 use crate::input::clipboard::{self, PasteOffer};
 use crate::io_thread::IoWriter;
 use crate::session::{TerminalUpdate, Viewer};
+use crate::terminal::device_status::{self, ColorScheme};
 use crate::terminal::mem::{self, DecommitMode};
 use crate::terminal::modes::Mode;
 use crate::terminal::pagelist::{CompressionMode, IncrementalCompressionResult, MemoryUsage};
@@ -37,6 +38,16 @@ use crate::terminal::terminal::{Resize, ResizeError, Terminal};
 pub(crate) const ATTACH_CONTINUATION_LIMIT: usize = 64 * 1024;
 
 struct ClipboardEntropy;
+
+// Report the applied theme, independent of temporary application OSC overrides.
+fn color_scheme(terminal: &Terminal) -> Option<ColorScheme> {
+    let background = terminal.colors.background.default?;
+    Some(if background.perceived_luminance() > 0.5 {
+        ColorScheme::Light
+    } else {
+        ColorScheme::Dark
+    })
+}
 
 impl RandomIo for ClipboardEntropy {
     fn random_secure(&self, bytes: &mut [u8]) -> Result<(), RandomSecureError> {
@@ -92,6 +103,7 @@ impl Termio {
             let _ = reply_writer.write_raw(data);
         });
         handler.terminfo_name = terminfo_name;
+        handler.effects.color_scheme = Some(|handler| color_scheme(handler.terminal()));
         handler.effects.size = Some(|handler| {
             let terminal = handler.terminal();
             Some(size_report::Size {
@@ -351,6 +363,21 @@ impl Termio {
     pub(crate) fn apply_config(&mut self, config: &Config) {
         effects::apply_config(&mut self.stream.handler, config);
         self.scrollback_compression = config.terminal.scrollback_compression;
+    }
+
+    pub(crate) fn apply_theme(&mut self, theme: &crate::session::Theme) {
+        let before = color_scheme(&self.terminal);
+        theme.apply(&mut self.terminal);
+        self.dirty = true;
+        if self.terminal.modes.get(Mode::ReportColorScheme)
+            && let Some(after) = color_scheme(&self.terminal)
+            && Some(after) != before
+        {
+            let mut report =
+                String::with_capacity(device_status::MAX_COLOR_SCHEME_REPORT_ENCODE_SIZE);
+            device_status::encode_color_scheme_report(&mut report, after);
+            let _ = self.writer.write_raw(report.as_bytes());
+        }
     }
 
     pub(crate) fn schedule_scrollback_compression(&mut self) {

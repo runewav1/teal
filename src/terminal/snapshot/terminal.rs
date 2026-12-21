@@ -21,6 +21,8 @@
 //!     +--------------------------+
 //!     | Title (u32 length + data)|
 //!     +--------------------------+
+//!     | Optional cell colors     |
+//!     +--------------------------+
 //! ```
 //!
 //! Canonical encoders write primary first and then alternate, if present.
@@ -38,7 +40,9 @@ use super::io;
 use super::record::{self, Tag};
 use super::{Error, Result, ScreenKey, screen_key_code, screen_key_from_code};
 use crate::terminal::ansi;
-use crate::terminal::color::{self, DynamicPalette, DynamicRGB, RGB};
+use crate::terminal::color::{
+    self, CellColorOverride, DynamicCellColor, DynamicPalette, DynamicRGB, RGB, TerminalColor,
+};
 use crate::terminal::modes::{Mode, ModePacked};
 use crate::terminal::mouse;
 use crate::terminal::osc::semantic_prompt;
@@ -689,6 +693,36 @@ pub fn encode(terminal: &Terminal, destination: &mut record::Writer<'_>) -> Resu
         destination.cancel();
         return Err(err);
     }
+    // A missing tail is the original format, with all three colors unset.
+    let cells = [
+        terminal.colors.cursor_text,
+        terminal.colors.selection_foreground,
+        terminal.colors.selection_background,
+    ];
+    if cells
+        .iter()
+        .any(|c| c.default.is_some() || c.override_color != CellColorOverride::Default)
+    {
+        for cell in cells {
+            match cell.default {
+                None => payload.push(0),
+                Some(TerminalColor::CellForeground) => payload.push(1),
+                Some(TerminalColor::CellBackground) => payload.push(2),
+                Some(TerminalColor::Rgb(rgb)) => {
+                    payload.push(3);
+                    encode_rgb(rgb, payload);
+                }
+            }
+            match cell.override_color {
+                CellColorOverride::Default => payload.push(0),
+                CellColorOverride::Dynamic => payload.push(1),
+                CellColorOverride::Rgb(rgb) => {
+                    payload.push(2);
+                    encode_rgb(rgb, payload);
+                }
+            }
+        }
+    }
     destination.finish()
 }
 
@@ -699,6 +733,24 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
     }
     let mut reader = io::Reader::new(payload);
     let decoded = decode_payload(&mut reader)?;
+    let mut cells = [DynamicCellColor::UNSET; 3];
+    if !reader.is_empty() {
+        for cell in &mut cells {
+            cell.default = match reader.read_u8()? {
+                0 => None,
+                1 => Some(TerminalColor::CellForeground),
+                2 => Some(TerminalColor::CellBackground),
+                3 => Some(TerminalColor::Rgb(decode_rgb(&mut reader)?)),
+                _ => return Err(Error::InvalidPalette),
+            };
+            cell.override_color = match reader.read_u8()? {
+                0 => CellColorOverride::Default,
+                1 => CellColorOverride::Dynamic,
+                2 => CellColorOverride::Rgb(decode_rgb(&mut reader)?),
+                _ => return Err(Error::InvalidPalette),
+            };
+        }
+    }
     if !reader.is_empty() {
         return Err(Error::PayloadNotExhausted);
     }
@@ -717,7 +769,9 @@ pub fn decode(record_header: record::Header, payload: &[u8]) -> Result<Terminal>
             foreground: header.foreground,
             cursor: header.cursor_color,
             palette: decoded.palette,
-            ..Colors::default()
+            cursor_text: cells[0],
+            selection_foreground: cells[1],
+            selection_background: cells[2],
         },
         default_modes: header.default_modes,
         default_cursor_style: header.cursor_default_style,
