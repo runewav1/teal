@@ -487,9 +487,9 @@ impl Session {
         origin: crate::workspace::PaneId,
         cwd: Option<&Path>,
     ) -> Result<Self> {
-        let (builder, dir) = launch.command()?;
-        let mut builder = configure_command(builder, config, cwd);
-        let action = launch.prepare(&mut builder, dir, origin, cwd)?;
+        let (builder, action) = launch.build(origin, cwd, |builder| {
+            configure_command(builder, config, cwd)
+        })?;
         let (cols, rows, cell_width, cell_height) = grid;
         let mut session = Self::spawn_inner(
             cols,

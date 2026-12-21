@@ -528,6 +528,11 @@ fn build_defaults() -> Vec<Command> {
     );
 
     command!(
+        Action::EditSessions,
+        "Edit Session Names",
+        "Edit the focused host's session names in a local action terminal."
+    );
+    command!(
         Action::OpenConfig(OpenConfig::OsOpen),
         "Open Config Using OS editor",
         "Open the config file with the OS's default editor."

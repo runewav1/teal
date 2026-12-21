@@ -101,13 +101,53 @@ pub(crate) fn display_name(name: &str) -> String {
     }
 }
 
-pub(crate) struct Launch {
+pub(crate) enum Launch {
+    Script(Script),
+    EditSessions(Option<OsString>),
+}
+
+pub(crate) struct Script {
     pub(crate) name: String,
     pub(crate) program: OsString,
     pub(crate) available: String,
 }
 
 impl Launch {
+    pub(crate) fn build(
+        self,
+        origin: PaneId,
+        cwd: Option<&Path>,
+        configure: impl FnOnce(CommandBuilder) -> CommandBuilder,
+    ) -> Result<(CommandBuilder, Running)> {
+        match self {
+            Self::Script(script) => {
+                let (builder, dir) = script.command()?;
+                let mut builder = configure(builder);
+                let action = script.prepare(&mut builder, dir, origin, cwd)?;
+                Ok((builder, action))
+            }
+            Self::EditSessions(host) => {
+                let mut builder = CommandBuilder::new(std::env::current_exe()?);
+                builder.args(["+service", "__edit"]);
+                let mut builder = configure(builder);
+                if let Some(host) = host {
+                    builder.env("TEAL_EDIT_HOST", host);
+                } else {
+                    builder.env_remove("TEAL_EDIT_HOST");
+                }
+                Ok((
+                    builder,
+                    Running {
+                        origin,
+                        result: None,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+impl Script {
     pub(crate) fn command(&self) -> Result<(CommandBuilder, PathBuf)> {
         ensure!(valid_name(&self.name), "invalid user action name");
         let dir = root()?.join(&self.name);
@@ -153,13 +193,16 @@ impl Launch {
         } else {
             builder.env_remove(CWD_ENV);
         }
-        Ok(Running { origin, result })
+        Ok(Running {
+            origin,
+            result: Some(result),
+        })
     }
 }
 
 pub(crate) struct Running {
     pub(crate) origin: PaneId,
-    result: tempfile::TempDir,
+    result: Option<tempfile::TempDir>,
 }
 
 pub(crate) enum ActionResult {
@@ -169,7 +212,10 @@ pub(crate) enum ActionResult {
 
 impl Running {
     pub(crate) fn read_result(&self) -> Result<Option<ActionResult>> {
-        let file = match File::open(self.result.path().join("result")) {
+        let Some(result) = &self.result else {
+            return Ok(None);
+        };
+        let file = match File::open(result.path().join("result")) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -231,6 +277,14 @@ fn persist_result(path: &Path, parts: &[&[u8]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_editor_is_a_builtin_action() {
+        let action = Action::parse("edit_sessions").unwrap();
+        assert_eq!(action, Action::EditSessions);
+        assert_eq!(action.to_string(), "edit_sessions");
+        assert!(Action::parse("edit_sessions:other").is_err());
+    }
 
     #[test]
     fn only_one_action_result_can_be_submitted() {

@@ -147,7 +147,26 @@ fn editor(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn popup() -> Result<()> {
+    let host = std::env::var("TEAL_EDIT_HOST").ok();
+    match edit(host.as_deref()) {
+        Ok(None) => return Ok(()),
+        Ok(Some(message)) => eprintln!("{message}"),
+        Err(err) => eprintln!("Could not edit sessions: {err:#}"),
+    }
+    eprintln!("Press Enter to close.");
+    std::io::stdin().read_line(&mut String::new())?;
+    Ok(())
+}
+
 pub(super) fn run(host: Option<&str>) -> Result<()> {
+    if let Some(message) = edit(host)? {
+        eprintln!("{message}");
+    }
+    Ok(())
+}
+
+fn edit(host: Option<&str>) -> Result<Option<String>> {
     let remote = host.map(super::management).transpose()?;
     let rows = match &remote {
         Some(client) => String::from_utf8(client.request("__sessions", &[])?)?,
@@ -155,19 +174,19 @@ pub(super) fn run(host: Option<&str>) -> Result<()> {
     };
     let doc = Document::new(&rows)?;
     if doc.entries.is_empty() {
-        println!("No running sessions.");
-        return Ok(());
+        return Ok(Some("No running sessions.".into()));
     }
     // Read by path after exit: many editors save via an atomic replacement.
     let dir = tempfile::Builder::new()
         .prefix("teal-sessions-")
         .tempdir()?;
     let path = dir.path().join("sessions.txt");
-    std::fs::write(&path, &doc.text)?;
+    let destination = host.unwrap_or("local service");
+    std::fs::write(&path, format!("# Host: {destination}\n{}", doc.text))?;
     editor(&path)?;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let mut text = String::new();
@@ -192,10 +211,8 @@ pub(super) fn run(host: Option<&str>) -> Result<()> {
             .checked_sub(applied)
             .context("invalid rename count")?;
     }
-    if skipped != 0 {
-        eprintln!("Skipped {skipped} missing, invalid or conflicting session entries.");
-    }
-    Ok(())
+    Ok((skipped != 0)
+        .then(|| format!("Skipped {skipped} missing, invalid or conflicting session entries.")))
 }
 
 #[cfg(test)]

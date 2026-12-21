@@ -723,6 +723,8 @@ pub enum Action {
 
     /// Create a new floating pane (Teal / Partty).
     NewFloatingPane,
+    /// Edit session names on the focused pane's host.
+    EditSessions,
     /// Run an action from the user's actions directory in a temporary pane.
     RunAction(String),
 
@@ -1086,6 +1088,10 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::NewFloatingPane)
             }
+            "edit_sessions" => {
+                no_param(param)?;
+                Ok(Self::EditSessions)
+            }
             "run_action" => {
                 let name = required(param)?;
                 if !crate::user_actions::valid_name(name) {
@@ -1333,6 +1339,7 @@ impl Action {
             | Self::ToggleFloat
             | Self::NewFloatingPane
             | Self::RunAction(_)
+            | Self::EditSessions
             | Self::ToggleFloatFollow
             | Self::Inspector(_) => Scope::Surface,
         }
@@ -1408,6 +1415,7 @@ impl Action {
             Self::ToggleFloat => "toggle_float",
             Self::NewFloatingPane => "new_floating_pane",
             Self::RunAction(_) => "run_action",
+            Self::EditSessions => "edit_sessions",
             Self::ToggleFloatFollow => "toggle_float_follow",
             Self::ResetWindowSize => "reset_window_size",
             Self::Inspector(_) => "inspector",
@@ -1486,6 +1494,7 @@ impl fmt::Display for Action {
             | Self::EqualizeSplits
             | Self::ToggleFloat
             | Self::NewFloatingPane
+            | Self::EditSessions
             | Self::ToggleFloatFollow
             | Self::ResetWindowSize
             | Self::ShowGtkInspector

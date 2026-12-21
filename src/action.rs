@@ -189,7 +189,7 @@ pub(crate) fn can_perform(
         Action::LastAccessedTab => {
             workspace.is_some_and(|workspace| workspace.last_accessed_tab_index().is_some())
         }
-        Action::RunAction(_) => {
+        Action::RunAction(_) | Action::EditSessions => {
             renderer
                 && window
                 && workspace.is_some_and(|workspace| workspace.focused().action.is_none())
@@ -527,7 +527,8 @@ impl Context<'_> {
                     self.layout_changed |= workspace.new_floating_pane(session).is_some();
                 }
             }
-            Action::RunAction(name) => {
+            Action::RunAction(_) | Action::EditSessions => {
+                use crate::user_actions::{Launch, Script};
                 let (Some(workspace), Some(bounds)) =
                     (self.workspace.as_deref(), self.content_bounds())
                 else {
@@ -543,16 +544,25 @@ impl Context<'_> {
                 ) else {
                     return;
                 };
-                launch.cwd = workspace.focused().cwd();
-                launch.action = Some(crate::user_actions::Launch {
-                    name: name.clone(),
-                    program: workspace.focused().program.clone(),
-                    available: available_ids(
-                        workspace,
-                        self.renderer.is_some(),
-                        Some(bounds),
-                        self.link_text.is_some(),
-                    ),
+                let focused = workspace.focused();
+                launch.action = Some(if let Action::RunAction(name) = action {
+                    launch.cwd = focused.cwd();
+                    Launch::Script(Script {
+                        name: name.clone(),
+                        program: focused.program.clone(),
+                        available: available_ids(
+                            workspace,
+                            self.renderer.is_some(),
+                            Some(bounds),
+                            self.link_text.is_some(),
+                        ),
+                    })
+                } else {
+                    // Never use a remote working directory for a local editor.
+                    launch.cwd = None;
+                    Launch::EditSessions(
+                        focused.is_remote_viewer().then(|| focused.program.clone()),
+                    )
                 });
                 self.pane_launch = Some(launch);
             }

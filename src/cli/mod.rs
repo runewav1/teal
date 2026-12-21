@@ -408,6 +408,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_sessions_never_attaches() {
+        for args in [["mango", "--edit"], ["--edit", "mango"]] {
+            assert!(matches!(
+                parse_remote_command(&args),
+                Ok(RemoteCommand::Edit { host: "mango" })
+            ));
+            assert!(remote_target(&args).is_err());
+        }
+        assert!(parse_remote_command(&["mango", "--edit", "--list"]).is_err());
+    }
+
+    #[test]
     fn stop_requires_only_a_host_and_cannot_launch_a_pane() {
         for args in [["mango", "--stop"], ["--stop", "mango"]] {
             assert!(matches!(

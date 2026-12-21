@@ -312,6 +312,8 @@ Session management:
                Edit name fields, save and exit. Use a waiting editor command
                (editor setting, VISUAL or EDITOR). Deleting a section does
                not end a session. Use the new name with --id or --kill.
+               In a remote pane, use the edit_sessions action to open a
+               local popup for that host. The name * is reserved.
   --kill NAME  End one session
   --kill '*'   End all sessions and leave the service running
   --stop       Stop the SSH user's service and end all its sessions"

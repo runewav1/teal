@@ -55,6 +55,7 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
     match super::args::command_args(args).as_slice() {
         ["--run-child"] => run_child()?,
         ["edit"] => super::edit_sessions::run(None)?,
+        ["__edit"] => super::edit_sessions::popup()?,
         ["__bootstrap"] => bootstrap_remote()?,
         ["__list"] => list_service()?,
         ["__sessions"] => print!("{}", describe_sessions()?),
