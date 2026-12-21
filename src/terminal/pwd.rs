@@ -10,6 +10,37 @@
 
 use std::path::{Path, PathBuf};
 
+/// A remote OSC 7 authority identifies the reporting host, not a UNC share.
+/// Preserve POSIX paths even when the viewer runs on Windows.
+pub(crate) fn remote_path(raw: &[u8]) -> Option<PathBuf> {
+    let raw = std::str::from_utf8(raw).ok()?;
+    let path = if let Some(uri) = raw
+        .strip_prefix("file://")
+        .or_else(|| raw.strip_prefix("FILE://"))
+    {
+        percent_decode(&uri[uri.find('/')?..])?
+    } else if let Some(uri) = raw.strip_prefix("kitty-shell-cwd://") {
+        uri[uri.find('/')?..].to_owned()
+    } else {
+        raw.to_owned()
+    };
+    (path.starts_with('/') && !path.contains('\0')).then(|| path.into())
+}
+
+#[test]
+fn remote_reports_keep_posix_paths() {
+    for raw in [
+        "file://kiwi/a%20b",
+        "file:///a%20b",
+        "kitty-shell-cwd://kiwi/a b",
+        "/a b",
+    ] {
+        assert_eq!(remote_path(raw.as_bytes()).unwrap().as_os_str(), "/a b");
+    }
+    assert!(remote_path(b"file://kiwi").is_none());
+    assert!(remote_path(b"file://kiwi/a%00b").is_none());
+}
+
 /// Decode a ReportPwd payload into a local filesystem path.
 ///
 /// Empty input clears the reported directory and returns `None`.

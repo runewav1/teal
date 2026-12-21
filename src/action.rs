@@ -457,11 +457,22 @@ impl Context<'_> {
                                 Some(ProfileLaunch::Named(id.clone()))
                             }
                             _ => self.workspace.as_ref().and_then(|workspace| {
-                                workspace
-                                    .focused()
-                                    .profile()
-                                    .cloned()
-                                    .map(ProfileLaunch::Inherited)
+                                let focused = workspace.focused();
+                                if focused.is_remote_viewer() {
+                                    let cwd = self
+                                        .config
+                                        .window
+                                        .split_inherit_working_directory
+                                        .then(|| focused.cwd())
+                                        .flatten()
+                                        .and_then(|path| path.into_os_string().into_string().ok());
+                                    Some(ProfileLaunch::Remote {
+                                        host: focused.program.to_str()?.to_owned(),
+                                        cwd,
+                                    })
+                                } else {
+                                    focused.profile().cloned().map(ProfileLaunch::Inherited)
+                                }
                             }),
                         };
                     }

@@ -293,7 +293,15 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
     ) -> Result<Self> {
-        Self::spawn_headless_with_id((cols, rows, 1, 1), events, config, command, None, None)
+        Self::spawn_headless_with_id(
+            (cols, rows, 1, 1),
+            events,
+            config,
+            command,
+            None,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn spawn_headless_with_id(
@@ -303,6 +311,7 @@ impl Session {
         command: Option<&[String]>,
         id: Option<crate::attachment::PtyId>,
         theme: Option<&Theme>,
+        cwd: Option<&Path>,
     ) -> Result<Self> {
         let mut options = terminal_options(config);
         if let Some(theme) = theme {
@@ -319,7 +328,7 @@ impl Session {
             height,
             SessionEvents::Headless { sender: events, id },
             options,
-            launch_command(config, command, None),
+            launch_command(config, command, cwd),
             Some(config),
         )
     }
@@ -510,7 +519,6 @@ impl Session {
         config: &Config,
         profile: crate::config::profiles::Profile,
         cwd: Option<&Path>,
-        inherited: bool,
     ) -> Result<Self> {
         use crate::config::profiles::Environment;
 
@@ -530,9 +538,7 @@ impl Session {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
             let (host, id) = crate::cli::remote_target(&args)?;
             let target = crate::remote::Target::Ssh(host.into());
-            // A sibling must not take over the parent's specifically selected PTY.
-            let id = if inherited { None } else { id };
-            let mut session = Self::attach_remote(&target, id, proxy, config, None, grid)?;
+            let mut session = Self::attach_remote(&target, id, proxy, config, None, grid, None)?;
             session.profile = Some(profile);
             return Ok(session);
         }
@@ -706,11 +712,13 @@ impl Session {
         config: &Config,
         pane: Option<u64>,
         grid: crate::attachment::state::Grid,
+        cwd: Option<String>,
     ) -> Result<Self> {
         use crate::remote::prompt::Prompt;
         let crate::remote::Target::Ssh(host) = target;
         let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
-        let state = crate::attachment::state::State::new(grid, config);
+        let mut state = crate::attachment::state::State::new(grid, config);
+        state.cwd = cwd;
         let connection = crate::remote::Connection::open_with_backend(
             host,
             id,
@@ -937,6 +945,10 @@ impl Session {
     /// Returns `None` when neither is known. Used for
     /// `*-inherit-working-directory` on new splits, tabs, and windows.
     pub fn cwd(&self) -> Option<PathBuf> {
+        if self.is_remote_viewer() {
+            return self
+                .with_terminal(|terminal| crate::terminal::pwd::remote_path(terminal.get_pwd()?));
+        }
         let reported = self
             .with_terminal(|terminal| crate::terminal::pwd::path_from_report(terminal.get_pwd()?));
         resolve_cwd(reported, self.spawn_cwd.as_deref())
@@ -2169,6 +2181,7 @@ mod tests {
             Some(&command),
             None,
             Some(&Theme::from_config(&config)),
+            None,
         )?;
         let custom = CellColorOverride::Rgb(RGB::new(4, 5, 6));
         termio::lock(&session.termio)

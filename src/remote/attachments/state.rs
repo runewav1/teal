@@ -13,6 +13,7 @@ const GRID: u8 = 1;
 const COLORS: u8 = 2;
 const PALETTE: u8 = 3;
 const CURSOR: u8 = 4;
+const CWD: u8 = 5;
 
 pub type Grid = (u16, u16, u32, u32);
 
@@ -20,6 +21,7 @@ pub type Grid = (u16, u16, u32, u32);
 pub struct State {
     pub grid: Option<Grid>,
     pub theme: Theme,
+    pub cwd: Option<String>,
 }
 
 impl State {
@@ -42,6 +44,7 @@ impl State {
         Self {
             grid: Some(grid),
             theme: Theme::from_config(config),
+            cwd: None,
         }
     }
 
@@ -103,6 +106,12 @@ impl State {
                 CursorStyle::BlockHollow => 3,
             };
             section(&mut out, CURSOR, |out| out.extend([shape, u8::from(blink)]));
+        }
+        // Optional spawn hint. Keep the frame readable by older services.
+        if let Some(path) = &self.cwd
+            && out.len() + 3 + path.len() <= LIMIT
+        {
+            section(&mut out, CWD, |out| out.extend(path.as_bytes()));
         }
         check_size(out.len(), LIMIT)?;
         Ok(out)
@@ -174,6 +183,14 @@ impl State {
                     }
                     state.theme.cursor = Some((style, blink == 1));
                 }
+                CWD => {
+                    let path = std::str::from_utf8(data).map_err(|_| malformed())?;
+                    if !path.starts_with('/') || path.contains('\0') {
+                        return Err(malformed());
+                    }
+                    state.cwd = Some(path.to_owned());
+                    continue;
+                }
                 _ => continue,
             }
             if !data.is_empty() {
@@ -237,6 +254,18 @@ fn read_color(data: &mut &[u8]) -> io::Result<Option<TerminalColor>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_is_optional_and_never_displaces_viewer_state() {
+        let mut state = State::new((80, 24, 8, 16), &Config::default());
+        state.cwd = Some("/tmp/日本語 'project'".into());
+        assert_eq!(State::decode(&state.encode().unwrap()).unwrap(), state);
+        state.cwd = Some("/".repeat(LIMIT));
+        let decoded = State::decode(&state.encode().unwrap()).unwrap();
+        state.cwd = None;
+        assert_eq!(decoded, state);
+        assert!(State::decode(&[CWD, 1, 0, b'.']).is_err());
+    }
 
     #[test]
     fn sparse_and_full_themes_round_trip() {

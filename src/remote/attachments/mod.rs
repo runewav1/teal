@@ -258,7 +258,11 @@ fn encode_update(writer: &mut impl Write, update: TerminalUpdate) -> io::Result<
 }
 
 fn write_theme(writer: &mut impl Write, theme: crate::session::Theme) -> io::Result<()> {
-    let bytes = state::State { grid: None, theme }.encode()?;
+    let bytes = state::State {
+        theme,
+        ..Default::default()
+    }
+    .encode()?;
     write_tagged_bytes(writer, TAG_THEME, &bytes)
 }
 

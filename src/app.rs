@@ -1860,6 +1860,7 @@ impl App {
                         &config,
                         Some(token),
                         (cols, rows, width, height),
+                        None,
                     )
                     .map(Box::new),
                 );
@@ -2877,6 +2878,7 @@ impl App {
                                     config,
                                     None,
                                     (cols, rows, cell.0, cell.1),
+                                    None,
                                 );
                             }
                             Session::spawn_with_config_command(

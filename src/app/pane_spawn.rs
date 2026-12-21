@@ -40,14 +40,34 @@ pub(crate) struct Launch {
 pub(crate) enum ProfileLaunch {
     Named(String),
     Inherited(Profile),
+    Remote { host: String, cwd: Option<String> },
 }
 
 impl ProfileLaunch {
-    fn resolve(self) -> Result<(Profile, bool)> {
-        match self {
-            Self::Named(id) => Ok((profiles::load_one(&id)?, false)),
-            Self::Inherited(profile) => Ok((profile, true)),
-        }
+    fn spawn(
+        self,
+        grid: crate::attachment::state::Grid,
+        proxy: EventLoopProxy<SessionEvent>,
+        config: &Config,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Session> {
+        let profile = match self {
+            Self::Named(id) => profiles::load_one(&id)?,
+            Self::Inherited(profile) => profile,
+            Self::Remote { host, cwd } => {
+                // A sibling must not take over the parent's selected PTY.
+                return Session::attach_remote(
+                    &crate::remote::Target::Ssh(host),
+                    None,
+                    proxy,
+                    config,
+                    None,
+                    grid,
+                    cwd,
+                );
+            }
+        };
+        Session::spawn_profile(grid, proxy, config, profile, cwd)
     }
 }
 
@@ -147,18 +167,12 @@ impl Worker {
                             let (cols, rows, width, height) = launch.grid;
                             let cwd = launch.cwd.filter(|cwd| pwd::is_spawnable_cwd(cwd));
                             let session = match (launch.profile, launch.action) {
-                                (Some(profile), _) => {
-                                    profile.resolve().and_then(|(profile, inherited)| {
-                                        Session::spawn_profile(
-                                            launch.grid,
-                                            proxy.clone(),
-                                            &launch.config,
-                                            profile,
-                                            cwd.as_deref(),
-                                            inherited,
-                                        )
-                                    })
-                                }
+                                (Some(profile), _) => profile.spawn(
+                                    launch.grid,
+                                    proxy.clone(),
+                                    &launch.config,
+                                    cwd.as_deref(),
+                                ),
                                 (None, Some(action)) => Session::spawn_action(
                                     launch.grid,
                                     proxy.clone(),

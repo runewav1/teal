@@ -367,14 +367,9 @@ fn run_child() -> Result<()> {
                             && (panes.is_empty() || panes.values().any(|p| p.session.has_viewer()));
                         let id = match selection {
                             Selection::Existing(name) => sessions::select(&panes, name),
-                            Selection::NewIfBusy if create => new_pane(
-                                &mut panes,
-                                &sender,
-                                &config,
-                                &mut last_id,
-                                grid,
-                                &state.theme,
-                            ),
+                            Selection::NewIfBusy if create => {
+                                new_pane(&mut panes, &sender, &config, &mut last_id, grid, &state)
+                            }
                             // No attached viewer: resume the most recently
                             // allocated surviving session when no name was given.
                             Selection::NewIfBusy => Ok(*panes.last_key_value().unwrap().0),
@@ -511,11 +506,23 @@ fn new_pane(
     config: &Config,
     last_id: &mut usize,
     grid: crate::attachment::state::Grid,
-    theme: &crate::session::Theme,
+    state: &crate::attachment::state::State,
 ) -> Result<PtyId> {
     let id = sessions::allocate(last_id, panes)?;
-    let session =
-        Session::spawn_headless_with_id(grid, events.clone(), config, None, Some(id), Some(theme))?;
+    let cwd = state
+        .cwd
+        .as_deref()
+        .map(std::path::Path::new)
+        .filter(|path| crate::terminal::pwd::is_spawnable_cwd(path));
+    let session = Session::spawn_headless_with_id(
+        grid,
+        events.clone(),
+        config,
+        None,
+        Some(id),
+        Some(&state.theme),
+        cwd,
+    )?;
     panes.insert(id, Pane::new(id, session)?);
     Ok(id)
 }
