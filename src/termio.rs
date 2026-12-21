@@ -178,10 +178,14 @@ impl Termio {
     /// Resize through the handler so negotiated size reports and the release
     /// of synchronized output follow the same path as other terminal effects.
     pub(crate) fn resize(&mut self, size: Resize) -> Result<(), ResizeError> {
-        self.rebind_handler();
-        self.stream.handler.resize(size)?;
+        self.resize_for_snapshot(size)?;
         self.publish_update(|| TerminalUpdate::Resize(size));
         Ok(())
+    }
+
+    pub(crate) fn resize_for_snapshot(&mut self, size: Resize) -> Result<(), ResizeError> {
+        self.rebind_handler();
+        self.stream.handler.resize(size)
     }
 
     pub(crate) fn resize_viewer(&mut self, size: Resize) -> Result<(), ResizeError> {

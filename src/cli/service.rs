@@ -267,15 +267,15 @@ fn start() -> Result<String> {
 fn run_child() -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let config = Config::load();
-    let mut panes = BTreeMap::new();
+    // Wait for the first viewer's grid before starting a shell.
+    let mut panes = BTreeMap::<PtyId, Session>::new();
     let startup = (|| -> Result<_> {
         let server = Server::start_service(SessionEvents::Headless {
             sender: sender.clone(),
             id: None,
         })?;
-        let mut sessions = Sessions::for_host()?;
+        let sessions = Sessions::for_host()?;
         sessions.retain_live(|_| false)?;
-        new_pane(&mut panes, &sender, &config, &mut sessions)?;
         Ok((server, sessions))
     })();
     let (_server, mut sessions) = match startup {
@@ -313,20 +313,26 @@ fn run_child() -> Result<()> {
                 match request {
                     OwnerRequest::Attach {
                         selection,
-                        state: _,
+                        state,
                         expires_at,
                         progress,
                     } => {
                         if Instant::now() >= expires_at {
                             continue;
                         }
+                        let Some(grid) = state.grid else {
+                            let _ = progress.send(AttachProgress::Done(Err(anyhow::anyhow!(
+                                "missing viewer geometry"
+                            ))));
+                            continue;
+                        };
                         reap_exited(&mut panes, &sessions);
                         let create = matches!(&selection, Selection::NewIfBusy)
                             && (panes.is_empty() || panes.values().any(Session::has_viewer));
                         let id = match selection {
                             Selection::Existing(name) => select_pane(&panes, &sessions, name),
                             Selection::NewIfBusy if create => {
-                                new_pane(&mut panes, &sender, &config, &mut sessions)
+                                new_pane(&mut panes, &sender, &config, &mut sessions, grid)
                             }
                             // No attached viewer: resume the most recently
                             // allocated surviving session when no name was given.
@@ -334,6 +340,7 @@ fn run_child() -> Result<()> {
                         };
                         let result = id.and_then(|id| {
                             let result = panes.get_mut(&id).unwrap().deliver_attachment(
+                                Some(grid),
                                 |bytes| {
                                     let _ = progress.send(AttachProgress::Ready(bytes));
                                 },
@@ -473,9 +480,10 @@ fn new_pane(
     events: &mpsc::Sender<SessionEvent>,
     config: &Config,
     sessions: &mut Sessions,
+    grid: crate::attachment::state::Grid,
 ) -> Result<PtyId> {
     let id = sessions.allocate()?;
-    let session = Session::spawn_headless_with_id(80, 24, events.clone(), config, None, Some(id))
+    let session = Session::spawn_headless_with_id(grid, events.clone(), config, None, Some(id))
         .inspect_err(|_| remove_inactive_names(panes, sessions))?;
     panes.insert(id, session);
     Ok(id)

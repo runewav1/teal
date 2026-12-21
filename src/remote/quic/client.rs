@@ -206,16 +206,21 @@ mod tests {
                         _ => anyhow::bail!("expected attach"),
                     }
                 };
-                let attached = session.attach_with_ready(|ready| {
-                    progress.send(AttachProgress::Ready(ready)).unwrap()
-                })?;
+                let attached = session.deliver_attachment(
+                    expected_state.grid,
+                    |ready| progress.send(AttachProgress::Ready(ready)).unwrap(),
+                    Ok,
+                )?;
                 progress
                     .send(AttachProgress::Done(Ok((PtyId(id), attached))))
                     .unwrap();
                 task.join().unwrap()
             })?;
             let viewer = crate::remote::Connection::handshake(transport, Duration::from_secs(5))?;
-            attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
+            let replica = attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
+            let terminal = replica.terminal();
+            assert_eq!((terminal.cols, terminal.rows), (122, 38));
+            assert_eq!((terminal.width_px, terminal.height_px), (122 * 9, 38 * 17));
             Ok(viewer)
         };
         let mut one = spawn()?;

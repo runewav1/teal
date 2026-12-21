@@ -290,12 +290,11 @@ impl Session {
         config: &Config,
         command: Option<&[String]>,
     ) -> Result<Self> {
-        Self::spawn_headless_with_id(cols, rows, events, config, command, None)
+        Self::spawn_headless_with_id((cols, rows, 1, 1), events, config, command, None)
     }
 
     pub(crate) fn spawn_headless_with_id(
-        cols: u16,
-        rows: u16,
+        (cols, rows, width, height): crate::attachment::state::Grid,
         events: std::sync::mpsc::Sender<SessionEvent>,
         config: &Config,
         command: Option<&[String]>,
@@ -304,8 +303,8 @@ impl Session {
         Self::spawn_inner(
             cols,
             rows,
-            1,
-            1,
+            width,
+            height,
             SessionEvents::Headless { sender: events, id },
             terminal_options(config),
             launch_command(config, command, None),
@@ -324,20 +323,37 @@ impl Session {
     /// Capture a snapshot and subscription, delivering the renderable prefix
     /// as soon as it is encoded while history continues to be built.
     pub fn attach_with_ready(&mut self, on_ready: impl FnMut(Vec<u8>)) -> Result<AttachedTerminal> {
-        self.deliver_attachment(on_ready, Ok)
+        self.deliver_attachment(None, on_ready, Ok)
     }
 
     /// Publish to the worker before replacing the current viewer. A timed-out
     /// worker must not evict a healthy attachment. Delivery must not block.
     pub(crate) fn deliver_attachment<T>(
         &mut self,
+        grid: Option<crate::attachment::state::Grid>,
         on_ready: impl FnMut(Vec<u8>),
         deliver: impl FnOnce(AttachedTerminal) -> Result<T>,
     ) -> Result<T> {
         // Bounded to a couple MiB so bursts absorb without letting a stalled
         // viewer grow memory or hold the terminal lock.
         let (sender, receiver) = crate::attachment::queue::channel(64);
-        let mut termio = termio::lock(&self.termio);
+        let handle = Arc::clone(&self.termio);
+        let mut termio = termio::lock(&handle);
+        if let Some((cols, rows, width, height)) = grid
+            && (cols, rows, width, height)
+                != (self.cols, self.rows, self.cell_width, self.cell_height)
+        {
+            // The snapshot supersedes the previous subscription. Never wait
+            // for space on that viewer's queue while replacing it.
+            termio
+                .resize_for_snapshot(TerminalResize {
+                    cols,
+                    rows,
+                    cell_size_px: Some(CellSizePx { width, height }),
+                })
+                .map_err(|err| anyhow!("failed to resize attached terminal: {err:?}"))?;
+            self.queue_resize(cols, rows, width, height)?;
+        }
         let snapshot = termio.attach_snapshot_with(on_ready)?;
         let viewer = Viewer(Arc::new(()));
         let result = deliver(AttachedTerminal {
@@ -1299,6 +1315,16 @@ impl Session {
             self.update_render_state_locked(&mut termio);
             termio.clear_dirty();
         }
+        self.queue_resize(cols, rows, cell_width, cell_height)
+    }
+
+    fn queue_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+    ) -> Result<()> {
         // The IO thread coalesces bursts. A viewer waits for the owner's
         // ordered resize update before changing its replica.
         self.io
@@ -2174,7 +2200,11 @@ mod tests {
         } = session.attach().unwrap();
         assert!(
             session
-                .deliver_attachment(|_| {}, |_| Err::<(), _>(anyhow!("worker disconnected")))
+                .deliver_attachment(
+                    None,
+                    |_| {},
+                    |_| Err::<(), _>(anyhow!("worker disconnected"))
+                )
                 .is_err()
         );
         let size = TerminalResize {
