@@ -16,6 +16,25 @@ private service with temporary sockets, identity, config and session names.
 The SSH channel supervises cleanup. Only QUIC carries measurements; a failed
 QUIC attachment fails the test. Each run uses one fresh 120×40 PTY in raw mode.
 
+## Service-host control
+
+On the Unix service host, with the same `teal` and `python3` on `PATH`, run:
+
+```sh
+cargo test --release --lib remote::benchmark::loopback_pty -- --ignored --exact --nocapture
+```
+
+Alternatively, build with `cargo test --release --lib --no-run` on a compatible
+machine and copy the reported test executable to the host. Run it directly
+with `--ignored --exact remote::benchmark::loopback_pty --nocapture`. The
+Python peer is embedded in the executable.
+
+This runs the same viewer, QUIC handshake, service, PTY and workload over
+`127.0.0.1`, without SSH or a physical network in the data path. The viewer
+now shares CPU and memory with the service. Use this to check whether the host
+can sustain the workload locally; subtracting loopback latency from a remote
+run does not isolate network delay.
+
 ## What the numbers mean
 
 - **p50/p95/p99 (ms):** 200 sequential one-byte requests after 10 warmups.
@@ -60,3 +79,21 @@ All times are milliseconds; rates are MiB/s. No client packet loss was reported.
 | `5b4bec62e6f5` | 2 | 1.982 | 17.052 | 36.516 | 2.72 | 0.43 | 14.342 |
 | `386974ad7bee` | 3 | 1.301 | 1.776 | 2.198 | 51.01 | 29.35 | 1.165 |
 | `5b4bec62e6f5` | 3 | 4.448 | 46.009 | 74.787 | 7.43 | 0.30 | 5.982 |
+
+## Loopback comparison
+
+Medians of three new release runs per path, using the same service binaries
+as above. The remote viewer ran on Windows over Ethernet and direct Tailscale;
+the loopback viewer ran on each Linux host. Rates are from the viewer's perspective.
+
+| Service host | Path | p50 ms | p95 ms | Upload MiB/s | Download MiB/s |
+|---|---|---:|---:|---:|---:|
+| `386974ad7bee` | Loopback | 0.133 | 0.142 | 137.46 | 29.80 |
+| `386974ad7bee` | Ethernet | 1.376 | 1.771 | 49.55 | 28.70 |
+| `5b4bec62e6f5` | Loopback | 0.280 | 0.382 | 76.06 | 26.10 |
+| `5b4bec62e6f5` | Wi-Fi | 10.416 | 45.885 | 6.71 | 1.54 |
+
+In separate diagnostic runs, Linux's host-wide UDP `RcvbufErrors` counter
+in `/proc/net/snmp` increased by 15 and 146 respectively during loopback,
+and stayed flat during both remote runs. Loopback can expose local queue
+pressure that does not occur at the remote transfer rate.

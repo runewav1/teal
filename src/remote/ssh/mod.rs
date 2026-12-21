@@ -17,7 +17,7 @@ mod target;
 mod trust;
 
 #[cfg(test)]
-pub(crate) use embedded::benchmark_host;
+pub(crate) use embedded::{benchmark_host, parse_bootstrap_response};
 
 pub(crate) const START_FAILED: u8 = 125;
 pub(crate) const MAX_RESPONSE: usize = 64 * 1024;

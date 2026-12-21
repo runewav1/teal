@@ -1,5 +1,6 @@
 //! Opt-in end-to-end QUIC benchmark. See BENCHMARK.md for measurement boundaries.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,14 @@ const MIB: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const PINGS: usize = 200;
 const TRANSFERS: usize = 7;
+const SCRIPT: &str = include_str!("host.py");
+
+fn supervisor() -> String {
+    format!(
+        "import sys; source=sys.stdin.buffer.read({}); exec(source)",
+        SCRIPT.len()
+    )
+}
 
 struct Viewer {
     session: Session,
@@ -55,10 +64,55 @@ impl Viewer {
 fn remote_pty() -> Result<()> {
     let host =
         std::env::var("TEAL_BENCH_HOST").context("set TEAL_BENCH_HOST to an SSH destination")?;
+    let command = format!("python3 -c '{}'", supervisor());
+    let (mut ssh, hostname) = ssh::benchmark_host(&host, command)?;
+    run(&host, &hostname, &mut ssh.input, ssh.output)
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires local teal and python3"]
+fn loopback_pty() -> Result<()> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(supervisor())
+        .env_remove("SSH_CONNECTION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = run(
+        "loopback",
+        "127.0.0.1",
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+    );
+    // Closing stdin tells the supervisor to reap the isolated service, even on error.
+    let status = child.wait()?;
+    result?;
+    ensure!(
+        status.success(),
+        "benchmark supervisor exited with {status}"
+    );
+    Ok(())
+}
+
+fn run(host: &str, hostname: &str, mut input: impl Write, output: impl Read) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let identity = quic::Store::at(dir.path().join("client"))?.identity()?;
-    let (_supervisor, address, server) =
-        ssh::benchmark_host(&host, include_str!("host.py"), &identity.token())?;
+    input.write_all(SCRIPT.as_bytes())?;
+    writeln!(input, "{}", identity.token())?;
+    input.flush()?;
+    let mut reader = BufReader::new(output.take(4096));
+    let mut response = String::new();
+    for _ in 0..2 {
+        ensure!(
+            reader.read_line(&mut response)? > 0,
+            "benchmark bootstrap failed; check python3 and teal"
+        );
+    }
+    let (address, server) = ssh::parse_bootstrap_response(response.as_bytes(), hostname)?;
     // Deliberately bypass SSH fallback: an unreachable UDP endpoint must fail the run.
     let client = quic::Client::new(&address, identity, quic::identity::decode(&server)?);
     let config = crate::config::Config::default();
@@ -68,7 +122,7 @@ fn remote_pty() -> Result<()> {
     let (sender, events) = mpsc::channel();
     let session = Session::from_remote(
         connection,
-        &host,
+        host,
         &config,
         state.theme,
         SessionEvents::Headless { sender, id: None },
