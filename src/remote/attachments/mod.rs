@@ -41,7 +41,7 @@ pub struct EncodedSnapshot {
     pub ready_len: usize,
 }
 
-/// The session's one-based slot in the host's session list.
+/// A stable identifier for the lifetime of the owning service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PtyId(pub(crate) usize);
 

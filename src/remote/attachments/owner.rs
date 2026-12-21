@@ -63,14 +63,21 @@ pub(crate) fn serve(
         }
         AttachProgress::Done(Ok(_)) => bail!("terminal snapshot prefix missing"),
     };
-    write_frame(&mut stream, b"ok\n")?;
-    attachment::write_snapshot_prefix_with_version(
-        &mut stream,
-        &ready,
-        attachment::INTERLEAVED_VERSION,
-    )?;
+    // Even if the viewer disappears during the prefix, collect the completed
+    // attachment so its owner gets the matching detach.
+    let prefix = write_frame(&mut stream, b"ok\n").and_then(|()| {
+        attachment::write_snapshot_prefix_with_version(
+            &mut stream,
+            &ready,
+            attachment::INTERLEAVED_VERSION,
+        )
+    });
     match responses.recv().context("service closed during attach")? {
         AttachProgress::Done(Ok((id, attached))) => {
+            if let Err(err) = prefix {
+                detach(&events, id, attached.viewer);
+                return Err(err.into());
+            }
             if attached.ready_len != ready.len() {
                 detach(&events, id, attached.viewer);
                 bail!("terminal snapshot prefix length mismatch");
