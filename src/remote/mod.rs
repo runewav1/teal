@@ -1,6 +1,8 @@
 //! Persistent terminal sessions and their remote transports.
 
 pub mod attachments;
+#[cfg(test)]
+mod benchmark;
 pub(crate) mod prompt;
 pub(crate) mod quic;
 pub(crate) mod ssh;

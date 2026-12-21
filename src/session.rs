@@ -719,6 +719,22 @@ impl Session {
             prompt,
             &state,
         )?;
+        Self::from_remote(
+            connection,
+            host,
+            config,
+            state.theme,
+            SessionEvents::Window(proxy),
+        )
+    }
+
+    pub(crate) fn from_remote(
+        connection: crate::remote::Connection,
+        host: &str,
+        config: &Config,
+        requested_theme: Theme,
+        proxy: SessionEvents,
+    ) -> Result<Self> {
         let crate::remote::Connection {
             process,
             input,
@@ -730,7 +746,6 @@ impl Session {
         let (cols, rows) = (terminal.cols, terminal.rows);
         let cell_width = (terminal.width_px / u32::from(cols)).max(1);
         let cell_height = (terminal.height_px / u32::from(rows)).max(1);
-        let proxy = SessionEvents::Window(proxy);
         let (wakeup_pending, wake) = session_wakeup(proxy.clone());
         let sink = input.into_sink();
         let io = IoThread::spawn(Box::new(sink.clone()), sink, wake.clone())
@@ -755,7 +770,7 @@ impl Session {
             SessionBackend::Remote {
                 _process: process,
                 closed,
-                requested_theme: state.theme,
+                requested_theme,
             },
             host.into(),
             render_state,

@@ -260,6 +260,36 @@ fn parse_bootstrap_response(response: &[u8], host: &str) -> Result<(String, Stri
 #[cfg(test)]
 mod tests;
 
+/// Keep the isolated benchmark service alive only while its SSH channel is open.
+#[cfg(test)]
+pub(crate) fn benchmark_host(
+    host: &str,
+    script: &str,
+    token: &str,
+) -> Result<(Transport, String, String)> {
+    use std::io::{BufRead, BufReader};
+    super::validate(host)?;
+    let target = Target::load(host)?;
+    let hostname = target.host.clone();
+    let command = format!(
+        "python3 -c 'import sys; source=sys.stdin.buffer.read({}); exec(source)'",
+        script.len()
+    );
+    let mut ssh = open_target(target, command, Prompt::Terminal)?;
+    ssh.input.write_all(script.as_bytes())?;
+    writeln!(ssh.input, "{token}")?;
+    let mut reader = BufReader::new(ssh.output.by_ref().take(4096));
+    let mut response = String::new();
+    for _ in 0..2 {
+        anyhow::ensure!(
+            reader.read_line(&mut response)? > 0,
+            "benchmark bootstrap failed; check remote python3 and teal"
+        );
+    }
+    let (address, server) = parse_bootstrap_response(response.as_bytes(), &hostname)?;
+    Ok((ssh, address, server))
+}
+
 type SendHalf = Arc<ChannelWriteHalf<client::Msg>>;
 
 pub(crate) struct Channel {

@@ -41,6 +41,16 @@ impl Client {
     pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
         attach(&self.peer, selection, state)
     }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> quinn::ConnectionStats {
+        self.peer
+            .connection
+            .blocking_lock()
+            .as_ref()
+            .expect("connected client")
+            .stats()
+    }
 }
 
 struct Peer {

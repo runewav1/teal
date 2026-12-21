@@ -16,6 +16,9 @@ mod embedded;
 mod target;
 mod trust;
 
+#[cfg(test)]
+pub(crate) use embedded::benchmark_host;
+
 pub(crate) const START_FAILED: u8 = 125;
 pub(crate) const MAX_RESPONSE: usize = 64 * 1024;
 const MISSING_TEAL: i32 = 127;
