@@ -10,6 +10,8 @@ use crate::remote::transfer::Direction;
 use crate::session::Session;
 use crate::workspace::Workspace;
 
+mod methods;
+
 pub(crate) const ENDPOINT_ENV: &str = "TEAL_ENDPOINT";
 pub(crate) const PREFIX: &str = "api\n";
 
@@ -29,6 +31,10 @@ pub(crate) enum Operation {
     Read,
     List,
     Describe,
+    Call {
+        method: String,
+        args: Value,
+    },
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -36,12 +42,20 @@ struct Api {
     revision: u32,
 }
 
+const API: Api = Api { revision: 2 };
+
 #[derive(Serialize, JsonSchema)]
 struct App {
     version: &'static str,
     os: &'static str,
     arch: &'static str,
 }
+
+const APP: App = App {
+    version: env!("CARGO_PKG_VERSION"),
+    os: std::env::consts::OS,
+    arch: std::env::consts::ARCH,
+};
 
 #[derive(Serialize, JsonSchema)]
 struct Owner {
@@ -55,6 +69,16 @@ struct Owner {
 struct Protocols {
     attachment: Protocol,
     transfer: Transfer,
+}
+
+fn protocols() -> Result<Protocols> {
+    Ok(Protocols {
+        attachment: Protocol::new(std::str::from_utf8(crate::attachment::FILE_VERSION)?),
+        transfer: Transfer {
+            upload: Protocol::new(Direction::Upload.command()),
+            download: Protocol::new(Direction::Download.command()),
+        },
+    })
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -173,6 +197,7 @@ impl Resources<'_> {
             return Ok(());
         }
         let value = match self.query.operation {
+            Operation::Call { .. } => return Ok(()),
             Operation::List => json!(summary),
             Operation::Describe => json!({"summary": summary, "schema": schemars::schema_for!(T)}),
             Operation::Read => serde_json::to_value(resolve()?)?,
@@ -181,10 +206,22 @@ impl Resources<'_> {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
+    fn finish(mut self) -> Result<Value> {
+        if let Operation::Call { method, .. } = &self.query.operation {
+            return self
+                .values
+                .remove(method)
+                .with_context(|| format!("method_not_found: {method}"));
+        }
         let root = Value::Object(self.values);
         let paths = &self.query.paths;
         let select = |path: &str| -> Result<Value> {
+            if self.query.operation == Operation::Describe {
+                return root
+                    .get(path)
+                    .cloned()
+                    .with_context(|| format!("unknown API resource or method: {path}"));
+            }
             let mut value = &root;
             for key in path.split('.') {
                 value = match value {
@@ -226,14 +263,15 @@ impl Query {
             query: self,
             values: Default::default(),
         };
-        resources.add("api", "Owner API revision", || Ok(Api { revision: 1 }))?;
-        resources.add("app", "Owner build and platform", || {
-            Ok(App {
-                version: env!("CARGO_PKG_VERSION"),
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-            })
-        })?;
+        let entries = std::cell::LazyCell::new(|| entries.collect::<Vec<_>>());
+        if self.operation != Operation::Read {
+            resources.methods(|| &entries)?;
+            if matches!(self.operation, Operation::Call { .. }) {
+                return resources.finish();
+            }
+        }
+        resources.add("api", "Owner API revision", || Ok(API))?;
+        resources.add("app", "Owner build and platform", || Ok(APP))?;
         resources.add("owner", "Process and local renderer", || {
             Ok(Owner {
                 pid: std::process::id(),
@@ -245,15 +283,7 @@ impl Query {
                 renderer_attached: renderer,
             })
         })?;
-        resources.add("protocols", "Supported wire versions", || {
-            Ok(Protocols {
-                attachment: Protocol::new(std::str::from_utf8(crate::attachment::FILE_VERSION)?),
-                transfer: Transfer {
-                    upload: Protocol::new(Direction::Upload.command()),
-                    download: Protocol::new(Direction::Download.command()),
-                },
-            })
-        })?;
+        resources.add("protocols", "Supported wire versions", protocols)?;
         resources.add("tabs", "Workspace tabs in display order", || {
             Ok(workspace
                 .into_iter()
@@ -266,7 +296,6 @@ impl Query {
                 })
                 .collect::<Vec<_>>())
         })?;
-        let entries = std::cell::LazyCell::new(|| entries.collect::<Vec<_>>());
         resources.add("terminals", "Workspace panes or service PTYs", || {
             Ok(entries.iter().map(Entry::inspect).collect::<Vec<_>>())
         })?;
@@ -340,6 +369,55 @@ mod tests {
     }
 
     #[test]
+    fn methods_share_snapshot_types_and_validate_before_lookup() {
+        let call = |name: &str, args| {
+            service(Query {
+                operation: Operation::Call {
+                    method: name.into(),
+                    args,
+                },
+                ..Query::default()
+            })
+        };
+        let snapshot = service(Query::default()).unwrap();
+        let version = call("server.version", json!({})).unwrap();
+        for field in ["app", "api", "protocols"] {
+            assert_eq!(version[field], snapshot[field]);
+        }
+        assert_eq!(call("terminal.list", json!({})).unwrap(), json!([]));
+        for (name, args, code) in [
+            ("missing", json!({}), "method_not_found"),
+            ("server.version", json!({"extra":true}), "bad_request"),
+            ("terminal.inspect", json!([]), "bad_request"),
+            ("terminal.format", json!({}), "bad_request"),
+            (
+                "terminal.inspect",
+                json!({"id":"pty:1"}),
+                "terminal_not_found",
+            ),
+        ] {
+            assert!(call(name, args).unwrap_err().to_string().starts_with(code));
+        }
+    }
+
+    #[test]
+    fn dotted_method_discovery_never_reads_the_terminal() {
+        let query = Query {
+            operation: Operation::Describe,
+            paths: vec!["terminal.format".into()],
+            ..Query::default()
+        };
+        let entries = std::iter::from_fn(|| panic!("discovery visited terminals"));
+        let method = query.resolve(None, false, entries, Vec::new).unwrap();
+        assert_eq!(method["input_schema"]["required"], json!(["id"]));
+        assert_eq!(method["input_schema"]["additionalProperties"], false);
+        assert_eq!(
+            method["output_schema"]["properties"]["content"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
     fn discovery_and_snapshot_share_the_owner_registry() {
         let snapshot = service(Query::default()).unwrap();
         assert!(snapshot["context"].is_null());
@@ -351,10 +429,7 @@ mod tests {
             ..Query::default()
         })
         .unwrap();
-        assert_eq!(
-            snapshot.as_object().unwrap().len(),
-            descriptions.as_object().unwrap().len()
-        );
+        assert!(descriptions["server.version"]["output_schema"].is_object());
         for key in snapshot.as_object().unwrap().keys() {
             assert!(descriptions[key]["schema"].is_object());
         }

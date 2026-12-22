@@ -197,8 +197,9 @@ Options:
         Action::Api => {
             "\
 Usage: teal +api [--json] [--service | --pid=PID] [--self | --target=ID] [PATH ...]
-       teal +api [--json] list
-       teal +api [--json] describe [RESOURCE]
+       teal +api list [-q | --json]
+       teal +api [--json] describe [RESOURCE | METHOD]
+       teal +api [--json] call METHOD [JSON | @FILE | -]
 
 Read all metadata, one value, or a map of requested paths. Use --json for scripts.
 Paths use dots and zero-based indices, e.g. terminals.0.title or protocols.transfer.upload.version.
@@ -206,7 +207,13 @@ The calling terminal is selected automatically. Actions default to their origin.
 --self selects the action terminal. --target accepts a pane: or pty: ID from terminals.
 Outside a pane, the resident owner's focused pane is selected. Use --service for
 the headless owner, where context is null until a PTY is selected.
-List and describe query the owner's resources and JSON Schemas."
+List shows resources and methods; -q prints names and --json includes schemas.
+Calls take one JSON object, inline, from @FILE, or from stdin with -.
+Use an explicit ID from terminal.list for terminal methods.
+
+  teal +api call server.version
+  teal +api --json call terminal.inspect '{\"id\":\"pane:1\"}'
+  teal +api --service call terminal.format @target.json"
         }
         Action::Exec => {
             "\
