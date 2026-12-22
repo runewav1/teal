@@ -637,6 +637,11 @@ impl Session {
         let spawn_cwd = builder.get_cwd().map(PathBuf::from);
         let token = NEXT_PANE_TOKEN.fetch_add(1, Ordering::Relaxed);
         builder.env(PANE_TOKEN_ENV, token.to_string());
+        if matches!(proxy, SessionEvents::Headless { .. }) {
+            builder.env(crate::api::ENDPOINT_ENV, "service");
+        } else {
+            builder.env_remove(crate::api::ENDPOINT_ENV);
+        }
         let mut pty = Pty::spawn(
             builder,
             PtySize {

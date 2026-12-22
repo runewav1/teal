@@ -1798,6 +1798,22 @@ impl App {
             !self.awaiting_close && workspace.tab_count() != 0,
             "Teal is closing"
         );
+        if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
+            let query: crate::api::Query = serde_json::from_str(input)?;
+            let renderer = self.renderer.is_some();
+            let value = query.resolve(
+                Some(workspace),
+                renderer,
+                crate::api::workspace_entries(workspace),
+                || {
+                    let link = self
+                        .link_pointer()
+                        .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+                    action::available_ids(workspace, renderer, self.action_content_bounds(), link)
+                },
+            )?;
+            return Ok(serde_json::to_string(&value)?);
+        }
         let link = self
             .link_pointer()
             .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());

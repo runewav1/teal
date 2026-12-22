@@ -29,7 +29,7 @@ pub use viewer::ViewerTerminal;
 
 const VERSION: &[u8; 8] = b"TEALATT2";
 const INTERLEAVED_VERSION: &[u8; 8] = b"TEALATT3";
-const FILE_VERSION: &[u8; 8] = b"TEALATT5";
+pub(crate) const FILE_VERSION: &[u8; 8] = b"TEALATT5";
 pub(crate) const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT: usize = crate::session::PTY_READ_SIZE;
 /// Frame tags on the attachment stream in both directions.

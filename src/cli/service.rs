@@ -501,6 +501,23 @@ fn run_child() -> Result<()> {
                         bootstrap_quic(&mut quic, address, token, events, &store)
                     })(),
                     "stop" => Ok(String::new()),
+                    command if command.starts_with(crate::api::PREFIX) => (|| {
+                        let query: crate::api::Query =
+                            serde_json::from_str(&command[crate::api::PREFIX.len()..])?;
+                        let entries = panes.iter().map(|(id, pane)| crate::api::Entry {
+                            id: format!("pty:{id}"),
+                            name: Some(pane.name.to_string()),
+                            session: &pane.session,
+                            tab: None,
+                            focused: None,
+                        });
+                        Ok(serde_json::to_string(&query.resolve(
+                            None,
+                            false,
+                            entries,
+                            String::new,
+                        )?)?)
+                    })(),
                     _ => pane_command(&mut panes, &mut shutdowns, &request.command),
                 };
                 if request.reply.send(result).is_ok() && stop {

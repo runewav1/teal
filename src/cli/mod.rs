@@ -24,6 +24,7 @@
 
 pub mod args;
 
+mod api;
 mod edit_config;
 mod edit_sessions;
 mod exec;
@@ -67,6 +68,8 @@ pub enum Action {
     Profiles,
     /// Run a binding action in a running window.
     Exec,
+    /// Inspect the running owner.
+    Api,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
     /// Manage the SSH terminfo cache.
@@ -105,6 +108,7 @@ impl Action {
         Self::ListActions,
         Self::Profiles,
         Self::Exec,
+        Self::Api,
         Self::Ssh,
         Self::SshCache,
         Self::EditConfig,
@@ -131,6 +135,7 @@ impl Action {
             Self::ListActions => "list-actions",
             Self::Profiles => "profiles",
             Self::Exec => "action",
+            Self::Api => "api",
             Self::Ssh => "ssh",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
@@ -169,6 +174,7 @@ impl Action {
             Self::ListActions => "List available keybind actions",
             Self::Profiles => "List terminal profiles",
             Self::Exec => "Run an action in a running Teal window",
+            Self::Api => "Query the running owner's API",
             Self::Ssh => "Attach to a remote service over SSH",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
@@ -229,6 +235,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ListColors => list_colors::run(args),
         Action::ListActions => list_actions::run(args),
         Action::Exec => exec::run(args),
+        Action::Api => api::run(args),
         Action::Quit => quit::run(args),
         Action::Service => service::run(args),
         Action::Profiles => {

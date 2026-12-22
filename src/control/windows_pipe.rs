@@ -320,7 +320,7 @@ fn create_pipe(name: &str) -> Result<File> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            (MAX_REPLY + 4) as u32,
+            16 * 1024 + 4,
             (MAX_REQUEST + 4) as u32,
             0,
             Some(&attributes),

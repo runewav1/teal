@@ -13,7 +13,7 @@ use crate::session::{SessionEvent, SessionEvents};
 use anyhow::{Context, Result, bail, ensure};
 
 pub(crate) const MAX_REQUEST: usize = 4096;
-pub(crate) const MAX_REPLY: usize = 16 * 1024;
+pub(crate) const MAX_REPLY: usize = 16 * 1024 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_TIMEOUT: &str = "control request timed out";
 
@@ -81,7 +81,9 @@ pub(super) fn dispatch(events: &SessionEvents, command: String) -> Result<String
         Ok(Err(err)) => format!("error\n{err}"),
         Err(_) => format!("error\n{CONTROL_TIMEOUT}"),
     };
-    ensure!(reply.len() <= MAX_REPLY, "action reply is too long");
+    if reply.len() > MAX_REPLY {
+        return Ok("error\ncontrol reply too large; select fewer fields".into());
+    }
     Ok(reply)
 }
 

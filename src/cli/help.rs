@@ -26,6 +26,7 @@ const HELP_ACTIONS: &[Action] = &[
     Action::Help,
     Action::Version,
     Action::Exec,
+    Action::Api,
     Action::EditConfig,
     Action::ShowConfig,
     Action::ExplainConfig,
@@ -192,6 +193,20 @@ Options:
                Print one row per action: display label, tab, executable ID
   --available  Query the running window for actions available now
   --pid=PID    Select the running Teal process (defaults to the calling pane's Teal)"
+        }
+        Action::Api => {
+            "\
+Usage: teal +api [--json] [--service | --pid=PID] [--self | --target=ID] [PATH ...]
+       teal +api [--json] list
+       teal +api [--json] describe [RESOURCE]
+
+Read all metadata, one value, or a map of requested paths. Use --json for scripts.
+Paths use dots and zero-based indices, e.g. terminals.0.title or protocols.transfer.upload.version.
+The calling terminal is selected automatically. Actions default to their origin.
+--self selects the action terminal. --target accepts a pane: or pty: ID from terminals.
+Outside a pane, the resident owner's focused pane is selected. Use --service for
+the headless owner, where context is null until a PTY is selected.
+List and describe query the owner's resources and JSON Schemas."
         }
         Action::Exec => {
             "\

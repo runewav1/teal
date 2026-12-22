@@ -11,6 +11,7 @@ pub mod action;
 pub mod app;
 pub use remote::attachments as attachment;
 pub use remote::attachments::ssh as attachment_ssh;
+mod api;
 pub mod cli;
 pub mod config;
 mod control;
