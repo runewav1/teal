@@ -283,6 +283,8 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             launch_command(config, command, cwd),
+            #[cfg(windows)]
+            uses_default_shell(config, command),
             Some(config),
         )
     }
@@ -332,6 +334,8 @@ impl Session {
             SessionEvents::Headless { sender: events, id },
             options,
             launch_command(config, command, cwd),
+            #[cfg(windows)]
+            uses_default_shell(config, command),
             Some(config),
         )
     }
@@ -495,6 +499,8 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             configure_command(builder, config, cwd),
+            #[cfg(windows)]
+            false,
             Some(config),
         )?;
         session.is_config_editor = true;
@@ -520,6 +526,8 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             builder,
+            #[cfg(windows)]
+            action.script.is_some(),
             Some(config),
         )?;
         session.action = Some(action);
@@ -599,6 +607,7 @@ impl Session {
         proxy: SessionEvents,
         mut options: TerminalOptions,
         mut builder: CommandBuilder,
+        #[cfg(windows)] automatic_shell: bool,
         config: Option<&Config>,
     ) -> Result<Self> {
         let cols = cols.max(1);
@@ -643,16 +652,17 @@ impl Session {
         } else {
             builder.env_remove(crate::api::ENDPOINT_ENV);
         }
-        let mut pty = Pty::spawn(
-            builder,
-            PtySize {
-                rows,
-                cols,
-                pixel_width: u16::try_from(pixel_width).unwrap_or(u16::MAX),
-                pixel_height: u16::try_from(pixel_height).unwrap_or(u16::MAX),
-            },
-        )
-        .context("failed to spawn the shell in a PTY")?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: u16::try_from(pixel_width).unwrap_or(u16::MAX),
+            pixel_height: u16::try_from(pixel_height).unwrap_or(u16::MAX),
+        };
+        #[cfg(windows)]
+        let spawned = spawn_windows(builder, size, program, automatic_shell);
+        #[cfg(not(windows))]
+        let spawned = Pty::spawn(builder, size).map(|pty| (pty, program));
+        let (mut pty, program) = spawned.context("failed to spawn the shell in a PTY")?;
 
         let reader = pty.reader().context("failed to clone the PTY reader")?;
         let pty_writer = pty.take_writer().context("failed to take the PTY writer")?;
@@ -2073,6 +2083,58 @@ fn launch_command(
     configure_command(builder, config, cwd_override)
 }
 
+#[cfg(windows)]
+fn uses_default_shell(config: &Config, cli: Option<&[String]>) -> bool {
+    cli.is_none_or(<[String]>::is_empty)
+        && config.app.initial_command.is_none()
+        && config.app.command.is_none()
+}
+
+/// A packaged launcher can cause Windows to deny activation of Store pwsh.
+/// Retry only an automatically chosen interpreter, never a user command.
+#[cfg(windows)]
+fn spawn_windows(
+    builder: CommandBuilder,
+    size: PtySize,
+    program: std::ffi::OsString,
+    automatic_shell: bool,
+) -> Result<(Pty, std::ffi::OsString)> {
+    let path = Path::new(&program);
+    let store_pwsh = automatic_shell
+        && path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("pwsh.exe"))
+        && path
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case("WindowsApps"));
+    if !store_pwsh {
+        return Pty::spawn(builder, size).map(|pty| (pty, program));
+    }
+    let mut retry = builder.clone();
+    match Pty::spawn(builder, size) {
+        Ok(pty) => Ok((pty, program)),
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            let Some(inbox) = std::env::var_os("SystemRoot")
+                .map(|root| {
+                    PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                })
+                .filter(|path| path.is_file())
+            else {
+                return Err(err);
+            };
+            retry.get_argv_mut()[0] = inbox.clone().into_os_string();
+            let pty = Pty::spawn(retry, size)
+                .with_context(|| format!("Windows PowerShell fallback failed after {err}"))?;
+            Ok((pty, inbox.into_os_string()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// The final launch `TERM` bytes answered for XTGETTCAP `TN`.
 fn terminfo_name(builder: &CommandBuilder) -> Option<Vec<u8>> {
     builder
@@ -2498,6 +2560,8 @@ mod tests {
             SessionEvents::Headless { sender, id: None },
             terminal_options(&config),
             command,
+            #[cfg(windows)]
+            false,
             Some(&config),
         )?;
         let mut request = |line: &str| -> Result<Duration> {
@@ -2835,6 +2899,45 @@ mod tests {
         assert!(
             flags.positive && flags.no_attributes && flags.no_trim && flags.undrawn && flags.full
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_store_shell_retries_only_for_automatic_launches() -> Result<()> {
+        // CreateProcessW rejects a directory with ERROR_ACCESS_DENIED.
+        // No Store installation or ACL changes needed.
+        let temp = tempfile::tempdir()?;
+        let alias = temp.path().join(r"WindowsApps\pwsh.exe");
+        std::fs::create_dir_all(&alias)?;
+        let mut command = CommandBuilder::new(&alias);
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"]);
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        };
+        let config = Config::default();
+        let explicit = [alias.to_string_lossy().into_owned()];
+        let err = spawn_windows(
+            command.clone(),
+            size,
+            alias.clone().into_os_string(),
+            uses_default_shell(&config, Some(&explicit)),
+        )
+        .err()
+        .expect("explicit command must fail");
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let (_pty, program) = spawn_windows(
+            command,
+            size,
+            alias.into_os_string(),
+            uses_default_shell(&config, None),
+        )?;
+        assert!(Path::new(&program).ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
+        Ok(())
     }
 
     #[test]

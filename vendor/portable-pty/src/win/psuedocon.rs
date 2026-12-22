@@ -1,7 +1,7 @@
 use super::WinChild;
 use crate::cmdbuilder::CommandBuilder;
 use crate::win::procthreadattr::ProcThreadAttributeList;
-use anyhow::{Error, bail, ensure};
+use anyhow::{Error, ensure};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use std::ffi::OsString;
 use std::io::Error as IoError;
@@ -212,7 +212,8 @@ impl PsuedoCon {
                 err
             );
             log::error!("{}", msg);
-            bail!("{}", msg);
+            // Preserve the Windows error code for callers handling launch failures.
+            return Err(Error::new(err).context(msg));
         }
 
         // Make sure we close out the thread handle so we don't leak it;
