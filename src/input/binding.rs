@@ -98,7 +98,7 @@ impl std::error::Error for Error {}
 ///
 /// Fields can be read and written directly. [`Flags::cval`] preserves the
 /// packed C bit layout: `consumed` is bit 0, `all` bit 1, `global` bit 2, and
-/// `performable` bit 3.
+/// `performable` bit 3. Teal's `local` condition uses bit 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Flags {
     /// True if this binding should consume the input when the action is
@@ -114,6 +114,9 @@ pub struct Flags {
     /// True if this binding should only trigger if the action can be
     /// performed.
     pub performable: bool,
+
+    /// Leave the key with the application when viewing a remote terminal.
+    pub local: bool,
 }
 
 impl Default for Flags {
@@ -123,6 +126,7 @@ impl Default for Flags {
             all: false,
             global: false,
             performable: false,
+            local: false,
         }
     }
 }
@@ -134,6 +138,7 @@ impl Flags {
             | (u8::from(self.all) << 1)
             | (u8::from(self.global) << 2)
             | (u8::from(self.performable) << 3)
+            | (u8::from(self.local) << 4)
     }
 
     /// Build flags from [`Flags::cval`]'s bit layout.
@@ -143,6 +148,7 @@ impl Flags {
             all: value & 0b0010 != 0,
             global: value & 0b0100 != 0,
             performable: value & 0b1000 != 0,
+            local: value & 0b1_0000 != 0,
         }
     }
 }
@@ -2212,6 +2218,12 @@ fn parse_flags(raw_input: &str) -> Result<(Flags, usize), Error> {
                 }
                 flags.consumed = false;
             }
+            "local" => {
+                if flags.local {
+                    return Err(Error::InvalidFormat);
+                }
+                flags.local = true;
+            }
             "performable" => {
                 if flags.performable {
                     return Err(Error::InvalidFormat);
@@ -2878,6 +2890,7 @@ mod tests {
                 all: true,
                 global: true,
                 performable: true,
+                local: false,
             }
             .cval(),
             0b1111
@@ -3094,6 +3107,11 @@ mod tests {
                 },
             }
         );
+
+        let local = parse_single("local:performable:ctrl+t=run_action:path-picker").unwrap();
+        assert!(local.flags.local && local.flags.performable);
+        assert_eq!(Flags::from_cval(local.flags.cval()), local.flags);
+        assert!(parse_single("local:local:ctrl+t=ignore").is_err());
 
         // invalid key
         assert_eq!(

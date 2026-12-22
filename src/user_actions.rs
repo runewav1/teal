@@ -78,6 +78,42 @@ pub(crate) fn display_name(name: &str) -> String {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct Command {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub available: bool,
+    pub builtin: bool,
+}
+
+/// Share command metadata between offline CLI help and the live owner catalog.
+pub(crate) fn commands(available: Option<&[String]>, renderer: bool) -> Vec<Command> {
+    let available = available.map(|ids| ids.iter().collect::<std::collections::HashSet<_>>());
+    let builtins = crate::input::command::defaults().iter().map(|entry| {
+        let id = entry.action.to_string();
+        Command {
+            available: available.as_ref().is_none_or(|ids| ids.contains(&id)),
+            id,
+            name: entry.action.name().into(),
+            title: entry.title.into(),
+            description: entry.description.into(),
+            builtin: true,
+        }
+    });
+    builtins
+        .chain(installed().into_iter().map(|name| Command {
+            id: format!("run_action:{name}"),
+            name: format!("run_action:{name}"),
+            title: display_name(&name),
+            description: format!("Run {name} in an action terminal."),
+            available: renderer,
+            builtin: false,
+        }))
+        .collect()
+}
+
 pub(crate) enum Launch {
     Script(Script),
     EditSessions(Option<OsString>),

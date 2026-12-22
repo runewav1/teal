@@ -16,7 +16,7 @@
 //! - In changes-only mode, palette output is filtered to the indexes the user
 //!   changed rather than repeating all 256 entries when any palette entry
 //!   differs. All mode emits the full palette, matching upstream.
-//! - Keybinding flags are emitted as `all:`, `global:`, `unconsumed:`, and
+//! - Keybinding flags are emitted as `all:`, `global:`, `unconsumed:`, `local:`, and
 //!   `performable:` prefixes. Only single-action leaf bindings are
 //!   representable; leader sequences and chained actions are omitted.
 //! - Documentation output (`+show-config --docs`) is not ported.
@@ -1330,6 +1330,9 @@ fn keybind_value(trigger: &Trigger, leaf: &Leaf) -> String {
     }
     if !leaf.flags.consumed {
         out.push_str("unconsumed:");
+    }
+    if leaf.flags.local {
+        out.push_str("local:");
     }
     if leaf.flags.performable {
         out.push_str("performable:");

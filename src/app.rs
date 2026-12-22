@@ -1630,6 +1630,15 @@ impl App {
             }
         };
 
+        if flags.local
+            && self
+                .workspace
+                .as_ref()
+                .is_none_or(|w| w.focused().is_remote_viewer())
+        {
+            return false;
+        }
+
         if self.key_debug {
             eprintln!("teal: keybinding -> {actions:?}");
         }
@@ -1820,6 +1829,7 @@ impl App {
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
             let query: crate::api::Query = serde_json::from_str(input)?;
             let renderer = self.renderer.is_some();
+            let mut pending = None;
             let value = query.resolve(
                 Some(workspace),
                 renderer,
@@ -1830,17 +1840,25 @@ impl App {
                         .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
                     action::available_ids(workspace, renderer, self.action_content_bounds(), link)
                 },
+                &mut pending,
             )?;
+            // Dispatch after releasing the API's immutable workspace snapshot.
+            if let Some(action) = pending {
+                self.run_control_action(event_loop, action)?;
+            }
             return Ok(serde_json::to_string(&value)?);
         }
-        let link = self
-            .link_pointer()
-            .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
-        let bounds = self.action_content_bounds();
         if command == "list" {
-            return Ok(
-                action::available_ids(workspace, self.renderer.is_some(), bounds, link).join("\n"),
-            );
+            let link = self
+                .link_pointer()
+                .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+            return Ok(action::available_ids(
+                workspace,
+                self.renderer.is_some(),
+                self.action_content_bounds(),
+                link,
+            )
+            .join("\n"));
         }
         let command = if let Some(request) = command.strip_prefix("pane\n") {
             let (token, command) = request.split_once('\n').context("missing pane command")?;
@@ -1855,14 +1873,23 @@ impl App {
         let id = command
             .strip_prefix("exec\n")
             .context("unknown control request")?;
-        let action = Action::parse(id)?;
+        self.run_control_action(event_loop, Action::parse(id)?)?;
+        Ok(String::new())
+    }
+
+    fn run_control_action(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Result<()> {
+        let workspace = self.workspace.as_ref().context("Teal is not ready")?;
+        let link = self
+            .link_pointer()
+            .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+        let bounds = self.action_content_bounds();
         anyhow::ensure!(
             action::available(&action, workspace, self.renderer.is_some(), bounds, link),
-            "action is unavailable: {id}"
+            "action is unavailable: {action}"
         );
         self.execute_actions(event_loop, &[action], true, false)
             .context("action is no longer available")?;
-        Ok(String::new())
+        Ok(())
     }
 
     fn attach_remote_in_pane(

@@ -18,7 +18,7 @@ use std::io::{self, Write};
 
 use anyhow::Result;
 
-use crate::input::command;
+use crate::user_actions;
 
 use super::args;
 
@@ -69,21 +69,19 @@ pub fn run(argv: &[String]) -> Result<u8> {
         !picker || !docs,
         "--docs cannot be used with --format=picker"
     );
-    let live_ids = if live {
+    let commands = if live {
         let query = crate::api::Query {
-            paths: vec!["actions".into()],
+            operation: crate::api::Operation::Call {
+                method: "action.list".into(),
+                args: serde_json::json!({}),
+            },
             ..Default::default()
         };
-        Some(serde_json::from_str::<Vec<String>>(&super::api::request(
-            query, pid, false,
-        )?)?)
+        serde_json::from_str(&super::api::request(query, pid, false)?)?
     } else {
-        None
+        user_actions::commands(None, true)
     };
-    let live_ids = live_ids
-        .as_deref()
-        .map(|output| output.iter().map(String::as_str).collect::<BTreeSet<_>>());
-    if let Err(err) = print_actions(io::stdout().lock(), live_ids.as_ref(), picker, docs, ids)
+    if let Err(err) = print_actions(io::stdout().lock(), commands, picker, docs, ids)
         && err.kind() != io::ErrorKind::BrokenPipe
     {
         #[cfg(windows)]
@@ -97,40 +95,24 @@ pub fn run(argv: &[String]) -> Result<u8> {
 
 fn print_actions(
     mut out: impl Write,
-    live_ids: Option<&BTreeSet<&str>>,
+    commands: Vec<user_actions::Command>,
     picker: bool,
     docs: bool,
     ids: bool,
 ) -> io::Result<()> {
     let mut seen = BTreeSet::new();
-    for entry in command::defaults() {
-        let id = (ids || live_ids.is_some() || picker).then(|| entry.action.to_string());
-        if let Some(available) = live_ids
-            && !id.as_deref().is_some_and(|id| available.contains(id))
-        {
-            continue;
-        }
+    for entry in commands.into_iter().filter(|entry| entry.available) {
         if picker {
-            writeln!(out, "{}\t{}", entry.title, id.expect("formatted action ID"))?;
+            writeln!(out, "{}\t{}", entry.title, entry.id)?;
             continue;
         }
-        let name = if ids {
-            id.expect("formatted action ID")
-        } else {
-            entry.action.name().to_owned()
-        };
+        let name = if ids { entry.id } else { entry.name };
         if seen.insert(name.clone()) && docs {
-            writeln!(out, "{name}\n  {}\n  {}\n", entry.title, entry.description)?;
-        }
-    }
-    for name in crate::user_actions::installed() {
-        let id = format!("run_action:{name}");
-        if picker {
-            writeln!(out, "{}\t{id}", crate::user_actions::display_name(&name))?;
-        } else if docs {
-            writeln!(out, "{id}\n  Run {name} in an action terminal.\n")?;
-        } else {
-            seen.insert(id);
+            writeln!(out, "{name}")?;
+            if entry.builtin {
+                writeln!(out, "  {}", entry.title)?;
+            }
+            writeln!(out, "  {}\n", entry.description)?;
         }
     }
     if !docs {

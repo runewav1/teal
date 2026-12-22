@@ -1623,7 +1623,7 @@ impl Session {
         data.contains(&b'\r') && self.with_terminal(|terminal| terminal.modes.get(Mode::Linefeed))
     }
 
-    pub(crate) fn write_action_paste(&mut self, text: String) -> io::Result<()> {
+    pub(crate) fn write_action_paste(&self, text: String) -> io::Result<()> {
         self.io.write_action_paste(text)
     }
 
@@ -1800,7 +1800,7 @@ impl Session {
         Ok(())
     }
 
-    fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
+    pub(crate) fn quote_paste_paths(&self, paths: &[PathBuf]) -> Result<String> {
         self.paste_path_syntax.quote_paths(paths)
     }
 

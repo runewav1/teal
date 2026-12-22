@@ -516,6 +516,7 @@ fn run_child() -> Result<()> {
                             false,
                             entries,
                             Vec::new,
+                            &mut None,
                         )?)?)
                     })(),
                     _ => pane_command(&mut panes, &mut shutdowns, &request.command),

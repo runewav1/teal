@@ -1,4 +1,4 @@
-//! Live, read-only resources shared by resident and headless owners.
+//! Live resources and typed methods shared by resident and headless owners.
 //! Control framing and CLI presentation are deliberately outside the resolvers.
 
 use anyhow::{Context as _, Result, ensure};
@@ -42,7 +42,7 @@ struct Api {
     revision: u32,
 }
 
-const API: Api = Api { revision: 2 };
+const API: Api = Api { revision: 3 };
 
 #[derive(Serialize, JsonSchema)]
 struct App {
@@ -258,6 +258,7 @@ impl Query {
         renderer: bool,
         entries: impl Iterator<Item = Entry<'a>>,
         available: impl FnOnce() -> Vec<String>,
+        pending: &mut Option<crate::input::binding::Action>,
     ) -> Result<Value> {
         let mut resources = Resources {
             query: self,
@@ -266,9 +267,6 @@ impl Query {
         let entries = std::cell::LazyCell::new(|| entries.collect::<Vec<_>>());
         if self.operation != Operation::Read {
             resources.methods(|| &entries)?;
-            if matches!(self.operation, Operation::Call { .. }) {
-                return resources.finish();
-            }
         }
         resources.add("api", "Owner API revision", || Ok(API))?;
         resources.add("app", "Owner build and platform", || Ok(APP))?;
@@ -343,18 +341,42 @@ impl Query {
                 Ok(selected.map(Entry::inspect))
             },
         )?;
-        if workspace.is_some() {
+        if let Some(workspace) = workspace {
             let script = || -> Result<_> {
                 Ok(caller()?
                     .and_then(|entry| entry.session.action.as_ref())
                     .and_then(|running| running.script.as_ref()))
             };
             resources.add("action", "Calling script and invocation context", script)?;
+            let available = std::cell::LazyCell::new(available);
+            let ids = || -> Result<&[String]> {
+                Ok(match script()? {
+                    Some(script) => &script.available,
+                    None => &available,
+                })
+            };
             resources.add(
                 "actions",
                 "Available binding IDs at invocation or for the current focus",
-                || Ok(script()?.map_or_else(available, |script| script.available.clone())),
+                ids,
             )?;
+            if self.operation != Operation::Read {
+                resources.action_methods(
+                    workspace,
+                    renderer,
+                    || {
+                        ensure!(
+                            self.token.is_some(),
+                            "action.submit requires a calling action terminal"
+                        );
+                        caller()?
+                            .and_then(|e| e.session.action.as_ref())
+                            .context("not inside an action terminal")
+                    },
+                    ids,
+                    pending,
+                )?;
+            }
         }
         resources.finish()
     }
@@ -365,7 +387,13 @@ mod tests {
     use super::*;
 
     fn service(query: Query) -> Result<Value> {
-        query.resolve(None, false, std::iter::empty(), || panic!("no renderer"))
+        query.resolve(
+            None,
+            false,
+            std::iter::empty(),
+            || panic!("no renderer"),
+            &mut None,
+        )
     }
 
     #[test]
@@ -390,6 +418,13 @@ mod tests {
             ("server.version", json!({"extra":true}), "bad_request"),
             ("terminal.inspect", json!([]), "bad_request"),
             ("terminal.format", json!({}), "bad_request"),
+            ("terminal.paste", json!({"text":"hi"}), "bad_request"),
+            (
+                "terminal.paste",
+                json!({"id":"pty:1","text":"hi"}),
+                "terminal_not_found",
+            ),
+            ("action.run", json!({"id":"new_tab"}), "method_not_found"),
             (
                 "terminal.inspect",
                 json!({"id":"pty:1"}),
@@ -408,7 +443,9 @@ mod tests {
             ..Query::default()
         };
         let entries = std::iter::from_fn(|| panic!("discovery visited terminals"));
-        let method = query.resolve(None, false, entries, Vec::new).unwrap();
+        let method = query
+            .resolve(None, false, entries, Vec::new, &mut None)
+            .unwrap();
         assert_eq!(method["input_schema"]["required"], json!(["id"]));
         assert_eq!(method["input_schema"]["additionalProperties"], false);
         assert_eq!(
@@ -446,7 +483,9 @@ mod tests {
             ..Query::default()
         };
         let entries = std::iter::from_fn(|| panic!("should not visit terminals"));
-        let result = query.resolve(None, false, entries, Vec::new).unwrap();
+        let result = query
+            .resolve(None, false, entries, Vec::new, &mut None)
+            .unwrap();
         assert_eq!(result["app.version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(result["protocols.transfer.download.version"], 1);
         query.paths.push("app.missing".into());
