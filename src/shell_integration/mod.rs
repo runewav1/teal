@@ -61,13 +61,14 @@ pub fn apply(builder: &mut CommandBuilder, config: &Config) {
         return;
     }
 
-    let shell = match resolve_shell(config.app.shell_integration, builder) {
-        Some(shell) => shell,
-        None => return,
-    };
+    // `teal +api` also works from shells without an injection script (e.g. sh).
     if features.path {
         add_bin_to_path(builder);
     }
+
+    let Some(shell) = resolve_shell(config.app.shell_integration, builder) else {
+        return;
+    };
 
     match shell {
         Shell::Pwsh => inject_pwsh(builder),
@@ -496,6 +497,24 @@ pub fn script_cache_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::app::ShellIntegrationFeatures;
+
+    #[test]
+    fn path_feature_works_without_a_shell_wrapper() {
+        let mut config = Config::default();
+        let exe = std::env::current_exe().unwrap();
+        for enabled in [true, false] {
+            config.app.shell_integration_features.path = enabled;
+            let mut builder = CommandBuilder::new("sh");
+            builder.env("PATH", "bin");
+            apply(&mut builder, &config);
+            let mut paths = std::env::split_paths(builder.get_env("PATH").unwrap());
+            assert_eq!(paths.next(), Some(PathBuf::from("bin")));
+            assert_eq!(
+                paths.next(),
+                enabled.then(|| exe.parent().unwrap().to_owned())
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
