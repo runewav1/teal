@@ -10,6 +10,7 @@ use crate::remote::transfer::Direction;
 use crate::session::Session;
 use crate::workspace::Workspace;
 
+mod input;
 mod methods;
 
 pub(crate) const ENDPOINT_ENV: &str = "TEAL_ENDPOINT";
@@ -42,7 +43,7 @@ struct Api {
     revision: u32,
 }
 
-const API: Api = Api { revision: 3 };
+const API: Api = Api { revision: 4 };
 
 #[derive(Serialize, JsonSchema)]
 struct App {

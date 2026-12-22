@@ -217,6 +217,7 @@ to return a binding, paste, paste_path, or copy result on successful exit.
   teal +api call action.list
   teal +api call action.run '{\"id\":\"new_split:right\"}'
   teal +api call terminal.paste '{\"id\":\"pane:1\",\"text\":\"hello\"}'
+  teal +api call terminal.input '{\"id\":\"pane:1\",\"parts\":[{\"paste\":\"hello\"},{\"key\":\"enter\"}]}'
   teal +api --json call terminal.inspect '{\"id\":\"pane:1\"}'
   teal +api --service call terminal.format @target.json"
         }

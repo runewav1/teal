@@ -5,8 +5,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
+use super::input::{self, Input};
 use super::{API, APP, Api, App, Entry, Operation, Protocols, Resources, protocols};
 use crate::input::binding::Action;
+use crate::terminal::point::Tag;
+use crate::user_actions::Capture;
 use crate::user_actions::{self, Running, TextTarget};
 use crate::workspace::Workspace;
 
@@ -31,6 +34,26 @@ struct Version {
 #[derive(Serialize, JsonSchema)]
 struct Screen {
     content: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Format {
+    id: String,
+    #[serde(default)]
+    source: Source,
+}
+
+#[derive(Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    /// Visible rows, including any scrolled history.
+    #[default]
+    Viewport,
+    /// The program's current screen, regardless of scroll position.
+    Active,
+    /// Selected text, or an empty string when nothing is selected.
+    Selection,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -125,14 +148,25 @@ impl Resources<'_> {
         )?;
         self.method(
             "terminal.format",
-            "Read the visible viewport as plain text, joining soft wraps",
-            |target: Target| {
-                let session = lookup(target)?.session;
-                let viewport =
-                    crate::user_actions::Capture::Region(crate::terminal::point::Tag::Viewport);
+            "Read plain text from the viewport (default), active screen or selection",
+            |target: Format| {
+                let session = lookup(Target { id: target.id })?.session;
+                let source = match target.source {
+                    Source::Viewport => Capture::Region(Tag::Viewport),
+                    Source::Active => Capture::Region(Tag::Active),
+                    Source::Selection => Capture::Selection,
+                };
                 Ok(Screen {
-                    content: session.capture_text(viewport, false)(),
+                    content: session.capture_text(source, false)(),
                 })
+            },
+        )?;
+        self.method(
+            "terminal.input",
+            "Queue key presses and pastes as one ordered write without changing focus",
+            |input: Input| {
+                input::send(lookup(Target { id: input.id })?.session, input.parts)?;
+                Ok(Queued { queued: true })
             },
         )?;
         self.method(
@@ -140,24 +174,7 @@ impl Resources<'_> {
             "Queue text for a terminal without pressing Enter",
             |paste: Paste| {
                 let session = lookup(Target { id: paste.id })?.session;
-                ensure!(
-                    !session.ssh_pending && session.ssh_prompt.is_none(),
-                    "terminal is connecting"
-                );
-                ensure!(
-                    !paste.text.is_empty()
-                        && crate::input::paste::is_action_paste_text(&paste.text),
-                    "bad_request: expected nonempty paste text without control keys"
-                );
-                if paste.text.contains(['\r', '\n', '\t']) {
-                    ensure!(
-                        session.with_terminal(
-                            |t| crate::input::paste::Options::from_terminal(t).bracketed
-                        ),
-                        "line breaks and tabs require bracketed paste"
-                    );
-                }
-                session.write_action_paste(paste.text)?;
+                input::send(session, vec![input::Part::Paste(paste.text)])?;
                 Ok(Queued { queued: true })
             },
         )
