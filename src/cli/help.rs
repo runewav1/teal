@@ -214,6 +214,9 @@ action.run targets the focused pane. Inside an action script, use action.submit
 to return a binding, paste, paste_path, or copy result on successful exit.
 
   teal +api call server.version
+  teal +api call workspace.view
+  teal +api call pane.focus '{\"id\":\"pane:1\"}'
+  teal +api call tab.rename '{\"id\":\"tab:1\",\"title\":\"build\"}'
   teal +api call action.list
   teal +api call action.run '{\"id\":\"new_split:right\"}'
   teal +api call terminal.paste '{\"id\":\"pane:1\",\"text\":\"hello\"}'

@@ -15,7 +15,7 @@ use crate::workspace::Workspace;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+pub(super) struct Empty {}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +88,7 @@ enum Submission {
 }
 
 impl Resources<'_> {
-    fn method<I: DeserializeOwned + JsonSchema, O: Serialize + JsonSchema>(
+    pub(super) fn method<I: DeserializeOwned + JsonSchema, O: Serialize + JsonSchema>(
         &mut self,
         name: &str,
         description: &str,
@@ -186,7 +186,7 @@ impl Resources<'_> {
         renderer: bool,
         running: impl FnOnce() -> Result<&'a Running>,
         available: impl FnOnce() -> Result<&'b [String]>,
-        pending: &mut Option<Action>,
+        pending: &mut Option<super::Pending>,
     ) -> Result<()> {
         self.method(
             "action.list",
@@ -208,7 +208,7 @@ impl Resources<'_> {
                         "use action.submit inside an action terminal"
                     );
                 }
-                *pending = Some(Action::parse(&run.id)?);
+                *pending = Some(super::Pending::Action(Action::parse(&run.id)?));
                 Ok(Queued { queued: true })
             },
         )?;

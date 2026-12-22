@@ -791,8 +791,8 @@ impl App {
             })
     }
 
-    /// The window title: the configured `title`, else the program's title
-    /// (OSC 0/2), else "Teal"; with a bell mark while `bell_in_title`.
+    /// Prefer the configured title, then the active tab's custom title,
+    /// then the program's title (OSC 0/2).
     fn refresh_title(&self) {
         let Some(window) = &self.window else {
             return;
@@ -802,7 +802,15 @@ impl App {
             .window
             .title
             .clone()
-            .or_else(|| self.workspace.as_ref().and_then(|w| w.focused().title()))
+            .or_else(|| {
+                let workspace = self.workspace.as_ref()?;
+                workspace
+                    .tabs()
+                    .get(workspace.active_tab_index())?
+                    .title
+                    .clone()
+                    .or_else(|| workspace.focused().title())
+            })
             .unwrap_or_else(|| "Teal".to_owned());
         if self.bell_in_title {
             window.set_title(&format!("\u{1F514} {title}"));
@@ -1843,8 +1851,8 @@ impl App {
                 &mut pending,
             )?;
             // Dispatch after releasing the API's immutable workspace snapshot.
-            if let Some(action) = pending {
-                self.run_control_action(event_loop, action)?;
+            if let Some(change) = pending {
+                self.apply_api_change(event_loop, change)?;
             }
             return Ok(serde_json::to_string(&value)?);
         }
@@ -1875,6 +1883,35 @@ impl App {
             .context("unknown control request")?;
         self.run_control_action(event_loop, Action::parse(id)?)?;
         Ok(String::new())
+    }
+
+    fn apply_api_change(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        change: crate::api::Pending,
+    ) -> Result<()> {
+        use crate::api::Pending;
+        let tab_before = self.active_tab_id();
+        let workspace = self.workspace.as_mut().context("Teal is not ready")?;
+        let before = workspace.focused_id();
+        match change {
+            Pending::Action(action) => return self.run_control_action(event_loop, action),
+            Pending::FocusPane(id) => {
+                anyhow::ensure!(workspace.reveal(id), "pane no longer exists");
+            }
+            Pending::FocusTab(index) => {
+                workspace.goto_tab(index + 1);
+            }
+            Pending::RenameTab(index, title) => {
+                workspace.set_tab_title(index, title);
+                self.refresh_title();
+                return Ok(());
+            }
+        }
+        self.start_layout_motion(tab_before, &[], Vec::new());
+        self.pane_focus_changed(Some(before));
+        self.refresh_title();
+        Ok(())
     }
 
     fn run_control_action(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Result<()> {

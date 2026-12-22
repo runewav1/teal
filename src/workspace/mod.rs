@@ -211,6 +211,40 @@ impl Workspace {
         &self.tabs
     }
 
+    pub(crate) fn set_tab_title(&mut self, index: usize, title: Option<String>) {
+        self.tabs[index].title = title;
+    }
+
+    pub(crate) fn tiled_tree(&self, tab: &Tab) -> SplitTree<PaneId> {
+        prune_floating(&tab.tree, &self.floating_ids_for_tab(tab))
+    }
+
+    pub(crate) fn floating_state(&self, tab: &Tab, id: PaneId) -> Option<FloatingState> {
+        self.follow
+            .get(&id)
+            .or_else(|| tab.floating.get(&id))
+            .copied()
+    }
+
+    /// Reveal a specific pane, including tiles hidden by a different tile's zoom.
+    pub(crate) fn reveal(&mut self, id: PaneId) -> bool {
+        if !self.focus(id) {
+            return false;
+        }
+        if self.is_floating(id) {
+            self.raise_float(id);
+        } else {
+            let tree = &mut self.tabs[self.active_tab].tree;
+            if tree
+                .zoomed()
+                .is_some_and(|handle| tree.view(handle) != Some(&id))
+            {
+                tree.zoom(None);
+            }
+        }
+        true
+    }
+
     /// The globally focused pane id.
     #[must_use]
     pub const fn focused_id(&self) -> PaneId {

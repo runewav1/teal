@@ -12,6 +12,16 @@ use crate::workspace::Workspace;
 
 mod input;
 mod methods;
+mod workspace;
+
+/// Resolved against the current workspace and applied by the same event-loop
+/// turn, after the immutable snapshot is released and before the reply.
+pub(crate) enum Pending {
+    Action(crate::input::binding::Action),
+    FocusPane(crate::workspace::PaneId),
+    FocusTab(usize),
+    RenameTab(usize, Option<String>),
+}
 
 pub(crate) const ENDPOINT_ENV: &str = "TEAL_ENDPOINT";
 pub(crate) const PREFIX: &str = "api\n";
@@ -259,7 +269,7 @@ impl Query {
         renderer: bool,
         entries: impl Iterator<Item = Entry<'a>>,
         available: impl FnOnce() -> Vec<String>,
-        pending: &mut Option<crate::input::binding::Action>,
+        pending: &mut Option<Pending>,
     ) -> Result<Value> {
         let mut resources = Resources {
             query: self,
@@ -362,6 +372,7 @@ impl Query {
                 ids,
             )?;
             if self.operation != Operation::Read {
+                resources.workspace_methods(workspace, pending)?;
                 resources.action_methods(
                     workspace,
                     renderer,
