@@ -270,13 +270,12 @@ pub(crate) fn available_ids(
     renderer: bool,
     bounds: Option<RectPx>,
     link: bool,
-) -> String {
+) -> Vec<String> {
     crate::input::command::defaults()
         .iter()
         .filter(|entry| available(&entry.action, workspace, renderer, bounds, link))
         .map(|entry| entry.action.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 impl Context<'_> {
@@ -564,18 +563,14 @@ impl Context<'_> {
                             focused.is_remote_viewer().then(|| focused.program.clone())
                         }))
                     } else if let Action::RunAction(name) = action {
-                        let cwd = focused.cwd();
-                        let remote = focused.is_remote_viewer();
                         // Remote paths are metadata only; scripts run locally.
-                        launch.cwd = if remote { None } else { cwd.clone() };
+                        launch.cwd = if focused.is_remote_viewer() {
+                            None
+                        } else {
+                            focused.cwd()
+                        };
                         Launch::Script(Script {
                             name: name.clone(),
-                            program: focused.program.clone(),
-                            remote,
-                            cwd,
-                            tab: workspace.tabs()[workspace.active_tab_index()].id.get(),
-                            grid: focused.grid_size(),
-                            title: focused.title(),
                             link: self.link_text.map(str::to_owned),
                             available: available_ids(
                                 workspace,

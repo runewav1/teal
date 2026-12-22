@@ -51,7 +51,7 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
             words.is_empty() && stdin == value.is_none(),
             "use --paste or --copy with --stdin or =TEXT"
         );
-        let path = std::env::var_os(crate::user_actions::RESULT_ENV)
+        let path = crate::user_actions::result_path()?
             .context("text results are only available inside an action terminal")?;
         let text = if let Some(text) = value {
             Cow::Borrowed(text)
@@ -63,7 +63,7 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
                 .read_to_string(&mut text)?;
             Cow::Owned(text)
         };
-        target.submit(std::path::Path::new(&path), &text)?;
+        target.submit(&path, &text)?;
         return Ok(0);
     }
 
@@ -85,9 +85,9 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
 fn execute(pid: Option<u32>, input: &str) -> Result<u8> {
     let id = resolve_id(input, crate::user_actions::installed)?;
     if pid.is_none()
-        && let Some(path) = std::env::var_os(crate::user_actions::RESULT_ENV)
+        && let Some(path) = crate::user_actions::result_path()?
     {
-        crate::user_actions::submit_result(std::path::Path::new(&path), &id)?;
+        crate::user_actions::submit_result(&path, &id)?;
         return Ok(0);
     }
     control::request(pid, &format!("exec\n{id}"))?;

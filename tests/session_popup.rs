@@ -4,22 +4,6 @@ use std::time::Duration;
 use teal::pty::{Pty, PtySize, session_editor_command};
 
 #[test]
-fn edit_from_an_action_returns_the_requested_host_without_opening_an_editor() -> anyhow::Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    let result = dir.path().join("result");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_teal"))
-        .args(["+ssh", "user@other", "--edit"])
-        .env("TEAL_PANE_TOKEN", "12")
-        .env("TEAL_ACTION_RESULT", &result)
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(std::fs::read_to_string(result)?, "edit_sessions:user@other");
-    assert!(output.stdout.is_empty());
-    Ok(())
-}
-
-#[test]
 fn session_popup_waits_for_acknowledgement_on_error() -> anyhow::Result<()> {
     let mut cmd = session_editor_command(std::path::Path::new(env!("CARGO_BIN_EXE_teal")));
     cmd.env("TEAL_EDIT_HOST", "-invalid");

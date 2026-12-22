@@ -220,7 +220,7 @@ impl Query {
         workspace: Option<&Workspace>,
         renderer: bool,
         entries: impl Iterator<Item = Entry<'a>>,
-        available: impl FnOnce() -> String,
+        available: impl FnOnce() -> Vec<String>,
     ) -> Result<Value> {
         let mut resources = Resources {
             query: self,
@@ -315,10 +315,16 @@ impl Query {
             },
         )?;
         if workspace.is_some() {
+            let script = || -> Result<_> {
+                Ok(caller()?
+                    .and_then(|entry| entry.session.action.as_ref())
+                    .and_then(|running| running.script.as_ref()))
+            };
+            resources.add("action", "Calling script and invocation context", script)?;
             resources.add(
                 "actions",
-                "Available binding IDs for the focused pane",
-                || Ok(available().lines().map(str::to_owned).collect::<Vec<_>>()),
+                "Available binding IDs at invocation or for the current focus",
+                || Ok(script()?.map_or_else(available, |script| script.available.clone())),
             )?;
         }
         resources.finish()
@@ -365,7 +371,7 @@ mod tests {
             ..Query::default()
         };
         let entries = std::iter::from_fn(|| panic!("should not visit terminals"));
-        let result = query.resolve(None, false, entries, String::new).unwrap();
+        let result = query.resolve(None, false, entries, Vec::new).unwrap();
         assert_eq!(result["app.version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(result["protocols.transfer.download.version"], 1);
         query.paths.push("app.missing".into());

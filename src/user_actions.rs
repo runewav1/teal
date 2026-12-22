@@ -14,44 +14,7 @@ use crate::workspace::PaneId;
 mod capture;
 pub(crate) use capture::{Capture, read_capture, start_capture};
 
-pub(crate) const RESULT_ENV: &str = "TEAL_ACTION_RESULT";
-pub(crate) const AVAILABLE_ENV: &str = "TEAL_ACTION_AVAILABLE";
 pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
-const NAME_ENV: &str = "TEAL_ACTION_NAME";
-const DIR_ENV: &str = "TEAL_ACTION_DIR";
-const ORIGIN_ENV: &str = "TEAL_ACTION_ORIGIN";
-const SHELL_ENV: &str = "TEAL_ACTION_SHELL";
-const CWD_ENV: &str = "TEAL_ACTION_CWD";
-const HOST_ENV: &str = "TEAL_ACTION_HOST";
-const TAB_ENV: &str = "TEAL_ACTION_TAB";
-const COLS_ENV: &str = "TEAL_ACTION_COLS";
-const ROWS_ENV: &str = "TEAL_ACTION_ROWS";
-const TITLE_ENV: &str = "TEAL_ACTION_TITLE";
-const LINK_ENV: &str = "TEAL_ACTION_LINK";
-const EXE_ENV: &str = "TEAL_EXE";
-
-pub(crate) fn clear_context(builder: &mut CommandBuilder) {
-    if builder.get_env(RESULT_ENV).is_some() {
-        for key in [
-            RESULT_ENV,
-            AVAILABLE_ENV,
-            NAME_ENV,
-            DIR_ENV,
-            ORIGIN_ENV,
-            SHELL_ENV,
-            CWD_ENV,
-            HOST_ENV,
-            TAB_ENV,
-            COLS_ENV,
-            ROWS_ENV,
-            TITLE_ENV,
-            LINK_ENV,
-            EXE_ENV,
-        ] {
-            builder.env_remove(key);
-        }
-    }
-}
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -122,13 +85,7 @@ pub(crate) enum Launch {
 
 pub(crate) struct Script {
     pub(crate) name: String,
-    pub(crate) program: OsString,
-    pub(crate) available: String,
-    pub(crate) remote: bool,
-    pub(crate) cwd: Option<PathBuf>,
-    pub(crate) tab: u64,
-    pub(crate) grid: (u16, u16),
-    pub(crate) title: Option<String>,
+    pub(crate) available: Vec<String>,
     pub(crate) link: Option<String>,
 }
 
@@ -157,6 +114,7 @@ impl Launch {
                     builder,
                     Running {
                         origin,
+                        script: None,
                         result: None,
                     },
                 ))
@@ -198,37 +156,23 @@ impl Script {
         origin: PaneId,
     ) -> Result<Running> {
         let result = tempfile::Builder::new().prefix("teal-action-").tempdir()?;
-        builder.env(RESULT_ENV, result.path().join("result"));
-        builder.env(AVAILABLE_ENV, &self.available);
-        builder.env(NAME_ENV, self.name);
-        builder.env(DIR_ENV, dir);
-        builder.env(ORIGIN_ENV, origin.get().to_string());
-        builder.env(TAB_ENV, self.tab.to_string());
-        builder.env(COLS_ENV, self.grid.0.to_string());
-        builder.env(ROWS_ENV, self.grid.1.to_string());
-        if self.remote {
-            builder.env(HOST_ENV, self.program);
-            builder.env_remove(SHELL_ENV);
-        } else {
-            builder.env(SHELL_ENV, self.program);
-            builder.env_remove(HOST_ENV);
+        // Scripts invoke `teal` even when the resident was launched outside PATH.
+        let exe = std::env::current_exe()?;
+        let bin = exe.parent().context("missing Teal executable directory")?;
+        let mut paths = vec![bin.to_owned()];
+        if let Some(path) = builder.get_env("PATH") {
+            paths.extend(std::env::split_paths(path).filter(|p| p != bin));
         }
-        for (key, value) in [(TITLE_ENV, self.title), (LINK_ENV, self.link)] {
-            // Terminal output can contain arbitrary, very large strings.
-            if let Some(value) = value.filter(|s| s.len() <= 4096 && !s.contains('\0')) {
-                builder.env(key, value);
-            } else {
-                builder.env_remove(key);
-            }
-        }
-        builder.env(EXE_ENV, std::env::current_exe()?);
-        if let Some(cwd) = self.cwd {
-            builder.env(CWD_ENV, cwd);
-        } else {
-            builder.env_remove(CWD_ENV);
-        }
+        builder.env("PATH", std::env::join_paths(paths)?);
         Ok(Running {
             origin,
+            script: Some(ScriptContext {
+                name: self.name,
+                dir: dir.to_string_lossy().into_owned(),
+                link: self.link,
+                origin: format!("pane:{}", origin.get()),
+                available: self.available,
+            }),
             result: Some(result),
         })
     }
@@ -236,7 +180,29 @@ impl Script {
 
 pub(crate) struct Running {
     pub(crate) origin: PaneId,
+    pub(crate) script: Option<ScriptContext>,
     result: Option<tempfile::TempDir>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct ScriptContext {
+    name: String,
+    dir: String,
+    /// Hovered link at invocation, before the popup took focus.
+    link: Option<String>,
+    origin: String,
+    #[serde(skip)]
+    pub(crate) available: Vec<String>,
+}
+
+/// Private control request. Result paths must never appear in public metadata.
+pub(crate) fn result_path() -> Result<Option<PathBuf>> {
+    let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) else {
+        return Ok(None);
+    };
+    let token: u64 = token.parse()?;
+    let dir = crate::control::request(None, &format!("action-dir\n{token}"))?;
+    Ok((!dir.is_empty()).then(|| PathBuf::from(dir).join("result")))
 }
 
 pub(crate) enum ActionResult {
@@ -280,6 +246,9 @@ impl TextTarget {
 }
 
 impl Running {
+    pub(crate) fn result_dir(&self) -> Option<&Path> {
+        self.result.as_ref().map(tempfile::TempDir::path)
+    }
     pub(crate) fn read_result(&self) -> Result<Option<ActionResult>> {
         let Some(result) = &self.result else {
             return Ok(None);
@@ -334,37 +303,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scripts_receive_origin_metadata_without_inheriting_stale_values() {
+    fn owner_keeps_invocation_metadata_and_private_result_directory() {
         let mut cmd = CommandBuilder::new("demo");
-        cmd.env(SHELL_ENV, "stale");
-        cmd.env(LINK_ENV, "stale");
         let script = Script {
             name: "demo".into(),
-            program: "user@host".into(),
-            remote: true,
-            cwd: Some("/remote/path".into()),
-            tab: 3,
-            grid: (110, 42),
-            title: Some("日本語".into()),
-            link: Some("x".repeat(4097)),
-            available: String::new(),
+            link: Some("日本語".into()),
+            available: vec!["quit".into()],
         };
-        let _running = script
+        let running = script
             .prepare(&mut cmd, "demo".into(), PaneId::FIRST)
             .unwrap();
-        for (key, value) in [
-            (HOST_ENV, "user@host"),
-            (CWD_ENV, "/remote/path"),
-            (TAB_ENV, "3"),
-            (COLS_ENV, "110"),
-            (ROWS_ENV, "42"),
-            (TITLE_ENV, "日本語"),
-        ] {
-            assert_eq!(cmd.get_env(key), Some(std::ffi::OsStr::new(value)));
-        }
-        assert!(cmd.get_env(SHELL_ENV).is_none() && cmd.get_env(LINK_ENV).is_none());
-        clear_context(&mut cmd);
-        assert!(cmd.get_env(HOST_ENV).is_none() && cmd.get_env(TITLE_ENV).is_none());
+        let public = serde_json::to_value(&running.script).unwrap();
+        assert_eq!(public["link"], "日本語");
+        assert_eq!(public["name"], "demo");
+        assert!(public.get("result").is_none());
+        assert!(running.result_dir().unwrap().is_dir());
+        assert!(
+            !cmd.iter_extra_env_as_str()
+                .any(|(name, _)| name.starts_with("TEAL_ACTION_"))
+        );
     }
 
     #[test]

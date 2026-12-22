@@ -36,6 +36,18 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
         query.operation != Operation::List || query.paths.is_empty(),
         "list takes no paths"
     );
+    let reply = request(query, pid, service)?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if json {
+        writeln!(out, "{reply}")?;
+    } else {
+        pretty(&mut out, &serde_json::from_str(&reply)?, 0)?;
+    }
+    out.flush()?;
+    Ok(0)
+}
+
+pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> Result<String> {
     if !service && pid.is_none() {
         service = std::env::var(ENDPOINT_ENV).as_deref() == Ok("service");
         query.token = std::env::var(crate::session::PANE_TOKEN_ENV)
@@ -45,19 +57,11 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
     }
     let request = format!("{PREFIX}{}", serde_json::to_string(&query)?);
     ensure!(request.len() <= control::MAX_REQUEST, "API query too long");
-    let reply = if service {
-        control::request_service(&request)?.context("Teal service is not running")?
+    if service {
+        control::request_service(&request)?.context("Teal service is not running")
     } else {
-        control::request_or_resident(pid, &request)?
-    };
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    if json {
-        writeln!(out, "{reply}")?;
-    } else {
-        pretty(&mut out, &serde_json::from_str(&reply)?, 0)?;
+        control::request_or_resident(pid, &request)
     }
-    out.flush()?;
-    Ok(0)
 }
 
 fn pretty(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {

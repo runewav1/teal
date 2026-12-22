@@ -2,7 +2,6 @@
 //! buffers off the control socket and out of the process environment.
 
 use std::io::{self, Write};
-use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -29,11 +28,9 @@ impl Capture {
 
 pub(crate) fn read_capture(name: &str) -> Result<()> {
     Capture::parse(name)?;
-    let result = std::env::var_os(super::RESULT_ENV)
-        .context("--read is only available inside an action script")?;
-    let dir = Path::new(&result)
-        .parent()
-        .context("missing action directory")?;
+    let result =
+        super::result_path()?.context("--read is only available inside an action script")?;
+    let dir = result.parent().context("missing action directory")?;
     let token: u64 = std::env::var(crate::session::PANE_TOKEN_ENV)?.parse()?;
     let file = control::request(None, &format!("capture\n{token}\n{name}"))?;
     ensure!(

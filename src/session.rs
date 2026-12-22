@@ -6,7 +6,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -209,7 +209,6 @@ enum SessionBackend {
 }
 
 pub(crate) const PANE_TOKEN_ENV: &str = "TEAL_PANE_TOKEN";
-static NEXT_PANE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     /// Spawn a shell with terminal colors, cursor style, and scrollback from
@@ -635,7 +634,9 @@ impl Session {
             .cloned()
             .unwrap_or_else(|| builder.get_shell().into());
         let spawn_cwd = builder.get_cwd().map(PathBuf::from);
-        let token = NEXT_PANE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let token = getrandom::u64()
+            .map_err(|err| anyhow!("cannot create pane token: {err}"))?
+            .max(1);
         builder.env(PANE_TOKEN_ENV, token.to_string());
         if matches!(proxy, SessionEvents::Headless { .. }) {
             builder.env(crate::api::ENDPOINT_ENV, "service");
@@ -2102,7 +2103,6 @@ fn configure_command(
     for (key, value) in &config.app.env.entries {
         builder.env(key, value);
     }
-    crate::user_actions::clear_context(&mut builder);
     builder.env(crate::control::PID_ENV, std::process::id().to_string());
 
     // Shell integration runs after user `env` so feature vars win over a

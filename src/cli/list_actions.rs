@@ -70,20 +70,19 @@ pub fn run(argv: &[String]) -> Result<u8> {
         "--docs cannot be used with --format=picker"
     );
     let live_ids = if live {
-        let snapshot = pid
-            .is_none()
-            .then(|| std::env::var(crate::user_actions::AVAILABLE_ENV).ok())
-            .flatten();
-        Some(match snapshot {
-            Some(snapshot) => snapshot,
-            None => crate::control::request(pid, "list")?,
-        })
+        let query = crate::api::Query {
+            paths: vec!["actions".into()],
+            ..Default::default()
+        };
+        Some(serde_json::from_str::<Vec<String>>(&super::api::request(
+            query, pid, false,
+        )?)?)
     } else {
         None
     };
     let live_ids = live_ids
         .as_deref()
-        .map(|output| output.lines().collect::<BTreeSet<_>>());
+        .map(|output| output.iter().map(String::as_str).collect::<BTreeSet<_>>());
     if let Err(err) = print_actions(io::stdout().lock(), live_ids.as_ref(), picker, docs, ids)
         && err.kind() != io::ErrorKind::BrokenPipe
     {

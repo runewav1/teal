@@ -164,8 +164,8 @@ pub(super) fn run(host: Option<&str>) -> Result<()> {
         return crate::app::run_session_editor(host);
     };
     let action = crate::input::binding::Action::EditSessions(host.map(str::to_owned));
-    if let Some(path) = std::env::var_os(crate::user_actions::RESULT_ENV) {
-        return crate::user_actions::submit_result(Path::new(&path), &action.to_string());
+    if let Some(path) = crate::user_actions::result_path()? {
+        return crate::user_actions::submit_result(&path, &action.to_string());
     }
     let token: u64 = token.parse()?;
     crate::control::request(None, &format!("pane\n{token}\nexec\n{action}"))?;

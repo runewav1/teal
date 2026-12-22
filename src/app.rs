@@ -1798,6 +1798,25 @@ impl App {
             !self.awaiting_close && workspace.tab_count() != 0,
             "Teal is closing"
         );
+        if let Some(token) = command.strip_prefix("action-dir\n") {
+            let token = token.parse::<u64>()?;
+            anyhow::ensure!(token != 0, "invalid pane token");
+            let entry = crate::api::workspace_entries(workspace)
+                .find(|entry| entry.session.token == token)
+                .context("calling terminal closed")?;
+            return match entry
+                .session
+                .action
+                .as_ref()
+                .and_then(crate::user_actions::Running::result_dir)
+            {
+                Some(dir) => Ok(dir
+                    .to_str()
+                    .context("non-UTF-8 action directory")?
+                    .to_owned()),
+                None => Ok(String::new()),
+            };
+        }
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
             let query: crate::api::Query = serde_json::from_str(input)?;
             let renderer = self.renderer.is_some();
@@ -1819,12 +1838,9 @@ impl App {
             .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
         let bounds = self.action_content_bounds();
         if command == "list" {
-            return Ok(action::available_ids(
-                workspace,
-                self.renderer.is_some(),
-                bounds,
-                link,
-            ));
+            return Ok(
+                action::available_ids(workspace, self.renderer.is_some(), bounds, link).join("\n"),
+            );
         }
         let command = if let Some(request) = command.strip_prefix("pane\n") {
             let (token, command) = request.split_once('\n').context("missing pane command")?;
