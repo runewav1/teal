@@ -5,6 +5,7 @@
 
 mod actions;
 mod input;
+mod inspection;
 mod methods;
 mod protocol;
 mod resources;
@@ -20,7 +21,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 6;
+pub(super) const API_REVISION: u32 = 7;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {
@@ -202,6 +203,16 @@ mod tests {
             100
         );
         assert!(search["output_schema"]["properties"]["next"].is_object());
+        for name in [
+            "terminal.inspect",
+            "terminal.cursor",
+            "terminal.selection",
+            "terminal.scrollback",
+            "terminal.modes",
+        ] {
+            assert!(descriptions[name]["output_schema"].is_object());
+        }
+        assert!(descriptions["terminal.inspect"]["output_schema"]["properties"]["id"].is_object());
         for key in snapshot.as_object().unwrap().keys() {
             assert!(descriptions[key]["schema"].is_object());
         }

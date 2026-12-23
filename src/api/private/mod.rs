@@ -5,10 +5,12 @@
 //! application uses, without reaching into terminal or workspace internals.
 
 mod actions;
+mod inspection;
 mod terminal;
 mod workspace;
 
 pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission};
+pub(crate) use inspection::{Cursor, Modes, Scrollback, Selection};
 pub(crate) use terminal::{
     InputPart, Page, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,
 };

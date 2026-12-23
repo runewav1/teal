@@ -925,6 +925,16 @@ impl Session {
         f(self.lock_termio().terminal())
     }
 
+    /// Keep viewport offsets and positions from the same terminal update.
+    pub(crate) fn with_scrollbar<R>(
+        &self,
+        f: impl FnOnce(&Terminal, crate::terminal::pagelist::Scrollbar) -> R,
+    ) -> R {
+        let mut io = self.lock_termio();
+        let bar = io.terminal_mut().screens.active_mut().pages.scrollbar();
+        f(io.terminal(), bar)
+    }
+
     pub(crate) fn link_at(
         &self,
         point: crate::terminal::point::Coordinate,

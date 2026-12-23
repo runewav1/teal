@@ -79,13 +79,6 @@ impl TerminalChange {
     }
 }
 
-pub(crate) struct Modes {
-    pub alternate_screen: bool,
-    pub bracketed_paste: bool,
-    pub application_cursor_keys: bool,
-    pub focus_events: bool,
-}
-
 pub(crate) struct Page {
     pub start: usize,
     pub limit: usize,
@@ -204,14 +197,12 @@ impl<'a> TerminalRef<'a> {
         self.session.capture_text(capture, false)()
     }
 
-    pub(crate) fn modes(&self) -> Modes {
-        use crate::terminal::{modes::Mode, screen_set::Key};
-        self.session.with_terminal(|t| Modes {
-            alternate_screen: t.screens.active_key() == Key::Alternate,
-            bracketed_paste: paste::Options::from_terminal(t).bracketed,
-            application_cursor_keys: key_encode::Options::from_terminal(t).cursor_key_application,
-            focus_events: t.modes.get(Mode::FocusEvent),
-        })
+    pub(crate) fn state(&self) -> super::inspection::State {
+        super::inspection::State::read(self.session)
+    }
+
+    pub(crate) fn modes(&self) -> super::Modes {
+        self.session.with_terminal(super::Modes::read)
     }
 
     pub(crate) fn rows(&self, start: usize, limit: usize) -> Result<Page> {

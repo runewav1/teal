@@ -247,6 +247,20 @@ mod tests {
         let (view, _) = call("workspace.view", json!({}))?;
         let (selected, _) = call("terminal.inspect", json!({}))?;
         assert_eq!(selected["id"], view["focused_pane"]);
+        assert_eq!(selected["selection"], false);
+        assert_eq!(selected["selection_range"], serde_json::Value::Null);
+        assert_eq!(selected["scrollback"]["height"], selected["rows"]);
+        assert_eq!(selected["scrollback"]["at_bottom"], true);
+        assert_eq!(selected["cursor"]["row"], selected["cursor"]["active_row"]);
+        assert!(selected["cell_width_px"].is_number());
+        assert!(selected["modes"]["kitty_keyboard_flags"].is_number());
+        for field in ["cursor", "scrollback", "modes"] {
+            assert_eq!(
+                call(&format!("terminal.{field}"), json!({}))?.0,
+                selected[field]
+            );
+        }
+        assert!(call("terminal.selection", json!({}))?.0.is_null());
         let (applied, _) = call("terminal.scroll", json!({"to":"top"}))?;
         assert_eq!(applied["id"], selected["id"]);
         assert!(call("terminal.clear", json!({"id":null})).is_err());

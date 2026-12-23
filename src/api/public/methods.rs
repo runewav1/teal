@@ -37,14 +37,6 @@ struct Screen {
     content: String,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct Modes {
-    alternate_screen: bool,
-    bracketed_paste: bool,
-    application_cursor_keys: bool,
-    focus_events: bool,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Rows {
@@ -189,24 +181,7 @@ impl Resources<'_> {
                     .collect::<Vec<_>>())
             },
         )?;
-        self.method(
-            "terminal.inspect",
-            "Inspect the selected terminal",
-            |target: Target| Ok(Terminal::from(terminal(&target.id)?.inspect())),
-        )?;
-        self.method(
-            "terminal.modes",
-            "Inspect the active screen and input modes",
-            |target: Target| {
-                let modes = terminal(&target.id)?.modes();
-                Ok(Modes {
-                    alternate_screen: modes.alternate_screen,
-                    bracketed_paste: modes.bracketed_paste,
-                    application_cursor_keys: modes.application_cursor_keys,
-                    focus_events: modes.focus_events,
-                })
-            },
-        )?;
+        self.inspection_methods(owner)?;
         self.method(
             "terminal.rows",
             "Page through scrollback and active rows without moving the viewport",
