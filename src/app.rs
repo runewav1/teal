@@ -1818,15 +1818,11 @@ impl App {
         if let Some(token) = command.strip_prefix("action-dir\n") {
             let token = token.parse::<u64>()?;
             anyhow::ensure!(token != 0, "invalid pane token");
-            let entry = crate::api::workspace_entries(workspace)
-                .find(|entry| entry.session.token == token)
+            let entry = crate::api::private::workspace_terminals(workspace)
+                .into_iter()
+                .find(|entry| entry.token() == token)
                 .context("calling terminal closed")?;
-            return match entry
-                .session
-                .action
-                .as_ref()
-                .and_then(crate::user_actions::Running::result_dir)
-            {
+            return match entry.action_result_dir() {
                 Some(dir) => Ok(dir
                     .to_str()
                     .context("non-UTF-8 action directory")?
@@ -1838,18 +1834,25 @@ impl App {
             let query: crate::api::Query = serde_json::from_str(input)?;
             let renderer = self.renderer.is_some();
             let mut pending = None;
-            let value = query.resolve(
-                Some(workspace),
-                renderer,
-                crate::api::workspace_entries(workspace),
-                || {
-                    let link = self
-                        .link_pointer()
-                        .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
-                    action::available_ids(workspace, renderer, self.action_content_bounds(), link)
-                },
-                &mut pending,
-            )?;
+            let value = {
+                let owner = crate::api::private::Owner::new(
+                    Some(workspace),
+                    renderer,
+                    || crate::api::private::workspace_terminals(workspace),
+                    || {
+                        let link = self
+                            .link_pointer()
+                            .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+                        action::available_ids(
+                            workspace,
+                            renderer,
+                            self.action_content_bounds(),
+                            link,
+                        )
+                    },
+                );
+                query.resolve(&owner, &mut pending)?
+            };
             // Dispatch after releasing the API's immutable workspace snapshot.
             if let Some(change) = pending {
                 self.apply_api_change(event_loop, change)?;
@@ -1888,21 +1891,21 @@ impl App {
     fn apply_api_change(
         &mut self,
         event_loop: &ActiveEventLoop,
-        change: crate::api::Pending,
+        change: crate::api::Mutation,
     ) -> Result<()> {
-        use crate::api::Pending;
+        use crate::api::Mutation;
         let tab_before = self.active_tab_id();
         let workspace = self.workspace.as_mut().context("Teal is not ready")?;
         let before = workspace.focused_id();
         match change {
-            Pending::Action(action) => return self.run_control_action(event_loop, action),
-            Pending::FocusPane(id) => {
+            Mutation::Action(action) => return self.run_control_action(event_loop, action),
+            Mutation::FocusPane(id) => {
                 anyhow::ensure!(workspace.reveal(id), "pane no longer exists");
             }
-            Pending::FocusTab(index) => {
+            Mutation::FocusTab(index) => {
                 workspace.goto_tab(index + 1);
             }
-            Pending::RenameTab(index, title) => {
+            Mutation::RenameTab(index, title) => {
                 workspace.set_tab_title(index, title);
                 self.refresh_title();
                 return Ok(());

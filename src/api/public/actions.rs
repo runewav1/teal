@@ -1,0 +1,124 @@
+//! Action methods on the public API surface.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::super::private;
+use super::methods::Empty;
+use super::{Queued, Resources};
+use crate::api::Mutation;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Run {
+    /// Executable binding ID from action.list, e.g. new_split:right.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Submission {
+    /// Quote a single local path according to the origin's shell.
+    PastePath(PathBuf),
+    Paste(String),
+    Copy(String),
+    /// A Teal binding ID such as new_split:right.
+    Binding(String),
+}
+
+impl From<Submission> for private::ActionSubmission {
+    fn from(submission: Submission) -> Self {
+        match submission {
+            Submission::PastePath(path) => private::ActionSubmission::PastePath(path),
+            Submission::Paste(text) => private::ActionSubmission::Paste(text),
+            Submission::Copy(text) => private::ActionSubmission::Copy(text),
+            Submission::Binding(id) => private::ActionSubmission::Binding(id),
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Action {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub available: bool,
+    pub builtin: bool,
+}
+
+impl From<private::ActionCommand> for Action {
+    fn from(command: private::ActionCommand) -> Self {
+        Self {
+            id: command.id,
+            name: command.name,
+            title: command.title,
+            description: command.description,
+            available: command.available,
+            builtin: command.builtin,
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct ActionContext {
+    pub name: String,
+    pub dir: String,
+    /// Hovered link at invocation, before the popup took focus.
+    pub link: Option<String>,
+    pub origin: String,
+    pub available: Vec<String>,
+}
+
+impl From<private::ActionContext> for ActionContext {
+    fn from(context: private::ActionContext) -> Self {
+        Self {
+            name: context.name,
+            dir: context.dir,
+            link: context.link,
+            origin: context.origin,
+            available: context.available,
+        }
+    }
+}
+
+impl Resources<'_> {
+    pub(super) fn action_methods(
+        &mut self,
+        owner: &private::Owner<'_>,
+        token: Option<u64>,
+        pending: &mut Option<Mutation>,
+    ) -> Result<()> {
+        self.method(
+            "action.list",
+            "Named commands and installed scripts with binding IDs",
+            |_: Empty| {
+                Ok(owner
+                    .action_commands(token)?
+                    .into_iter()
+                    .map(Action::from)
+                    .collect::<Vec<_>>())
+            },
+        )?;
+        self.method(
+            "action.run",
+            "Dispatch a binding in the focused pane; scripts use action.submit to return a binding",
+            |run: Run| {
+                *pending = Some(owner.run_action(token, &run.id)?);
+                Ok(Queued { queued: true })
+            },
+        )?;
+        self.method(
+            "action.submit",
+            "Return one result to the calling script's origin on successful exit",
+            |input: Submission| {
+                Ok(Queued {
+                    queued: owner.submit_action(token, input.into())?,
+                })
+            },
+        )
+    }
+}

@@ -504,20 +504,26 @@ fn run_child() -> Result<()> {
                     command if command.starts_with(crate::api::PREFIX) => (|| {
                         let query: crate::api::Query =
                             serde_json::from_str(&command[crate::api::PREFIX.len()..])?;
-                        let entries = panes.iter().map(|(id, pane)| crate::api::Entry {
-                            id: format!("pty:{id}"),
-                            name: Some(pane.name.to_string()),
-                            session: &pane.session,
-                            tab: None,
-                            focused: None,
-                        });
-                        Ok(serde_json::to_string(&query.resolve(
+                        let owner = crate::api::private::Owner::new(
                             None,
                             false,
-                            entries,
-                            Vec::new,
-                            &mut None,
-                        )?)?)
+                            || {
+                                panes
+                                    .iter()
+                                    .map(|(id, pane)| {
+                                        crate::api::private::TerminalRef::new(
+                                            format!("pty:{id}"),
+                                            &pane.session,
+                                            None,
+                                            Some(pane.name.to_string()),
+                                            None,
+                                        )
+                                    })
+                                    .collect()
+                            },
+                            Vec::<String>::new,
+                        );
+                        Ok(serde_json::to_string(&query.resolve(&owner, &mut None)?)?)
                     })(),
                     _ => pane_command(&mut panes, &mut shutdowns, &request.command),
                 };

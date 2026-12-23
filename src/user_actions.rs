@@ -220,14 +220,12 @@ pub(crate) struct Running {
     result: Option<tempfile::TempDir>,
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct ScriptContext {
-    name: String,
-    dir: String,
+    pub(crate) name: String,
+    pub(crate) dir: String,
     /// Hovered link at invocation, before the popup took focus.
-    link: Option<String>,
-    origin: String,
-    #[serde(skip)]
+    pub(crate) link: Option<String>,
+    pub(crate) origin: String,
     pub(crate) available: Vec<String>,
 }
 
@@ -349,10 +347,10 @@ mod tests {
         let running = script
             .prepare(&mut cmd, "demo".into(), PaneId::FIRST)
             .unwrap();
-        let public = serde_json::to_value(&running.script).unwrap();
-        assert_eq!(public["link"], "日本語");
-        assert_eq!(public["name"], "demo");
-        assert!(public.get("result").is_none());
+        let public = running.script.as_ref().unwrap();
+        assert_eq!(public.link.as_deref(), Some("日本語"));
+        assert_eq!(public.name, "demo");
+        assert_eq!(public.origin, "pane:1");
         assert!(running.result_dir().unwrap().is_dir());
         assert!(
             !cmd.iter_extra_env_as_str()
