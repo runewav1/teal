@@ -50,11 +50,6 @@ fn render(style: Style) -> String {
     out.push_str("Teal terminal emulator\n\n");
     let _ = writeln!(out, "{} teal [+command] [options]", style.bold("Usage:"));
     out.push_str("       teal [options] -e <command> [args...]\n\n");
-    out.push_str(
-        "Run the Teal terminal emulator or a helper command. Any configuration key\n\
-         can be overridden with --<key>=<value> using config-file syntax.\n\n",
-    );
-
     let _ = writeln!(out, "{}", style.bold("Commands:"));
     for &action in HELP_ACTIONS {
         if !action.is_listed() {
@@ -69,7 +64,7 @@ fn render(style: Style) -> String {
     for (plain, description) in [
         ("-e <command>...", "Run a command in the terminal"),
         ("--<key>=<value>", "Override a configuration option"),
-        ("-h, --help", "Show this help or an action's help"),
+        ("-h, --help", "Show general or command help"),
         ("--version", "Print version and build information"),
     ] {
         write_row(&mut out, plain, &style.bold(plain), description);
@@ -121,11 +116,7 @@ Recognized as either `+help`, `--help`, or `-h`."
             "\
 Usage: teal +list-fonts [options]
 
-List the fonts available through Teal's system font discovery.
-
-When executed with no options, monospaced fonts are listed, sorted by
-family name and then face name. With `--family`, matching families are
-listed in discovery order.
+List monospaced fonts, or all matching fonts with --family.
 
 Options:
   --family=<name>  Only show families whose name contains <name>
@@ -137,10 +128,7 @@ Options:
             "\
 Usage: teal +list-keybinds [options]
 
-List the effective keybindings in `keybind = trigger=action` form.
-
-Only single-action leaf bindings are representable. Chained actions and
-leader sequences are omitted.
+List single-action bindings. Chains and leader sequences are omitted.
 
 Options:
   --default  List the built-in defaults instead of the loaded config
@@ -171,55 +159,23 @@ Options:
         }
         Action::Api => {
             "\
-Usage: teal +api [--json] [--service | --pid=PID] [--self | --target=ID] [PATH ...]
-       teal +api list [-q | --json]
-       teal +api [--json] describe [RESOURCE | METHOD]
-       teal +api [--json] [--self | --target=ID] call METHOD [JSON | @FILE | -]
+Usage: teal +api [options] [PATH ...]               Read values, e.g. context.cwd
+       teal +api [options] list [-q]               List API (-q: names only)
+       teal +api [options] describe [NAME ...]     Show schemas
+       teal +api [options] call METHOD [JSON | @FILE | -]
 
-Read all metadata, one value, or a map of requested paths. Use --json for scripts.
-Paths use dots and zero-based indices, e.g. terminals.0.title or protocols.transfer.upload.version.
-The calling terminal is selected automatically. Actions default to their origin.
---self selects the action terminal. --target accepts a pane: or pty: ID from terminals.
-Outside a pane, the resident owner's focused pane is selected. Use --service for
-the headless owner, where context is null until a PTY is selected.
-List shows resources and methods; -q prints names and --json includes schemas.
-Calls take one JSON object, inline, from @FILE, or from stdin with -.
-terminal.read and terminal.rows print just text to stdout. terminal.search
-prints each matching row number, a tab and its text. Both paged methods send
-start, limit, count, total, viewport and next to stderr as key=value pairs.
-With --json, one object on stdout contains content or matches and page fields.
-Count includes blank rows. Follow next until null, even on pages without matches.
-Single-terminal calls use context by default. Override it with --self, --target
-or an id in the argument object. For unattended scripts, use an explicit ID
-from terminal.list to keep the target stable across focus changes.
-action.run targets the focused pane. Inside an action script, use action.submit
-to return a binding, paste, paste_path, or copy result on successful exit.
+  --json                 Machine output; includes schemas with list
+  --pid=PID | --service  Choose a resident owner or the headless service
+  --target=ID | --self   Select a terminal (actions default to their origin)
 
-  teal +api call server.version
-  teal +api call workspace.view
-  teal +api call pane.focus '{\"id\":\"pane:1\"}'
-  teal +api call tab.rename '{\"id\":\"tab:1\",\"title\":\"build\"}'
-  teal +api call action.list
-  teal +api call action.run '{\"id\":\"new_split:right\"}'
   teal +api call terminal.read
-  teal +api call terminal.rows '{\"start\":0,\"limit\":50}'
-  teal +api --json call terminal.search '{\"query\":\"error\",\"ignore_case\":true}'
-  teal +api call terminal.scroll '{\"to\":{\"delta\":-10}}'
-  teal +api --target=pane:1 call terminal.key '{\"key\":\"enter\"}'
-  teal +api call terminal.paste '{\"id\":\"pane:1\",\"text\":\"hello\"}'
-  teal +api call terminal.input '{\"id\":\"pane:1\",\"parts\":[{\"paste\":\"hello\"},{\"key\":\"enter\"}]}'
-  teal +api --json call terminal.inspect '{\"id\":\"pane:1\"}'
-  teal +api --service call terminal.read @target.json"
+  teal +api --json call terminal.search '{\"query\":\"error\"}'"
         }
         Action::EditConfig => {
             "\
 Usage: teal +edit-config
 
-Open the default configuration file with $VISUAL, $EDITOR, or the OS
-default editor. The file and its parent directory are created when
-missing.
-
-This command does not reload a running Teal instance."
+Open or create the config using $VISUAL, $EDITOR, or the default editor."
         }
         Action::ShowConfig => {
             "\
