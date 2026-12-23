@@ -119,12 +119,11 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         "[127.0.0.1]:{port} {}\n",
         host_key.public_key().to_openssh()?
     );
-    let config = Arc::new(server::Config {
-        keys: vec![host_key],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
     let count = connections.clone();
     let server = rt.spawn(async move {
