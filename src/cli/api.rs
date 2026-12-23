@@ -32,7 +32,7 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
                     Operation::Describe
                 };
             }
-            _ if arg.starts_with("--pid=") => pid = Some(super::exec::parse_pid(&arg[6..])?),
+            _ if arg.starts_with("--pid=") => pid = Some(super::args::parse_pid(&arg[6..])?),
             _ if arg.starts_with("--target=") && query.target.is_none() => {
                 query.target = Some(arg[9..].into())
             }

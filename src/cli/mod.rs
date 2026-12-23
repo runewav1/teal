@@ -1,13 +1,13 @@
-//! Command-line interface and helper actions.
+//! Command-line interface and helper commands.
 //!
 //! This ports the action dispatch in `src/cli/ghostty.zig` plus the commands
 //! under `src/cli/` that Teal's current configuration and font layers can
-//! support. [`args`] ports the argument semantics of `src/cli/args.zig` and the
-//! `+action` detection of `src/cli/action.zig`.
+//! support. [`args`] ports the argument semantics of `src/cli/args.zig` and
+//! special command detection.
 //!
-//! Every action is invoked as `teal +<action>`. `--version` always maps to
+//! Every command is invoked as `teal +<command>`. `--version` always maps to
 //! [`Action::Version`] and `--help`/`-h` fall back to [`Action::Help`] unless a
-//! `+action` is present.
+//! special command is present.
 //!
 //! # Divergence from Ghostty
 //!
@@ -15,7 +15,7 @@
 //!   generated from Zig doc comments.
 //! - There is no pager or terminal UI. Output is always the plain listing that
 //!   upstream emits when stdout is not a TTY.
-//! - Live action control uses the GUI's private local IPC endpoint on Windows
+//! - Live control uses the GUI's private local IPC endpoint on Windows
 //!   (named pipe) and Unix (runtime-directory socket).
 //! - SSH terminfo management, crash reporting and renderer diagnostic commands remain
 //!   stubs.
@@ -27,10 +27,8 @@ pub mod args;
 mod api;
 mod edit_config;
 mod edit_sessions;
-mod exec;
 mod explain_config;
 mod help;
-mod list_actions;
 mod list_colors;
 mod list_fonts;
 mod list_keybinds;
@@ -44,7 +42,7 @@ mod version;
 
 use anyhow::Result;
 
-/// A special command selected by `+action` or a shorthand flag.
+/// A special command selected by `+<command>` or a shorthand flag.
 ///
 /// The declaration order matches `cli/ghostty.zig`; [`Action::ALL`] is used for
 /// detection and name lookup.
@@ -62,12 +60,8 @@ pub enum Action {
     ListThemes,
     /// List named RGB colors.
     ListColors,
-    /// List keybind actions.
-    ListActions,
     /// List configured terminal profiles.
     Profiles,
-    /// Run a binding action in a running window.
-    Exec,
     /// Inspect the running owner.
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
@@ -105,9 +99,7 @@ impl Action {
         Self::ListKeybinds,
         Self::ListThemes,
         Self::ListColors,
-        Self::ListActions,
         Self::Profiles,
-        Self::Exec,
         Self::Api,
         Self::Ssh,
         Self::SshCache,
@@ -123,7 +115,7 @@ impl Action {
         Self::Service,
     ];
 
-    /// The `+action` spelling without the leading `+`.
+    /// The `+<command>` spelling without the leading `+`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Version => "version",
@@ -132,9 +124,7 @@ impl Action {
             Self::ListKeybinds => "list-keybinds",
             Self::ListThemes => "list-themes",
             Self::ListColors => "list-colors",
-            Self::ListActions => "list-actions",
             Self::Profiles => "profiles",
-            Self::Exec => "action",
             Self::Api => "api",
             Self::Ssh => "ssh",
             Self::SshCache => "ssh-cache",
@@ -153,9 +143,6 @@ impl Action {
 
     /// Parse an action name, without the leading `+`.
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == "exec" {
-            return Some(Self::Exec);
-        }
         Self::ALL
             .iter()
             .copied()
@@ -171,9 +158,7 @@ impl Action {
             Self::ListKeybinds => "List effective keybindings",
             Self::ListThemes => "List installed themes",
             Self::ListColors => "List X11 named colors",
-            Self::ListActions => "List available keybind actions",
             Self::Profiles => "List terminal profiles",
-            Self::Exec => "Run an action in a running Teal window",
             Self::Api => "Query the running owner's API",
             Self::Ssh => "Attach to a remote service over SSH",
             Self::SshCache => "Manage the SSH terminfo cache",
@@ -187,14 +172,6 @@ impl Action {
             Self::ToggleQuickTerminal => "Toggle the quick terminal",
             Self::Quit => "Exit the resident Teal process",
             Self::Service => "Internal service control",
-        }
-    }
-
-    /// Additional `+action` spellings accepted for this action.
-    pub const fn aliases(self) -> &'static [&'static str] {
-        match self {
-            Self::Exec => &["exec"],
-            _ => &[],
         }
     }
 
@@ -220,7 +197,7 @@ impl Action {
 ///
 /// A `--help`/`-h` anywhere on the command line selects the action's own help
 /// text, mirroring upstream. `args` is the full argv without the executable
-/// name; each command skips the `+action` token itself.
+/// name; each command skips the `+<command>` token itself.
 pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     if help && action != Action::Help {
         return help::run_action(action);
@@ -233,8 +210,6 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ListKeybinds => list_keybinds::run(args),
         Action::ListThemes => list_themes::run(args),
         Action::ListColors => list_colors::run(args),
-        Action::ListActions => list_actions::run(args),
-        Action::Exec => exec::run(args),
         Action::Api => api::run(args),
         Action::Quit => quit::run(args),
         Action::Service => service::run(args),

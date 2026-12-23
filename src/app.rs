@@ -1815,21 +1815,6 @@ impl App {
             !self.awaiting_close && workspace.tab_count() != 0,
             "Teal is closing"
         );
-        if let Some(token) = command.strip_prefix("action-dir\n") {
-            let token = token.parse::<u64>()?;
-            anyhow::ensure!(token != 0, "invalid pane token");
-            let entry = crate::api::private::workspace_terminals(workspace)
-                .into_iter()
-                .find(|entry| entry.token() == token)
-                .context("calling terminal closed")?;
-            return match entry.action_result_dir() {
-                Some(dir) => Ok(dir
-                    .to_str()
-                    .context("non-UTF-8 action directory")?
-                    .to_owned()),
-                None => Ok(String::new()),
-            };
-        }
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
             let query: crate::api::Query = serde_json::from_str(input)?;
             let renderer = self.renderer.is_some();
@@ -1859,33 +1844,7 @@ impl App {
             }
             return Ok(serde_json::to_string(&value)?);
         }
-        if command == "list" {
-            let link = self
-                .link_pointer()
-                .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
-            return Ok(action::available_ids(
-                workspace,
-                self.renderer.is_some(),
-                self.action_content_bounds(),
-                link,
-            )
-            .join("\n"));
-        }
-        let command = if let Some(request) = command.strip_prefix("pane\n") {
-            let (token, command) = request.split_once('\n').context("missing pane command")?;
-            anyhow::ensure!(
-                workspace.focused().token == token.parse::<u64>()?,
-                "the invoking pane is no longer focused"
-            );
-            command
-        } else {
-            command
-        };
-        let id = command
-            .strip_prefix("exec\n")
-            .context("unknown control request")?;
-        self.run_control_action(event_loop, Action::parse(id)?)?;
-        Ok(String::new())
+        anyhow::bail!("unknown control request")
     }
 
     fn apply_api_change(
@@ -3205,23 +3164,6 @@ impl ApplicationHandler<SessionEvent> for App {
             SessionEvent::Control(request) => {
                 let result = if Instant::now() >= request.expires_at {
                     Err(anyhow::anyhow!("action request expired"))
-                } else if let Some(body) = request.command.strip_prefix("capture\n") {
-                    let started = self
-                        .workspace
-                        .as_mut()
-                        .context("Teal is not ready")
-                        .and_then(|workspace| {
-                            crate::user_actions::start_capture(
-                                workspace,
-                                body,
-                                self.config.terminal.clipboard_trim_trailing_spaces,
-                                request.reply.clone(),
-                            )
-                        });
-                    match started {
-                        Ok(()) => return,
-                        Err(err) => Err(err),
-                    }
                 } else {
                     self.control_command(event_loop, &request.command)
                 };

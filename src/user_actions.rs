@@ -12,7 +12,7 @@ use crate::pty::CommandBuilder;
 use crate::workspace::PaneId;
 
 mod capture;
-pub(crate) use capture::{Capture, read_capture, start_capture};
+pub(crate) use capture::Capture;
 
 pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -78,7 +78,6 @@ pub(crate) fn display_name(name: &str) -> String {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct Command {
     pub id: String,
     pub name: String,
@@ -88,7 +87,7 @@ pub(crate) struct Command {
     pub builtin: bool,
 }
 
-/// Share command metadata between offline CLI help and the live owner catalog.
+/// Share command metadata between the owner catalog and internal callers.
 pub(crate) fn commands(available: Option<&[String]>, renderer: bool) -> Vec<Command> {
     let available = available.map(|ids| ids.iter().collect::<std::collections::HashSet<_>>());
     let builtins = crate::input::command::defaults().iter().map(|entry| {
@@ -227,16 +226,6 @@ pub(crate) struct ScriptContext {
     pub(crate) link: Option<String>,
     pub(crate) origin: String,
     pub(crate) available: Vec<String>,
-}
-
-/// Private control request. Result paths must never appear in public metadata.
-pub(crate) fn result_path() -> Result<Option<PathBuf>> {
-    let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) else {
-        return Ok(None);
-    };
-    let token: u64 = token.parse()?;
-    let dir = crate::control::request(None, &format!("action-dir\n{token}"))?;
-    Ok((!dir.is_empty()).then(|| PathBuf::from(dir).join("result")))
 }
 
 pub(crate) enum ActionResult {

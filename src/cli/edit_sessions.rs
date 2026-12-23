@@ -160,15 +160,36 @@ pub(super) fn popup() -> Result<()> {
 }
 
 pub(super) fn run(host: Option<&str>) -> Result<()> {
-    let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) else {
+    if std::env::var(crate::session::PANE_TOKEN_ENV).is_err() {
         return crate::app::run_session_editor(host);
-    };
-    let action = crate::input::binding::Action::EditSessions(host.map(str::to_owned));
-    if let Some(path) = crate::user_actions::result_path()? {
-        return crate::user_actions::submit_result(&path, &action.to_string());
     }
-    let token: u64 = token.parse()?;
-    crate::control::request(None, &format!("pane\n{token}\nexec\n{action}"))?;
+    let action = crate::input::binding::Action::EditSessions(host.map(str::to_owned)).to_string();
+    let context = super::api::request(
+        crate::api::Query {
+            paths: vec!["action".into()],
+            ..Default::default()
+        },
+        None,
+        false,
+    )?;
+    let query = if context.trim() == "null" {
+        crate::api::Query {
+            operation: crate::api::Operation::Call {
+                method: "action.run".into(),
+                args: serde_json::json!({ "id": action }),
+            },
+            ..Default::default()
+        }
+    } else {
+        crate::api::Query {
+            operation: crate::api::Operation::Call {
+                method: "action.submit".into(),
+                args: serde_json::json!({ "binding": action }),
+            },
+            ..Default::default()
+        }
+    };
+    super::api::request(query, None, false)?;
     Ok(())
 }
 

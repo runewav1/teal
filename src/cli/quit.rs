@@ -28,7 +28,7 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
                 no_persist = value;
             }
             "pid" => {
-                pid = Some(super::exec::parse_pid(value.unwrap_or_default())?);
+                pid = Some(args::parse_pid(value.unwrap_or_default())?);
             }
             _ => {
                 eprintln!("teal: +quit: unknown option `--{name}`");

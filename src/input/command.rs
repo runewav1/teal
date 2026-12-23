@@ -31,7 +31,7 @@ use crate::input::binding::{
     WriteScreenFormat,
 };
 
-/// A named binding action listed by `teal +list-actions`.
+/// A named binding action listed by the API action catalog.
 ///
 /// Every command is associated with a normal binding action, so it can also be
 /// mapped with a traditional `keybind` configuration entry.

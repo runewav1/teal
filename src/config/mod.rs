@@ -753,7 +753,7 @@ impl Config {
     /// Apply one CLI override such as `--font-size=14` or `--font-thicken`.
     ///
     /// Only the `--key` / `--key=value` form is accepted, matching Ghostty's
-    /// CLI. Special arguments (`-e`, `+action`, `--help`) belong to the CLI
+    /// CLI. Special arguments (`-e`, `+<command>`, `--help`) belong to the CLI
     /// layer and are not handled here. Problems are recorded as diagnostics.
     pub fn apply_cli_arg(&mut self, arg: &str) {
         let Some(rest) = arg.strip_prefix("--") else {

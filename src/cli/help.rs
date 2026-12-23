@@ -25,7 +25,6 @@ const COLUMN_WIDTH: usize = 18;
 const HELP_ACTIONS: &[Action] = &[
     Action::Help,
     Action::Version,
-    Action::Exec,
     Action::Api,
     Action::EditConfig,
     Action::ShowConfig,
@@ -35,7 +34,6 @@ const HELP_ACTIONS: &[Action] = &[
     Action::ListKeybinds,
     Action::ListThemes,
     Action::ListColors,
-    Action::ListActions,
     Action::Profiles,
     Action::Ssh,
     Action::Quit,
@@ -50,14 +48,14 @@ pub fn run() -> Result<u8> {
 fn render(style: Style) -> String {
     let mut out = String::new();
     out.push_str("Teal terminal emulator\n\n");
-    let _ = writeln!(out, "{} teal [+action] [options]", style.bold("Usage:"));
+    let _ = writeln!(out, "{} teal [+command] [options]", style.bold("Usage:"));
     out.push_str("       teal [options] -e <command> [args...]\n\n");
     out.push_str(
-        "Run the Teal terminal emulator or a helper action. Any configuration key\n\
+        "Run the Teal terminal emulator or a helper command. Any configuration key\n\
          can be overridden with --<key>=<value> using config-file syntax.\n\n",
     );
 
-    let _ = writeln!(out, "{}", style.bold("Actions:"));
+    let _ = writeln!(out, "{}", style.bold("Commands:"));
     for &action in HELP_ACTIONS {
         if !action.is_listed() {
             continue;
@@ -81,21 +79,14 @@ fn render(style: Style) -> String {
     let _ = writeln!(
         out,
         "{}",
-        style.dim("Run `teal +<action> --help` for action-specific help.")
+        style.dim("Run `teal +<command> --help` for command-specific help.")
     );
     out
 }
 
 fn action_name(style: Style, action: Action) -> (String, String) {
     let name = format!("+{}", action.name());
-    let mut plain = name.clone();
-    let mut styled = style.bold(&name);
-    for alias in action.aliases() {
-        let alias = format!(", +{alias}");
-        plain.push_str(&alias);
-        styled.push_str(&style.dim(&alias));
-    }
-    (plain, styled)
+    (name.clone(), style.bold(&name))
 }
 
 fn write_row(out: &mut String, plain: &str, styled: &str, description: &str) {
@@ -123,7 +114,7 @@ Recognized as either `+version` or `--version`."
             "\
 Usage: teal +help
 
-Show general help about Teal and list the available actions.
+Show general help about Teal and list the available commands.
 Recognized as either `+help`, `--help`, or `-h`."
         }
         Action::ListFonts => {
@@ -178,22 +169,6 @@ List the X11 named RGB colors.
 Options:
   --plain  Accepted for compatibility; output is always plain"
         }
-        Action::ListActions => {
-            "\
-Usage: teal +list-actions [options]
-
-List named actions available for keybindings.
-User actions are listed as run_action:<name> from ~/.teal/actions/<name>/.
-Use run.ps1 or run.exe on Windows, or run.sh or an executable run on Unix.
-
-Options:
-  --docs       Include each command's title and description
-  --ids        Print executable IDs, including arguments such as new_split:right
-  --format=picker
-               Print one row per action: display label, tab, executable ID
-  --available  Query the running window for actions available now
-  --pid=PID    Select the running Teal process (defaults to the calling pane's Teal)"
-        }
         Action::Api => {
             "\
 Usage: teal +api [--json] [--service | --pid=PID] [--self | --target=ID] [PATH ...]
@@ -223,42 +198,6 @@ to return a binding, paste, paste_path, or copy result on successful exit.
   teal +api call terminal.input '{\"id\":\"pane:1\",\"parts\":[{\"paste\":\"hello\"},{\"key\":\"enter\"}]}'
   teal +api --json call terminal.inspect '{\"id\":\"pane:1\"}'
   teal +api --service call terminal.format @target.json"
-        }
-        Action::Exec => {
-            "\
-Usage: teal +action [--pid=PID] <ACTION | --stdin>
-       teal +action --paste --stdin
-       teal +action --paste=TEXT
-       teal +action --copy --stdin
-       teal +action --copy=TEXT
-       teal +action --read=selection|screen|scrollback|buffer
-
-Run an action in a running Teal window. +exec is an alias.
-Use an ID (new_split:right) or a display label (Split Right).
-With --stdin, read one ID, display label, or --format=picker row; empty input does nothing.
-By default the action uses the calling pane's Teal process and that window's current focus.
-Inside an action terminal, it submits one result for the originating pane on successful exit.
-Use --paste to return UTF-8 text (up to 1 MiB) without submitting it.
-Text with line breaks or tabs requires bracketed paste in the originating application.
-Use --copy to put UTF-8 text (up to 1 MiB) on the local clipboard.
-Both preserve whitespace. Empty text leaves the result unset.
-
-Inside a script, --read prints the originating pane's current plain text to stdout.
-  selection   Selected text, or empty if nothing is selected
-  screen      Visible viewport, including when scrolled up
-  scrollback  History before the active rows
-  buffer      All retained history and active rows
-Soft wraps are joined. Reads do not consume the script's result.
-Shell:      teal +action --read=buffer | grep -i error
-PowerShell: teal +action --read=buffer | Select-String error
-
-Action scripts run locally with Teal on PATH. Query the owner with:
-  teal +api --json context action actions
-context describes the originating terminal. Use --self for the action terminal.
-action includes the script name, directory, origin ID and link at invocation.
-actions lists the binding IDs available when the script launched.
-Treat terminal-provided values as data; quote them in scripts.
-In PowerShell, use a pipeline or pipe a direct submission to Out-Null so it finishes before the script exits."
         }
         Action::EditConfig => {
             "\
@@ -321,8 +260,9 @@ Usage: teal +profiles [--split[=DIRECTION]]
 List terminal profiles from the profiles/ folder in Teal's user config
 directory. Each UTF-8 file is one profile; its filename is its ID.
 Output columns: ID, display name, environment, command (tab-separated).
-With --split, output display-name/action pairs for a picker whose selection
-is passed to teal +action --stdin. The default direction is auto.
+With --split, output display-name/action pairs for a picker; the selected ID
+is returned to the origin with teal +api call action.submit. The default
+direction is auto.
 
 Profile keys:
   command      Required launch command
@@ -450,18 +390,20 @@ mod tests {
     fn help_stays_plain_when_style_is_disabled() {
         let text = render(Style::plain());
         assert!(!text.contains('\x1b'));
-        assert!(text.contains("Usage: teal [+action] [options]"));
+        assert!(text.contains("Usage: teal [+command] [options]"));
         assert!(text.contains("  +ssh"));
         assert!(!text.contains("+service"));
+        assert!(!text.contains("+action"));
+        assert!(!text.contains("+list-actions"));
     }
 
     #[test]
-    fn styling_is_limited_to_names_aliases_and_hint() {
+    fn styling_is_limited_to_names_and_hint() {
         let text = render(Style::forced());
-        assert!(text.contains("\x1b[1m+action\x1b[0m\x1b[2m, +exec\x1b[0m"));
-        assert!(text.contains("Run an action in a running Teal window"));
+        assert!(text.contains("\x1b[1m+api\x1b[0m"));
+        assert!(text.contains("Query the running owner's API"));
         assert!(
-            text.contains("\x1b[2mRun `teal +<action> --help` for action-specific help.\x1b[0m")
+            text.contains("\x1b[2mRun `teal +<command> --help` for command-specific help.\x1b[0m")
         );
     }
 }

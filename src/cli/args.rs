@@ -1,7 +1,7 @@
-//! CLI argument parsing and `+action` detection.
+//! CLI argument parsing and special command detection.
 //!
-//! This ports the argument semantics of `src/cli/args.zig` and the action
-//! detection in `src/cli/action.zig`. The action enum itself lives in
+//! This ports the argument semantics of `src/cli/args.zig` and the command
+//! detection in `src/cli/action.zig`. The command enum itself lives in
 //! [`super`], mirroring `src/cli/ghostty.zig`.
 //!
 //! Parsing rules:
@@ -9,12 +9,12 @@
 //! - `--key=value` sets a configuration key.
 //! - `--key` is a bare boolean flag; the config loader decides whether a value
 //!   was required.
-//! - `--help`/`-h` selects the `help` action unless a `+action` is present.
+//! - `--help`/`-h` selects the `help` command unless a `+command` is present.
 //! - `--version` always selects `version`, regardless of position.
 //! - `-e <command>` ends option parsing; the remainder is the initial command.
 //! - A positional argument is an `invalid field` diagnostic, not a fatal
 //!   error.
-//! - An unknown `+action` is reported as [`DetectError::InvalidAction`].
+//! - An unknown `+command` is reported as [`DetectError::InvalidAction`].
 //!
 //! # Divergence from Ghostty
 //!
@@ -38,9 +38,9 @@ use super::Action;
 /// Errors from action detection. Mirrors `cli/action.zig`'s `DetectError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectError {
-    /// More than one `+action` was specified.
+    /// More than one `+command` was specified.
     MultipleActions,
-    /// A `+action` name is not recognized.
+    /// A `+command` name is not recognized.
     InvalidAction,
 }
 
@@ -60,7 +60,7 @@ impl std::error::Error for DetectError {}
 pub struct Detection {
     /// The selected action, if any.
     pub action: Option<Action>,
-    /// True if `--help` or `-h` was seen. A `+action` takes precedence and
+    /// True if `--help` or `-h` was seen. A `+command` takes precedence and
     /// prints its own help.
     pub help: bool,
 }
@@ -94,8 +94,8 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
         if session_name_arg(pending, args, index) {
             continue;
         }
-        // Allow `teal -e ghostty +action`: a `-e` before any action means the
-        // rest is a command, not an action selection.
+        // Allow `teal -e ghostty +command`: a `-e` before any command means the
+        // rest is a command, not a special command selection.
         if arg == "-e" && pending.is_none() {
             return Ok(Detection {
                 action: None,
@@ -111,7 +111,7 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
             });
         }
 
-        // `--help` matches "help" but a `+action` gets its own help text.
+        // `--help` matches "help" but a `+command` gets its own help text.
         if arg == "--help" || arg == "-h" {
             fallback = Some(Action::Help);
             help = true;
@@ -185,9 +185,9 @@ fn session_name_arg(action: Option<Action>, args: &[String], index: usize) -> bo
     )
 }
 
-/// Arguments that belong to a `+action` command.
+/// Arguments that belong to a `+<command>` invocation.
 ///
-/// The `+action` token, the global `--help`/`-h`/`--version` shorthands, and
+/// The `+<command>` token, the global `--help`/`-h`/`--version` shorthands, and
 /// everything after `-e` are skipped. Each command parses the returned slice
 /// with its own option struct, mirroring upstream.
 pub fn command_args(args: &[String]) -> Vec<&str> {
@@ -213,6 +213,13 @@ pub fn command_args(args: &[String]) -> Vec<&str> {
     }
 
     result
+}
+
+/// Parse a nonzero Teal process ID.
+pub fn parse_pid(value: &str) -> Result<u32, anyhow::Error> {
+    let pid = value.parse()?;
+    anyhow::ensure!(pid != 0, "expected a nonzero Teal process ID");
+    Ok(pid)
 }
 
 /// Split `--name` or `--name=value` into its parts.
@@ -380,6 +387,16 @@ mod tests {
         assert_eq!(
             command_args(&args("+quit --no-persist --pid=42")),
             vec!["--no-persist", "--pid=42"]
+        );
+    }
+
+    #[test]
+    fn removed_action_commands_are_not_recognized() {
+        assert_eq!(detect(&args("+action")), Err(DetectError::InvalidAction));
+        assert_eq!(detect(&args("+exec")), Err(DetectError::InvalidAction));
+        assert_eq!(
+            detect(&args("+list-actions")),
+            Err(DetectError::InvalidAction)
         );
     }
 

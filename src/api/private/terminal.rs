@@ -1,6 +1,6 @@
 //! Terminal-facing owner abstractions.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 
@@ -98,10 +98,6 @@ impl<'a> TerminalRef<'a> {
 
     pub(crate) fn action_origin(&self) -> Option<PaneId> {
         self.action().map(|running| running.origin)
-    }
-
-    pub(crate) fn action_result_dir(&self) -> Option<&Path> {
-        self.action().and_then(Running::result_dir)
     }
 
     pub(crate) fn inspect(&self) -> TerminalInfo {
