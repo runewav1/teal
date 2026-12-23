@@ -42,10 +42,8 @@ is coming soon (I promise).
 Teal has many basic features that most terminals do, with a good few missing
 (they can be implemented, but much of it is simply not wired to the renderers yet);
 
-Tabs, splits, and floating terminals (floating terminals are not basic, of course) 
--- in the future, we will also support *follow* terminals like Partty does 
-(floating terminals set to follow will remain visible across tab changes so you 
-can keep an eye on logs or any other content while moving around). 
+Tabs, splits, and floating terminals (as well as setting floating terminals
+to float, which allows you to keep a terminal on screen when switching tabs). 
 
 Size management for terminal sizes, selection, scroll-back, font controls, 
 appearance controls, and other common configuration options.
