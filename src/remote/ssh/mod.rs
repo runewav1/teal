@@ -171,46 +171,33 @@ fn system_request(host: &str, script: &str, input: &[u8]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-pub(crate) struct Bootstrap {
-    pub(crate) address: String,
-    pub(crate) server: String,
-    session: Arc<embedded::Session>,
-    prompt: Prompt,
-}
+pub(super) use embedded::Session;
+pub(super) use target::Target;
 
-impl Bootstrap {
-    pub(crate) fn open_ssh(self, selection: Selection) -> Result<Transport> {
-        embedded::transport(self.session, bridge_command(selection), self.prompt)
+impl Session {
+    pub(super) fn resolve(host: &str) -> Result<Arc<Self>> {
+        validate(host)?;
+        embedded::management_session(host)
     }
-}
 
-pub(crate) fn bootstrap_quic(host: &str, client_token: &str, prompt: Prompt) -> Result<Bootstrap> {
-    validate(host)?;
-    let raw = embedded::bootstrap_quic(host, service_command("__bootstrap"), client_token, prompt)?;
-    Ok(Bootstrap {
-        address: raw.address,
-        server: raw.server,
-        session: raw.session,
-        prompt: raw.prompt,
-    })
+    pub(super) fn bootstrap(
+        self: &Arc<Self>,
+        token: &str,
+        prompt: Prompt,
+    ) -> Result<(String, String)> {
+        embedded::bootstrap(self, service_command("__bootstrap"), token, prompt)
+    }
+
+    pub(super) fn attach(
+        self: &Arc<Self>,
+        selection: Selection,
+        prompt: Prompt,
+    ) -> Result<Transport> {
+        embedded::transport(self.clone(), bridge_command(selection), prompt)
+    }
 }
 
 impl Transport {
-    pub(crate) fn open(
-        host: &str,
-        selection: Selection,
-        backend: SshBackend,
-        prompt: Prompt,
-    ) -> Result<Self> {
-        match backend {
-            SshBackend::OpenSsh => Self::system(command(host, selection)?),
-            SshBackend::Embedded => {
-                validate(host)?;
-                embedded::open(host, bridge_command(selection), prompt)
-            }
-        }
-    }
-
     pub(crate) fn system(mut command: Command) -> Result<Self> {
         configure_no_window(&mut command);
         let mut child = command

@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Echo {
     key: russh::keys::PublicKey,
     bootstrap: bool,
+    reply: Bytes,
+    requests: Arc<AtomicUsize>,
 }
 
 impl server::Handler for Echo {
@@ -65,6 +67,7 @@ impl server::Handler for Echo {
             .any(|window| window == b"__bootstrap")
         {
             self.bootstrap = true;
+            self.requests.fetch_add(1, Ordering::SeqCst);
         } else {
             session.data(id, Bytes::copy_from_slice(command))?;
         }
@@ -78,7 +81,7 @@ impl server::Handler for Echo {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         if self.bootstrap {
-            session.data(id, Bytes::from_static(b"127.0.0.1:4242\nteal1:server\n"))?;
+            session.data(id, self.reply.clone())?;
             session.eof(id)?;
             session.exit_status_request(id, 0)?;
             session.close(id)?;
@@ -108,9 +111,26 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         t.options.identity_agent = Some("none".into());
         t
     };
-    let make_echo = |public| Echo {
+    use crate::remote::{client as manager, quic};
+    let store = quic::Store::at(dir.path().join("client"))?;
+    let host = quic::Store::at(dir.path().join("server"))?.identity()?;
+    let allowed = quic::Authorizer::default();
+    allowed.authorize(quic::identity::decode(&store.identity()?.token())?);
+    let (sender, _events) = std::sync::mpsc::channel();
+    let listener = quic::Listener::bind(
+        "127.0.0.1:0".parse()?,
+        crate::session::SessionEvents::Headless { sender, id: None },
+        &host,
+        allowed,
+    )?;
+    let reply = Bytes::from(format!("{}\n{}\n", listener.address()?, host.token()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let make_echo = move |public| Echo {
         key: public,
         bootstrap: false,
+        reply: reply.clone(),
+        requests: counter.clone(),
     };
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     let identity = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
@@ -177,10 +197,27 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     drop(management);
     drop((missing, second));
 
-    let bootstrap = bootstrap_target(target(), "__bootstrap".into(), "token", Prompt::Terminal)?;
-    assert_eq!(bootstrap.address, "127.0.0.1:4242");
-    assert_eq!(bootstrap.server, "teal1:server");
-    drop(bootstrap);
+    let connect = || -> Result<_> {
+        Ok(manager::connect(
+            Session::acquire(target()),
+            store.identity()?,
+            Prompt::Terminal,
+        )?)
+    };
+    let before = connections.load(Ordering::SeqCst);
+    std::thread::scope(|scope| -> Result<()> {
+        let tasks: Vec<_> = (0..8).map(|_| scope.spawn(connect)).collect();
+        let first = connect()?;
+        assert!(matches!(&*first, manager::Route::Native(_)));
+        for task in tasks {
+            assert!(Arc::ptr_eq(&first, &task.join().unwrap()?));
+        }
+        Ok(())
+    })?;
+    // No viewer or SSH channel survives the scope.
+    assert!(matches!(&*connect()?, manager::Route::Native(_)));
+    assert_eq!(connections.load(Ordering::SeqCst), before + 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
 
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     std::fs::write(

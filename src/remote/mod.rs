@@ -3,6 +3,7 @@
 pub mod attachments;
 #[cfg(test)]
 mod benchmark;
+mod client;
 pub(crate) mod prompt;
 pub(crate) mod quic;
 pub(crate) mod ssh;
@@ -10,6 +11,7 @@ pub mod transfer;
 
 mod transport;
 pub use attachments::connection::Connection;
+pub(crate) use client::shutdown;
 
 #[derive(Clone)]
 pub(crate) enum Target {

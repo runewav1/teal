@@ -151,7 +151,7 @@ pub(super) fn server(identity: &Identity, clients: &Authorizer) -> Result<quinn:
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.send_tls13_tickets = 0;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    server.transport_config(transport(16)).max_incoming(32);
+    server.transport_config(transport(64)).max_incoming(32);
     Ok(server)
 }
 

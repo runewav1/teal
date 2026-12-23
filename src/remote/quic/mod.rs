@@ -12,7 +12,7 @@ mod timer;
 mod tls;
 
 pub(crate) use authorizer::Authorizer;
-pub(crate) use client::{Channel, Client};
+pub(crate) use client::{Channel, Client, Connected};
 pub(crate) use server::Listener;
 pub(crate) use store::Store;
 

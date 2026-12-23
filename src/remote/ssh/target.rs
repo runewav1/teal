@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use ssh2_config::{HostParams, HostQuery, ParseRule, SshConfig};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Target {
+pub(crate) struct Target {
     pub alias: String,
     pub host: String,
     pub port: u16,

@@ -3038,6 +3038,7 @@ impl App {
 
 impl ApplicationHandler<SessionEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::remote::shutdown();
         if std::env::var_os("TEAL_SCROLLBACK_DEBUG").is_some()
             && let Some(workspace) = self.workspace.as_mut()
         {

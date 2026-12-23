@@ -50,8 +50,18 @@ impl Client {
         }
     }
 
+    pub(crate) fn connect(&self) -> Result<Connected> {
+        let connection = runtime()?
+            .block_on(async { timeout(Duration::from_secs(15), self.peer.connect()).await? })?;
+        Ok(Connected {
+            peer: self.peer.clone(),
+            connection,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
-        attach(&self.peer, selection, state)
+        self.connect()?.attach(selection, state)
     }
 
     #[cfg(test)]
@@ -130,11 +140,28 @@ impl Peer {
     }
 }
 
-fn attach(peer: &Arc<Peer>, selection: Selection, state: &[u8]) -> Result<Transport> {
-    runtime()?.block_on(async {
-        let conn = timeout(Duration::from_secs(15), peer.connect()).await??;
-        open(peer, &conn, &owner::command(&selection), state).await
-    })
+pub(crate) struct Connected {
+    peer: Arc<Peer>,
+    connection: quinn::Connection,
+}
+
+impl Connected {
+    pub(crate) fn close(&self) {
+        self.connection.close(0u32.into(), b"client exiting");
+    }
+
+    pub(crate) fn alive(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+
+    pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
+        runtime()?.block_on(open(
+            &self.peer,
+            &self.connection,
+            &owner::command(&selection),
+            state,
+        ))
+    }
 }
 
 async fn open(

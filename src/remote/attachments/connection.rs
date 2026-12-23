@@ -20,7 +20,7 @@ use crate::terminal::terminal::Resize;
 use crate::termio::{self, Termio};
 
 /// Only local, fixed strings may be rendered directly into the invoking pane.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AttachError {
     Native,
     MissingTeal,
@@ -53,19 +53,6 @@ impl std::fmt::Display for AttachError {
 
 impl std::error::Error for AttachError {}
 
-fn fatal_ssh_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<AttachError>(),
-        Some(
-            AttachError::HostKey
-                | AttachError::Authentication
-                | AttachError::Unsupported
-                | AttachError::Unreachable
-                | AttachError::TimedOut
-        )
-    )
-}
-
 /// One viewer and the two halves of its attachment stream.
 pub struct Connection {
     pub process: Process,
@@ -97,68 +84,21 @@ impl Connection {
         let timeout = Duration::from_secs(120);
         let result = match backend {
             SshBackend::Embedded => {
-                Self::open_embedded(host, &selection, prompt, start, timeout, &frame)
+                crate::remote::client::attach(host, selection, prompt, start, timeout, &frame)
             }
             SshBackend::OpenSsh => {
-                Self::attach_ssh(host, selection, backend, prompt, start, timeout, &frame)
+                let transport = Transport::system(crate::remote::ssh::command(host, selection)?)?;
+                Self::ssh_handshake(transport, &frame, timeout.saturating_sub(start.elapsed()))
             }
         };
         result.with_context(|| format!("could not attach to the Teal service on {host}"))
     }
 
-    fn open_embedded(
-        host: &str,
-        selection: &attachment::Selection,
-        prompt: Prompt,
-        start: std::time::Instant,
-        timeout: Duration,
+    pub(crate) fn ssh_handshake(
+        mut transport: Transport,
         frame: &[u8],
-    ) -> Result<Self> {
-        let store = crate::remote::quic::Store::local()?;
-        let identity = store.identity()?;
-        let bootstrap =
-            match crate::remote::ssh::bootstrap_quic(host, &identity.token(), prompt.clone()) {
-                Ok(bootstrap) => bootstrap,
-                Err(error) if fatal_ssh_error(&error) => return Err(error),
-                Err(_) => {
-                    return Self::attach_ssh(
-                        host,
-                        selection.clone(),
-                        SshBackend::Embedded,
-                        prompt,
-                        start,
-                        timeout,
-                        frame,
-                    );
-                }
-            };
-        let quic = crate::remote::quic::identity::decode(&bootstrap.server).and_then(|server| {
-            let client = crate::remote::quic::Client::new(&bootstrap.address, identity, server);
-            let transport = client.attach(selection.clone(), frame)?;
-            Self::handshake(transport, timeout.saturating_sub(start.elapsed()))
-        });
-        match quic {
-            Ok(connection) => Ok(connection),
-            Err(_) => bootstrap.open_ssh(selection.clone()).and_then(|transport| {
-                Self::ssh_handshake(transport, frame, timeout.saturating_sub(start.elapsed()))
-            }),
-        }
-    }
-
-    fn attach_ssh(
-        host: &str,
-        selection: attachment::Selection,
-        backend: SshBackend,
-        prompt: Prompt,
-        start: std::time::Instant,
         timeout: Duration,
-        frame: &[u8],
     ) -> Result<Self> {
-        let transport = Transport::open(host, selection, backend, prompt)?;
-        Self::ssh_handshake(transport, frame, timeout.saturating_sub(start.elapsed()))
-    }
-
-    fn ssh_handshake(mut transport: Transport, frame: &[u8], timeout: Duration) -> Result<Self> {
         if transport
             .input
             .write_all(frame)

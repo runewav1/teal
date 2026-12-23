@@ -39,7 +39,7 @@ impl Listener {
         };
         tokio::spawn(async move {
             let connections = Arc::new(Semaphore::new(16));
-            let streams = Arc::new(Semaphore::new(32));
+            let streams = Arc::new(Semaphore::new(128));
             while let Some(incoming) = endpoint.accept().await {
                 if !incoming.remote_address_validated() {
                     let _ = incoming.retry();

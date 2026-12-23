@@ -17,12 +17,18 @@ use super::{
 
 use crate::remote::runtime;
 
-pub(super) struct Session {
-    target: Arc<Target>,
+pub(crate) struct Session {
+    pub(crate) target: Arc<Target>,
     client: AsyncMutex<Option<client::Handle<Verify>>>,
 }
 
 impl Session {
+    pub(crate) fn connected(&self) -> bool {
+        self.client
+            .try_lock()
+            .map_or(true, |slot| slot.as_ref().is_some_and(|c| !c.is_closed()))
+    }
+
     // Weak entries keep connections alive only while a viewer owns a channel.
     // Serialize concurrent logins to the same destination, never unrelated hosts.
     fn acquire(target: Target) -> Arc<Self> {
@@ -106,11 +112,7 @@ impl Session {
     }
 }
 
-pub(super) fn open(host: &str, command: String, prompt: Prompt) -> Result<Transport> {
-    let target = Target::load(host).context(AttachError::Unsupported)?;
-    open_target(target, command, prompt)
-}
-
+#[cfg(test)]
 fn open_target(target: Target, command: String, prompt: Prompt) -> Result<Transport> {
     transport(Session::acquire(target), command, prompt)
 }
@@ -163,13 +165,6 @@ fn wrap_channel(session: Arc<Session>, channel: russh::Channel<client::Msg>) -> 
     })
 }
 
-pub(super) struct Bootstrap {
-    pub(super) address: String,
-    pub(super) server: String,
-    pub(super) session: Arc<Session>,
-    pub(super) prompt: Prompt,
-}
-
 pub(super) fn management_session(host: &str) -> Result<Arc<Session>> {
     let target = Target::load(host).context(AttachError::Unsupported)?;
     Ok(Session::acquire(target))
@@ -192,34 +187,16 @@ pub(super) fn run_request(
     .map_err(|_| AttachError::TimedOut)?
 }
 
-pub(super) fn bootstrap_quic(
-    host: &str,
+pub(super) fn bootstrap(
+    session: &Arc<Session>,
     command: String,
     client_token: &str,
     prompt: Prompt,
-) -> Result<Bootstrap> {
-    let target = Target::load(host).context(AttachError::Unsupported)?;
-    bootstrap_target(target, command, client_token, prompt)
-}
-
-fn bootstrap_target(
-    target: Target,
-    command: String,
-    client_token: &str,
-    prompt: Prompt,
-) -> Result<Bootstrap> {
-    let connect_host = target.host.clone();
-    let session = Session::acquire(target);
+) -> Result<(String, String)> {
     let mut input = client_token.as_bytes().to_vec();
     input.push(b'\n');
-    let response = run_request(&session, command, &input, prompt.clone())?;
-    let (address, server) = parse_bootstrap_response(&response, &connect_host)?;
-    Ok(Bootstrap {
-        address,
-        server,
-        session,
-        prompt,
-    })
+    let response = run_request(session, command, &input, prompt)?;
+    parse_bootstrap_response(&response, &session.target.host)
 }
 
 pub(crate) fn parse_bootstrap_response(response: &[u8], host: &str) -> Result<(String, String)> {
