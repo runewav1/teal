@@ -1,7 +1,64 @@
 //! Human-readable CLI output. Escape terminal controls in untrusted text.
 
+use crate::api::Operation;
 use serde_json::Value;
 use std::io::{self, Write};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Capture {
+    Text,
+    Rows,
+}
+
+impl Capture {
+    pub(crate) fn for_operation(operation: &Operation) -> Option<Self> {
+        let Operation::Call { method, .. } = operation else {
+            return None;
+        };
+        match method.as_str() {
+            "terminal.read" | "terminal.format" => Some(Self::Text),
+            "terminal.rows" => Some(Self::Rows),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn write(
+        self,
+        out: &mut impl Write,
+        metadata: &mut impl Write,
+        reply: &str,
+    ) -> anyhow::Result<()> {
+        let value: Value = serde_json::from_str(reply)?;
+        let text = value["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing terminal content"))?;
+        // Preserve paths, quotes, tabs and indentation. Never replay control sequences.
+        let mut rest = text;
+        while let Some(index) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+            out.write_all(&rest.as_bytes()[..index])?;
+            let control = rest[index..].chars().next().unwrap();
+            write!(out, "{}", control.escape_debug())?;
+            rest = &rest[index + control.len_utf8()..];
+        }
+        out.write_all(rest.as_bytes())?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        if matches!(self, Self::Rows) {
+            out.flush()?;
+            // Older owners omit start, limit and count.
+            let mut separator = "";
+            for key in ["start", "limit", "count", "total", "viewport", "next"] {
+                if let Some(field) = value.get(key) {
+                    write!(metadata, "{separator}{key}={field}")?;
+                    separator = " ";
+                }
+            }
+            writeln!(metadata)?;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn write(out: &mut impl Write, reply: &str, names_only: bool) -> anyhow::Result<()> {
     if names_only {
@@ -66,5 +123,24 @@ mod tests {
         out.clear();
         write(&mut out, input, true).unwrap();
         assert_eq!(out, b"content\nempty\n");
+    }
+
+    #[test]
+    fn capture_keeps_literal_content_and_separates_metadata() {
+        let mut out = Vec::new();
+        let mut meta = Vec::new();
+        let reply = r#"{"content":"content:\n  C:\\it's\t日本語\u001b\n","total":4,"start":2,"count":2,"limit":10,"next":null,"viewport":1}"#;
+        Capture::Rows.write(&mut out, &mut meta, reply).unwrap();
+        assert_eq!(out, "content:\n  C:\\it's\t日本語\\u{1b}\n".as_bytes());
+        assert_eq!(
+            meta,
+            b"start=2 limit=10 count=2 total=4 viewport=1 next=null\n"
+        );
+        out.clear();
+        meta.clear();
+        Capture::Text
+            .write(&mut out, &mut meta, r#"{"content":""}"#)
+            .unwrap();
+        assert!(out.is_empty() && meta.is_empty());
     }
 }

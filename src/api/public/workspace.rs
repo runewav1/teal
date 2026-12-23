@@ -256,10 +256,19 @@ mod tests {
         }
         let id = format!("pane:{}", first.get());
         let (page, _) = call("terminal.rows", json!({"id":id,"limit":2}))?;
+        assert_eq!(page["start"], 0);
+        assert_eq!(page["limit"], 2);
+        assert_eq!(page["count"], 2);
         assert_eq!(page["next"], 2);
+        let last = page["total"].as_u64().unwrap() - 1;
+        let (tail, _) = call("terminal.rows", json!({"id":id,"start":last}))?;
+        assert_eq!(tail["limit"], 100);
+        assert_eq!(tail["count"], 1);
+        assert!(tail["next"].is_null());
         assert!(call("terminal.rows", json!({"id":id,"limit":0})).is_err());
         let (end, _) = call("terminal.rows", json!({"id":id,"start":usize::MAX}))?;
         assert!(end["next"].is_null());
+        assert_eq!(end["count"], 0);
         assert_eq!(end["content"], "");
         let (_, scroll) = call("terminal.scroll", json!({"id":id,"to":{"delta":-3}}))?;
         assert!(

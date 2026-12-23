@@ -64,13 +64,25 @@ fn page_size() -> usize {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Page {
+struct Pagination {
+    /// Requested zero-based first physical row.
+    start: usize,
+    /// Requested maximum number of rows.
+    limit: usize,
+    /// Physical rows covered, including blank rows.
+    count: usize,
     /// Retained rows including the active screen.
     total: usize,
     /// First visible row.
     viewport: usize,
     /// Pass as start for the next page. Live output can shift offsets.
     next: Option<usize>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Page {
+    #[serde(flatten)]
+    page: Pagination,
     /// Physical rows separated by newlines. Trailing blank rows are omitted.
     content: String,
 }
@@ -158,9 +170,14 @@ impl Resources<'_> {
             |request: Rows| {
                 let page = terminal(&request.id)?.rows(request.start, request.limit)?;
                 Ok(Page {
-                    total: page.total,
-                    viewport: page.viewport,
-                    next: page.next,
+                    page: Pagination {
+                        start: request.start,
+                        limit: request.limit,
+                        count: page.total.saturating_sub(request.start).min(request.limit),
+                        total: page.total,
+                        viewport: page.viewport,
+                        next: page.next,
+                    },
                     content: page.content,
                 })
             },

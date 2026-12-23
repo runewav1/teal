@@ -61,10 +61,13 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
     } else if json && query.operation == Operation::List {
         query.operation = Operation::Describe;
     }
+    let capture = format::pretty::Capture::for_operation(&query.operation);
     let reply = request(query, pid, service)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     if json {
         writeln!(out, "{reply}")?;
+    } else if let Some(capture) = capture {
+        capture.write(&mut out, &mut io::stderr().lock(), &reply)?;
     } else {
         format::pretty::write(&mut out, &reply, quiet)?;
     }
