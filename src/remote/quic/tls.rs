@@ -120,7 +120,7 @@ fn transport(streams: u32) -> Arc<quinn::TransportConfig> {
     // Shorten the ACK-delay component of Quinn's probe timeout on supporting
     // peers. Keep ACKs every other packet and immediate ACKs on reordering.
     let mut acks = quinn::AckFrequencyConfig::default();
-    acks.max_ack_delay(Some(Duration::from_millis(5)))
+    acks.max_ack_delay(Some(Duration::from_millis(1)))
         .reordering_threshold(1u32.into());
     config
         .ack_frequency_config(Some(acks))

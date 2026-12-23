@@ -58,6 +58,14 @@ receives that frame. This measures delivery through QUIC loss recovery,
 excluding owner dispatch, PTY and rendering. The relay sees packet direction
 only, so unrelated QUIC control traffic can occasionally consume a drop.
 
+The benchmark holds the same 1 ms timer resolution as a live QUIC peer or
+listener. On Windows, Tokio's timed parking follows the system timer tick:
+without that request a 5 ms wait takes about 15.6 ms unless another program
+already raised resolution. The transport also requests a 1 ms maximum ACK
+delay while retaining the default acknowledgement threshold and immediate
+ACKs on reordering. Running this test beside other processes can change the
+baseline; release-mode comparisons are the meaningful ones.
+
 ## Service-host control
 
 On the Unix service host, with the same `teal` and `python3` on `PATH`, run:

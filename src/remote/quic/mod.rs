@@ -8,6 +8,7 @@ pub(crate) mod identity;
 mod server;
 mod store;
 mod stream;
+mod timer;
 mod tls;
 
 pub(crate) use authorizer::Authorizer;

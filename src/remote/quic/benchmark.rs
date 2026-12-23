@@ -64,6 +64,7 @@ async fn connect_via(
 #[test]
 #[ignore = "release-mode QUIC recovery of an isolated lost interrupt"]
 fn lost_interrupt() -> Result<()> {
+    let _timer = super::timer::Resolution::acquire();
     runtime()?.block_on(async {
         timeout(Duration::from_secs(15), async {
             let drop_next = Arc::new(AtomicBool::new(false));
@@ -106,6 +107,7 @@ fn lost_interrupt() -> Result<()> {
 #[test]
 #[ignore = "release-mode QUIC input latency under load"]
 fn loaded_input() -> Result<()> {
+    let _timer = super::timer::Resolution::acquire();
     for scheduled in [false, true] {
         runtime()?.block_on(async {
             timeout(Duration::from_secs(30), loaded_roundtrips(scheduled)).await?
@@ -180,6 +182,7 @@ async fn loaded_roundtrips(scheduled: bool) -> Result<()> {
 #[test]
 #[ignore = "release-mode QUIC transport benchmark"]
 fn loopback_stream() -> Result<()> {
+    let _timer = super::timer::Resolution::acquire();
     let rt = runtime()?;
     let setup = async {
         let (client, server) = connect().await?;

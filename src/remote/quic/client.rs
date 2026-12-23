@@ -21,6 +21,7 @@ pub(crate) struct Channel {
     _stop: stream::Stop,
     _peer: Arc<Peer>,
     connection: quinn::Connection,
+    _timer: super::timer::Resolution,
 }
 
 impl Channel {
@@ -69,6 +70,7 @@ struct Peer {
     server: Cert,
     identity: Identity,
     connection: tokio::sync::Mutex<Option<quinn::Connection>>,
+    _timer: super::timer::Resolution,
 }
 
 impl Peer {
@@ -88,6 +90,7 @@ impl Peer {
             server,
             identity,
             connection: tokio::sync::Mutex::new(None),
+            _timer: super::timer::Resolution::acquire(),
         });
         pool.push(Arc::downgrade(&peer));
         peer
@@ -160,6 +163,7 @@ async fn open(
                 _stop: stop,
                 _peer: peer.clone(),
                 connection: conn.clone(),
+                _timer: super::timer::Resolution::acquire(),
             }),
         })
     })

@@ -20,6 +20,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Accepts QUIC attachments from clients authorized by `Authorizer`.
 pub(crate) struct Listener {
     endpoint: quinn::Endpoint,
+    _timer: super::timer::Resolution,
 }
 
 impl Listener {
@@ -34,6 +35,7 @@ impl Listener {
         let endpoint = quinn::Endpoint::server(config, address)?;
         let listener = Self {
             endpoint: endpoint.clone(),
+            _timer: super::timer::Resolution::acquire(),
         };
         tokio::spawn(async move {
             let connections = Arc::new(Semaphore::new(16));
