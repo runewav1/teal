@@ -417,7 +417,7 @@ impl Workspace {
         let Some(at) = self
             .tabs
             .get(index)
-            .and_then(|tab| tab.tree.locate(&first_tiled_leaf(tab)?))
+            .and_then(|tab| tab.tree.locate(&first_tiled_leaf(tab, &self.follow)?))
         else {
             return Err(session);
         };
@@ -551,11 +551,11 @@ impl Workspace {
         };
         state.follow = true;
         state.z = z;
+        self.follow.insert(id, state);
         // Remember a tiled focus for this tab so switching away is sensible.
-        if let Some(fallback) = first_tiled_leaf(tab) {
+        if let Some(fallback) = first_tiled_leaf(tab, &self.follow) {
             tab.focused = fallback;
         }
-        self.follow.insert(id, state);
         self.focused = id;
         true
     }
@@ -824,6 +824,7 @@ impl Workspace {
         self.is_floating(self.focused)
             || !self.last_tile(tab, self.focused)
             || self.replacement_float(tab).is_some()
+            || !self.follow.is_empty()
     }
 
     pub fn close_surface(&mut self) -> CloseResult {
@@ -997,19 +998,37 @@ impl Workspace {
         }
         let tab = self.tabs.remove(index);
         self.tab_history.retain(|&id| id != tab.id);
-        for id in tab.tree.iter().map(|(_, id)| *id) {
-            if !self.follow.contains_key(&id) {
-                self.panes.remove(&id);
-            }
-        }
         if index == self.active_tab {
             self.active_tab = self.active_tab.min(self.tabs.len() - 1);
             self.remember_active_tab();
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
+        // A follow pane still needs a tree leaf when its original tab goes
+        // away, so it can later be unfollowed or become the last tile.
+        let destination = &mut self.tabs[self.active_tab];
+        let zoomed = destination
+            .tree
+            .zoomed()
+            .and_then(|h| destination.tree.view(h))
+            .copied();
+        for (_, &id) in tab.tree.iter() {
+            if self.follow.contains_key(&id) {
+                destination.tree = destination.tree.split(
+                    Handle::ROOT,
+                    Direction::Right,
+                    0.5,
+                    &SplitTree::new(id),
+                );
+            } else {
+                self.panes.remove(&id);
+            }
+        }
+        if let Some(id) = zoomed {
+            destination.tree.zoom(destination.tree.locate(&id));
+        }
         if !self.panes.contains_key(&self.focused) {
-            self.focused = self.tabs[self.active_tab].focused;
+            self.focused = destination.focused;
         }
         CloseResult::Closed
     }
@@ -1030,43 +1049,34 @@ impl Workspace {
     }
 
     fn close_pane(&mut self, id: PaneId) -> CloseResult {
-        if !self.panes.contains_key(&id) {
+        let Some(index) = self.tab_index_of_pane(id) else {
             return CloseResult::Unchanged;
-        }
+        };
 
-        // Follow float: remove from follow and owning tree.
         if self.follow.remove(&id).is_some() {
-            if let Some(index) = self.tab_index_of_pane(id) {
-                let tab = &mut self.tabs[index];
-                if let Some(handle) = tab.tree.locate(&id) {
-                    if tab.tree.iter().count() <= 1 {
-                        // Last leaf on that tab: close the tab if others exist.
-                        self.panes.remove(&id);
-                        return self.close_tab_at(index);
-                    }
-                    tab.tree = tab.tree.remove(handle);
-                }
-            }
+            let tree = &mut self.tabs[index].tree;
+            *tree = tree.remove(tree.locate(&id).unwrap());
             self.panes.remove(&id);
             if self.focused == id {
                 self.focused = self.tabs[self.active_tab].focused;
             }
-            return if self.panes.is_empty() {
-                CloseResult::Empty
-            } else {
-                CloseResult::Closed
-            };
+            return CloseResult::Closed;
         }
 
-        let Some(index) = self.tab_index_of_pane(id) else {
-            return CloseResult::Unchanged;
-        };
         let tab = &self.tabs[index];
         if !tab.floating.contains_key(&id) && self.last_tile(tab, id) {
-            let Some(replacement) = self.replacement_float(tab) else {
+            if let Some(replacement) = self.replacement_float(tab) {
+                self.tabs[index].floating.remove(&replacement);
+            } else if self.tabs.len() == 1
+                && let Some((&replacement, _)) = self
+                    .follow
+                    .iter()
+                    .max_by_key(|(id, state)| (state.z, id.get()))
+            {
+                self.follow.remove(&replacement);
+            } else {
                 return self.close_tab_at(index);
-            };
-            self.tabs[index].floating.remove(&replacement);
+            }
         }
 
         let action_origin = self
@@ -1151,7 +1161,7 @@ impl Workspace {
         if !floating.contains(&self.focused) {
             return Some(self.focused);
         }
-        first_tiled_leaf(tab)
+        first_tiled_leaf(tab, &self.follow)
     }
 
     fn focused_slot_aspect(&self) -> f32 {
@@ -1279,11 +1289,11 @@ pub enum CloseResult {
     Empty,
 }
 
-fn first_tiled_leaf(tab: &Tab) -> Option<PaneId> {
+fn first_tiled_leaf(tab: &Tab, follow: &HashMap<PaneId, FloatingState>) -> Option<PaneId> {
     tab.tree
         .iter()
         .map(|(_, id)| *id)
-        .find(|id| !tab.floating.contains_key(id))
+        .find(|id| !tab.floating.contains_key(id) && !follow.contains_key(id))
 }
 
 fn prune_floating(tree: &SplitTree<PaneId>, floating: &HashSet<PaneId>) -> SplitTree<PaneId> {
@@ -1453,6 +1463,57 @@ mod tests {
         assert_eq!(workspace.close_pane_id(second), CloseResult::Closed);
         assert_eq!(workspace.focused_id(), first);
         assert!(!workspace.is_floating(first));
+        assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
+    }
+
+    #[test]
+    fn follow_survives_its_tab_then_replaces_the_last_tile() {
+        let mut workspace = Workspace::new(shell());
+        let follow = workspace.new_floating_pane(shell()).unwrap();
+        assert!(workspace.toggle_float_follow());
+        let next = workspace.new_tab(shell(), true);
+        workspace.focus(PaneId::FIRST);
+        assert_eq!(workspace.close_surface(), CloseResult::Closed);
+        assert_eq!(workspace.tab_count(), 1);
+        assert_eq!(workspace.focused_id(), next);
+        assert!(workspace.follow.contains_key(&follow));
+        assert_eq!(workspace.tab_index_of_pane(follow), Some(0));
+        assert_eq!(workspace.close_surface(), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), follow);
+        assert!(!workspace.is_floating(follow));
+        assert_eq!(workspace.tabs[0].tree.view(Handle::ROOT), Some(&follow));
+        assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
+    }
+
+    #[test]
+    fn local_float_takes_priority_over_a_follow_from_another_tab() {
+        let mut workspace = Workspace::new(shell());
+        let follow = workspace.new_floating_pane(shell()).unwrap();
+        assert!(workspace.toggle_float_follow());
+        let tile = workspace.new_tab(shell(), true);
+        let local = workspace.new_floating_pane(shell()).unwrap();
+        workspace.focus(tile);
+        assert_eq!(workspace.close_surface(), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), local);
+        assert_eq!(workspace.tab_count(), 2);
+        assert!(workspace.follow.contains_key(&follow));
+        assert_eq!(workspace.close_pane_id(local), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), PaneId::FIRST);
+        assert_eq!(workspace.tab_count(), 1);
+        workspace.focus(follow);
+        assert!(workspace.toggle_float_follow());
+        assert!(workspace.tabs[0].floating.contains_key(&follow));
+    }
+
+    #[test]
+    fn closing_a_follow_restores_tiled_focus_even_when_it_was_the_first_leaf() {
+        let mut workspace = Workspace::new(shell());
+        let tile = workspace.new_split(SplitDirection::Right, shell()).unwrap();
+        workspace.focus(PaneId::FIRST);
+        assert!(workspace.toggle_float());
+        assert!(workspace.toggle_float_follow());
+        assert_eq!(workspace.close_surface(), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), tile);
         assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
     }
 
