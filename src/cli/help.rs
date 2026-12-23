@@ -184,10 +184,11 @@ Outside a pane, the resident owner's focused pane is selected. Use --service for
 the headless owner, where context is null until a PTY is selected.
 List shows resources and methods; -q prints names and --json includes schemas.
 Calls take one JSON object, inline, from @FILE, or from stdin with -.
-terminal.read and terminal.rows print just text to stdout. terminal.rows sends
+terminal.read and terminal.rows print just text to stdout. terminal.search
+prints each matching row number, a tab and its text. Both paged methods send
 start, limit, count, total, viewport and next to stderr as key=value pairs.
-With --json, one object on stdout contains content and any page fields.
-Use next as the next start until null. Count includes trailing blank rows.
+With --json, one object on stdout contains content or matches and page fields.
+Count includes blank rows. Follow next until null, even on pages without matches.
 Single-terminal calls use context by default. Override it with --self, --target
 or an id in the argument object. For unattended scripts, use an explicit ID
 from terminal.list to keep the target stable across focus changes.
@@ -202,6 +203,7 @@ to return a binding, paste, paste_path, or copy result on successful exit.
   teal +api call action.run '{\"id\":\"new_split:right\"}'
   teal +api call terminal.read
   teal +api call terminal.rows '{\"start\":0,\"limit\":50}'
+  teal +api --json call terminal.search '{\"query\":\"error\",\"ignore_case\":true}'
   teal +api call terminal.scroll '{\"to\":{\"delta\":-10}}'
   teal +api --target=pane:1 call terminal.key '{\"key\":\"enter\"}'
   teal +api call terminal.paste '{\"id\":\"pane:1\",\"text\":\"hello\"}'

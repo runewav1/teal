@@ -8,6 +8,7 @@ use std::io::{self, Write};
 pub(crate) enum Capture {
     Text,
     Rows,
+    Search,
 }
 
 impl Capture {
@@ -18,6 +19,7 @@ impl Capture {
         match method.as_str() {
             "terminal.read" | "terminal.format" => Some(Self::Text),
             "terminal.rows" => Some(Self::Rows),
+            "terminal.search" => Some(Self::Search),
             _ => None,
         }
     }
@@ -29,22 +31,25 @@ impl Capture {
         reply: &str,
     ) -> anyhow::Result<()> {
         let value: Value = serde_json::from_str(reply)?;
-        let text = value["content"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing terminal content"))?;
-        // Preserve paths, quotes, tabs and indentation. Never replay control sequences.
-        let mut rest = text;
-        while let Some(index) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
-            out.write_all(&rest.as_bytes()[..index])?;
-            let control = rest[index..].chars().next().unwrap();
-            write!(out, "{}", control.escape_debug())?;
-            rest = &rest[index + control.len_utf8()..];
+        use anyhow::Context;
+        if matches!(self, Self::Search) {
+            for item in value["matches"]
+                .as_array()
+                .context("missing search matches")?
+            {
+                let row = item["row"].as_u64().context("missing match row")?;
+                write!(out, "{row}\t")?;
+                content(out, item["text"].as_str().context("missing match text")?)?;
+            }
+        } else {
+            content(
+                out,
+                value["content"]
+                    .as_str()
+                    .context("missing terminal content")?,
+            )?;
         }
-        out.write_all(rest.as_bytes())?;
-        if !text.is_empty() && !text.ends_with('\n') {
-            writeln!(out)?;
-        }
-        if matches!(self, Self::Rows) {
+        if !matches!(self, Self::Text) {
             out.flush()?;
             // Older owners omit start, limit and count.
             let mut separator = "";
@@ -58,6 +63,22 @@ impl Capture {
         }
         Ok(())
     }
+}
+
+/// Preserve paths, quotes, tabs and indentation. Never replay control sequences.
+fn content(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut rest = text;
+    while let Some(index) = rest.find(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+        out.write_all(&rest.as_bytes()[..index])?;
+        let control = rest[index..].chars().next().unwrap();
+        write!(out, "{}", control.escape_debug())?;
+        rest = &rest[index + control.len_utf8()..];
+    }
+    out.write_all(rest.as_bytes())?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write(out: &mut impl Write, reply: &str, names_only: bool) -> anyhow::Result<()> {
@@ -142,5 +163,14 @@ mod tests {
             .write(&mut out, &mut meta, r#"{"content":""}"#)
             .unwrap();
         assert!(out.is_empty() && meta.is_empty());
+        Capture::Search
+            .write(
+                &mut out,
+                &mut meta,
+                r#"{"matches":[{"row":7,"text":"  error"}],"next":9}"#,
+            )
+            .unwrap();
+        assert_eq!(out, b"7\t  error\n");
+        assert_eq!(meta, b"next=9\n");
     }
 }

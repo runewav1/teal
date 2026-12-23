@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 5;
+pub(super) const API_REVISION: u32 = 6;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {
@@ -127,6 +127,18 @@ mod tests {
             ("server.version", json!({"extra":true}), "bad_request"),
             ("terminal.inspect", json!([]), "bad_request"),
             ("terminal.format", json!({}), "bad_request"),
+            ("terminal.search", json!({"query":""}), "bad_request"),
+            ("terminal.search", json!({"query":"a\nb"}), "bad_request"),
+            (
+                "terminal.search",
+                json!({"query":"a","typo":1}),
+                "bad_request",
+            ),
+            (
+                "terminal.search",
+                json!({"query":"a","id":"pty:1"}),
+                "terminal_not_found",
+            ),
             ("terminal.paste", json!({"text":"hi"}), "bad_request"),
             (
                 "terminal.paste",
@@ -183,6 +195,13 @@ mod tests {
         })
         .unwrap();
         assert!(descriptions["server.version"]["output_schema"].is_object());
+        let search = &descriptions["terminal.search"];
+        assert_eq!(search["input_schema"]["required"], json!(["query"]));
+        assert_eq!(
+            search["input_schema"]["properties"]["limit"]["default"],
+            100
+        );
+        assert!(search["output_schema"]["properties"]["next"].is_object());
         for key in snapshot.as_object().unwrap().keys() {
             assert!(descriptions[key]["schema"].is_object());
         }

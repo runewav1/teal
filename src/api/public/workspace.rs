@@ -260,6 +260,14 @@ mod tests {
         assert_eq!(page["limit"], 2);
         assert_eq!(page["count"], 2);
         assert_eq!(page["next"], 2);
+        let (search, _) = call(
+            "terminal.search",
+            json!({"id":id,"query":"nonexistent","limit":2}),
+        )?;
+        assert_eq!(search["matches"], json!([]));
+        for field in ["start", "limit", "count", "total", "viewport", "next"] {
+            assert_eq!(search[field], page[field]);
+        }
         let last = page["total"].as_u64().unwrap() - 1;
         let (tail, _) = call("terminal.rows", json!({"id":id,"start":last}))?;
         assert_eq!(tail["limit"], 100);

@@ -87,10 +87,32 @@ pub(crate) struct Modes {
 }
 
 pub(crate) struct Page {
+    pub start: usize,
+    pub limit: usize,
     pub total: usize,
     pub viewport: usize,
-    pub next: Option<usize>,
     pub content: String,
+}
+
+impl Page {
+    /// Match once per physical row, after releasing the terminal lock.
+    pub(crate) fn matches(
+        &self,
+        query: &str,
+        ignore_case: bool,
+    ) -> impl Iterator<Item = (usize, &str)> {
+        let lower = ignore_case.then(|| query.to_lowercase());
+        self.content
+            .split('\n')
+            .enumerate()
+            .filter_map(move |(offset, text)| {
+                let found = match &lower {
+                    Some(needle) => text.to_lowercase().contains(needle),
+                    None => text.contains(query),
+                };
+                found.then_some((self.start + offset, text))
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -198,11 +220,11 @@ impl<'a> TerminalRef<'a> {
             "bad_request: limit must be 1..=1000"
         );
         let (bar, content) = self.session.capture_rows(start, limit)?;
-        let end = start.saturating_add(limit);
         Ok(Page {
+            start,
+            limit,
             total: bar.total,
             viewport: bar.offset,
-            next: (end < bar.total).then_some(end),
             content,
         })
     }
@@ -329,6 +351,21 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_preserves_row_numbers_and_original_text() {
+        let page = Page {
+            start: 40,
+            limit: 4,
+            total: 45,
+            viewport: 30,
+            content: "Öl\n\nöl öl\n日本語".into(),
+        };
+        assert!(page.matches("öl", false).eq([(42, "öl öl")]));
+        assert!(page.matches("öl", true).eq([(40, "Öl"), (42, "öl öl")]));
+        assert!(page.matches("日本", false).eq([(43, "日本語")]));
+        assert!(page.matches("missing", false).next().is_none());
+    }
 
     #[test]
     fn ordered_parts_use_terminal_modes() {

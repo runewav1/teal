@@ -10,7 +10,7 @@ mod workspace;
 
 pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission};
 pub(crate) use terminal::{
-    InputPart, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,
+    InputPart, Page, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,
 };
 pub(crate) use workspace::{PaneView, TabInfo, TabView, WorkspaceRef, WorkspaceView};
 

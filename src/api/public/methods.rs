@@ -1,6 +1,6 @@
 //! Server and terminal methods on the public API surface.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,34 @@ fn page_size() -> usize {
     100
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    #[serde(flatten)]
+    rows: Rows,
+    /// Nonempty literal text. Matches cannot span physical rows.
+    #[schemars(length(min = 1))]
+    query: String,
+    /// Compare Unicode lowercase forms. Original text is returned.
+    #[serde(default)]
+    ignore_case: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RowMatch {
+    /// Absolute zero-based row, usable with terminal.scroll.
+    row: usize,
+    text: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SearchResult {
+    #[serde(flatten)]
+    page: Pagination,
+    /// Each matching row appears once. Follow next even if this array is empty.
+    matches: Vec<RowMatch>,
+}
+
 #[derive(Serialize, JsonSchema)]
 struct Pagination {
     /// Requested zero-based first physical row.
@@ -77,6 +105,21 @@ struct Pagination {
     viewport: usize,
     /// Pass as start for the next page. Live output can shift offsets.
     next: Option<usize>,
+}
+
+impl From<&private::Page> for Pagination {
+    fn from(page: &private::Page) -> Self {
+        let count = page.total.saturating_sub(page.start).min(page.limit);
+        let end = page.start + count;
+        Self {
+            start: page.start,
+            limit: page.limit,
+            count,
+            total: page.total,
+            viewport: page.viewport,
+            next: (end < page.total).then_some(end),
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -170,15 +213,31 @@ impl Resources<'_> {
             |request: Rows| {
                 let page = terminal(&request.id)?.rows(request.start, request.limit)?;
                 Ok(Page {
-                    page: Pagination {
-                        start: request.start,
-                        limit: request.limit,
-                        count: page.total.saturating_sub(request.start).min(request.limit),
-                        total: page.total,
-                        viewport: page.viewport,
-                        next: page.next,
-                    },
+                    page: Pagination::from(&page),
                     content: page.content,
+                })
+            },
+        )?;
+        self.method(
+            "terminal.search",
+            "Find literal text in one page of physical rows without moving the viewport",
+            |search: Search| {
+                ensure!(
+                    !search.query.is_empty() && !search.query.contains(['\r', '\n']),
+                    "bad_request: query must be nonempty single-line text"
+                );
+                let rows = search.rows;
+                let page = terminal(&rows.id)?.rows(rows.start, rows.limit)?;
+                let matches = page
+                    .matches(&search.query, search.ignore_case)
+                    .map(|(row, text)| RowMatch {
+                        row,
+                        text: text.to_owned(),
+                    })
+                    .collect();
+                Ok(SearchResult {
+                    page: Pagination::from(&page),
+                    matches,
                 })
             },
         )?;
