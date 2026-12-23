@@ -261,6 +261,7 @@ pub(crate) fn available(
                 index <= tab_count && index - 1 != active_tab
             }
             Action::ToggleFloatFollow => workspace.is_floating(focused),
+            Action::CloseSurface => workspace.can_close_surface(),
             _ => true,
         }
 }

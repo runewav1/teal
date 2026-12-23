@@ -817,10 +817,20 @@ impl Workspace {
         true
     }
 
-    /// Close the focused surface. Returns [`CloseResult`].
+    /// A close shortcut must leave a terminal in the grid. A child exiting
+    /// on its own goes through `close_pane_id` and may end the tab.
+    pub(crate) fn can_close_surface(&self) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        self.is_floating(self.focused)
+            || !self.last_tile(tab, self.focused)
+            || self.replacement_float(tab).is_some()
+    }
+
     pub fn close_surface(&mut self) -> CloseResult {
-        let id = self.focused;
-        self.close_pane(id)
+        if !self.can_close_surface() {
+            return CloseResult::Unchanged;
+        }
+        self.close_pane(self.focused)
     }
 
     /// Close the pane identified by `id`.
@@ -1004,6 +1014,21 @@ impl Workspace {
         CloseResult::Closed
     }
 
+    fn last_tile(&self, tab: &Tab, id: PaneId) -> bool {
+        tab.tree
+            .iter()
+            .all(|(_, &other)| other == id || self.floating_state(tab, other).is_some())
+    }
+
+    /// Temporary action surfaces cannot take over the terminal grid.
+    fn replacement_float(&self, tab: &Tab) -> Option<PaneId> {
+        tab.floating
+            .iter()
+            .filter(|(id, _)| self.panes[id].session.action.is_none())
+            .max_by_key(|(id, state)| (state.z, id.get()))
+            .map(|(&id, _)| id)
+    }
+
     fn close_pane(&mut self, id: PaneId) -> CloseResult {
         if !self.panes.contains_key(&id) {
             return CloseResult::Unchanged;
@@ -1036,10 +1061,12 @@ impl Workspace {
         let Some(index) = self.tab_index_of_pane(id) else {
             return CloseResult::Unchanged;
         };
-        let only_leaf = self.tabs[index].tree.iter().count() <= 1;
-        if only_leaf {
-            self.panes.remove(&id);
-            return self.close_tab_at(index);
+        let tab = &self.tabs[index];
+        if !tab.floating.contains_key(&id) && self.last_tile(tab, id) {
+            let Some(replacement) = self.replacement_float(tab) else {
+                return self.close_tab_at(index);
+            };
+            self.tabs[index].floating.remove(&replacement);
         }
 
         let action_origin = self
@@ -1047,11 +1074,13 @@ impl Workspace {
             .and_then(|session| session.action.as_ref())
             .map(|action| action.origin);
         let tab = &self.tabs[index];
-        let next = (tab.focused == id).then(|| {
+        let next = if tab.focused == id {
             action_origin
                 .filter(|origin| tab.tree.locate(origin).is_some())
                 .or_else(|| self.close_neighbor(tab, id))
-        });
+        } else {
+            None
+        };
         let tab = &mut self.tabs[index];
         tab.floating.remove(&id);
         if let Some(handle) = tab.tree.locate(&id) {
@@ -1059,9 +1088,7 @@ impl Workspace {
         }
         self.panes.remove(&id);
         if let Some(next) = next {
-            tab.focused = next
-                .or_else(|| tab.tree.iter().map(|(_, id)| *id).next())
-                .expect("tree still has a leaf");
+            tab.focused = next;
         }
         if self.focused == id {
             let focused = tab.focused;
@@ -1397,6 +1424,36 @@ mod tests {
             vec!["/bin/sh".into()]
         };
         Session::spawn_headless(80, 24, sender, &Default::default(), Some(&command)).unwrap()
+    }
+
+    #[test]
+    fn close_shortcut_preserves_the_last_tile_but_shell_exit_can_end_it() {
+        let mut workspace = Workspace::new(shell());
+        assert!(!workspace.can_close_surface());
+        assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
+        assert_eq!(workspace.focused_id(), PaneId::FIRST);
+        let second = workspace.new_tab(shell(), true);
+        assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
+        assert_eq!(workspace.close_pane_id(second), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), PaneId::FIRST);
+        assert_eq!(workspace.close_pane_id(PaneId::FIRST), CloseResult::Empty);
+    }
+
+    #[test]
+    fn last_tile_is_replaced_by_the_topmost_local_float() {
+        let mut workspace = Workspace::new(shell());
+        let first = workspace.new_floating_pane(shell()).unwrap();
+        let second = workspace.new_floating_pane(shell()).unwrap();
+        workspace.focus(PaneId::FIRST);
+        assert!(workspace.can_close_surface());
+        assert_eq!(workspace.close_surface(), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), second);
+        assert!(!workspace.is_floating(second));
+        assert!(workspace.is_floating(first));
+        assert_eq!(workspace.close_pane_id(second), CloseResult::Closed);
+        assert_eq!(workspace.focused_id(), first);
+        assert!(!workspace.is_floating(first));
+        assert_eq!(workspace.close_surface(), CloseResult::Unchanged);
     }
 
     #[test]
