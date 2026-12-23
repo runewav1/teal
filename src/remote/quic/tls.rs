@@ -116,7 +116,14 @@ pub(super) fn check_peer(connection: &quinn::Connection, allowed: &[Cert]) -> Re
 
 fn transport(streams: u32) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
+    // An isolated lost keystroke has no following packets to reveal the loss.
+    // Shorten the ACK-delay component of Quinn's probe timeout on supporting
+    // peers. Keep ACKs every other packet and immediate ACKs on reordering.
+    let mut acks = quinn::AckFrequencyConfig::default();
+    acks.max_ack_delay(Some(Duration::from_millis(5)))
+        .reordering_threshold(1u32.into());
     config
+        .ack_frequency_config(Some(acks))
         .max_concurrent_uni_streams(0u32.into())
         .max_concurrent_bidi_streams(streams.into())
         .datagram_receive_buffer_size(None)

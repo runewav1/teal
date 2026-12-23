@@ -46,6 +46,18 @@ directions. They exclude the PTY, process signal handling and rendering.
 Compare repeated runs on an idle machine; this is a latency probe, not a
 guarantee of how quickly a remote program will stop.
 
+## Isolated input loss
+
+```sh
+cargo test --release --lib remote::quic::benchmark::lost_interrupt -- --ignored --exact --nocapture
+```
+
+A loopback UDP relay drops the next viewer datagram after a quiet interval
+before each of 21 Ctrl+C frames. No further input is sent until the peer
+receives that frame. This measures delivery through QUIC loss recovery,
+excluding owner dispatch, PTY and rendering. The relay sees packet direction
+only, so unrelated QUIC control traffic can occasionally consume a drop.
+
 ## Service-host control
 
 On the Unix service host, with the same `teal` and `python3` on `PATH`, run:

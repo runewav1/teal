@@ -1,6 +1,8 @@
 //! Loopback control for the synchronous stream adapters, without a PTY.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -17,6 +19,12 @@ const WARMUP: usize = 10;
 const CHUNKS: [usize; 2] = [4096, crate::session::PTY_READ_SIZE];
 
 async fn connect() -> Result<(quinn::Connection, quinn::Connection)> {
+    connect_via(None).await
+}
+
+async fn connect_via(
+    loss: Option<(&mut tokio::task::JoinSet<()>, Arc<AtomicBool>)>,
+) -> Result<(quinn::Connection, quinn::Connection)> {
     let host = Identity::generate()?;
     let peer = Identity::generate()?;
     let allowed = Authorizer::default();
@@ -24,14 +32,73 @@ async fn connect() -> Result<(quinn::Connection, quinn::Connection)> {
     let addr = "127.0.0.1:0".parse()?;
     let server = quinn::Endpoint::server(tls::server(&host, &allowed)?, addr)?;
     let client = quinn::Endpoint::client(addr)?;
-    let outbound = client.connect_with(
-        tls::client(&peer, &host.cert)?,
-        server.local_addr()?,
-        SERVER_NAME,
-    )?;
+    let mut destination = server.local_addr()?;
+    if let Some((tasks, drop_next)) = loss {
+        let relay = tokio::net::UdpSocket::bind(addr).await?;
+        let host = destination;
+        destination = relay.local_addr()?;
+        let viewer = client.local_addr()?;
+        tasks.spawn(async move {
+            let mut buf = vec![0; 65536];
+            while let Ok((len, from)) = relay.recv_from(&mut buf).await {
+                let to = if from == host {
+                    viewer
+                } else if from == viewer && !drop_next.swap(false, Ordering::Relaxed) {
+                    host
+                } else {
+                    continue;
+                };
+                if relay.send_to(&buf[..len], to).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let outbound =
+        client.connect_with(tls::client(&peer, &host.cert)?, destination, SERVER_NAME)?;
     let (tx, rx) = tokio::try_join!(outbound, async { server.accept().await.unwrap().await })?;
     tls::check_peer(&tx, &[host.cert])?;
     Ok((tx, rx))
+}
+
+#[test]
+#[ignore = "release-mode QUIC recovery of an isolated lost interrupt"]
+fn lost_interrupt() -> Result<()> {
+    runtime()?.block_on(async {
+        timeout(Duration::from_secs(15), async {
+            let drop_next = Arc::new(AtomicBool::new(false));
+            let mut tasks = tokio::task::JoinSet::new();
+            let (client, server) = connect_via(Some((&mut tasks, drop_next.clone()))).await?;
+            let (mut tx, _rx) = client.open_bi().await?;
+            tx.write_all(b"!").await?;
+            let (_ack, mut input) = server.accept_bi().await?;
+            input.read_exact(&mut [0]).await?;
+            let mut interrupt = Vec::new();
+            crate::attachment::write_request(
+                &mut interrupt,
+                crate::attachment::ViewerRequest::Input(b"\x03".as_slice().into()),
+            )?;
+            let mut frame = vec![0; interrupt.len()];
+            let mut times = [Duration::ZERO; 21];
+            for i in 0..WARMUP + times.len() {
+                // Let delayed ACKs and MTU discovery settle before dropping
+                // one viewer datagram. No later key can trigger loss recovery.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                drop_next.store(i >= WARMUP, Ordering::Relaxed);
+                let start = Instant::now();
+                tx.write_all(&interrupt).await?;
+                input.read_exact(&mut frame).await?;
+                ensure!(frame == interrupt && !drop_next.load(Ordering::Relaxed));
+                if i >= WARMUP {
+                    times[i - WARMUP] = start.elapsed();
+                }
+            }
+            times.sort_unstable();
+            println!("lost ctrl-c p50={:?} p95={:?}", times[10], times[19]);
+            anyhow::Ok(())
+        })
+        .await?
+    })
 }
 
 /// Race a pane against a second pane pasting and a concurrent file download.
