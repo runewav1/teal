@@ -1046,15 +1046,20 @@ impl Workspace {
             .session(id)
             .and_then(|session| session.action.as_ref())
             .map(|action| action.origin);
+        let tab = &self.tabs[index];
+        let next = (tab.focused == id).then(|| {
+            action_origin
+                .filter(|origin| tab.tree.locate(origin).is_some())
+                .or_else(|| self.close_neighbor(tab, id))
+        });
         let tab = &mut self.tabs[index];
         tab.floating.remove(&id);
         if let Some(handle) = tab.tree.locate(&id) {
             tab.tree = tab.tree.remove(handle);
         }
         self.panes.remove(&id);
-        if tab.focused == id {
-            tab.focused = action_origin
-                .filter(|origin| tab.tree.locate(origin).is_some())
+        if let Some(next) = next {
+            tab.focused = next
                 .or_else(|| tab.tree.iter().map(|(_, id)| *id).next())
                 .expect("tree still has a leaf");
         }
@@ -1064,6 +1069,28 @@ impl Workspace {
             self.focused = focused;
         }
         CloseResult::Closed
+    }
+
+    /// Focus the branch expanding into the vacated split. Skip floating
+    /// siblings, walking up to the next split with a tiled alternative.
+    fn close_neighbor(&self, tab: &Tab, id: PaneId) -> Option<PaneId> {
+        let mut floating = self.floating_ids_for_tab(tab);
+        floating.remove(&id);
+        let tree = prune_floating(&tab.tree, &floating);
+        let target = tree.locate(&id)?;
+        fn sibling(tree: &SplitTree<PaneId>, at: Handle, target: Handle) -> Option<Handle> {
+            let crate::datastruct::split_tree::Node::Split(split) = tree.node(at)? else {
+                return None;
+            };
+            if split.left == target {
+                Some(split.right)
+            } else if split.right == target {
+                Some(split.left)
+            } else {
+                sibling(tree, split.left, target).or_else(|| sibling(tree, split.right, target))
+            }
+        }
+        first_leaf_at(&tree, sibling(&tree, Handle::ROOT, target)?)
     }
 
     fn alloc_pane(&mut self, session: Session) -> PaneId {
@@ -1361,6 +1388,34 @@ fn find_ancestor_split(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shell() -> Session {
+        let (sender, _) = std::sync::mpsc::channel();
+        let command = if cfg!(windows) {
+            vec!["cmd.exe".into(), "/d".into(), "/q".into()]
+        } else {
+            vec!["/bin/sh".into()]
+        };
+        Session::spawn_headless(80, 24, sender, &Default::default(), Some(&command)).unwrap()
+    }
+
+    #[test]
+    fn closing_nested_splits_retraces_the_visible_tree() {
+        let mut workspace = Workspace::new(shell());
+        let right = workspace.new_split(SplitDirection::Right, shell()).unwrap();
+        let lower = workspace.new_split(SplitDirection::Down, shell()).unwrap();
+        let float = workspace.new_floating_pane(shell()).unwrap();
+        workspace.focus(lower);
+        let left = workspace.new_split(SplitDirection::Left, shell()).unwrap();
+        assert_eq!(workspace.focused_id(), left);
+        workspace.close_surface();
+        assert_eq!(workspace.focused_id(), lower);
+        workspace.close_pane_id(lower);
+        assert_eq!(workspace.focused_id(), right);
+        workspace.close_surface();
+        assert_eq!(workspace.focused_id(), PaneId::FIRST);
+        assert!(workspace.is_floating(float));
+    }
 
     #[test]
     fn prune_removes_floating_leaves() {
