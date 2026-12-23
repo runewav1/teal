@@ -293,24 +293,27 @@ mod tests {
             anyhow::bail!("expected first pane to detach")
         };
         one.detach_viewer(&viewer);
-        let bytes = b"\x00\xffhello";
-        std::io::Write::write_all(&mut second.input, bytes)?;
-        loop {
+        // Both halves of the first attachment report detach. The second
+        // notification can race any subsequent operation on the other pane.
+        let next = || loop {
             match next()? {
                 OwnerRequest::Detach { id: PtyId(1), .. } => continue,
-                OwnerRequest::Control {
-                    id: PtyId(2),
-                    request: ViewerRequest::Input(input),
-                    reply,
-                    ..
-                } => {
-                    assert_eq!(&*input, bytes);
-                    reply.send(Ok(None)).unwrap();
-                    break;
-                }
-                _ => anyhow::bail!("expected input on second stream"),
+                request => break anyhow::Ok(request),
             }
-        }
+        };
+        let bytes = b"\x00\xffhello";
+        std::io::Write::write_all(&mut second.input, bytes)?;
+        let OwnerRequest::Control {
+            id: PtyId(2),
+            request: ViewerRequest::Input(input),
+            reply,
+            ..
+        } = next()?
+        else {
+            anyhow::bail!("expected input on second stream")
+        };
+        assert_eq!(&*input, bytes);
+        reply.send(Ok(None)).unwrap();
         assert!(!one.has_viewer());
         let source = dir.path().join("drop file.bin");
         std::fs::write(&source, bytes)?;
