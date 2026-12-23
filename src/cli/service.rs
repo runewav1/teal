@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::attachment::{PtyId, Selection, SessionName};
+#[cfg(unix)]
+use crate::attachment::Selection;
+use crate::attachment::{PtyId, SessionName};
 use crate::config::Config;
 use crate::control::{self, Server};
 use crate::session::{ServicePaneEvent, Session, SessionEvent, SessionEvents};
@@ -97,6 +99,10 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
         }
         #[cfg(unix)]
         ["bridge", "--v2", "--new-if-busy"] => return bridge(Selection::NewIfBusy),
+        #[cfg(unix)]
+        ["bridge", "--v2", "--resume", handle] => {
+            return bridge(Selection::Resume(handle.parse()?));
+        }
         [] => bail!("usage: teal +service"),
         [command, ..] => bail!("unknown +service command `{command}`"),
     }
@@ -381,42 +387,26 @@ fn run_child() -> Result<()> {
                             continue;
                         };
                         reap_exited(&mut panes);
-                        let create = matches!(&selection, Selection::NewIfBusy)
-                            && (panes.is_empty() || panes.values().any(|p| p.session.has_viewer()));
-                        let id = match selection {
-                            Selection::Existing(name) => sessions::select(&panes, name),
-                            Selection::NewIfBusy if create => {
-                                new_pane(&mut panes, &sender, &config, &mut last_id, grid, &state)
-                            }
-                            // No attached viewer: resume the most recently
-                            // allocated surviving session when no name was given.
-                            Selection::NewIfBusy => Ok(*panes.last_key_value().unwrap().0),
-                        };
-                        let result = id.and_then(|id| {
-                            let pane = panes.get_mut(&id).unwrap();
-                            let result = pane.session.deliver_attachment(
-                                (!create).then_some(&state),
-                                |bytes| {
-                                    let _ = progress.send(AttachProgress::Ready(bytes));
-                                },
-                                |attached| {
-                                    let max = crate::attachment::MAX_SNAPSHOT;
-                                    anyhow::ensure!(
-                                        attached.ready_len <= max
-                                            && attached.snapshot.len() - attached.ready_len <= max,
-                                        "terminal snapshot exceeds attachment limits"
-                                    );
-                                    let transfer = ticket.map(|key| (key, attached.viewer.clone()));
-                                    progress
-                                        .send(AttachProgress::Done(Ok((id, attached))))
-                                        .map_err(|_| {
-                                            anyhow::anyhow!("attachment worker disconnected")
-                                        })?;
-                                    pane.transfer = transfer;
-                                    Ok(())
-                                },
+                        let result = sessions::resolve(&panes, selection).and_then(|existing| {
+                            let id = match existing {
+                                Some(id) => id,
+                                None => new_pane(
+                                    &mut panes,
+                                    &sender,
+                                    &config,
+                                    &mut last_id,
+                                    grid,
+                                    &state,
+                                )?,
+                            };
+                            let result = panes.get_mut(&id).unwrap().attach(
+                                id,
+                                existing.is_some(),
+                                &state,
+                                ticket,
+                                &progress,
                             );
-                            if result.is_err() && create {
+                            if result.is_err() && existing.is_none() {
                                 close_pane(&mut panes, id);
                             }
                             result

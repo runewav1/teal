@@ -218,6 +218,14 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     assert!(matches!(&*connect()?, manager::Route::Native(_)));
     assert_eq!(connections.load(Ordering::SeqCst), before + 1);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let route = connect()?;
+    let manager::Route::Native(peer) = route.as_ref() else {
+        anyhow::bail!("expected a live QUIC connection")
+    };
+    peer.close();
+    assert!(!Arc::ptr_eq(&route, &connect()?));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(connections.load(Ordering::SeqCst), before + 2);
 
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     std::fs::write(

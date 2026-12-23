@@ -206,7 +206,8 @@ enum SessionBackend {
     Local(Pty),
     Stdio(stdio::Process),
     Remote {
-        _process: crate::attachment::connection::Process,
+        process: crate::attachment::connection::Process,
+        reconnect_attempted: bool,
         uploader: Option<crate::remote::transfer::Uploader>,
         closed: Arc<AtomicU8>,
         requested_theme: Theme,
@@ -568,7 +569,8 @@ impl Session {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
             let (host, id) = crate::cli::remote_target(&args)?;
             let target = crate::remote::Target::Ssh(host.into());
-            let mut session = Self::attach_remote(&target, id, proxy, config, None, grid, None)?;
+            let mut session =
+                Self::attach_remote(&target, id.into(), proxy, config, None, grid, None)?;
             session.profile = Some(profile);
             return Ok(session);
         }
@@ -770,7 +772,7 @@ impl Session {
 
     pub(crate) fn attach_remote(
         target: &crate::remote::Target,
-        id: Option<crate::attachment::SessionName>,
+        selection: crate::attachment::Selection,
         proxy: EventLoopProxy<SessionEvent>,
         config: &Config,
         pane: Option<u64>,
@@ -782,9 +784,10 @@ impl Session {
         let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
         let mut state = crate::attachment::state::State::new(grid, config);
         state.cwd = cwd;
+        state.create = matches!(selection, crate::attachment::Selection::New);
         let connection = crate::remote::Connection::open_with_backend(
             host,
-            id,
+            selection,
             config.app.ssh_backend,
             prompt,
             &state,
@@ -837,9 +840,10 @@ impl Session {
         let closed = Arc::new(AtomicU8::new(0));
         updates.spawn_reader(Arc::downgrade(&termio), wake, proxy, Arc::clone(&closed))?;
 
-        Ok(Self::from_parts(
+        let mut session = Self::from_parts(
             SessionBackend::Remote {
-                _process: process,
+                process,
+                reconnect_attempted: false,
                 uploader,
                 closed,
                 requested_theme,
@@ -852,11 +856,53 @@ impl Session {
             (cols, rows, cell_width, cell_height),
             None,
             crate::input::clipboard::PathSyntax::Posix,
-        ))
+        );
+        session.token = getrandom::u64()
+            .map_err(|err| anyhow::anyhow!("cannot identify remote pane: {err}"))?
+            .max(1);
+        Ok(session)
     }
 
     pub(crate) fn is_remote_viewer(&self) -> bool {
         matches!(self.backend, SessionBackend::Remote { .. })
+    }
+
+    /// A stream ending normally (shell exit or viewer takeover) is final.
+    /// Only loss of the whole authenticated connection permits recovery.
+    pub(crate) fn disconnected(&self) -> Option<crate::attachment::Resume> {
+        let SessionBackend::Remote {
+            process, closed, ..
+        } = &self.backend
+        else {
+            return None;
+        };
+        if closed.load(Ordering::Acquire) == 2 && process.disconnected() {
+            process.resume()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn begin_reconnect(&mut self, retry: bool) -> Option<crate::attachment::Resume> {
+        let handle = self.disconnected()?;
+        let SessionBackend::Remote {
+            reconnect_attempted,
+            ..
+        } = &mut self.backend
+        else {
+            return None;
+        };
+        if self.ssh_pending || (*reconnect_attempted && !retry) {
+            return None;
+        }
+        *reconnect_attempted = true;
+        Some(handle)
+    }
+
+    pub(crate) fn end_disconnected_viewer(&mut self) {
+        if let SessionBackend::Remote { closed, .. } = &self.backend {
+            closed.store(1, Ordering::Release);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -916,6 +962,13 @@ impl Session {
     pub(crate) fn show_ssh(&mut self, mut remote: Box<Self>) {
         remote.render_generation = self.render_generation.wrapping_add(1);
         remote.viewport_generation = self.viewport_generation.wrapping_add(1);
+        if self.disconnected().is_some() {
+            remote.ssh_parent = self.ssh_parent.take();
+            remote.profile = self.profile.take();
+            remote.font_size_override = self.font_size_override;
+            *self = *remote;
+            return;
+        }
         std::mem::swap(self, remote.as_mut());
         self.ssh_parent = Some(remote);
     }
@@ -2054,10 +2107,15 @@ impl Session {
         match &mut self.backend {
             SessionBackend::Local(pty) => pty.try_wait(),
             SessionBackend::Stdio(child) => child.try_wait(),
-            SessionBackend::Remote { closed, .. } => Ok(closed
-                .load(Ordering::Acquire)
-                .checked_sub(1)
-                .map(|code| crate::pty::ExitStatus::with_exit_code(u32::from(code)))),
+            SessionBackend::Remote { closed, .. } => {
+                let status = closed.load(Ordering::Acquire);
+                if status == 0 || self.disconnected().is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(crate::pty::ExitStatus::with_exit_code(u32::from(
+                    status - 1,
+                ))))
+            }
         }
     }
 }

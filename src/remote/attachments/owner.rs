@@ -20,6 +20,9 @@ pub(crate) fn selection(command: &str) -> Result<Option<Selection>> {
             .and_then(|s| s.strip_prefix('\n'))
         {
             Some("new-if-busy") => Selection::NewIfBusy,
+            Some(value) if let Some(handle) = value.strip_prefix("resume\n") => {
+                Selection::Resume(handle.parse()?)
+            }
             Some(name) => Selection::Existing(Some(
                 name.strip_prefix("name\n")
                     .context("invalid session selector")?
@@ -45,6 +48,11 @@ pub(crate) fn serve(
     selection: Selection,
     state: attachment::state::State,
 ) -> Result<()> {
+    // Older hosts ignore the create hint and retain their new-if-busy behavior.
+    let selection = match selection {
+        Selection::NewIfBusy if state.create => Selection::New,
+        other => other,
+    };
     let ticket = state.file_drops.then(transfer::Ticket::new).transpose()?;
     let version = if ticket.is_some() {
         attachment::FILE_VERSION
@@ -63,8 +71,8 @@ pub(crate) fn serve(
         "service is closing"
     );
     let first = responses.recv_timeout(ATTACH_TIMEOUT)?;
-    let ready = match first {
-        AttachProgress::Ready(ready) => ready,
+    let (ready, resume) = match first {
+        AttachProgress::Ready(ready, resume) => (ready, resume),
         AttachProgress::Done(Err(error)) => {
             write_frame(&mut stream, format!("error\n{error}").as_bytes())?;
             return Ok(());
@@ -73,7 +81,8 @@ pub(crate) fn serve(
     };
     // Even if the viewer disappears during the prefix, collect the completed
     // attachment so its owner gets the matching detach.
-    let prefix = write_frame(&mut stream, b"ok\n").and_then(|()| {
+    let reply = resume.map_or_else(|| "ok\n".to_owned(), |handle| format!("ok\n{handle}"));
+    let prefix = write_frame(&mut stream, reply.as_bytes()).and_then(|()| {
         attachment::write_snapshot_prefix_with_version(&mut stream, &ready, version, ticket)
     });
     match responses.recv().context("service closed during attach")? {
@@ -89,7 +98,7 @@ pub(crate) fn serve(
             send_history_and_updates(reader, stream, shutdown, events, id, attached)
         }
         AttachProgress::Done(Err(error)) => Err(error).context("failed to encode terminal history"),
-        AttachProgress::Ready(_) => bail!("duplicate terminal snapshot prefix"),
+        AttachProgress::Ready(..) => bail!("duplicate terminal snapshot prefix"),
     }
 }
 
@@ -167,6 +176,7 @@ pub(crate) fn command(selection: &Selection) -> String {
     match selection {
         Selection::Existing(None) => ATTACH.to_owned(),
         Selection::Existing(Some(name)) => format!("{ATTACH}\nname\n{name}"),
-        Selection::NewIfBusy => format!("{ATTACH}\nnew-if-busy"),
+        Selection::NewIfBusy | Selection::New => format!("{ATTACH}\nnew-if-busy"),
+        Selection::Resume(handle) => format!("{ATTACH}\nresume\n{handle}"),
     }
 }

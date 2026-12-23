@@ -5,12 +5,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::attachment::{PtyId, SessionName, ViewerRequest};
+use crate::attachment::{AttachProgress, PtyId, Resume, Selection, SessionName, ViewerRequest};
 use crate::session::{Session, Viewer};
 
 pub(super) type Panes = BTreeMap<PtyId, Pane>;
 
 pub(super) struct Pane {
+    resume: Option<Resume>,
     pub transfer: Option<(crate::remote::transfer::Ticket, Viewer)>,
     pub session: Session,
     pub name: SessionName,
@@ -28,6 +29,7 @@ fn revision() -> Result<u64> {
 impl Pane {
     pub fn new(id: PtyId, session: Session) -> Result<Self> {
         Ok(Self {
+            resume: None,
             transfer: None,
             session,
             name: id.to_string().parse()?,
@@ -36,6 +38,45 @@ impl Pane {
             revision: revision()?,
             renamed: false,
         })
+    }
+
+    pub fn attach(
+        &mut self,
+        id: PtyId,
+        existing: bool,
+        state: &crate::attachment::state::State,
+        ticket: Option<crate::remote::transfer::Ticket>,
+        progress: &std::sync::mpsc::Sender<AttachProgress>,
+    ) -> Result<()> {
+        let resume = if state.resumable {
+            Some(Resume {
+                id,
+                generation: revision()?,
+            })
+        } else {
+            None
+        };
+        self.session.deliver_attachment(
+            existing.then_some(state),
+            |bytes| {
+                let _ = progress.send(AttachProgress::Ready(bytes, resume));
+            },
+            |attached| {
+                let max = crate::attachment::MAX_SNAPSHOT;
+                ensure!(
+                    attached.ready_len <= max
+                        && attached.snapshot.len() - attached.ready_len <= max,
+                    "terminal snapshot exceeds attachment limits"
+                );
+                let transfer = ticket.map(|key| (key, attached.viewer.clone()));
+                progress
+                    .send(AttachProgress::Done(Ok((id, attached))))
+                    .map_err(|_| anyhow::anyhow!("attachment worker disconnected"))?;
+                self.transfer = transfer;
+                self.resume = resume;
+                Ok(())
+            },
+        )
     }
 
     pub fn describe(&self, id: PtyId) -> String {
@@ -78,7 +119,29 @@ impl Pane {
             self.transfer = None;
         }
         self.session.detach_viewer(viewer);
-        !self.renamed && self.last_input.is_none() && !self.session.has_viewer()
+        self.resume.is_none()
+            && !self.renamed
+            && self.last_input.is_none()
+            && !self.session.has_viewer()
+    }
+}
+
+/// Only an explicit create or the ordinary CLI default may allocate a shell.
+pub(super) fn resolve(panes: &Panes, selection: Selection) -> Result<Option<PtyId>> {
+    match selection {
+        Selection::New => Ok(None),
+        Selection::NewIfBusy if panes.values().any(|p| p.session.has_viewer()) => Ok(None),
+        Selection::NewIfBusy => Ok(panes.keys().next_back().copied()),
+        Selection::Existing(name) => select(panes, name).map(Some),
+        Selection::Resume(handle) => {
+            ensure!(
+                panes
+                    .get(&handle.id)
+                    .is_some_and(|pane| pane.resume == Some(handle)),
+                "the remote PTY exited or another viewer took over"
+            );
+            Ok(Some(handle.id))
+        }
     }
 }
 
@@ -194,6 +257,44 @@ mod tests {
             panes[&PtyId(2)].revision
         );
         assert_eq!(rename(&mut panes, &blocked)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_follows_the_viewer_across_rename_but_never_replacement() -> Result<()> {
+        let id = PtyId(1);
+        let mut panes = Panes::from([(id, shell(1)?)]);
+        let attach = |pane: &mut Pane| -> Result<_> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut state =
+                crate::attachment::state::State::new((80, 24, 1, 1), &Default::default());
+            state.resumable = true;
+            pane.attach(id, true, &state, None, &tx)?;
+            let AttachProgress::Ready(_, Some(handle)) = rx.recv()? else {
+                bail!("missing handle")
+            };
+            let AttachProgress::Done(Ok((_, attached))) = rx.recv()? else {
+                bail!("missing viewer")
+            };
+            Ok((handle, attached))
+        };
+        let (first, viewer) = attach(panes.get_mut(&id).unwrap())?;
+        assert!(
+            !panes
+                .get_mut(&id)
+                .unwrap()
+                .discard_on_detach(&viewer.viewer)
+        );
+        assert_eq!(resolve(&panes, Selection::New)?, None);
+        assert_eq!(resolve(&panes, Selection::NewIfBusy)?, Some(id));
+        let change = format!("1\t{}\trenamed", panes[&id].revision);
+        assert_eq!(rename(&mut panes, &change)?, 1);
+        assert_eq!(resolve(&panes, Selection::Resume(first))?, Some(id));
+        let (second, _viewer) = attach(panes.get_mut(&id).unwrap())?;
+        assert!(resolve(&panes, Selection::Resume(first)).is_err());
+        assert_eq!(resolve(&panes, Selection::Resume(second))?, Some(id));
+        panes.insert(id, shell(1)?);
+        assert!(resolve(&panes, Selection::Resume(second)).is_err());
         Ok(())
     }
 

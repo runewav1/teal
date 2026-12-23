@@ -90,6 +90,42 @@ impl std::str::FromStr for SessionName {
 pub enum Selection {
     Existing(Option<SessionName>),
     NewIfBusy,
+    New,
+    Resume(Resume),
+}
+
+impl From<Option<SessionName>> for Selection {
+    fn from(name: Option<SessionName>) -> Self {
+        name.map_or(Self::NewIfBusy, |name| Self::Existing(Some(name)))
+    }
+}
+
+/// Only the last viewer can resume. The generation changes on replacement
+/// even when the new viewer gets the same numeric PTY ID or session name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    pub id: PtyId,
+    pub generation: u64,
+}
+
+impl std::fmt::Display for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.id, self.generation)
+    }
+}
+
+impl std::str::FromStr for Resume {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        let (id, generation) = value
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid viewer handle"))?;
+        Ok(Self {
+            id: id.parse()?,
+            generation: generation.parse()?,
+        })
+    }
 }
 
 /// A request from the controlling viewer.
@@ -108,7 +144,7 @@ pub type DeferredRequest = (queue::Backpressure, ViewerRequest<'static>);
 
 /// Progress of an attach request from the service's owner loop.
 pub enum AttachProgress {
-    Ready(Vec<u8>),
+    Ready(Vec<u8>, Option<Resume>),
     Done(anyhow::Result<(PtyId, crate::session::AttachedTerminal)>),
 }
 

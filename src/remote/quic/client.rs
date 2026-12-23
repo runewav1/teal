@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::time::timeout;
 
 use super::{
@@ -18,6 +18,7 @@ use crate::remote::{
 };
 
 pub(crate) struct Channel {
+    pub(crate) resume: Option<crate::attachment::Resume>,
     _stop: stream::Stop,
     _peer: Arc<Peer>,
     connection: quinn::Connection,
@@ -25,6 +26,10 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
+    pub(crate) fn disconnected(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
         let peer = self._peer.clone();
         let connection = self.connection.clone();
@@ -181,12 +186,16 @@ async fn open(
         request.extend(state);
         send.write_chunk(request.into()).await?;
         let reply = stream::frame(&mut recv, 4096).await?;
-        ensure!(reply == "ok\n", "Teal attachment rejected: {reply:?}");
+        let handle = reply
+            .strip_prefix("ok\n")
+            .with_context(|| format!("Teal attachment rejected: {reply:?}"))?;
+        let resume = (!handle.is_empty()).then(|| handle.parse()).transpose()?;
         let (reader, writer, stop) = stream::split(send, recv);
         Ok(Transport {
             input: Box::new(writer),
             output: Box::new(reader),
             process: Process::native(Channel {
+                resume,
                 _stop: stop,
                 _peer: peer.clone(),
                 connection: conn.clone(),
@@ -252,7 +261,12 @@ mod tests {
             config.colors.background = crate::terminal::color::RGB::new(240, 245, id as u8);
             config.colors.selection_background =
                 Some(crate::terminal::color::TerminalColor::CellForeground);
-            let expected_state = attachment::state::State::new((122, 38, 9, 17), &config);
+            let mut expected_state = attachment::state::State::new((122, 38, 9, 17), &config);
+            expected_state.resumable = true;
+            let handle = attachment::Resume {
+                id: PtyId(id),
+                generation: 42,
+            };
             let (transport, ticket, target) = std::thread::scope(|scope| -> Result<_> {
                 let frame = expected_state.frame()?;
                 let client = &client;
@@ -276,7 +290,11 @@ mod tests {
                 };
                 let attached = session.deliver_attachment(
                     Some(&state),
-                    |ready| progress.send(AttachProgress::Ready(ready)).unwrap(),
+                    |ready| {
+                        progress
+                            .send(AttachProgress::Ready(ready, Some(handle)))
+                            .unwrap()
+                    },
                     Ok,
                 )?;
                 let target = attached.viewer.clone();
@@ -286,6 +304,7 @@ mod tests {
                 Ok((task.join().unwrap()?, ticket, target))
             })?;
             let viewer = crate::remote::Connection::handshake(transport, Duration::from_secs(5))?;
+            assert_eq!(viewer.process.resume(), Some(handle));
             let replica = attachment::ViewerTerminal::restore_ready(&viewer.snapshot)?;
             let terminal = replica.terminal();
             assert_eq!(session.drag_registered(), terminal.drag_source.registered());
@@ -451,10 +470,37 @@ mod tests {
         assert_ne!(offer.items[0].data, uri.as_bytes());
         assert_eq!(crate::drag::paths(&offer.items[0].data)?, batch.paths);
         assert_eq!(original, connection());
-        let _resumed = connect(&mut one, 1, Selection::Existing(Some("first".parse()?)))?;
+        let (resumed, _, _) = connect(
+            &mut one,
+            1,
+            Selection::Resume(attachment::Resume {
+                id: PtyId(1),
+                generation: 42,
+            }),
+        )?;
         assert!(one.has_viewer());
+        let (sender, signals) = mpsc::channel();
+        let config = crate::config::Config::default();
+        let mut replica = Session::from_remote(
+            resumed,
+            "demo",
+            &config,
+            crate::session::Theme::from_config(&config),
+            SessionEvents::Headless { sender, id: None },
+        )?;
+        assert!(replica.disconnected().is_none());
         drop(uploader);
         drop(listener);
+        while !matches!(
+            signals.recv_timeout(Duration::from_secs(5))?,
+            SessionEvent::Closed
+        ) {}
+        assert!(replica.try_wait()?.is_none());
+        assert_eq!(replica.begin_reconnect(false).unwrap().id, PtyId(1));
+        assert!(replica.begin_reconnect(false).is_none());
+        assert!(replica.begin_reconnect(true).is_some());
+        replica.end_disconnected_viewer();
+        assert!(replica.try_wait()?.is_some());
         while !matches!(next()?, OwnerRequest::Detach { id: PtyId(2), .. }) {}
         Ok(())
     }

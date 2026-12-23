@@ -54,7 +54,8 @@ fn bridge_command(selection: Selection) -> String {
             script.push('\'');
         }
         Selection::Existing(None) => {}
-        Selection::NewIfBusy => script.push_str(" --new-if-busy"),
+        Selection::NewIfBusy | Selection::New => script.push_str(" --new-if-busy"),
+        Selection::Resume(handle) => script.push_str(&format!(" --resume {handle}")),
     }
     script
 }

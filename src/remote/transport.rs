@@ -36,6 +36,17 @@ enum Guard {
 }
 
 impl Process {
+    pub(crate) fn resume(&self) -> Option<super::attachments::Resume> {
+        match &self.0 {
+            Guard::Native { _channel } => _channel.resume,
+            Guard::Ssh(_) => None,
+        }
+    }
+
+    pub(crate) fn disconnected(&self) -> bool {
+        matches!(&self.0, Guard::Native { _channel } if _channel.disconnected())
+    }
+
     pub(crate) fn transfer(&self, host: &str) -> OpenTransfer {
         match &self.0 {
             Guard::Ssh(guard) => guard.transfer(host),

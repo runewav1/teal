@@ -66,27 +66,30 @@ impl Connection {
     /// worker: authentication and snapshot receipt can block.
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
         let state = attachment::state::State::new((80, 24, 1, 1), &Default::default());
-        Self::open_with_backend(host, id, SshBackend::default(), Prompt::Terminal, &state)
+        Self::open_with_backend(
+            host,
+            id.into(),
+            SshBackend::default(),
+            Prompt::Terminal,
+            &state,
+        )
     }
 
     pub(crate) fn open_with_backend(
         host: &str,
-        id: Option<attachment::SessionName>,
+        selection: attachment::Selection,
         backend: SshBackend,
         prompt: Prompt,
         state: &attachment::state::State,
     ) -> Result<Self> {
-        let frame = state.frame()?;
-        let selection = id.map_or(attachment::Selection::NewIfBusy, |id| {
-            attachment::Selection::Existing(Some(id))
-        });
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
         let result = match backend {
             SshBackend::Embedded => {
-                crate::remote::client::attach(host, selection, prompt, start, timeout, &frame)
+                crate::remote::client::attach(host, selection, prompt, start, timeout, state)
             }
             SshBackend::OpenSsh => {
+                let frame = state.frame()?;
                 let transport = Transport::system(crate::remote::ssh::command(host, selection)?)?;
                 Self::ssh_handshake(transport, &frame, timeout.saturating_sub(start.elapsed()))
             }

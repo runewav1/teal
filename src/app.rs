@@ -1807,7 +1807,11 @@ impl App {
             let (host, id) = target.split_once('\n').unwrap_or((target, ""));
             let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
             let target = crate::remote::Target::Ssh(host.into());
-            self.attach_remote_in_pane(token.parse()?, target, id)?;
+            self.attach_remote_in_pane(
+                token.parse()?,
+                target,
+                crate::attachment::Selection::from(id),
+            )?;
             return Ok(String::new());
         }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
@@ -1898,11 +1902,41 @@ impl App {
         Ok(())
     }
 
+    fn reconnect_panes(&mut self, retry: Option<u64>) {
+        let Some(workspace) = self.workspace.as_mut() else {
+            return;
+        };
+        let pending: Vec<_> = workspace
+            .sessions_mut()
+            .filter_map(|(_, session)| {
+                let handle = session.begin_reconnect(retry == Some(session.token))?;
+                session.feed_output(b"\r\n[Teal] Connection lost. Reconnecting; input paused.\r\n");
+                Some((
+                    session.token,
+                    session.program.to_string_lossy().into_owned(),
+                    handle,
+                ))
+            })
+            .collect();
+        if !pending.is_empty() {
+            self.request_content_redraw();
+        }
+        for (token, host, handle) in pending {
+            if let Err(error) = self.attach_remote_in_pane(
+                token,
+                crate::remote::Target::Ssh(host),
+                crate::attachment::Selection::Resume(handle),
+            ) {
+                self.finish_ssh_attach(token, Err(error));
+            }
+        }
+    }
+
     fn attach_remote_in_pane(
         &mut self,
         token: u64,
         target: crate::remote::Target,
-        id: Option<crate::attachment::SessionName>,
+        selection: crate::attachment::Selection,
     ) -> Result<()> {
         anyhow::ensure!(
             !self.awaiting_close && token != 0,
@@ -1928,7 +1962,7 @@ impl App {
                 let _ = sender.send(
                     Session::attach_remote(
                         &target,
-                        id,
+                        selection,
                         proxy.clone(),
                         &config,
                         Some(token),
@@ -1955,6 +1989,14 @@ impl App {
             return;
         };
         session.ssh_pending = false;
+        let reconnecting = session.disconnected().is_some();
+        let result = result.and_then(|mut remote| {
+            anyhow::ensure!(
+                remote.try_wait()?.is_none(),
+                "viewer exited during attachment"
+            );
+            Ok(remote)
+        });
         let mut remote = match result {
             Ok(remote) => remote,
             Err(err) => {
@@ -1964,10 +2006,17 @@ impl App {
                 let message = err
                     .downcast_ref::<crate::attachment::connection::AttachError>()
                     .map_or_else(
-                        || "SSH attach failed; check your SSH configuration".into(),
+                        || if reconnecting {
+                            "Could not resume this PTY. It may have exited or another viewer took over.".into()
+                        } else {
+                            "SSH attach failed; check your SSH configuration".into()
+                        },
                         ToString::to_string,
                     );
                 session.feed_output(format!("\r\n{message}\r\n").as_bytes());
+                if reconnecting {
+                    session.feed_output(b"Press Enter to retry or Esc to leave this viewer.\r\n");
+                }
                 // If authentication timed out mid-entry, keep intercepting
                 // keystrokes until the user explicitly dismisses the prompt.
                 if session.ssh_prompt.is_some() {
@@ -1981,9 +2030,6 @@ impl App {
                 return;
             }
         };
-        if remote.try_wait().ok().flatten().is_some() {
-            return;
-        }
         // The theme may have changed while SSH authentication was pending.
         remote.apply_config(&self.config);
         session.show_ssh(remote);
@@ -1991,6 +2037,7 @@ impl App {
         self.apply_layout();
         self.drain_session_wakeups();
         self.refresh_title();
+        self.reconnect_panes(None);
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2946,7 +2993,7 @@ impl App {
                             if let Some(InitialPane::Remote(target, id)) = initial_pane {
                                 return Session::attach_remote(
                                     target,
-                                    id.clone(),
+                                    id.clone().into(),
                                     proxy,
                                     config,
                                     None,
@@ -3145,11 +3192,20 @@ impl ApplicationHandler<SessionEvent> for App {
             SessionEvent::Spawned => self.finish_pane_launch(event_loop),
             SessionEvent::ServicePane(_, _) => {}
             SessionEvent::SshPrompt { token, request } => {
-                if let Some(workspace) = &mut self.workspace
-                    && let Some((_, session)) = workspace
+                if let Some(workspace) = &mut self.workspace {
+                    let Some(id) = workspace
                         .sessions_mut()
-                        .find(|(_, s)| s.token == token && s.ssh_pending)
-                {
+                        .find_map(|(id, s)| (s.token == token && s.ssh_pending).then_some(id))
+                    else {
+                        return;
+                    };
+                    // The prompt may belong to a sibling that won the shared
+                    // login. Only move focus away from a disconnected pane.
+                    let before = workspace.focused_id();
+                    if workspace.focused().disconnected().is_some() {
+                        workspace.focus(id);
+                    }
+                    let session = workspace.session_mut(id).unwrap();
                     session.feed_output(
                         format!(
                             "\r\n[Teal SSH · hidden input · Esc cancels] {}\r\n",
@@ -3158,6 +3214,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         .as_bytes(),
                     );
                     session.ssh_prompt = Some(crate::remote::prompt::Pending::new(request));
+                    self.pane_focus_changed(Some(before));
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -3180,6 +3237,7 @@ impl ApplicationHandler<SessionEvent> for App {
             SessionEvent::Closed => {
                 // Output can still be queued behind the EOF.
                 self.drain_session_wakeups();
+                self.reconnect_panes(None);
                 self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {
@@ -3601,6 +3659,23 @@ impl ApplicationHandler<SessionEvent> for App {
                 // Configured keybindings take precedence over key encoding.
                 if self.handle_binding(event_loop, &key_event, physical, interrupt) {
                     self.consumed_keys.entry(physical).or_insert(false);
+                    return;
+                }
+                if let Some(session) = self.workspace.as_mut().map(Workspace::focused_mut)
+                    && session.disconnected().is_some()
+                {
+                    if event.state == ElementState::Pressed && !event.repeat && !session.ssh_pending
+                    {
+                        let token = session.token;
+                        match key_event.key {
+                            key::Key::Enter => self.reconnect_panes(Some(token)),
+                            key::Key::Escape => {
+                                session.end_disconnected_viewer();
+                                self.handle_exited_panes(event_loop);
+                            }
+                            _ => {}
+                        }
+                    }
                     return;
                 }
 

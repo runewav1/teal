@@ -108,7 +108,7 @@ pub(super) fn attach(
     prompt: Prompt,
     start: Instant,
     timeout: Duration,
-    frame: &[u8],
+    state: &super::attachments::state::State,
 ) -> Result<Connection> {
     let session = ssh::Session::resolve(host)?;
     let identity = quic::Store::local()?.identity()?;
@@ -117,12 +117,15 @@ pub(super) fn attach(
     // Never replay an attachment over the other transport.
     match route.as_ref() {
         Route::Native(peer) => {
-            let transport = peer.attach(selection, frame)?;
+            let mut state = state.clone();
+            state.resumable = true;
+            let transport = peer.attach(selection, &state.frame()?)?;
             Connection::handshake(transport, timeout.saturating_sub(start.elapsed()))
         }
         Route::Bridge(session) => {
+            let frame = state.frame()?;
             let transport = session.attach(selection, prompt)?;
-            Connection::ssh_handshake(transport, frame, timeout.saturating_sub(start.elapsed()))
+            Connection::ssh_handshake(transport, &frame, timeout.saturating_sub(start.elapsed()))
         }
     }
 }

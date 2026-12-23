@@ -16,6 +16,8 @@ const CURSOR: u8 = 4;
 const CWD: u8 = 5;
 // Tag 6 was the experimental inline upload protocol.
 const FILE_DROPS: u8 = 7;
+const RESUMABLE: u8 = 8;
+const CREATE: u8 = 9;
 
 pub type Grid = (u16, u16, u32, u32);
 
@@ -25,6 +27,8 @@ pub struct State {
     pub theme: Theme,
     pub cwd: Option<String>,
     pub file_drops: bool,
+    pub resumable: bool,
+    pub create: bool,
 }
 
 impl State {
@@ -49,6 +53,8 @@ impl State {
             theme: Theme::from_config(config),
             cwd: None,
             file_drops: true,
+            resumable: false,
+            create: false,
         }
     }
 
@@ -113,6 +119,12 @@ impl State {
         }
         if self.file_drops {
             section(&mut out, FILE_DROPS, |_| {});
+        }
+        if self.resumable {
+            section(&mut out, RESUMABLE, |_| {});
+        }
+        if self.create {
+            section(&mut out, CREATE, |_| {});
         }
         // Optional spawn hint. Keep the frame readable by older services.
         if let Some(path) = &self.cwd
@@ -191,6 +203,8 @@ impl State {
                     state.theme.cursor = Some((style, blink == 1));
                 }
                 FILE_DROPS => state.file_drops = true,
+                RESUMABLE => state.resumable = true,
+                CREATE => state.create = true,
                 CWD => {
                     let path = std::str::from_utf8(data).map_err(|_| malformed())?;
                     if !path.starts_with('/') || path.contains('\0') {
