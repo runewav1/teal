@@ -1564,6 +1564,35 @@ impl Session {
         Some(screen.selection_string(SelectionString { sel, trim }))
     }
 
+    /// Capture physical rows and their viewport coordinates under one lock.
+    pub(crate) fn capture_rows(
+        &self,
+        start: usize,
+        limit: usize,
+    ) -> Result<(crate::terminal::pagelist::Scrollbar, String)> {
+        use crate::terminal::point::Coordinate;
+        let mut io = self.lock_termio();
+        let screen = io.terminal_mut().screens.active_mut();
+        let bar = screen.pages.scrollbar();
+        let end = start.saturating_add(limit).min(bar.total);
+        let text = if start < end {
+            let pin = |x, y| {
+                screen
+                    .pages
+                    .pin(Point::Screen(Coordinate { x, y }))
+                    .context("row unavailable")
+            };
+            screen.dump_range(
+                pin(0, start.try_into()?)?,
+                pin(screen.pages.cols - 1, (end - 1).try_into()?)?,
+                false,
+            )
+        } else {
+            String::new()
+        };
+        Ok((bar, text))
+    }
+
     pub(crate) fn capture_text(
         &self,
         source: crate::user_actions::Capture,

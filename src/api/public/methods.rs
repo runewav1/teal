@@ -33,6 +33,43 @@ struct Screen {
     content: String,
 }
 
+#[derive(Serialize, JsonSchema)]
+struct Modes {
+    alternate_screen: bool,
+    bracketed_paste: bool,
+    application_cursor_keys: bool,
+    focus_events: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Rows {
+    id: String,
+    /// Zero-based physical row from the oldest retained row.
+    #[serde(default)]
+    start: usize,
+    /// Maximum rows per call. Defaults to 100.
+    #[serde(default = "page_size")]
+    #[schemars(range(min = 1, max = 1000))]
+    limit: usize,
+}
+
+fn page_size() -> usize {
+    100
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Page {
+    /// Retained rows including the active screen.
+    total: usize,
+    /// First visible row.
+    viewport: usize,
+    /// Pass as start for the next page. Live output can shift offsets.
+    next: Option<usize>,
+    /// Physical rows separated by newlines. Trailing blank rows are omitted.
+    content: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Format {
@@ -123,6 +160,34 @@ impl Resources<'_> {
             "terminal.inspect",
             "Inspect a terminal by ID",
             |target: Target| Ok(Terminal::from(owner.terminal(&target.id)?.inspect())),
+        )?;
+        self.method(
+            "terminal.modes",
+            "Inspect the active screen and input modes",
+            |target: Target| {
+                let modes = owner.terminal(&target.id)?.modes();
+                Ok(Modes {
+                    alternate_screen: modes.alternate_screen,
+                    bracketed_paste: modes.bracketed_paste,
+                    application_cursor_keys: modes.application_cursor_keys,
+                    focus_events: modes.focus_events,
+                })
+            },
+        )?;
+        self.method(
+            "terminal.rows",
+            "Page through scrollback and active rows without moving the viewport",
+            |request: Rows| {
+                let page = owner
+                    .terminal(&request.id)?
+                    .rows(request.start, request.limit)?;
+                Ok(Page {
+                    total: page.total,
+                    viewport: page.viewport,
+                    next: page.next,
+                    content: page.content,
+                })
+            },
         )?;
         self.method(
             "terminal.format",

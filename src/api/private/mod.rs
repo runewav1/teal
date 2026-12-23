@@ -9,7 +9,9 @@ mod terminal;
 mod workspace;
 
 pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission};
-pub(crate) use terminal::{InputPart, TerminalInfo, TerminalRef, TextSource, workspace_terminals};
+pub(crate) use terminal::{
+    InputPart, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,
+};
 pub(crate) use workspace::{PaneView, TabInfo, TabView, WorkspaceRef, WorkspaceView};
 
 use std::cell::{OnceCell, RefCell};
@@ -23,6 +25,7 @@ use crate::workspace::{PaneId, Workspace};
 /// A state change resolved against a snapshot, to be applied by the owner
 /// event loop before the public call returns.
 pub(crate) enum Mutation {
+    Terminal(PaneId, TerminalChange),
     Action(Action),
     FocusPane(PaneId),
     FocusTab(usize),

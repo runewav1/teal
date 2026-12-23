@@ -145,14 +145,24 @@ impl<'a> WorkspaceRef<'a> {
     }
 
     pub(crate) fn focus_pane(&self, id: &str) -> Result<Mutation> {
-        let pane = self
-            .workspace
+        Ok(Mutation::FocusPane(self.pane(id)?))
+    }
+
+    pub(crate) fn change_terminal(
+        &self,
+        id: &str,
+        change: super::TerminalChange,
+    ) -> Result<Mutation> {
+        Ok(Mutation::Terminal(self.pane(id)?, change))
+    }
+
+    fn pane(&self, id: &str) -> Result<PaneId> {
+        self.workspace
             .tabs()
             .iter()
             .flat_map(|tab| tab.tree.iter())
             .find_map(|(_, &pane)| (pane_id(pane) == id).then_some(pane))
-            .with_context(|| format!("pane_not_found: {id}"))?;
-        Ok(Mutation::FocusPane(pane))
+            .with_context(|| format!("pane_not_found: {id}"))
     }
 
     fn index(&self, id: &str) -> Result<usize> {

@@ -3440,7 +3440,10 @@ impl Screen {
         let Some(br) = self.pages.get_bottom_right(location) else {
             return String::new();
         };
+        self.dump_range(tl, br, unwrap)
+    }
 
+    pub(crate) fn dump_range(&mut self, tl: Pin, br: Pin, unwrap: bool) -> String {
         let mut out = String::new();
         let mut formatter = formatter::ScreenFormatter::new(
             &mut self.pages,

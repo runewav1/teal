@@ -92,6 +92,24 @@ struct Rename {
     title: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Scroll {
+    id: String,
+    to: Position,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Position {
+    Top,
+    Bottom,
+    /// Absolute zero-based row from terminal.rows.
+    Row(usize),
+    /// Relative rows; positive moves toward newer output.
+    Delta(i32),
+}
+
 #[derive(Serialize, JsonSchema)]
 struct Applied {
     id: String,
@@ -129,6 +147,43 @@ impl Resources<'_> {
                 Ok(Applied { id: target.id })
             },
         )?;
+        self.method(
+            "terminal.scroll",
+            "Move a pane's viewport without changing focus",
+            |scroll: Scroll| {
+                use private::TerminalChange;
+                let change = match scroll.to {
+                    Position::Top => TerminalChange::Top,
+                    Position::Bottom => TerminalChange::Bottom,
+                    Position::Row(row) => TerminalChange::Row(row),
+                    Position::Delta(rows) => TerminalChange::Delta(rows),
+                };
+                *pending = Some(workspace.change_terminal(&scroll.id, change)?);
+                Ok(Applied { id: scroll.id })
+            },
+        )?;
+        for (name, summary, change) in [
+            (
+                "terminal.select_all",
+                "Select all written text",
+                private::TerminalChange::SelectAll,
+            ),
+            (
+                "terminal.clear_selection",
+                "Remove the selection",
+                private::TerminalChange::ClearSelection,
+            ),
+            (
+                "terminal.clear",
+                "Erase the local screen and scrollback",
+                private::TerminalChange::Clear,
+            ),
+        ] {
+            self.method(name, summary, |target: PaneTarget| {
+                *pending = Some(workspace.change_terminal(&target.id, change)?);
+                Ok(Applied { id: target.id })
+            })?;
+        }
         self.method(
             "pane.focus",
             "Reveal a pane by ID, switching tabs or ending a conflicting zoom",
@@ -185,6 +240,18 @@ mod tests {
             Ok::<_, anyhow::Error>((value, pending))
         };
         let (view, _) = call("workspace.view", json!({}))?;
+        let id = format!("pane:{}", first.get());
+        let (page, _) = call("terminal.rows", json!({"id":id,"limit":2}))?;
+        assert_eq!(page["next"], 2);
+        assert!(call("terminal.rows", json!({"id":id,"limit":0})).is_err());
+        let (end, _) = call("terminal.rows", json!({"id":id,"start":usize::MAX}))?;
+        assert!(end["next"].is_null());
+        assert_eq!(end["content"], "");
+        let (_, scroll) = call("terminal.scroll", json!({"id":id,"to":{"delta":-3}}))?;
+        assert!(
+            matches!(scroll, Some(Mutation::Terminal(pane, private::TerminalChange::Delta(-3))) if pane == first)
+        );
+        assert!(call("terminal.clear", json!({"id":"tab:1"})).is_err());
         assert_eq!(view["active_tab"], "tab:2");
         assert_eq!(
             view["tabs"][0]["zoomed_pane"],

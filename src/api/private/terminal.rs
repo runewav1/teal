@@ -45,6 +45,54 @@ pub(crate) enum TextSource {
     Selection,
 }
 
+pub(crate) enum TerminalChange {
+    Top,
+    Bottom,
+    Row(usize),
+    Delta(i32),
+    SelectAll,
+    ClearSelection,
+    Clear,
+}
+
+impl TerminalChange {
+    pub(crate) fn apply(self, session: &mut Session) -> Result<()> {
+        match self {
+            Self::Top => session.scroll_to_top(),
+            Self::Bottom => {
+                session.scroll_to_bottom();
+            }
+            Self::Row(row) => session.scroll_to_row(row),
+            Self::Delta(rows) => {
+                session.scroll_viewport(rows as isize);
+            }
+            Self::SelectAll => {
+                session.select_all();
+            }
+            Self::ClearSelection => session.clear_selection(),
+            Self::Clear => {
+                ensure!(!session.is_remote_viewer(), "cannot clear a remote viewer");
+                session.clear_screen();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Modes {
+    pub alternate_screen: bool,
+    pub bracketed_paste: bool,
+    pub application_cursor_keys: bool,
+    pub focus_events: bool,
+}
+
+pub(crate) struct Page {
+    pub total: usize,
+    pub viewport: usize,
+    pub next: Option<usize>,
+    pub content: String,
+}
+
 #[derive(Clone)]
 pub(crate) enum InputPart {
     Key(String),
@@ -132,6 +180,31 @@ impl<'a> TerminalRef<'a> {
             TextSource::Selection => Capture::Selection,
         };
         self.session.capture_text(capture, false)()
+    }
+
+    pub(crate) fn modes(&self) -> Modes {
+        use crate::terminal::{modes::Mode, screen_set::Key};
+        self.session.with_terminal(|t| Modes {
+            alternate_screen: t.screens.active_key() == Key::Alternate,
+            bracketed_paste: paste::Options::from_terminal(t).bracketed,
+            application_cursor_keys: key_encode::Options::from_terminal(t).cursor_key_application,
+            focus_events: t.modes.get(Mode::FocusEvent),
+        })
+    }
+
+    pub(crate) fn rows(&self, start: usize, limit: usize) -> Result<Page> {
+        ensure!(
+            (1..=1000).contains(&limit),
+            "bad_request: limit must be 1..=1000"
+        );
+        let (bar, content) = self.session.capture_rows(start, limit)?;
+        let end = start.saturating_add(limit);
+        Ok(Page {
+            total: bar.total,
+            viewport: bar.offset,
+            next: (end < bar.total).then_some(end),
+            content,
+        })
     }
 
     pub(crate) fn send_input(&self, mut parts: Vec<InputPart>) -> Result<()> {

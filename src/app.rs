@@ -1857,6 +1857,13 @@ impl App {
         let workspace = self.workspace.as_mut().context("Teal is not ready")?;
         let before = workspace.focused_id();
         match change {
+            Mutation::Terminal(id, change) => {
+                change.apply(workspace.session_mut(id).context("pane no longer exists")?)?;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return Ok(());
+            }
             Mutation::Action(action) => return self.run_control_action(event_loop, action),
             Mutation::FocusPane(id) => {
                 anyhow::ensure!(workspace.reveal(id), "pane no longer exists");
