@@ -1,9 +1,8 @@
 use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
 
-use crate::api::{ENDPOINT_ENV, Operation, PREFIX, Query};
+use crate::api::{ENDPOINT_ENV, Operation, Query, format};
 use crate::control;
 
 pub(super) fn run(argv: &[String]) -> Result<u8> {
@@ -57,36 +56,23 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
             words.next().is_none(),
             "expected a single JSON argument object"
         );
-        let mut args = arguments(source.as_deref())?;
-        if let Some(target) = query.target.take() {
-            ensure!(
-                method.starts_with("terminal.") && method != "terminal.list",
-                "target requires a single-terminal method"
-            );
-            ensure!(args.get("id").is_none(), "choose either a target or an id");
-            args["id"] = Value::String(target);
-        }
-        query.operation = Operation::Call { method, args };
+        let text = arguments(source)?;
+        query.operation = format::json::call(method, &text, query.target.take())?;
     } else if json && query.operation == Operation::List {
         query.operation = Operation::Describe;
     }
     let reply = request(query, pid, service)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
-    if quiet {
-        let names: serde_json::Map<String, Value> = serde_json::from_str(&reply)?;
-        for name in names.keys() {
-            writeln!(out, "{name}")?;
-        }
-    } else if json {
+    if json {
         writeln!(out, "{reply}")?;
     } else {
-        pretty(&mut out, &serde_json::from_str(&reply)?, 0)?;
+        format::pretty::write(&mut out, &reply, quiet)?;
     }
     out.flush()?;
     Ok(0)
 }
 
-fn arguments(source: Option<&str>) -> Result<Value> {
+fn arguments(source: Option<String>) -> Result<String> {
     let mut text = String::new();
     let mut read = |input: &mut dyn Read| -> Result<()> {
         input
@@ -96,14 +82,12 @@ fn arguments(source: Option<&str>) -> Result<Value> {
         Ok(())
     };
     match source {
-        None => return Ok(serde_json::json!({})),
-        Some("-") => read(&mut io::stdin().lock())?,
+        None => return Ok("{}".into()),
+        Some(arg) if arg == "-" => read(&mut io::stdin().lock())?,
         Some(path) if path.starts_with('@') => read(&mut std::fs::File::open(&path[1..])?)?,
-        Some(inline) => text.push_str(inline),
+        Some(inline) => return Ok(inline),
     }
-    let value: Value = serde_json::from_str(&text).context("invalid method arguments")?;
-    ensure!(value.is_object(), "expected a JSON argument object");
-    Ok(value)
+    Ok(text)
 }
 
 pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> Result<String> {
@@ -114,42 +98,11 @@ pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> 
             .map(|s| s.parse())
             .transpose()?;
     }
-    let request = format!("{PREFIX}{}", serde_json::to_string(&query)?);
+    let request = query.encode()?;
     ensure!(request.len() <= control::MAX_REQUEST, "API query too long");
     if service {
         control::request_service(&request)?.context("Teal service is not running")
     } else {
         control::request_or_resident(pid, &request)
     }
-}
-
-fn pretty(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
-    match value {
-        Value::Object(items) if !items.is_empty() => {
-            for (key, item) in items {
-                write!(out, "{:indent$}{key}:", "")?;
-                child(out, item, indent)?;
-            }
-        }
-        Value::Array(items) if !items.is_empty() => {
-            for item in items {
-                write!(out, "{:indent$}-", "")?;
-                child(out, item, indent)?;
-            }
-        }
-        Value::String(text) => writeln!(out, "{}", text.escape_debug())?,
-        _ => writeln!(out, "{value}")?,
-    }
-    Ok(())
-}
-
-fn child(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
-    if value.as_object().is_some_and(|o| !o.is_empty())
-        || value.as_array().is_some_and(|a| !a.is_empty())
-    {
-        writeln!(out)?;
-    } else {
-        write!(out, " ")?;
-    }
-    pretty(out, value, indent + 2)
 }

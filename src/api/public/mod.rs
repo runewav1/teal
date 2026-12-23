@@ -12,10 +12,10 @@ mod workspace;
 
 pub(crate) use protocol::{ENDPOINT_ENV, Operation, PREFIX, Query};
 
-use anyhow::{Context as _, Result};
+use crate::api::format::json::Resources;
+use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::{Value, json};
 
 use crate::api::Mutation;
 use crate::api::private;
@@ -27,87 +27,13 @@ pub(super) struct Queued {
     pub queued: bool,
 }
 
-/// A resource's resolver also supplies its schema. Discovery never evaluates it.
-pub(super) struct Resources<'a> {
-    pub(super) query: &'a Query,
-    pub(super) values: serde_json::Map<String, Value>,
-}
-
-impl Resources<'_> {
-    pub(super) fn add<T: Serialize + JsonSchema>(
-        &mut self,
-        name: &str,
-        summary: &str,
-        resolve: impl FnOnce() -> Result<T>,
-    ) -> Result<()> {
-        if !self.query.wants(name) {
-            return Ok(());
-        }
-        let value = match self.query.operation {
-            Operation::Call { .. } => return Ok(()),
-            Operation::List => json!(summary),
-            Operation::Describe => json!({"summary": summary, "schema": schemars::schema_for!(T)}),
-            Operation::Read => serde_json::to_value(resolve()?)?,
-        };
-        self.values.insert(name.into(), value);
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<Value> {
-        if let Operation::Call { method, .. } = &self.query.operation {
-            return self
-                .values
-                .remove(method)
-                .with_context(|| format!("method_not_found: {method}"));
-        }
-        let root = Value::Object(self.values);
-        let paths = &self.query.paths;
-        let select = |path: &str| -> Result<Value> {
-            if self.query.operation == Operation::Describe {
-                return root
-                    .get(path)
-                    .cloned()
-                    .with_context(|| format!("unknown API resource or method: {path}"));
-            }
-            let mut value = &root;
-            for key in path.split('.') {
-                value = match value {
-                    Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
-                    _ => value.get(key),
-                }
-                .with_context(|| format!("unknown or unavailable API path: {path}"))?;
-            }
-            Ok(value.clone())
-        };
-        match paths.as_slice() {
-            [] => Ok(root),
-            [path] => select(path),
-            _ => paths
-                .iter()
-                .map(|path| Ok((path.clone(), select(path)?)))
-                .collect(),
-        }
-    }
-}
-
 impl Query {
-    fn wants(&self, name: &str) -> bool {
-        self.paths.is_empty()
-            || self
-                .paths
-                .iter()
-                .any(|path| path.split('.').next() == Some(name))
-    }
-
     pub(crate) fn resolve(
         &self,
         owner: &private::Owner<'_>,
         pending: &mut Option<Mutation>,
-    ) -> Result<Value> {
-        let mut registry = Resources {
-            query: self,
-            values: Default::default(),
-        };
+    ) -> Result<String> {
+        let mut registry = Resources::new(self);
         if self.operation != Operation::Read {
             registry.methods(owner)?;
         }
@@ -172,11 +98,11 @@ impl Query {
 mod tests {
     use super::*;
     use crate::api::private::Owner;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn service(query: Query) -> Result<Value> {
         let owner = Owner::new(None, false, Vec::new, Vec::new);
-        query.resolve(&owner, &mut None)
+        Ok(serde_json::from_str(&query.resolve(&owner, &mut None)?)?)
     }
 
     #[test]
@@ -231,7 +157,8 @@ mod tests {
             || panic!("discovery visited terminals"),
             Vec::new,
         );
-        let method = query.resolve(&owner, &mut None).unwrap();
+        let method: Value =
+            serde_json::from_str(&query.resolve(&owner, &mut None).unwrap()).unwrap();
         assert_eq!(
             method["input_schema"]["properties"]["id"]["default"],
             "context"
@@ -277,7 +204,8 @@ mod tests {
             || panic!("should not visit terminals"),
             Vec::new,
         );
-        let result = query.resolve(&owner, &mut None).unwrap();
+        let result: Value =
+            serde_json::from_str(&query.resolve(&owner, &mut None).unwrap()).unwrap();
         assert_eq!(result["app.version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(result["protocols.transfer.download.version"], 1);
         query.paths.push("app.missing".into());

@@ -240,7 +240,8 @@ mod tests {
                 || private::workspace_terminals(&workspace),
                 Vec::new,
             );
-            let value = query.resolve(&owner, &mut pending)?;
+            let value: serde_json::Value =
+                serde_json::from_str(&query.resolve(&owner, &mut pending)?)?;
             Ok::<_, anyhow::Error>((value, pending))
         };
         let (view, _) = call("workspace.view", json!({}))?;

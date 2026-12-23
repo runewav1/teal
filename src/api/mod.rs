@@ -3,6 +3,7 @@
 //! `private` contains Rust-only abstractions over live owner state.
 //! `public` contains the JSON resources, methods, and schemas built on them.
 
+pub(crate) mod format;
 pub(crate) mod private;
 mod public;
 

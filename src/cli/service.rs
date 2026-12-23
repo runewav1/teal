@@ -502,8 +502,8 @@ fn run_child() -> Result<()> {
                     })(),
                     "stop" => Ok(String::new()),
                     command if command.starts_with(crate::api::PREFIX) => (|| {
-                        let query: crate::api::Query =
-                            serde_json::from_str(&command[crate::api::PREFIX.len()..])?;
+                        let query =
+                            crate::api::Query::decode(&command[crate::api::PREFIX.len()..])?;
                         let owner = crate::api::private::Owner::new(
                             None,
                             false,
@@ -523,7 +523,7 @@ fn run_child() -> Result<()> {
                             },
                             Vec::<String>::new,
                         );
-                        Ok(serde_json::to_string(&query.resolve(&owner, &mut None)?)?)
+                        query.resolve(&owner, &mut None)
                     })(),
                     _ => pane_command(&mut panes, &mut shutdowns, &request.command),
                 };

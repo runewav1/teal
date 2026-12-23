@@ -1816,7 +1816,7 @@ impl App {
             "Teal is closing"
         );
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
-            let query: crate::api::Query = serde_json::from_str(input)?;
+            let query = crate::api::Query::decode(input)?;
             let renderer = self.renderer.is_some();
             let mut pending = None;
             let value = {
@@ -1842,7 +1842,7 @@ impl App {
             if let Some(change) = pending {
                 self.apply_api_change(event_loop, change)?;
             }
-            return Ok(serde_json::to_string(&value)?);
+            return Ok(value);
         }
         anyhow::bail!("unknown control request")
     }

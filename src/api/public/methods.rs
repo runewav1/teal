@@ -1,11 +1,10 @@
 //! Server and terminal methods on the public API surface.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
-use super::super::{Operation, private};
+use super::super::private;
 use super::input::{Input, Key, Paste};
 use super::resources::{Api, App, Protocols, Terminal};
 use super::{API_REVISION, Queued, Resources};
@@ -108,36 +107,6 @@ impl From<Source> for private::TextSource {
 }
 
 impl Resources<'_> {
-    pub(super) fn method<I: DeserializeOwned + JsonSchema, O: Serialize + JsonSchema>(
-        &mut self,
-        name: &str,
-        description: &str,
-        handler: impl FnOnce(I) -> Result<O>,
-    ) -> Result<()> {
-        let value = match &self.query.operation {
-            Operation::List => json!(description),
-            Operation::Describe
-                if self.query.paths.is_empty() || self.query.paths.iter().any(|p| p == name) =>
-            {
-                json!({
-                    "name": name,
-                    "description": description,
-                    "input_schema": schemars::schema_for!(I),
-                    "output_schema": schemars::schema_for!(O),
-                })
-            }
-            Operation::Call { method, args } if method == name => {
-                ensure!(args.is_object(), "bad_request: expected a JSON object");
-                let input = serde_json::from_value(args.clone())
-                    .map_err(|err| anyhow::anyhow!("bad_request: {name}: {err}"))?;
-                serde_json::to_value(handler(input)?)?
-            }
-            _ => return Ok(()),
-        };
-        self.values.insert(name.into(), value);
-        Ok(())
-    }
-
     pub(super) fn methods(&mut self, owner: &private::Owner<'_>) -> Result<()> {
         let token = self.query.token;
         let terminal = |id: &str| owner.selected(token, id);
