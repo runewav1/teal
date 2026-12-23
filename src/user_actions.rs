@@ -1,4 +1,14 @@
 //! User-installed actions and the result of a temporary action terminal.
+//!
+//! Under `~/.teal/actions/<name>/`, `run.ps1` or `run.exe` on Windows and
+//! `run.sh` or `run` on Unix get a PTY. Use `run.stdio.ps1`, `run.stdio.exe`,
+//! `run.stdio.sh` or `run.stdio` to use pipes instead. `TEAL_ACTION_SURFACE`
+//! reports `pty` or `stdio` to the child.
+//!
+//! Stdio actions read raw input and terminal replies from stdin. Both output
+//! streams feed the emulator; flush writes and use CRLF for new lines. There
+//! is no OS line editing, echo or resize signal. `COLUMNS` and `LINES` give
+//! the initial size; `teal +api --self context` gives the current size.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -29,15 +39,34 @@ fn root() -> Result<PathBuf> {
         .join("actions"))
 }
 
-fn entry(dir: &Path) -> Option<PathBuf> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Surface {
+    Pty,
+    Stdio,
+}
+
+// Select the transport before starting the interpreter. Existing entry points
+// win if a directory contains both kinds.
+fn entry(dir: &Path) -> Option<(PathBuf, Surface)> {
+    use Surface::{Pty, Stdio};
     #[cfg(windows)]
-    let names = ["run.ps1", "run.exe"];
+    let names = [
+        ("run.ps1", Pty),
+        ("run.exe", Pty),
+        ("run.stdio.ps1", Stdio),
+        ("run.stdio.exe", Stdio),
+    ];
     #[cfg(not(windows))]
-    let names = ["run.sh", "run"];
+    let names = [
+        ("run.sh", Pty),
+        ("run", Pty),
+        ("run.stdio.sh", Stdio),
+        ("run.stdio", Stdio),
+    ];
     names
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|path| path.is_file())
+        .into_iter()
+        .map(|(name, surface)| (dir.join(name), surface))
+        .find(|(path, _)| path.is_file())
 }
 
 pub(crate) fn installed() -> Vec<String> {
@@ -126,13 +155,20 @@ impl Launch {
         self,
         origin: PaneId,
         configure: impl FnOnce(CommandBuilder) -> CommandBuilder,
-    ) -> Result<(CommandBuilder, Running)> {
+    ) -> Result<(CommandBuilder, Running, Surface)> {
         match self {
             Self::Script(script) => {
-                let (builder, dir) = script.command()?;
+                let (builder, dir, surface) = script.command()?;
                 let mut builder = configure(builder);
+                builder.env(
+                    "TEAL_ACTION_SURFACE",
+                    match surface {
+                        Surface::Pty => "pty",
+                        Surface::Stdio => "stdio",
+                    },
+                );
                 let action = script.prepare(&mut builder, dir, origin)?;
-                Ok((builder, action))
+                Ok((builder, action, surface))
             }
             Self::EditSessions(host) => {
                 let builder = crate::pty::session_editor_command(&std::env::current_exe()?);
@@ -149,6 +185,7 @@ impl Launch {
                         script: None,
                         result: None,
                     },
+                    Surface::Pty,
                 ))
             }
         }
@@ -156,10 +193,10 @@ impl Launch {
 }
 
 impl Script {
-    pub(crate) fn command(&self) -> Result<(CommandBuilder, PathBuf)> {
+    fn command(&self) -> Result<(CommandBuilder, PathBuf, Surface)> {
         ensure!(valid_name(&self.name), "invalid user action name");
         let dir = root()?.join(&self.name);
-        let script =
+        let (script, surface) =
             entry(&dir).with_context(|| format!("no action entry point in {}", dir.display()))?;
         let builder = match script.extension().and_then(|extension| extension.to_str()) {
             #[cfg(windows)]
@@ -178,7 +215,7 @@ impl Script {
             }
             _ => CommandBuilder::new(script),
         };
-        Ok((builder, dir))
+        Ok((builder, dir, surface))
     }
 
     pub(crate) fn prepare(
@@ -321,6 +358,25 @@ fn persist_result(path: &Path, parts: &[&[u8]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_is_opt_in_and_preserves_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        #[cfg(windows)]
+        let names = ["run.stdio.exe", "run.stdio.ps1", "run.exe", "run.ps1"];
+        #[cfg(not(windows))]
+        let names = ["run.stdio", "run.stdio.sh", "run", "run.sh"];
+        for (name, mode) in
+            names
+                .into_iter()
+                .zip([Surface::Stdio, Surface::Stdio, Surface::Pty, Surface::Pty])
+        {
+            let path = dir.join(name);
+            File::create(&path).unwrap();
+            assert_eq!(entry(dir), Some((path, mode)));
+        }
+    }
 
     #[test]
     fn owner_keeps_invocation_metadata_and_private_result_directory() {

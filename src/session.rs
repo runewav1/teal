@@ -1,4 +1,4 @@
-//! One terminal surface: terminal state, render state, and PTY.
+//! One terminal surface: terminal state, render state, and backend.
 //!
 //! The PTY reader parses into shared terminal state on its dedicated thread.
 //! The application takes `Termio`'s mutex to build the render state, answer
@@ -40,8 +40,10 @@ use crate::terminal::terminal::{
 use crate::terminal::terminfo::DEFAULT_TERM;
 use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
+use crate::user_actions::Surface;
 
 mod capture;
+mod stdio;
 pub(crate) use capture::{Capture, CellRange};
 pub(crate) mod theme;
 pub use theme::Theme;
@@ -202,6 +204,7 @@ pub struct Session {
 
 enum SessionBackend {
     Local(Pty),
+    Stdio(stdio::Process),
     Remote {
         _process: crate::attachment::connection::Process,
         uploader: Option<crate::remote::transfer::Uploader>,
@@ -285,6 +288,7 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             launch_command(config, command, cwd),
+            Surface::Pty,
             #[cfg(windows)]
             uses_default_shell(config, command),
             Some(config),
@@ -336,6 +340,7 @@ impl Session {
             SessionEvents::Headless { sender: events, id },
             options,
             launch_command(config, command, cwd),
+            Surface::Pty,
             #[cfg(windows)]
             uses_default_shell(config, command),
             Some(config),
@@ -501,6 +506,7 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             configure_command(builder, config, cwd),
+            Surface::Pty,
             #[cfg(windows)]
             false,
             Some(config),
@@ -517,7 +523,7 @@ impl Session {
         origin: crate::workspace::PaneId,
         cwd: Option<&Path>,
     ) -> Result<Self> {
-        let (builder, action) =
+        let (builder, action, surface) =
             launch.build(origin, |builder| configure_command(builder, config, cwd))?;
         let (cols, rows, cell_width, cell_height) = grid;
         let mut session = Self::spawn_inner(
@@ -528,6 +534,7 @@ impl Session {
             SessionEvents::Window(proxy),
             terminal_options(config),
             builder,
+            surface,
             #[cfg(windows)]
             action.script.is_some(),
             Some(config),
@@ -609,6 +616,7 @@ impl Session {
         proxy: SessionEvents,
         mut options: TerminalOptions,
         mut builder: CommandBuilder,
+        surface: Surface,
         #[cfg(windows)] automatic_shell: bool,
         config: Option<&Config>,
     ) -> Result<Self> {
@@ -660,22 +668,39 @@ impl Session {
             pixel_width: u16::try_from(pixel_width).unwrap_or(u16::MAX),
             pixel_height: u16::try_from(pixel_height).unwrap_or(u16::MAX),
         };
-        #[cfg(windows)]
-        let spawned = spawn_windows(builder, size, program, automatic_shell);
-        #[cfg(not(windows))]
-        let spawned = Pty::spawn(builder, size).map(|pty| (pty, program));
-        let (mut pty, program) = spawned.context("failed to spawn the shell in a PTY")?;
-
-        let reader = pty.reader().context("failed to clone the PTY reader")?;
-        let pty_writer = pty.take_writer().context("failed to take the PTY writer")?;
-
-        // The IO thread owns every PTY write and the platform resize calls.
-        // Timer events and parsed batches wake the winit loop; the pending
-        // flag coalesces a burst into a single wakeup until the application
-        // drains the batch.
         let (wakeup_pending, wake) = session_wakeup(proxy.clone());
-        let io = IoThread::spawn(pty_writer, pty.resize_handle(), wake.clone())
-            .context("failed to start the terminal IO thread")?;
+        let (backend, program, pid, reader, io) = match surface {
+            Surface::Pty => {
+                #[cfg(windows)]
+                let spawned = spawn_windows(builder, size, program, automatic_shell, Pty::spawn);
+                #[cfg(not(windows))]
+                let spawned = Pty::spawn(builder, size).map(|pty| (pty, program));
+                let (mut pty, program) = spawned.context("failed to spawn the shell in a PTY")?;
+                let pid = pty.process_id();
+                let reader = pty.reader().context("failed to clone the PTY reader")?;
+                let writer = pty.take_writer().context("failed to take the PTY writer")?;
+                let io = IoThread::spawn(writer, pty.resize_handle(), wake.clone())?;
+                (SessionBackend::Local(pty), program, pid, reader, io)
+            }
+            Surface::Stdio => {
+                #[cfg(windows)]
+                let spawned = spawn_windows(builder, size, program, automatic_shell, stdio::spawn);
+                #[cfg(not(windows))]
+                let spawned = stdio::spawn(builder, size).map(|pipes| (pipes, program));
+                let ((child, reader, writer), program) =
+                    spawned.context("failed to spawn stdio action")?;
+                let pid = Some(child.id());
+                let mut io = IoThread::spawn(Box::new(writer), stdio::NoResize, wake.clone())?;
+                io.detach_writer();
+                (
+                    SessionBackend::Stdio(child),
+                    program,
+                    pid,
+                    Box::new(reader) as Box<dyn Read + Send>,
+                    io,
+                )
+            }
+        };
 
         let mut render_state = RenderState::new();
         render_state.overscan_request.below =
@@ -708,7 +733,7 @@ impl Session {
             // that inherited the slave keeps the master from reaching EOF. So
             // also watch the process directly.
             #[cfg(any(windows, unix))]
-            if let Some(pid) = pty.process_id() {
+            if let Some(pid) = pid {
                 std::thread::Builder::new()
                     .name("teal-child-watch".into())
                     .spawn(move || watch_child_exit(pid, proxy))
@@ -718,12 +743,12 @@ impl Session {
         };
         if let Err(err) = start_threads() {
             // Match Session's drop order even during a partial launch.
-            drop(pty);
+            drop(backend);
             return Err(err);
         }
 
         let mut session = Self::from_parts(
-            SessionBackend::Local(pty),
+            backend,
             program,
             render_state,
             termio,
@@ -2022,6 +2047,7 @@ impl Session {
     pub fn try_wait(&mut self) -> io::Result<Option<crate::pty::ExitStatus>> {
         match &mut self.backend {
             SessionBackend::Local(pty) => pty.try_wait(),
+            SessionBackend::Stdio(child) => child.try_wait(),
             SessionBackend::Remote { closed, .. } => Ok(closed
                 .load(Ordering::Acquire)
                 .checked_sub(1)
@@ -2145,12 +2171,13 @@ fn uses_default_shell(config: &Config, cli: Option<&[String]>) -> bool {
 /// A packaged launcher can cause Windows to deny activation of Store pwsh.
 /// Retry only an automatically chosen interpreter, never a user command.
 #[cfg(windows)]
-fn spawn_windows(
+fn spawn_windows<T>(
     builder: CommandBuilder,
     size: PtySize,
     program: std::ffi::OsString,
     automatic_shell: bool,
-) -> Result<(Pty, std::ffi::OsString)> {
+    spawn: impl Fn(CommandBuilder, PtySize) -> Result<T>,
+) -> Result<(T, std::ffi::OsString)> {
     let path = Path::new(&program);
     let store_pwsh = automatic_shell
         && path
@@ -2160,11 +2187,11 @@ fn spawn_windows(
             .iter()
             .any(|part| part.eq_ignore_ascii_case("WindowsApps"));
     if !store_pwsh {
-        return Pty::spawn(builder, size).map(|pty| (pty, program));
+        return spawn(builder, size).map(|child| (child, program));
     }
     let mut retry = builder.clone();
-    match Pty::spawn(builder, size) {
-        Ok(pty) => Ok((pty, program)),
+    match spawn(builder, size) {
+        Ok(child) => Ok((child, program)),
         Err(err)
             if err
                 .downcast_ref::<io::Error>()
@@ -2179,9 +2206,9 @@ fn spawn_windows(
                 return Err(err);
             };
             retry.get_argv_mut()[0] = inbox.clone().into_os_string();
-            let pty = Pty::spawn(retry, size)
+            let child = spawn(retry, size)
                 .with_context(|| format!("Windows PowerShell fallback failed after {err}"))?;
-            Ok((pty, inbox.into_os_string()))
+            Ok((child, inbox.into_os_string()))
         }
         Err(err) => Err(err),
     }
@@ -2612,6 +2639,7 @@ mod tests {
             SessionEvents::Headless { sender, id: None },
             terminal_options(&config),
             command,
+            Surface::Pty,
             #[cfg(windows)]
             false,
             Some(&config),
@@ -3003,6 +3031,7 @@ mod tests {
             size,
             alias.clone().into_os_string(),
             uses_default_shell(&config, Some(&explicit)),
+            Pty::spawn,
         )
         .err()
         .expect("explicit command must fail");
@@ -3015,6 +3044,7 @@ mod tests {
             size,
             alias.into_os_string(),
             uses_default_shell(&config, None),
+            Pty::spawn,
         )?;
         assert!(Path::new(&program).ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
         Ok(())

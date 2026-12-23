@@ -291,6 +291,13 @@ impl IoThread {
         self.writer.clone()
     }
 
+    /// A descendant can inherit a stdio action's stdin and keep a pipe write
+    /// blocked after the action exits. Still request shutdown on drop, but
+    /// never make the owner wait for that unrelated process to close its end.
+    pub(crate) fn detach_writer(&mut self) {
+        self.handle.take();
+    }
+
     pub(crate) fn write(&self, bytes: &[u8], linefeed: bool) -> io::Result<()> {
         self.writer.write(bytes, linefeed)
     }
