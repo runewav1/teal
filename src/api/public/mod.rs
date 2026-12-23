@@ -160,7 +160,7 @@ impl Query {
                 || owner.available_actions(self.token),
             )?;
             if self.operation != Operation::Read {
-                registry.workspace_methods(workspace, pending)?;
+                registry.workspace_methods(owner, workspace, pending)?;
                 registry.action_methods(owner, self.token, pending)?;
             }
         }
@@ -232,7 +232,10 @@ mod tests {
             Vec::new,
         );
         let method = query.resolve(&owner, &mut None).unwrap();
-        assert_eq!(method["input_schema"]["required"], json!(["id"]));
+        assert_eq!(
+            method["input_schema"]["properties"]["id"]["default"],
+            "context"
+        );
         assert_eq!(method["input_schema"]["additionalProperties"], false);
         assert_eq!(
             method["output_schema"]["properties"]["content"]["type"],

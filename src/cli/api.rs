@@ -50,10 +50,6 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
         "list takes no paths"
     );
     if call {
-        ensure!(
-            query.target.is_none(),
-            "pass the terminal ID in the method arguments"
-        );
         let mut words = std::mem::take(&mut query.paths).into_iter();
         let method = words.next().context("expected a method name after call")?;
         let source = words.next();
@@ -61,10 +57,16 @@ pub(super) fn run(argv: &[String]) -> Result<u8> {
             words.next().is_none(),
             "expected a single JSON argument object"
         );
-        query.operation = Operation::Call {
-            method,
-            args: arguments(source.as_deref())?,
-        };
+        let mut args = arguments(source.as_deref())?;
+        if let Some(target) = query.target.take() {
+            ensure!(
+                method.starts_with("terminal.") && method != "terminal.list",
+                "target requires a single-terminal method"
+            );
+            ensure!(args.get("id").is_none(), "choose either a target or an id");
+            args["id"] = Value::String(target);
+        }
+        query.operation = Operation::Call { method, args };
     } else if json && query.operation == Operation::List {
         query.operation = Operation::Describe;
     }

@@ -3,11 +3,22 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::methods::context_id;
 use crate::api::private::InputPart;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Key {
+    #[serde(default = "context_id")]
+    pub id: String,
+    /// A key trigger such as enter, arrow_up or ctrl+c.
+    pub key: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Input {
+    #[serde(default = "context_id")]
     pub id: String,
     /// Ordered input, encoded together using the target's current terminal modes.
     #[schemars(length(min = 1))]
@@ -35,6 +46,7 @@ impl From<Part> for InputPart {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Paste {
+    #[serde(default = "context_id")]
     pub id: String,
     /// Printable text. Line breaks and tabs require bracketed paste.
     pub text: String,

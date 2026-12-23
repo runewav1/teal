@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::private;
 use super::Resources;
-use super::methods::Empty;
+use super::methods::{Empty, Target, context_id};
 use crate::api::Mutation;
 
 #[derive(Serialize, JsonSchema)]
@@ -95,6 +95,7 @@ struct Rename {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Scroll {
+    #[serde(default = "context_id")]
     id: String,
     to: Position,
 }
@@ -118,6 +119,7 @@ struct Applied {
 impl Resources<'_> {
     pub(super) fn workspace_methods(
         &mut self,
+        owner: &private::Owner<'_>,
         workspace: private::WorkspaceRef<'_>,
         pending: &mut Option<Mutation>,
     ) -> Result<()> {
@@ -147,6 +149,12 @@ impl Resources<'_> {
                 Ok(Applied { id: target.id })
             },
         )?;
+        let token = self.query.token;
+        let mut apply = |id: &str, change| {
+            let id = owner.selected(token, id)?.id();
+            *pending = Some(workspace.change_terminal(id, change)?);
+            Ok(Applied { id: id.into() })
+        };
         self.method(
             "terminal.scroll",
             "Move a pane's viewport without changing focus",
@@ -158,8 +166,7 @@ impl Resources<'_> {
                     Position::Row(row) => TerminalChange::Row(row),
                     Position::Delta(rows) => TerminalChange::Delta(rows),
                 };
-                *pending = Some(workspace.change_terminal(&scroll.id, change)?);
-                Ok(Applied { id: scroll.id })
+                apply(&scroll.id, change)
             },
         )?;
         for (name, summary, change) in [
@@ -179,10 +186,7 @@ impl Resources<'_> {
                 private::TerminalChange::Clear,
             ),
         ] {
-            self.method(name, summary, |target: PaneTarget| {
-                *pending = Some(workspace.change_terminal(&target.id, change)?);
-                Ok(Applied { id: target.id })
-            })?;
+            self.method(name, summary, |target: Target| apply(&target.id, change))?;
         }
         self.method(
             "pane.focus",
@@ -240,6 +244,15 @@ mod tests {
             Ok::<_, anyhow::Error>((value, pending))
         };
         let (view, _) = call("workspace.view", json!({}))?;
+        let (selected, _) = call("terminal.inspect", json!({}))?;
+        assert_eq!(selected["id"], view["focused_pane"]);
+        let (applied, _) = call("terminal.scroll", json!({"to":"top"}))?;
+        assert_eq!(applied["id"], selected["id"]);
+        assert!(call("terminal.clear", json!({"id":null})).is_err());
+        assert!(call("terminal.key", json!({"key":"catch_all"})).is_err());
+        for method in ["terminal.read", "terminal.format"] {
+            assert!(call(method, json!({}))?.0["content"].is_string());
+        }
         let id = format!("pane:{}", first.get());
         let (page, _) = call("terminal.rows", json!({"id":id,"limit":2}))?;
         assert_eq!(page["next"], 2);

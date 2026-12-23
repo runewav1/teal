@@ -185,6 +185,11 @@ impl<'a> Owner<'a> {
             .find(|terminal| terminal.focused() == Some(true))
     }
 
+    pub(crate) fn selected(&self, token: Option<u64>, id: &str) -> Result<&TerminalRef<'a>> {
+        self.context(token, (id != "context").then_some(id))?
+            .context("bad_request: no terminal selected; supply an id from terminal.list")
+    }
+
     pub(crate) fn caller(&self, token: Option<u64>) -> Result<Option<&TerminalRef<'a>>> {
         match token {
             Some(0) => bail!("invalid pane token"),

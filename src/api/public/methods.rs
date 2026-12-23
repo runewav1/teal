@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::super::{Operation, private};
-use super::input::{Input, Paste};
+use super::input::{Input, Key, Paste};
 use super::resources::{Api, App, Protocols, Terminal};
 use super::{API_REVISION, Queued, Resources};
 
@@ -16,9 +16,14 @@ pub(super) struct Empty {}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    /// Exact pane: or pty: ID returned by terminal.list on this owner.
-    id: String,
+pub(super) struct Target {
+    /// context (the action origin or caller), self, or an ID from terminal.list.
+    #[serde(default = "context_id")]
+    pub id: String,
+}
+
+pub(super) fn context_id() -> String {
+    "context".into()
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -44,6 +49,7 @@ struct Modes {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Rows {
+    #[serde(default = "context_id")]
     id: String,
     /// Zero-based physical row from the oldest retained row.
     #[serde(default)]
@@ -72,7 +78,8 @@ struct Page {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Format {
+struct Read {
+    #[serde(default = "context_id")]
     id: String,
     #[serde(default)]
     source: Source,
@@ -132,6 +139,8 @@ impl Resources<'_> {
     }
 
     pub(super) fn methods(&mut self, owner: &private::Owner<'_>) -> Result<()> {
+        let token = self.query.token;
+        let terminal = |id: &str| owner.selected(token, id);
         self.method(
             "server.version",
             "Owner build, API revision and wire protocols",
@@ -158,14 +167,14 @@ impl Resources<'_> {
         )?;
         self.method(
             "terminal.inspect",
-            "Inspect a terminal by ID",
-            |target: Target| Ok(Terminal::from(owner.terminal(&target.id)?.inspect())),
+            "Inspect the selected terminal",
+            |target: Target| Ok(Terminal::from(terminal(&target.id)?.inspect())),
         )?;
         self.method(
             "terminal.modes",
             "Inspect the active screen and input modes",
             |target: Target| {
-                let modes = owner.terminal(&target.id)?.modes();
+                let modes = terminal(&target.id)?.modes();
                 Ok(Modes {
                     alternate_screen: modes.alternate_screen,
                     bracketed_paste: modes.bracketed_paste,
@@ -178,9 +187,7 @@ impl Resources<'_> {
             "terminal.rows",
             "Page through scrollback and active rows without moving the viewport",
             |request: Rows| {
-                let page = owner
-                    .terminal(&request.id)?
-                    .rows(request.start, request.limit)?;
+                let page = terminal(&request.id)?.rows(request.start, request.limit)?;
                 Ok(Page {
                     total: page.total,
                     viewport: page.viewport,
@@ -189,21 +196,33 @@ impl Resources<'_> {
                 })
             },
         )?;
-        self.method(
-            "terminal.format",
-            "Read plain text from the viewport (default), active screen or selection",
-            |target: Format| {
+        for (name, description) in [
+            (
+                "terminal.read",
+                "Read plain text from the viewport (default), active screen or selection",
+            ),
+            ("terminal.format", "Compatibility alias for terminal.read"),
+        ] {
+            self.method(name, description, |target: Read| {
                 let source = private::TextSource::from(target.source);
                 Ok(Screen {
-                    content: owner.terminal(&target.id)?.capture(source),
+                    content: terminal(&target.id)?.capture(source),
                 })
+            })?;
+        }
+        self.method(
+            "terminal.key",
+            "Send one key press directly to the program, bypassing keybindings",
+            |input: Key| {
+                terminal(&input.id)?.send_input(vec![private::InputPart::Key(input.key)])?;
+                Ok(Queued { queued: true })
             },
         )?;
         self.method(
             "terminal.input",
             "Queue key presses and pastes as one ordered write without changing focus",
             |input: Input| {
-                owner.terminal(&input.id)?.send_input(
+                terminal(&input.id)?.send_input(
                     input
                         .parts
                         .into_iter()
@@ -217,9 +236,7 @@ impl Resources<'_> {
             "terminal.paste",
             "Queue text for a terminal without pressing Enter",
             |paste: Paste| {
-                owner
-                    .terminal(&paste.id)?
-                    .send_input(vec![private::InputPart::Paste(paste.text)])?;
+                terminal(&paste.id)?.send_input(vec![private::InputPart::Paste(paste.text)])?;
                 Ok(Queued { queued: true })
             },
         )

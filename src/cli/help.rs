@@ -174,7 +174,7 @@ Options:
 Usage: teal +api [--json] [--service | --pid=PID] [--self | --target=ID] [PATH ...]
        teal +api list [-q | --json]
        teal +api [--json] describe [RESOURCE | METHOD]
-       teal +api [--json] call METHOD [JSON | @FILE | -]
+       teal +api [--json] [--self | --target=ID] call METHOD [JSON | @FILE | -]
 
 Read all metadata, one value, or a map of requested paths. Use --json for scripts.
 Paths use dots and zero-based indices, e.g. terminals.0.title or protocols.transfer.upload.version.
@@ -184,7 +184,9 @@ Outside a pane, the resident owner's focused pane is selected. Use --service for
 the headless owner, where context is null until a PTY is selected.
 List shows resources and methods; -q prints names and --json includes schemas.
 Calls take one JSON object, inline, from @FILE, or from stdin with -.
-Use an explicit ID from terminal.list for terminal methods.
+Single-terminal calls use context by default. Override it with --self, --target
+or an id in the argument object. For unattended scripts, use an explicit ID
+from terminal.list to keep the target stable across focus changes.
 action.run targets the focused pane. Inside an action script, use action.submit
 to return a binding, paste, paste_path, or copy result on successful exit.
 
@@ -194,10 +196,14 @@ to return a binding, paste, paste_path, or copy result on successful exit.
   teal +api call tab.rename '{\"id\":\"tab:1\",\"title\":\"build\"}'
   teal +api call action.list
   teal +api call action.run '{\"id\":\"new_split:right\"}'
+  teal +api call terminal.read
+  teal +api call terminal.rows '{\"start\":0,\"limit\":50}'
+  teal +api call terminal.scroll '{\"to\":{\"delta\":-10}}'
+  teal +api --target=pane:1 call terminal.key '{\"key\":\"enter\"}'
   teal +api call terminal.paste '{\"id\":\"pane:1\",\"text\":\"hello\"}'
   teal +api call terminal.input '{\"id\":\"pane:1\",\"parts\":[{\"paste\":\"hello\"},{\"key\":\"enter\"}]}'
   teal +api --json call terminal.inspect '{\"id\":\"pane:1\"}'
-  teal +api --service call terminal.format @target.json"
+  teal +api --service call terminal.read @target.json"
         }
         Action::EditConfig => {
             "\
