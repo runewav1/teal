@@ -329,6 +329,8 @@ impl Input {
     }
 }
 
+impl crate::remote::transport::RequestWriter for Input {}
+
 impl Write for Input {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.send(Bytes::copy_from_slice(buf))

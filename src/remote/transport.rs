@@ -6,7 +6,18 @@ use std::time::Duration;
 use super::{attachments::connection::AttachError, quic, ssh};
 
 pub(crate) type Reader = Box<dyn Read + Send>;
-pub(crate) type Writer = Box<dyn Write + Send>;
+pub(crate) type Writer = Box<dyn RequestWriter>;
+
+/// Keep requests typed until the transport has made its scheduling decision.
+/// SSH has a single ordered channel and needs no extra handling.
+pub(crate) trait RequestWriter: Write + Send {
+    fn request(&mut self, request: crate::attachment::ViewerRequest<'_>) -> std::io::Result<()> {
+        crate::attachment::write_request(self, request)
+    }
+}
+
+impl RequestWriter for std::process::ChildStdin {}
+
 pub(crate) type OpenTransfer =
     std::sync::Arc<dyn Fn(super::transfer::Direction) -> anyhow::Result<Transport> + Send + Sync>;
 

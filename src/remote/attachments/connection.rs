@@ -406,7 +406,7 @@ pub struct Input(Writer);
 
 impl Input {
     pub fn resize(&mut self, size: Resize) -> std::io::Result<()> {
-        attachment::write_request(&mut self.0, ViewerRequest::Resize(size))
+        self.0.request(ViewerRequest::Resize(size))
     }
 
     pub(crate) fn into_sink(self) -> RemoteSink {
@@ -416,7 +416,7 @@ impl Input {
 
 impl Write for Input {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        attachment::write_request(&mut self.0, ViewerRequest::Input(bytes.into()))?;
+        self.0.request(ViewerRequest::Input(bytes.into()))?;
         Ok(bytes.len())
     }
 
@@ -550,7 +550,11 @@ impl Write for RemoteSink {
 
 impl crate::io_thread::ResizeSink for RemoteSink {
     fn theme(&self, theme: crate::session::Theme) -> Result<()> {
-        attachment::write_request(&mut self.0.lock().unwrap().0, ViewerRequest::Theme(theme))?;
+        self.0
+            .lock()
+            .unwrap()
+            .0
+            .request(ViewerRequest::Theme(theme))?;
         Ok(())
     }
 

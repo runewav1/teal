@@ -89,6 +89,8 @@ async fn attach(
     use crate::attachment::state;
     let command = timeout(HANDSHAKE, stream::frame(&mut recv, 512)).await??;
     if let Some(direction) = crate::remote::transfer::Direction::parse(&command) {
+        // Each direction of a QUIC stream has its own scheduler.
+        send.set_priority(stream::TRANSFER)?;
         let (reader, writer, stop) = stream::split(send, recv);
         return tokio::task::spawn_blocking(move || {
             let _guard = (permit, stop);

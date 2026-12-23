@@ -8,6 +8,7 @@ use tokio::time::timeout;
 
 use super::{Authorizer, SERVER_NAME, identity::Identity, stream, tls};
 use crate::remote::runtime;
+use crate::remote::transport::RequestWriter;
 
 const MIB: usize = 1024 * 1024;
 const SAMPLES: usize = 7;
@@ -31,6 +32,82 @@ async fn connect() -> Result<(quinn::Connection, quinn::Connection)> {
     let (tx, rx) = tokio::try_join!(outbound, async { server.accept().await.unwrap().await })?;
     tls::check_peer(&tx, &[host.cert])?;
     Ok((tx, rx))
+}
+
+/// Race a pane against a second pane pasting and a concurrent file download.
+/// Compare the previous equal-priority scheduler on the same runtime.
+#[test]
+#[ignore = "release-mode QUIC input latency under load"]
+fn loaded_input() -> Result<()> {
+    for scheduled in [false, true] {
+        runtime()?.block_on(async {
+            timeout(Duration::from_secs(30), loaded_roundtrips(scheduled)).await?
+        })?;
+    }
+    Ok(())
+}
+
+async fn loaded_roundtrips(scheduled: bool) -> Result<()> {
+    use crate::attachment::{ViewerRequest, write_request};
+    let (client, server) = connect().await?;
+    let (mut input, response) = client.open_bi().await?;
+    input.write_all(b"!").await?;
+    let (mut echo, mut requests) = server.accept_bi().await?;
+    requests.read_exact(&mut [0]).await?;
+    let (mut paste, download) = client.open_bi().await?;
+    paste.write_all(b"!").await?;
+    let (file, mut incoming) = server.accept_bi().await?;
+    incoming.read_exact(&mut [0]).await?;
+    if scheduled {
+        file.set_priority(stream::TRANSFER)?;
+    }
+    let mut load = tokio::task::JoinSet::new();
+    for (mut send, mut recv) in [(paste, incoming), (file, download)] {
+        load.spawn(async move {
+            let chunk = vec![0; 65536];
+            while send.write_all(&chunk).await.is_ok() {}
+        });
+        // Require both competing streams to be moving before starting.
+        recv.read_exact(&mut [0; 4096]).await?;
+        load.spawn(async move { while let Ok(Some(_)) = recv.read_chunk(65536, true).await {} });
+    }
+    let (mut replies, mut sender, _stop) = stream::split(input, response);
+    let samples = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut times = [Duration::ZERO; PINGS];
+        for i in 0..WARMUP + PINGS {
+            let key = if i % 2 == 0 { b'x' } else { 3 };
+            let bytes = [key];
+            let request = ViewerRequest::Input(bytes.as_slice().into());
+            let start = Instant::now();
+            if scheduled {
+                sender.request(request)?;
+            } else {
+                write_request(&mut sender, request)?;
+            }
+            let mut ack = [0];
+            replies.read_exact(&mut ack)?;
+            ensure!(ack == bytes, "incorrect input echo");
+            if i >= WARMUP {
+                times[i - WARMUP] = start.elapsed();
+            }
+        }
+        Ok(times)
+    });
+    for _ in 0..WARMUP + PINGS {
+        let mut frame = [0; 4];
+        requests.read_exact(&mut frame).await?;
+        echo.write_all(&frame[3..]).await?;
+    }
+    let times = samples.await??;
+    for (offset, label) in ["key", "ctrl-c"].into_iter().enumerate() {
+        let mut values: Vec<_> = times.iter().skip(offset).step_by(2).collect();
+        values.sort_unstable();
+        println!(
+            "scheduled={scheduled} {label} p50={:?} p95={:?} p99={:?}",
+            values[49], values[94], values[98]
+        );
+    }
+    Ok(())
 }
 
 #[test]

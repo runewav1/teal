@@ -31,6 +31,21 @@ The timings exclude connection setup, attachment framing and terminal processing
 Use this to compare adapter changes on the same machine; it shares one runtime
 between peers and cannot predict WAN throughput.
 
+## QUIC input under contention
+
+```sh
+cargo test --release --lib remote::quic::benchmark::loaded_input -- --ignored --exact --nocapture
+```
+
+This compares equal stream priorities with Teal's scheduling on separate
+loopback connections. Continuous bulk traffic simulates another pane pasting
+and a simultaneous file download. After ten warmups the viewer alternates
+100 ordinary keys and 100 Ctrl+C requests. The peer echoes each input byte.
+The reported round trips include viewer framing and QUIC scheduling in both
+directions. They exclude the PTY, process signal handling and rendering.
+Compare repeated runs on an idle machine; this is a latency probe, not a
+guarantee of how quickly a remote program will stop.
+
 ## Service-host control
 
 On the Unix service host, with the same `teal` and `python3` on `PATH`, run:

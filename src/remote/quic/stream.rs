@@ -5,6 +5,29 @@ use std::io::{self, IoSlice, Read, Write};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::attachment::{self, ViewerRequest};
+
+// Quinn serves higher numbers first. Terminal output and bulk input share
+// the default priority; short interactive requests outrank other panes' pastes.
+pub(super) const TRANSFER: i32 = -1;
+const NORMAL: i32 = 0;
+const INTERACTIVE: i32 = 1;
+const INTERRUPT: i32 = 2;
+
+fn priority(request: &ViewerRequest<'_>) -> i32 {
+    match request {
+        ViewerRequest::Input(bytes) => match bytes.as_ref() {
+            // ETX, CSI u and modifyOtherKeys. Never interpret a byte inside
+            // a paste as an interrupt or change the terminal's key encoding.
+            b"\x03" | b"\x1b[99;5u" | b"\x1b[99;5:1u" | b"\x1b[27;5;99~" => INTERRUPT,
+            bytes if bytes.len() <= 64 => INTERACTIVE,
+            _ => NORMAL,
+        },
+        ViewerRequest::Resize(_) | ViewerRequest::Theme(_) => INTERACTIVE,
+        ViewerRequest::Files(_) => NORMAL,
+    }
+}
+
 pub(super) struct Reader {
     handle: Handle,
     stream: quinn::RecvStream,
@@ -16,6 +39,7 @@ pub(super) struct Writer {
     stream: quinn::SendStream,
     cancelled: watch::Receiver<()>,
     pending: Vec<u8>,
+    request_priority: i32,
 }
 
 pub(super) struct Stop(watch::Sender<()>);
@@ -47,6 +71,7 @@ pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader
             stream: send,
             cancelled,
             pending: Vec::new(),
+            request_priority: NORMAL,
         },
         Stop(cancel),
     )
@@ -74,6 +99,21 @@ impl Read for Reader {
                 } => Ok(read?.unwrap_or(0)),
             }
         })
+    }
+}
+
+impl crate::remote::transport::RequestWriter for Writer {
+    fn request(&mut self, request: ViewerRequest<'_>) -> io::Result<()> {
+        // Stay on the pane's reliable stream: Ctrl+C must never overtake a
+        // command, split a paste, or be replayed on a subsequent command.
+        let next = priority(&request);
+        if next != self.request_priority {
+            self.stream
+                .set_priority(next)
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.request_priority = next;
+        }
+        attachment::write_request(self, request)
     }
 }
 
@@ -115,4 +155,26 @@ pub(super) async fn frame(recv: &mut quinn::RecvStream, max: usize) -> anyhow::R
     let mut data = vec![0; len];
     recv.read_exact(&mut data).await?;
     Ok(String::from_utf8(data)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prioritize_standalone_interrupts_and_short_input() {
+        let input = |bytes: &[u8]| priority(&ViewerRequest::Input(bytes.into()));
+        for ctrl_c in [
+            b"\x03".as_slice(),
+            b"\x1b[99;5u",
+            b"\x1b[99;5:1u",
+            b"\x1b[27;5;99~",
+        ] {
+            assert_eq!(input(ctrl_c), INTERRUPT);
+        }
+        for key in [b"x".as_slice(), b"\x1b[A", b"\x1b[99;5:3u", b"a\x03b"] {
+            assert_eq!(input(key), INTERACTIVE);
+        }
+        assert_eq!(input(&[3; 4096]), NORMAL);
+    }
 }

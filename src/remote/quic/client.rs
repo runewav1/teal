@@ -143,7 +143,7 @@ async fn open(
     timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
         if crate::remote::transfer::Direction::parse(command).is_some() {
-            send.set_priority(-1)?;
+            send.set_priority(stream::TRANSFER)?;
         }
         let mut request = Vec::with_capacity(4 + command.len() + state.len());
         request.extend((command.len() as u32).to_le_bytes());
@@ -337,17 +337,23 @@ mod tests {
         };
         assert_eq!(ticket, expected_ticket);
         // Hold the upload handshake open while input uses the original stream.
-        std::io::Write::write_all(&mut second.input, b"typing")?;
-        let OwnerRequest::Control {
-            request: ViewerRequest::Input(input),
-            reply,
-            ..
-        } = next()?
-        else {
-            anyhow::bail!("upload blocked terminal input")
-        };
-        assert_eq!(input.as_ref(), b"typing");
-        reply.send(Ok(None)).unwrap();
+        let sequence = [b"typing".as_slice(), &[b'x'; 4096], b"\x03", b"next"];
+        for bytes in sequence {
+            std::io::Write::write_all(&mut second.input, bytes)?;
+        }
+        for expected in sequence {
+            let OwnerRequest::Control {
+                id: PtyId(2),
+                request: ViewerRequest::Input(input),
+                reply,
+                ..
+            } = next()?
+            else {
+                anyhow::bail!("upload blocked terminal input")
+            };
+            assert_eq!(input.as_ref(), expected);
+            reply.send(Ok(None)).unwrap();
+        }
         permit
             .send(Some((PtyId(2), target, two.file_store())))
             .unwrap();
