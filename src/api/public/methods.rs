@@ -129,6 +129,16 @@ struct Read {
     id: String,
     #[serde(default)]
     source: Source,
+    /// Trim trailing whitespace on each line.
+    #[serde(default)]
+    trim: bool,
+    /// Join soft-wrapped rows. Set false for physical lines.
+    #[serde(default = "unwrap_lines")]
+    unwrap: bool,
+}
+
+fn unwrap_lines() -> bool {
+    true
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -141,6 +151,8 @@ enum Source {
     Active,
     /// Selected text, or an empty string when nothing is selected.
     Selection,
+    /// Inclusive bounds in terminal.rows coordinates, without changing selection.
+    Range(super::inspection::Selection),
 }
 
 impl From<Source> for private::TextSource {
@@ -149,6 +161,7 @@ impl From<Source> for private::TextSource {
             Source::Viewport => private::TextSource::Viewport,
             Source::Active => private::TextSource::Active,
             Source::Selection => private::TextSource::Selection,
+            Source::Range(range) => private::TextSource::Range(range.into()),
         }
     }
 }
@@ -219,14 +232,14 @@ impl Resources<'_> {
         for (name, description) in [
             (
                 "terminal.read",
-                "Read plain text from the viewport (default), active screen or selection",
+                "Read text from the viewport (default), active screen, selection or cell range",
             ),
             ("terminal.format", "Compatibility alias for terminal.read"),
         ] {
             self.method(name, description, |target: Read| {
                 let source = private::TextSource::from(target.source);
                 Ok(Screen {
-                    content: terminal(&target.id)?.capture(source),
+                    content: terminal(&target.id)?.capture(source, target.trim, target.unwrap)?,
                 })
             })?;
         }

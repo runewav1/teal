@@ -94,6 +94,14 @@ struct Rename {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Select {
+    #[serde(default = "context_id")]
+    id: String,
+    range: super::inspection::Selection,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Scroll {
     #[serde(default = "context_id")]
     id: String,
@@ -155,6 +163,16 @@ impl Resources<'_> {
             *pending = Some(workspace.change_terminal(id, change)?);
             Ok(Applied { id: id.into() })
         };
+        self.method(
+            "terminal.select",
+            "Select an inclusive cell range without moving focus or copying to the clipboard",
+            |select: Select| {
+                apply(
+                    &select.id,
+                    private::TerminalChange::Select(select.range.into()),
+                )
+            },
+        )?;
         self.method(
             "terminal.scroll",
             "Move a pane's viewport without changing focus",
@@ -261,6 +279,22 @@ mod tests {
             );
         }
         assert!(call("terminal.selection", json!({}))?.0.is_null());
+        let range = json!({"start":{"row":0,"col":1},"end":{"row":1,"col":3},"rectangular":true});
+        let (_, change) = call("terminal.select", json!({"range":range}))?;
+        assert!(
+            matches!(change, Some(Mutation::Terminal(_, private::TerminalChange::Select(r))) if r.rectangular && r.end == (1,3))
+        );
+        call(
+            "terminal.read",
+            json!({"source":{"range":range},"trim":true,"unwrap":false}),
+        )?;
+        assert!(
+            call(
+                "terminal.read",
+                json!({"source":{"range":{"start":{"row":0,"col":0},"end":{"row":0,"col":999}}}})
+            )
+            .is_err()
+        );
         let (applied, _) = call("terminal.scroll", json!({"to":"top"}))?;
         assert_eq!(applied["id"], selected["id"]);
         assert!(call("terminal.clear", json!({"id":null})).is_err());

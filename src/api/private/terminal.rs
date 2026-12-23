@@ -7,9 +7,9 @@ use anyhow::{Context, Result, ensure};
 use crate::input::binding::{Trigger, TriggerKey};
 use crate::input::key::{Action, Key, KeyEvent};
 use crate::input::{key_encode, paste};
-use crate::session::Session;
+use crate::session::{Capture, Session};
 use crate::terminal::point::Tag;
-use crate::user_actions::{Capture, Running, ScriptContext};
+use crate::user_actions::{Running, ScriptContext};
 use crate::workspace::{PaneId, Workspace};
 
 /// A terminal known to the owner, with its pane/service identity.
@@ -43,6 +43,7 @@ pub(crate) enum TextSource {
     Viewport,
     Active,
     Selection,
+    Range(super::Selection),
 }
 
 pub(crate) enum TerminalChange {
@@ -51,6 +52,7 @@ pub(crate) enum TerminalChange {
     Row(usize),
     Delta(i32),
     SelectAll,
+    Select(super::Selection),
     ClearSelection,
     Clear,
 }
@@ -69,6 +71,7 @@ impl TerminalChange {
             Self::SelectAll => {
                 session.select_all();
             }
+            Self::Select(range) => session.select_range(range)?,
             Self::ClearSelection => session.clear_selection(),
             Self::Clear => {
                 ensure!(!session.is_remote_viewer(), "cannot clear a remote viewer");
@@ -188,13 +191,14 @@ impl<'a> TerminalRef<'a> {
         }
     }
 
-    pub(crate) fn capture(&self, source: TextSource) -> String {
+    pub(crate) fn capture(&self, source: TextSource, trim: bool, unwrap: bool) -> Result<String> {
         let capture = match source {
             TextSource::Viewport => Capture::Region(Tag::Viewport),
             TextSource::Active => Capture::Region(Tag::Active),
             TextSource::Selection => Capture::Selection,
+            TextSource::Range(range) => Capture::Range(range),
         };
-        self.session.capture_text(capture, false)()
+        self.session.capture_text(capture, trim, unwrap)
     }
 
     pub(crate) fn state(&self) -> super::inspection::State {

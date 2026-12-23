@@ -3444,17 +3444,21 @@ impl Screen {
     }
 
     pub(crate) fn dump_range(&mut self, tl: Pin, br: Pin, unwrap: bool) -> String {
+        self.format_selection(Selection::init(tl, br, false), false, unwrap)
+    }
+
+    pub(crate) fn format_selection(&mut self, sel: Selection, trim: bool, unwrap: bool) -> String {
         let mut out = String::new();
         let mut formatter = formatter::ScreenFormatter::new(
             &mut self.pages,
             formatter::Options {
                 emit: formatter::Format::Plain,
                 unwrap,
-                trim: false,
+                trim,
                 codepoint_map: Vec::new(),
             },
         );
-        formatter.content = formatter::Content::Selection(Some(Selection::init(tl, br, false)));
+        formatter.content = formatter::Content::Selection(Some(sel));
         formatter.format(&mut out);
         out
     }
@@ -6904,19 +6908,7 @@ impl Screen {
     /// Soft-wrapped edges are unwrapped. Styles are not emitted; use a
     /// [`formatter::ScreenFormatter`] directly for styled output.
     pub fn selection_string(&mut self, opts: SelectionString) -> String {
-        let mut out = String::new();
-        let mut formatter = formatter::ScreenFormatter::new(
-            &mut self.pages,
-            formatter::Options {
-                emit: formatter::Format::Plain,
-                unwrap: true,
-                trim: opts.trim,
-                codepoint_map: Vec::new(),
-            },
-        );
-        formatter.content = formatter::Content::Selection(Some(opts.sel));
-        formatter.format(&mut out);
-        out
+        self.format_selection(opts.sel, opts.trim, true)
     }
 
     /// Returns a [`StringMap`] for a selection.

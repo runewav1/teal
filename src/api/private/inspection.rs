@@ -23,11 +23,7 @@ pub(crate) struct Cursor {
     pub style: &'static str,
 }
 
-pub(crate) struct Selection {
-    pub start: (u32, u16),
-    pub end: (u32, u16),
-    pub rectangular: bool,
-}
+pub(crate) use crate::session::CellRange as Selection;
 
 pub(crate) struct Scrollback {
     pub total: usize,

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Resources, methods::Target, resources::Terminal};
 use crate::api::private;
@@ -47,19 +47,32 @@ impl From<private::Cursor> for Cursor {
     }
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Cell {
     row: u32,
     col: u16,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct Selection {
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
     /// First selected cell, zero-based from the oldest retained row.
     start: Cell,
     /// Last selected cell, inclusive.
     end: Cell,
+    #[serde(default)]
     rectangular: bool,
+}
+
+impl From<Selection> for private::Selection {
+    fn from(s: Selection) -> Self {
+        Self {
+            start: (s.start.row, s.start.col),
+            end: (s.end.row, s.end.col),
+            rectangular: s.rectangular,
+        }
+    }
 }
 
 impl From<private::Selection> for Selection {

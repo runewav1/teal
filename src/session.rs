@@ -41,6 +41,8 @@ use crate::terminal::terminfo::DEFAULT_TERM;
 use crate::terminal::xt_checksum;
 use crate::termio::{self, Termio};
 
+mod capture;
+pub(crate) use capture::{Capture, CellRange};
 pub(crate) mod theme;
 pub use theme::Theme;
 
@@ -1603,28 +1605,39 @@ impl Session {
         Ok((bar, text))
     }
 
-    pub(crate) fn capture_text(
-        &self,
-        source: crate::user_actions::Capture,
-        trim: bool,
-    ) -> impl FnOnce() -> String + Send + 'static + use<> {
+    pub(crate) fn select_range(&mut self, range: CellRange) -> Result<()> {
         let handle = Arc::clone(&self.termio);
-        move || Self::capture_terminal(termio::lock(&handle).terminal_mut(), source, trim)
+        let mut io = termio::lock(&handle);
+        let screen = io.terminal_mut().screens.active_mut();
+        let selection = range.resolve(screen)?;
+        screen.select(Some(selection));
+        self.update_render_state_locked(&mut io);
+        io.clear_dirty();
+        Ok(())
+    }
+
+    pub(crate) fn capture_text(&self, source: Capture, trim: bool, unwrap: bool) -> Result<String> {
+        Self::capture_terminal(self.lock_termio().terminal_mut(), source, trim, unwrap)
     }
 
     fn capture_terminal(
         terminal: &mut Terminal,
-        source: crate::user_actions::Capture,
+        source: Capture,
         trim: bool,
-    ) -> String {
-        use crate::user_actions::Capture;
-        match source {
-            Capture::Selection => Self::read_selection(terminal, trim).unwrap_or_default(),
-            Capture::Region(tag) => terminal
-                .screens
-                .active_mut()
-                .dump_string_alloc_unwrapped(tag),
-        }
+        unwrap: bool,
+    ) -> Result<String> {
+        let screen = terminal.screens.active_mut();
+        let selection = match source {
+            Capture::Selection => screen.selection,
+            Capture::Range(range) => Some(range.resolve(screen)?),
+            Capture::Region(tag) => screen
+                .pages
+                .get_bottom_right(tag)
+                .map(|end| Selection::init(screen.pages.get_top_left(tag), end, false)),
+        };
+        Ok(selection
+            .map(|sel| screen.format_selection(sel, trim, unwrap))
+            .unwrap_or_default())
     }
 
     /// Clear the active screen's selection, if any.
@@ -2637,7 +2650,6 @@ mod tests {
 
     #[test]
     fn action_reads_distinguish_history_viewport_and_selection() {
-        use crate::user_actions::Capture;
         let mut terminal = Terminal::init(TerminalOptions {
             cols: 6,
             rows: 2,
@@ -2645,13 +2657,42 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let read =
-            |terminal: &mut Terminal, source| Session::capture_terminal(terminal, source, true);
+        let read = |terminal: &mut Terminal, source| {
+            Session::capture_terminal(terminal, source, true, true).unwrap()
+        };
         assert_eq!(read(&mut terminal, Capture::Selection), "");
         assert_eq!(read(&mut terminal, Capture::Region(Tag::History)), "");
         terminal
             .print_string("first\nwrapped text\nlast".as_bytes())
             .unwrap();
+        let range = CellRange {
+            start: (1, 0),
+            end: (2, 5),
+            rectangular: false,
+        };
+        assert_eq!(read(&mut terminal, Capture::Range(range)), "wrapped text");
+        assert_eq!(
+            Session::capture_terminal(&mut terminal, Capture::Range(range), false, false).unwrap(),
+            "wrappe\nd text"
+        );
+        let rectangle = CellRange {
+            start: (0, 1),
+            end: (1, 2),
+            rectangular: true,
+        };
+        assert_eq!(read(&mut terminal, Capture::Range(rectangle)), "ir\nra");
+        assert!(terminal.screens.active().selection.is_none());
+        for end in [(100, 0), (0, 6)] {
+            assert!(
+                Session::capture_terminal(
+                    &mut terminal,
+                    Capture::Range(CellRange { end, ..range }),
+                    false,
+                    true
+                )
+                .is_err()
+            );
+        }
         assert_eq!(
             read(&mut terminal, Capture::Region(Tag::Screen)),
             "first\nwrapped text\nlast"

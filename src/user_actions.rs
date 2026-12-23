@@ -11,9 +11,6 @@ use crate::input::binding::Action;
 use crate::pty::CommandBuilder;
 use crate::workspace::PaneId;
 
-mod capture;
-pub(crate) use capture::Capture;
-
 pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn valid_name(name: &str) -> bool {
