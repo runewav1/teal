@@ -5088,6 +5088,70 @@ mod tests_resize {
     }
 
     #[test]
+    fn resize_reflow_col_round_trip_restores_screen() {
+        let mut s = screen(136, 42, Some(10_000_000));
+        let mut text = String::new();
+        for i in 1..=100 {
+            text.push_str(&format!("L{i:02}-{}\n", "x".repeat(100)));
+        }
+        s.test_write_string(&text).unwrap();
+        let before = s.dump_string_alloc(Tag::Screen);
+        s.resize(Resize {
+            cols: 68,
+            rows: 42,
+            reflow: true,
+            pull_scrollback: true,
+        })
+        .unwrap();
+        let narrow = s.dump_string_alloc(Tag::Screen);
+        assert!(narrow.contains("L60-"));
+        assert!(narrow.contains("L100-"));
+        s.resize(Resize {
+            cols: 136,
+            rows: 42,
+            reflow: true,
+            pull_scrollback: true,
+        })
+        .unwrap();
+        let after = s.dump_string_alloc(Tag::Screen);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn resize_reflow_without_scrollback_pull_keeps_history_out_of_viewport() {
+        let mut s = screen(136, 42, Some(10_000_000));
+        let mut text = String::new();
+        for i in 1..=100 {
+            text.push_str(&format!("L{i:02}-{}\n", "x".repeat(100)));
+        }
+        s.test_write_string(&text).unwrap();
+        let before = s.dump_string_alloc(Tag::Screen);
+        s.resize(Resize {
+            cols: 68,
+            rows: 42,
+            reflow: true,
+            pull_scrollback: false,
+        })
+        .unwrap();
+        s.resize(Resize {
+            cols: 136,
+            rows: 42,
+            reflow: true,
+            pull_scrollback: false,
+        })
+        .unwrap();
+
+        let viewport = s.dump_string_alloc(Tag::Viewport);
+        assert!(viewport.starts_with("L80-"));
+        assert!(!viewport.contains("L60-"));
+        // The older rows remain available in scrollback.
+        let screen = s.dump_string_alloc(Tag::Screen);
+        assert!(screen.contains("L60-"));
+        assert!(screen.contains("L100-"));
+        assert_ne!(before, s.dump_string_alloc(Tag::Viewport));
+    }
+
+    #[test]
     fn resize_more_cols_no_reflow_pending_wrap() {
         let mut s = screen(5, 3, Some(0));
         let text = "1ABCD\n2EFGH\n3IJKL";

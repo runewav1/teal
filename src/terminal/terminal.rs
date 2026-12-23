@@ -411,6 +411,10 @@ pub struct Options {
     pub kitty_image_storage_limit: usize,
     /// Allowed Kitty image loading media.
     pub kitty_image_loading_limits: kitty::graphics_image::Limits,
+    /// Whether a resize may pull rows out of scrollback into the active area.
+    /// False for PTYs that keep their own screen buffer without scrollback,
+    /// such as Windows ConPTY.
+    pub resize_pull_scrollback: bool,
 }
 
 impl Default for Options {
@@ -427,6 +431,7 @@ impl Default for Options {
             default_xt_checksum: xt_checksum::Flags::default(),
             kitty_image_storage_limit: screen::DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
             kitty_image_loading_limits: kitty::graphics_image::Limits::direct(),
+            resize_pull_scrollback: true,
         }
     }
 }
@@ -642,6 +647,7 @@ impl Terminal {
             cursor_positioned_by_client: 0,
         };
         result.flags.xt_checksum = opts.default_xt_checksum;
+        result.flags.resize_pull_scrollback = opts.resize_pull_scrollback;
         result.set_mouse_event(mouse::Event::None);
         result.set_mouse_format(mouse::Format::X10);
         result.set_cursor_style(ansi::CursorStyle::Default);
@@ -8165,5 +8171,19 @@ mod tests_text_sizing {
                 assert!(cell(&mut t, x, y).is_empty(), "cell {x},{y} survived");
             }
         }
+    }
+
+    #[test]
+    fn resize_pull_scrollback_option_survives_full_reset() {
+        let mut t = Terminal::init(Options {
+            cols: 10,
+            rows: 3,
+            resize_pull_scrollback: false,
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(!t.flags.resize_pull_scrollback);
+        t.full_reset();
+        assert!(!t.flags.resize_pull_scrollback);
     }
 }

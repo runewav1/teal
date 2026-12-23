@@ -631,6 +631,12 @@ impl Session {
 
         options.cols = cols;
         options.rows = rows;
+        // Windows ConPTY owns only the active screen and repaints it after
+        // resizing. Pulling scrollback into view would diverge from its grid.
+        #[cfg(windows)]
+        if matches!(surface, Surface::Pty) && matches!(&proxy, SessionEvents::Window(_)) {
+            options.resize_pull_scrollback = false;
+        }
         let mut terminal = Box::new(
             Terminal::init(options)
                 .map_err(|err| anyhow!("failed to initialize the terminal: {err:?}"))?,
