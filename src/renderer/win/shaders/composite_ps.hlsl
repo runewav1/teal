@@ -29,12 +29,21 @@ float4 main(PSInput input) : SV_Target
     if (hasLayer > 0.0)
     {
         content = layer.Load(int3(pixel, 0));
-        content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
+        // Match the direct tile overlay, including its contribution to alpha.
+        if (hasLayer == 2.0)
+            content = content * (1.0 - layerDim.a) + layerDim;
+        else
+            content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
         if (border.w > 0.0)
             content = lerp(content, float4(border.rgb, 1.0), saturate(edge + border.w + 0.5));
-        content *= opacity;
         if (hasLayer == 2.0)
-            return lerp(windowClear, content, coverage);
+        {
+            float4 base = windowClear;
+            if (opacity < 1.0)
+                base = below.Load(int3(pixel, 0));
+            return lerp(base, content, coverage * opacity);
+        }
+        content *= opacity;
         // The layer-only pipeline uses fixed-function premultiplied blending.
         if (strength == 0.0)
             return content * coverage;

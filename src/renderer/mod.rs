@@ -154,10 +154,10 @@ impl PaneFrame<'_> {
         window_opacity * (1.0 - self.float_mix) + floating * self.float_mix
     }
 
-    /// A settled tile replaces the window clear. Blending its translucent
-    /// background over the same tint would apply window opacity twice.
+    /// Tiles replace the background even during layout motion. Only floats
+    /// stack their material opacity on top of the panes beneath them.
     pub(crate) fn replaces_clear(&self) -> bool {
-        !self.moving && self.float_mix == 0.0 && self.opacity == 1.0
+        self.float_mix == 0.0
     }
 
     /// Whether the pane needs an isolated layer.

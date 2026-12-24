@@ -69,19 +69,23 @@ void main() {
     vec4 content = vec4(0.0);
     if (pc.hasLayer != 0u) {
         content = texelFetch(layerTex, pixel, 0);
-        vec3 dim = pc.srgbTarget != 0u
-            ? srgb_to_linear(pc.layerDim.rgb)
-            : pc.layerDim.rgb;
-        content.rgb = content.rgb * (1.0 - pc.layerDim.a) + dim * content.a;
+        // Match the direct tile overlay, including its contribution to alpha.
+        if (pc.hasLayer == 2u)
+            content = content * (1.0 - pc.layerDim.a) + pc.layerDim;
+        else
+            content.rgb = content.rgb * (1.0 - pc.layerDim.a) + pc.layerDim.rgb * content.a;
         if (pc.border.w > 0.0) {
             vec3 color = pc.srgbTarget != 0u ? srgb_to_linear(pc.border.rgb) : pc.border.rgb;
             content = mix(content, vec4(color, 1.0), clamp(edge + pc.border.w + 0.5, 0.0, 1.0));
         }
-        content *= pc.opacity;
         if (pc.hasLayer == 2u) {
-            outColor = mix(pc.windowClear, content, coverage);
+            vec4 base = pc.windowClear;
+            if (pc.opacity < 1.0)
+                base = texelFetch(belowTex, pixel, 0);
+            outColor = mix(base, content, coverage * pc.opacity);
             return;
         }
+        content *= pc.opacity;
         // The layer-only pipeline uses fixed-function premultiplied blending.
         if (pc.strength == 0.0) {
             outColor = content * coverage;

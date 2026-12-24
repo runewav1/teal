@@ -1594,9 +1594,9 @@ impl Vulkan {
             .blur
             .enabled()
             .then(|| BlurPasses::new(visible, surface, composite.blur.radius()));
-        if let Some(passes) = &passes {
+        let crossfade = composite.replaces_clear && composite.opacity < 1.0;
+        if passes.is_some() || crossfade {
             self.copy_backdrop(command_buffer, image_index, compositor);
-            self.filter_backdrop(command_buffer, compositor, passes);
         } else {
             transition_image(
                 &self.device,
@@ -1609,13 +1609,16 @@ impl Vulkan {
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
             );
-            // The layer-only descriptor set still names these bindings even
-            // though the shader returns before sampling them.
-            for texture in [&compositor.below, &compositor.filtered[0]] {
+        }
+        if let Some(passes) = &passes {
+            self.filter_backdrop(command_buffer, compositor, passes);
+        } else {
+            // Unused bindings still need the descriptor's declared layout.
+            let prepare_unused = |image| {
                 transition_image(
                     &self.device,
                     command_buffer,
-                    texture.image,
+                    image,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1623,11 +1626,19 @@ impl Vulkan {
                     vk::AccessFlags::empty(),
                     vk::AccessFlags::SHADER_READ,
                 );
+            };
+            prepare_unused(compositor.filtered[0].image);
+            if !crossfade {
+                prepare_unused(compositor.below.image);
             }
         }
 
         let layer_clear = plan.tint.map_or(clear, |(rgb, alpha)| {
-            clear_color(self.surface_format.format, rgb, alpha, true)
+            let premultiplied = !composite.replaces_clear
+                || self
+                    .composite_alpha
+                    .contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED);
+            clear_color(self.surface_format.format, rgb, alpha, premultiplied)
         });
         // Make the previous frame's shader read visible before clearing/writing.
         transition_image(
@@ -1976,13 +1987,12 @@ impl Vulkan {
                 )
             });
         let layer_dim = composite.layer_dim.map_or([0.0; 4], |[r, g, b, alpha]| {
-            let alpha = f32::from(alpha) / 255.0;
-            [
-                f32::from(r) / 255.0 * alpha,
-                f32::from(g) / 255.0 * alpha,
-                f32::from(b) / 255.0 * alpha,
-                alpha,
-            ]
+            clear_color(
+                self.surface_format.format,
+                [r, g, b],
+                f32::from(alpha) / 255.0,
+                true,
+            )
         });
         let push = CompositePushConstants {
             rect: [

@@ -313,6 +313,9 @@ impl Compositor {
             .then(|| BlurPasses::new(visible, self.surface, effect.blur.radius()));
         if let Some(passes) = &blur {
             self.copy_backdrop(list, target, passes.copy_region(self.surface));
+        } else if effect.clear.is_some() && effect.layer_opacity < 1.0 {
+            // Crossfade a closing tile with the expanding sibling underneath.
+            self.copy_backdrop(list, target, visible);
         }
         let mut values = mask_constants(
             effect.mask,
