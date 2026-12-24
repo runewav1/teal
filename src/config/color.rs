@@ -34,6 +34,22 @@ impl TerminalColor {
     }
 }
 
+/// A pane border can follow the effective theme across config reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderColor {
+    Theme,
+    Rgb(Color),
+}
+
+impl BorderColor {
+    pub(super) fn parse(value: &str) -> Result<Self, ValueError> {
+        match value {
+            "theme" => Ok(Self::Theme),
+            _ => parse_color(value).map(Self::Rgb),
+        }
+    }
+}
+
 /// A color that can be the literal `bright` for bold text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoldColor {

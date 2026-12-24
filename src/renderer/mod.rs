@@ -182,12 +182,9 @@ impl PaneFrame<'_> {
 
 pub(crate) fn pane_border(config: &Config, focused: bool, scale: f32) -> [f32; 4] {
     let style = &config.background;
-    let color = if focused {
-        style.focus_border_color.or(style.border_color)
-    } else {
-        style.border_color
+    let Some(color) = style.resolve_border(&config.colors, focused) else {
+        return [0.0; 4];
     };
-    let Some(color) = color else { return [0.0; 4] };
     let width = (style.border_width as f32 * scale).round();
     [
         f32::from(color.r) / 255.0,

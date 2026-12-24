@@ -30,7 +30,7 @@ use std::fmt::Write;
 
 use super::app::{Command, WorkingDirectory};
 use super::codepoint_map::{CodepointRange, CodepointReplacement};
-use super::color::{BoldColor, Color, TerminalColor};
+use super::color::{BoldColor, BorderColor, Color, TerminalColor};
 use super::font::{FontSyntheticStyle, MetricModifier};
 use super::path::PathValue;
 use super::platform::ColorList;
@@ -546,11 +546,12 @@ fn write_all(config: &Config) -> String {
             config.background.focus_border_color,
         ),
     ] {
-        if let Some(color) = color {
-            writeln!(out, "{key} = {}", hex(color)).ok();
-        } else {
-            writeln!(out, "{key} =").ok();
+        match color {
+            Some(BorderColor::Rgb(color)) => writeln!(out, "{key} = {}", hex(color)),
+            Some(BorderColor::Theme) => writeln!(out, "{key} = theme"),
+            None => writeln!(out, "{key} ="),
         }
+        .ok();
     }
     writeln!(
         out,

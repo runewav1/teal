@@ -10,7 +10,7 @@
 //! - Image data is not loaded or validated here; only the path and display
 //!   options are stored.
 
-use super::color::Color;
+use super::color::{BorderColor, Color, TerminalColor};
 use super::path::PathValue;
 use super::value::{config_enum, flags_struct};
 
@@ -99,9 +99,9 @@ pub struct BackgroundConfig {
     /// `pane:border-width`, in logical pixels. A color enables the border.
     pub border_width: u32,
     /// `pane:border-color`, also used for focus unless overridden.
-    pub border_color: Option<Color>,
+    pub border_color: Option<BorderColor>,
     /// `pane:focus-border-color`, may be set alone for a focus-only outline.
-    pub focus_border_color: Option<Color>,
+    pub focus_border_color: Option<BorderColor>,
     /// `pane:unfocused-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
     /// `pane:unfocused-fill`.
@@ -138,6 +138,26 @@ impl Default for BackgroundConfig {
 }
 
 impl BackgroundConfig {
+    pub(crate) fn resolve_border(&self, colors: &super::Colors, focused: bool) -> Option<Color> {
+        let bg = colors.background;
+        let fg = colors.foreground;
+        if focused && let Some(border) = self.focus_border_color {
+            return Some(match border {
+                BorderColor::Rgb(color) => color,
+                BorderColor::Theme => match colors.cursor_color {
+                    Some(TerminalColor::Rgb(cursor)) if cursor != bg => cursor,
+                    _ => fg,
+                },
+            });
+        }
+        // A quarter-strength foreground works on both light and dark themes.
+        let mix = |b: u8, f: u8| ((3 * u16::from(b) + u16::from(f) + 2) / 4) as u8;
+        Some(match self.border_color? {
+            BorderColor::Rgb(color) => color,
+            BorderColor::Theme => Color::new(mix(bg.r, fg.r), mix(bg.g, fg.g), mix(bg.b, fg.b)),
+        })
+    }
+
     /// Reserve the same space in both focus states to keep grid sizes stable.
     pub(crate) fn border_inset(&self) -> u32 {
         if self.border_color.is_some() || self.focus_border_color.is_some() {

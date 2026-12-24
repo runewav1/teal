@@ -117,6 +117,35 @@ pub(crate) fn canonical_key(key: &str) -> &str {
 }
 
 #[test]
+fn pane_borders_follow_effective_colors_and_round_trip() {
+    let mut config = Config::default();
+    config.load_str(
+        "pane:border-color = theme\npane:focus-border-color = theme\n",
+        None,
+    );
+    assert!(config.diagnostics().is_empty());
+    let border = |c: &Config, focus| c.background.resolve_border(&c.colors, focus);
+    assert_eq!(border(&config, false), Some(Color::new(94, 97, 103)));
+    assert_eq!(border(&config, true), Some(config.colors.foreground));
+    let formatted = formatter::format(&config);
+    assert!(formatted.contains("pane:border-color = theme"));
+    assert!(formatted.contains("pane:focus-border-color = theme"));
+    let mut copy = Config::default();
+    copy.load_str(&formatted, None);
+    assert_eq!(copy.background, config.background);
+    copy.load_str(
+        "background = ffffff\nforeground = 000000\ncursor-color = 0066cc\n",
+        None,
+    );
+    assert_eq!(border(&copy, false), Some(Color::from_u32(0xbfbfbf)));
+    assert_eq!(border(&copy, true), Some(Color::from_u32(0x0066cc)));
+    copy.load_str("cursor-color = ffffff\npane:border-color =\n", None);
+    assert_eq!(border(&copy, true), Some(copy.colors.foreground));
+    assert_eq!(border(&copy, false), None);
+    assert!(copy.diagnostics().is_empty());
+}
+
+#[test]
 fn pane_interaction_and_cursor_trail_settings_round_trip() {
     let mut config = Config::default();
     config.load_str(
@@ -1166,9 +1195,12 @@ impl Config {
             }
             "pane:unfocused-fill" => self.background.unfocused_split_fill = optional_color(value)?,
             "pane:divider-color" => self.background.split_divider_color = optional_color(value)?,
-            "pane:border-color" => self.background.border_color = optional_color(value)?,
+            "pane:border-color" => {
+                self.background.border_color = optional_enum(value, color::BorderColor::parse)?
+            }
             "pane:focus-border-color" => {
-                self.background.focus_border_color = optional_color(value)?
+                self.background.focus_border_color =
+                    optional_enum(value, color::BorderColor::parse)?
             }
             "pane:border-width" => {
                 self.background.border_width = or_default(value, 1, value::parse_u32)?.min(32)
