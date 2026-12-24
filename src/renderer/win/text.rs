@@ -3337,7 +3337,7 @@ fn create_pipeline_state(
     let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
     rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
         VS: D3D12_SHADER_BYTECODE {
             pShaderBytecode: vertex_shader.as_ptr() as *const c_void,
@@ -3367,8 +3367,11 @@ fn create_pipeline_state(
         Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
         ..Default::default()
     };
-    unsafe { device.CreateGraphicsPipelineState(&desc) }
-        .context("failed to create the text pipeline state")
+    let pipeline = unsafe { device.CreateGraphicsPipelineState(&desc) };
+    // The descriptor owns a cloned COM reference even when creation fails.
+    // SAFETY: the call has returned and this is the only drop of the field.
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    pipeline.context("failed to create the text pipeline state")
 }
 
 const fn input_element(
