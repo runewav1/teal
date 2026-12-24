@@ -47,13 +47,14 @@ impl Pty {
     /// Open a new PTY and spawn `command` inside it.
     pub fn spawn(command: CommandBuilder, size: PtySize) -> anyhow::Result<Self> {
         let pair = native_pty_system().openpty(size)?;
+        // Finish fallible descriptor setup before taking ownership of a child.
+        let writer = pair.master.take_writer()?;
         let child = pair.slave.spawn_command(command)?;
 
         // The child owns the slave after spawning; keeping it open would keep
         // the PTY from reporting EOF when the child exits.
         drop(pair.slave);
 
-        let writer = pair.master.take_writer()?;
         Ok(Self {
             master: Arc::new(Mutex::new(pair.master)),
             writer: Some(writer),
