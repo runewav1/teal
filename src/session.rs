@@ -451,7 +451,13 @@ impl Session {
             }
             crate::attachment::ViewerRequest::Input(bytes) => {
                 drop(terminal);
-                self.io.writer().write_raw(bytes)?;
+                let writer = self.io.writer();
+                if let Err(error) = writer.write_raw(bytes) {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        return Ok(Some(crate::attachment::queue::Backpressure::input(writer)));
+                    }
+                    return Err(error.into());
+                }
             }
             crate::attachment::ViewerRequest::Theme(theme) => {
                 if let Some(wait) = terminal.backpressure() {

@@ -15,9 +15,8 @@
 //! - The loop is a `std::sync::mpsc` receiver with a deadline timeout instead
 //!   of an `xev` completion loop. This keeps the module dependency-free and
 //!   every callback is ordinary safe Rust.
-//! - The mailbox is MPSC (any producer) rather than SPSC. Input volume is
-//!   small and bounded by user actions, so the extra synchronization is not
-//!   measurable.
+//! - A shared byte budget bounds outstanding writes across all producers.
+//!   Control messages, including shutdown, bypass the input budget.
 //! - Upstream caches DEC linefeed mode in the thread and sends a separate
 //!   message when it changes. Here the application resolves the mode when it
 //!   queues a write and sends it with the bytes, so a parse that changes the
@@ -42,6 +41,8 @@ use std::time::{Duration, Instant};
 use crate::input::paste;
 use crate::pty::PtySize;
 use crate::termio::{self, Termio};
+
+mod budget;
 
 /// Bytes that fit in a mailbox message without allocating.
 ///
@@ -156,7 +157,7 @@ enum InputWrite {
 
 /// One mailbox message.
 enum Message {
-    Write(InputWrite),
+    Write(InputWrite, budget::Reservation),
     /// Attach the terminal state shared with the application thread.
     InstallTermio(Weak<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
@@ -180,16 +181,27 @@ enum Message {
 #[derive(Clone, Debug)]
 pub struct IoWriter {
     tx: Sender<Message>,
+    budget: Arc<budget::Budget>,
 }
 
 impl IoWriter {
     /// Write input to the child, expanding CR to CRLF when `linefeed` is on.
     pub fn write(&self, data: &[u8], linefeed: bool) -> io::Result<()> {
-        self.write_request(WriteRequest::new(data), linefeed)
+        self.queue_write(data.len(), || InputWrite::Bytes {
+            request: WriteRequest::new(data),
+            linefeed,
+        })
     }
 
-    fn write_request(&self, request: WriteRequest, linefeed: bool) -> io::Result<()> {
-        self.send(Message::Write(InputWrite::Bytes { request, linefeed }))
+    fn queue_write(&self, bytes: usize, input: impl FnOnce() -> InputWrite) -> io::Result<()> {
+        let reservation = self.budget.reserve(bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "terminal input queue is full")
+        })?;
+        self.send(Message::Write(input(), reservation))
+    }
+
+    pub(crate) fn wait_for_space(&self) {
+        self.budget.wait_for_space();
     }
 
     /// Write terminal effect output (DSR, DA, clipboard replies). These are
@@ -280,7 +292,10 @@ impl IoThread {
             .name("teal-io".into())
             .spawn(move || run(writer, resize, wake, event_tx, rx, timings))?;
         Ok(Self {
-            writer: IoWriter { tx },
+            writer: IoWriter {
+                tx,
+                budget: Arc::default(),
+            },
             events,
             handle: Some(handle),
         })
@@ -304,12 +319,15 @@ impl IoThread {
 
     pub(crate) fn write_owned(&self, bytes: Vec<u8>, linefeed: bool) -> io::Result<()> {
         self.writer
-            .write_request(WriteRequest::Owned(bytes), linefeed)
+            .queue_write(bytes.capacity(), || InputWrite::Bytes {
+                request: WriteRequest::Owned(bytes),
+                linefeed,
+            })
     }
 
     pub(crate) fn write_action_paste(&self, text: String) -> io::Result<()> {
         self.writer
-            .send(Message::Write(InputWrite::ActionPaste(text)))
+            .queue_write(text.capacity(), || InputWrite::ActionPaste(text))
     }
 
     /// Attach the terminal state so the watchdog can clear synchronized output.
@@ -429,7 +447,7 @@ fn run(
         while let Some(message) = next.take() {
             match message {
                 Message::InstallTermio(installed) => termio = installed,
-                Message::Write(input) => {
+                Message::Write(input, _reservation) => {
                     if !exited {
                         let encoded;
                         let (bytes, linefeed) = match input {
@@ -611,6 +629,63 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn blocked_pipe_holds_its_budget_until_the_write_completes() {
+        struct Blocked(Sender<()>, Receiver<()>);
+        impl Write for Blocked {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (entered, writing) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let io = IoThread::spawn(
+            Box::new(Blocked(entered, gate)),
+            SharedResize(Arc::default()),
+            || {},
+        )
+        .unwrap();
+        let mut bytes = Vec::with_capacity(16 * 1024 * 1024);
+        bytes.push(b'a');
+        io.write_owned(bytes, false).unwrap();
+        writing.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            io.write(b"b", false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        resume.send(()).unwrap();
+        io.writer.wait_for_space();
+        io.write(b"b", false).unwrap();
+        writing.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn full_input_mailbox_rejects_writes_but_accepts_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let writer = IoWriter {
+            tx,
+            budget: Arc::default(),
+        };
+        let clone = writer.clone();
+        writer
+            .queue_write(usize::MAX, || InputWrite::ActionPaste("pending".into()))
+            .unwrap();
+        assert_eq!(
+            clone.write_raw(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.shutdown().unwrap();
+        drop(rx.recv().unwrap());
+        assert!(matches!(rx.recv().unwrap(), Message::Shutdown));
+        clone.write_raw(b"x").unwrap();
     }
 
     #[test]

@@ -23,7 +23,12 @@ pub(crate) struct UpdateSender(Arc<Queue>);
 /// The ordered, bounded update stream for one attachment.
 pub struct UpdateReceiver(Arc<Queue>);
 
-pub struct Backpressure(Arc<Queue>);
+pub struct Backpressure(WaitFor);
+
+enum WaitFor {
+    Output(Arc<Queue>),
+    Input(crate::io_thread::IoWriter),
+}
 
 pub(crate) fn channel(capacity: usize) -> (UpdateSender, UpdateReceiver) {
     let queue = Arc::new(Queue {
@@ -43,7 +48,7 @@ impl UpdateSender {
     pub(crate) fn backpressure(&self) -> Option<Backpressure> {
         let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         (!state.receiver_closed && state.updates.len() == self.0.capacity)
-            .then(|| Backpressure(Arc::clone(&self.0)))
+            .then(|| Backpressure(WaitFor::Output(Arc::clone(&self.0))))
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -74,10 +79,18 @@ impl UpdateSender {
 }
 
 impl Backpressure {
+    pub(crate) fn input(writer: crate::io_thread::IoWriter) -> Self {
+        Self(WaitFor::Input(writer))
+    }
+
     pub(crate) fn wait(self) {
-        let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.0.writable.wait_while(state, |state| {
-            !state.sender_closed && !state.receiver_closed && state.updates.len() == self.0.capacity
+        let queue = match self.0 {
+            WaitFor::Input(writer) => return writer.wait_for_space(),
+            WaitFor::Output(queue) => queue,
+        };
+        let state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(queue.writable.wait_while(state, |state| {
+            !state.sender_closed && !state.receiver_closed && state.updates.len() == queue.capacity
         }));
     }
 }
