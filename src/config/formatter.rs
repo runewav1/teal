@@ -535,6 +535,25 @@ fn write_all(config: &Config) -> String {
     writeln!(out, "pane:gap = {}", config.background.pane_gap).ok();
     writeln!(
         out,
+        "pane:border-width = {}",
+        config.background.border_width
+    )
+    .ok();
+    for (key, color) in [
+        ("pane:border-color", config.background.border_color),
+        (
+            "pane:focus-border-color",
+            config.background.focus_border_color,
+        ),
+    ] {
+        if let Some(color) = color {
+            writeln!(out, "{key} = {}", hex(color)).ok();
+        } else {
+            writeln!(out, "{key} =").ok();
+        }
+    }
+    writeln!(
+        out,
         "pane:corner-radius = {}",
         config.background.pane_corner_radius
     )

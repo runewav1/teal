@@ -1597,6 +1597,7 @@ impl Renderer {
                         layer_dim: Some(dim),
                         layer_opacity: pane.opacity,
                         clear: pane.replaces_clear().then_some(clear),
+                        border: pane.border,
                     },
                 );
             } else if let Some(color) = dim {

@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
     uint pad1;
     uint pad2;
     vec4 windowClear;
+    vec4 border;
 } pc;
 
 layout(binding = 0) uniform sampler2D belowTex;
@@ -62,7 +63,8 @@ float rounded_mask_distance(vec2 local) {
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    float coverage = clamp(0.5 - rounded_mask_distance(gl_FragCoord.xy - pc.rect.xy), 0.0, 1.0);
+    float edge = rounded_mask_distance(gl_FragCoord.xy - pc.rect.xy);
+    float coverage = clamp(0.5 - edge, 0.0, 1.0);
 
     vec4 content = vec4(0.0);
     if (pc.hasLayer != 0u) {
@@ -71,6 +73,10 @@ void main() {
             ? srgb_to_linear(pc.layerDim.rgb)
             : pc.layerDim.rgb;
         content.rgb = content.rgb * (1.0 - pc.layerDim.a) + dim * content.a;
+        if (pc.border.w > 0.0) {
+            vec3 color = pc.srgbTarget != 0u ? srgb_to_linear(pc.border.rgb) : pc.border.rgb;
+            content = mix(content, vec4(color, 1.0), clamp(edge + pc.border.w + 0.5, 0.0, 1.0));
+        }
         content *= pc.opacity;
         if (pc.hasLayer == 2u) {
             outColor = mix(pc.windowClear, content, coverage);

@@ -127,6 +127,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
          cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n\
          floating-pane-opacity = 0.5\npane:float-opacity = 0.3\n\
          floating-pane-corner-radius = 12\npane:corner-radius = 4\npane:gap = 7\n\
+         pane:border-width = 2\npane:border-color = 223344\npane:focus-border-color = aabbcc\n\
          split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n\
          window-inherit-working-directory = false\n\
          tab-inherit-working-directory = false\n\
@@ -1165,6 +1166,13 @@ impl Config {
             }
             "pane:unfocused-fill" => self.background.unfocused_split_fill = optional_color(value)?,
             "pane:divider-color" => self.background.split_divider_color = optional_color(value)?,
+            "pane:border-color" => self.background.border_color = optional_color(value)?,
+            "pane:focus-border-color" => {
+                self.background.focus_border_color = optional_color(value)?
+            }
+            "pane:border-width" => {
+                self.background.border_width = or_default(value, 1, value::parse_u32)?.min(32)
+            }
             "pane:preserve-zoom" => {
                 self.background.split_preserve_zoom = or_default(
                     value,

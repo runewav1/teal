@@ -29,7 +29,7 @@ use super::shader::blob_message;
 use crate::renderer::{SurfaceRect, effects::RoundedMask};
 
 /// Root-constant count for pane composition.
-pub(super) const CONSTANT_COUNT: u32 = 24;
+pub(super) const CONSTANT_COUNT: u32 = 28;
 pub(super) const IMAGE_CONSTANT_COUNT: u32 = 20;
 pub(super) const FILTER_CONSTANT_COUNT: u32 = 36;
 

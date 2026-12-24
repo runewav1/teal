@@ -12,6 +12,7 @@ cbuffer Composite : register(b0)
     float2 blurLastCenter;
     float4 layerDim;
     float4 windowClear;
+    float4 border;
 };
 
 Texture2D<float4> below : register(t0);
@@ -22,12 +23,15 @@ SamplerState linearClamp : register(s0);
 float4 main(PSInput input) : SV_Target
 {
     int2 pixel = int2(input.position.xy);
-    float coverage = saturate(0.5 - rounded_mask_distance(input, radii));
+    float edge = rounded_mask_distance(input, radii);
+    float coverage = saturate(0.5 - edge);
     float4 content = 0.0;
     if (hasLayer > 0.0)
     {
         content = layer.Load(int3(pixel, 0));
         content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
+        if (border.w > 0.0)
+            content = lerp(content, float4(border.rgb, 1.0), saturate(edge + border.w + 0.5));
         content *= opacity;
         if (hasLayer == 2.0)
             return lerp(windowClear, content, coverage);

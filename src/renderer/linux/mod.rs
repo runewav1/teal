@@ -69,6 +69,7 @@ pub(super) struct PanePlan {
 /// Isolated layer settings for one pane.
 pub(super) struct PaneComposite {
     pub(super) replaces_clear: bool,
+    pub(super) border: [f32; 4],
     pub(super) blur: BackdropBlur,
     /// Corner radii for the rounded mask, in physical pixels.
     pub(super) radii: [f32; 4],
@@ -429,6 +430,7 @@ impl Renderer {
             floating_opacity: None,
             backdrop_blur: 0.0,
             corner_radius: 0.0,
+            border: [0.0; 4],
             moving: false,
             opacity: 1.0,
             font_size: None,
@@ -665,6 +667,7 @@ impl Renderer {
                 },
                 replaces_clear: pane.replaces_clear() && !force_composite,
                 radii: [pane.corner_radius; 4],
+                border: pane.border,
                 opacity: pane.opacity,
                 layer_dim: dim,
             });

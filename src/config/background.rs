@@ -96,6 +96,12 @@ pub struct BackgroundConfig {
     pub pane_corner_radius: f64,
     /// `pane:gap`, in logical pixels between adjacent tiles.
     pub pane_gap: u32,
+    /// `pane:border-width`, in logical pixels. A color enables the border.
+    pub border_width: u32,
+    /// `pane:border-color`, also used for focus unless overridden.
+    pub border_color: Option<Color>,
+    /// `pane:focus-border-color`, may be set alone for a focus-only outline.
+    pub focus_border_color: Option<Color>,
     /// `pane:unfocused-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
     /// `pane:unfocused-fill`.
@@ -120,6 +126,9 @@ impl Default for BackgroundConfig {
             floating_pane_corner_radius: 0.0,
             pane_corner_radius: 0.0,
             pane_gap: 0,
+            border_width: 1,
+            border_color: None,
+            focus_border_color: None,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
             split_divider_color: None,
@@ -129,6 +138,15 @@ impl Default for BackgroundConfig {
 }
 
 impl BackgroundConfig {
+    /// Reserve the same space in both focus states to keep grid sizes stable.
+    pub(crate) fn border_inset(&self) -> u32 {
+        if self.border_color.is_some() || self.focus_border_color.is_some() {
+            self.border_width
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn radius_px(&self, float_mix: f32, scale: f32) -> f32 {
         let mix = f64::from(float_mix);
         ((1.0 - mix) * self.pane_corner_radius + mix * self.floating_pane_corner_radius) as f32

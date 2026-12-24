@@ -21,6 +21,7 @@ layout(push_constant) uniform Push {
     uint pad1;
     uint pad2;
     vec4 windowClear;
+    vec4 border;
 } pc;
 
 void main() {

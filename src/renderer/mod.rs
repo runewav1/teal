@@ -126,6 +126,8 @@ pub struct PaneFrame<'a> {
     pub backdrop_blur: f32,
     /// Interpolated mask radius in physical pixels.
     pub corner_radius: f32,
+    /// Normalized sRGB and physical stroke width, drawn inside the mask.
+    pub border: [f32; 4],
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
     /// Opacity of the complete pane during presentation, independent of its material.
@@ -160,7 +162,8 @@ impl PaneFrame<'_> {
 
     /// Whether the pane needs an isolated layer.
     pub fn is_composited(&self, window_opacity: f32) -> bool {
-        self.corner_radius > 0.0
+        self.border[3] > 0.0
+            || self.corner_radius > 0.0
             || self.opacity < 1.0
             || (self.float_mix > 0.0
                 && self.background_opacity(window_opacity) < 1.0
@@ -175,6 +178,23 @@ impl PaneFrame<'_> {
             BackdropBlur::default()
         }
     }
+}
+
+pub(crate) fn pane_border(config: &Config, focused: bool, scale: f32) -> [f32; 4] {
+    let style = &config.background;
+    let color = if focused {
+        style.focus_border_color.or(style.border_color)
+    } else {
+        style.border_color
+    };
+    let Some(color) = color else { return [0.0; 4] };
+    let width = (style.border_width as f32 * scale).round();
+    [
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+        width,
+    ]
 }
 
 /// Optional tab-bar chrome for a multi-pane frame.
@@ -341,17 +361,16 @@ impl Insets {
     /// scale factor is applied here and the result is rounded once. Rounding
     /// keeps the grid and glyphs pixel-aligned on fractional DPI scales.
     pub fn from_config(config: &Config, scale_factor: f32) -> Self {
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let px = |value: u32| (value as f32 * scale).round() as u32;
+        Self::logical(config).scaled(scale_factor)
+    }
+
+    fn logical(config: &Config) -> Self {
+        let border = config.background.border_inset();
         Self {
-            top: px(config.window.padding_y.top_left),
-            right: px(config.window.padding_x.bottom_right),
-            bottom: px(config.window.padding_y.bottom_right),
-            left: px(config.window.padding_x.top_left),
+            top: config.window.padding_y.top_left.saturating_add(border),
+            right: config.window.padding_x.bottom_right.saturating_add(border),
+            bottom: config.window.padding_y.bottom_right.saturating_add(border),
+            left: config.window.padding_x.top_left.saturating_add(border),
         }
     }
 }
@@ -742,12 +761,7 @@ impl RendererConfig {
             font_hinting: config.font.freetype_load_flags.hinting,
             font_ligatures: config.font.ligatures,
             font_features: config.font.feature.0.clone(),
-            padding: Insets {
-                top: config.window.padding_y.top_left,
-                right: config.window.padding_x.bottom_right,
-                bottom: config.window.padding_y.bottom_right,
-                left: config.window.padding_x.top_left,
-            },
+            padding: Insets::logical(config),
             padding_balance: config.window.padding_balance,
             padding_color: config.window.padding_color,
             colors: ColorConfig::from_config(config),
@@ -793,6 +807,34 @@ pub(crate) use backend::os_reduced_motion;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_borders_reserve_space_without_resizing_on_focus() {
+        let mut config = Config::default();
+        let original = Insets::from_config(&config, 1.0);
+        assert_eq!(pane_border(&config, true, 1.0), [0.0; 4]);
+        config.load_str(
+            "pane:focus-border-color = ff0000\npane:border-width = 2\n",
+            None,
+        );
+        assert!(config.diagnostics().is_empty());
+        assert_eq!(pane_border(&config, false, 1.5), [0.0; 4]);
+        assert_eq!(pane_border(&config, true, 1.5), [1.0, 0.0, 0.0, 3.0]);
+        let padding = RendererConfig::from_config(&config).padding;
+        assert_eq!(padding.left, original.left + 2);
+        assert_eq!(padding.top, original.top + 2);
+        assert_eq!(padding.scaled(1.5), Insets::from_config(&config, 1.5));
+        config.load_str("pane:border-color = 00ff00\n", None);
+        assert_eq!(pane_border(&config, false, 1.0), [0.0, 1.0, 0.0, 2.0]);
+        assert_eq!(pane_border(&config, true, 1.0), [1.0, 0.0, 0.0, 2.0]);
+        config.load_str("pane:focus-border-color =\n", None);
+        assert_eq!(
+            pane_border(&config, true, 1.0),
+            pane_border(&config, false, 1.0)
+        );
+        config.load_str("pane:border-width = 0\n", None);
+        assert_eq!(Insets::from_config(&config, 1.0), original);
+    }
 
     #[test]
     fn split_overlay_is_only_drawn_on_inactive_panes() {

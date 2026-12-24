@@ -155,6 +155,7 @@ struct CompositePushConstants {
     srgb_target: u32,
     _pad: [u32; 3],
     window_clear: [f32; 4],
+    border: [f32; 4],
 }
 
 /// Debug-utils messenger kept alive while validation is enabled.
@@ -1996,6 +1997,7 @@ impl Vulkan {
             inverse_blur_scale,
             has_layer: if composite.replaces_clear { 2 } else { 1 },
             window_clear,
+            border: composite.border,
             opacity: composite.opacity,
             blur_last_center,
             layer_dim,
