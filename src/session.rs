@@ -724,7 +724,7 @@ impl Session {
         );
         let termio = Arc::new(Mutex::new(termio));
         let start_threads = || -> Result<()> {
-            io.install_termio(Arc::clone(&termio))
+            io.install_termio(&termio)
                 .context("failed to attach the terminal to the IO thread")?;
 
             // A reader blocked in the platform pipe must not keep scrollback
@@ -828,7 +828,7 @@ impl Session {
         render_state.overscan_request.below = u16::from(config.mouse.pixel_scroll_enabled());
         viewer.update_render_state(&mut render_state);
         let termio = Arc::new(Mutex::new(Termio::from_viewer(viewer, io.writer(), config)));
-        io.install_termio(Arc::clone(&termio))
+        io.install_termio(&termio)
             .context("failed to attach remote terminal IO")?;
         if termio::lock(&termio)
             .terminal()

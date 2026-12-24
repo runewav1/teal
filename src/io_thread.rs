@@ -35,7 +35,7 @@
 
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -158,7 +158,7 @@ enum InputWrite {
 enum Message {
     Write(InputWrite),
     /// Attach the terminal state shared with the application thread.
-    InstallTermio(Arc<Mutex<Termio>>),
+    InstallTermio(Weak<Mutex<Termio>>),
     /// Request a coalesced PTY resize.
     Resize(PtySize),
     /// Apply the latest pending resize before processing more input.
@@ -278,7 +278,7 @@ impl IoThread {
         let (event_tx, events) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("teal-io".into())
-            .spawn(move || run(writer, resize, wake, event_tx, rx, timings, None))?;
+            .spawn(move || run(writer, resize, wake, event_tx, rx, timings))?;
         Ok(Self {
             writer: IoWriter { tx },
             events,
@@ -313,8 +313,9 @@ impl IoThread {
     }
 
     /// Attach the terminal state so the watchdog can clear synchronized output.
-    pub(crate) fn install_termio(&self, termio: Arc<Mutex<Termio>>) -> io::Result<()> {
-        self.writer.send(Message::InstallTermio(termio))
+    pub(crate) fn install_termio(&self, termio: &Arc<Mutex<Termio>>) -> io::Result<()> {
+        self.writer
+            .send(Message::InstallTermio(Arc::downgrade(termio)))
     }
 
     /// Take the next event without blocking.
@@ -340,8 +341,10 @@ fn run(
     events: Sender<IoEvent>,
     rx: Receiver<Message>,
     timings: Timings,
-    mut termio: Option<Arc<Mutex<Termio>>>,
 ) {
+    // A blocked pipe can outlive the pane. Only borrow its terminal while
+    // resolving a timer or encoding a paste, never across a blocking write.
+    let mut termio = Weak::<Mutex<Termio>>::new();
     let mut exited = false;
     let mut pending_resize: Option<PtySize> = None;
     let mut resize_at: Option<Instant> = None;
@@ -376,6 +379,7 @@ fn run(
             // Clear the mode under the terminal lock, then tell the
             // application to release its render hold.
             let reset = termio
+                .upgrade()
                 .as_ref()
                 .is_none_or(|termio| termio::lock(termio).reset_synchronized_output());
             if reset {
@@ -388,6 +392,7 @@ fn run(
         }
         if compression_at.is_some_and(|at| at <= now) {
             let pending = termio
+                .upgrade()
                 .as_ref()
                 .is_some_and(|termio| match termio.try_lock() {
                     Ok(mut guard) => guard.compress_scrollback_step(),
@@ -423,7 +428,7 @@ fn run(
         let mut wrote = false;
         while let Some(message) = next.take() {
             match message {
-                Message::InstallTermio(installed) => termio = Some(installed),
+                Message::InstallTermio(installed) => termio = installed,
                 Message::Write(input) => {
                     if !exited {
                         let encoded;
@@ -433,7 +438,7 @@ fn run(
                                 linefeed,
                             } => (request.as_slice(), linefeed),
                             InputWrite::ActionPaste(text) => {
-                                let opts = termio.as_ref().map_or_else(
+                                let opts = termio.upgrade().as_ref().map_or_else(
                                     paste::Options::default,
                                     |termio| {
                                         paste::Options::from_terminal(
@@ -733,6 +738,26 @@ mod tests {
         thread.writer().resize(size(90)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), size(90));
         assert!(thread.try_recv().is_none());
+    }
+
+    #[test]
+    fn writer_does_not_keep_closed_terminal_alive() {
+        use crate::terminal::terminal::{Options, Terminal};
+        let io =
+            IoThread::spawn(Box::new(io::sink()), SharedResize(Arc::default()), || {}).unwrap();
+        let terminal = Terminal::init(Options::default()).unwrap();
+        let state = Arc::new(Mutex::new(Termio::new(
+            Box::new(terminal),
+            io.writer(),
+            None,
+            None,
+            false,
+        )));
+        let weak = Arc::downgrade(&state);
+        io.install_termio(&state).unwrap();
+        drop(state);
+        assert!(weak.upgrade().is_none());
+        drop(io);
     }
 
     #[test]
