@@ -377,6 +377,11 @@ impl FontStack {
             .find_fallback(ch, emoji_pref)
             .or_else(|| self.load_system_fallback(ch))
             .unwrap_or(self.primary);
+        // Input can span the entire Unicode range, even for missing glyphs
+        // that never allocate atlas space. Bound these lookups independently.
+        if self.coverage_cache.len() >= 65_536 {
+            self.coverage_cache.clear();
+        }
         self.coverage_cache.insert(key, chosen);
         chosen
     }

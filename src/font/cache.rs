@@ -46,6 +46,7 @@ pub struct GlyphCache {
     stack: FontStack,
     rasterizer: Rasterizer,
     atlas: AtlasSet,
+    first_frame_pages: Option<usize>,
     /// Resolved `(face, glyph id)` for single-codepoint ASCII cells.
     ///
     /// Indexed by `[bold][codepoint]`. Face selection and the cmap lookup are
@@ -82,6 +83,7 @@ impl GlyphCache {
             stack,
             rasterizer: Rasterizer::with_hinting(hinting),
             atlas: AtlasSet::new(),
+            first_frame_pages: None,
             simple_ascii: [[None; 128]; 2],
             ascii_region: [[None; 128]; 2],
             ascii_region_px: 0.0,
@@ -96,10 +98,7 @@ impl GlyphCache {
     #[cfg(windows)]
     pub(crate) fn set_hinting(&mut self, hinting: bool) {
         self.rasterizer = Rasterizer::with_hinting(hinting);
-        self.atlas = AtlasSet::new();
-        self.simple_ascii = [[None; 128]; 2];
-        self.ascii_region = [[None; 128]; 2];
-        self.ascii_region_px = 0.0;
+        self.clear_glyphs();
     }
 
     /// The font stack.
@@ -317,8 +316,9 @@ impl GlyphCache {
         }
 
         let face_data = self.stack.face(face);
-        let raster = self.rasterizer.rasterize(face_data, key)?;
-        self.atlas.insert(key, raster)
+        // The atlas already caches the pixels by this exact key.
+        let raster = self.rasterizer.rasterize_uncached(face_data, key)?;
+        self.atlas.insert(key, &raster)
     }
 
     /// Whether a glyph is already in the atlas.
@@ -348,10 +348,29 @@ impl GlyphCache {
         self.stack.set_size(size_px)
     }
 
+    fn atlas_pages(&self) -> usize {
+        self.atlas.alpha().pages().len() + self.atlas.color().pages().len()
+    }
+
+    /// A large visible grid may itself need the entire soft budget. Don't
+    /// rebuild it on every cursor blink if no more pages have been allocated.
+    pub(crate) fn finish_atlas_frame(&mut self) {
+        if self.first_frame_pages.is_none() {
+            self.first_frame_pages = Some(self.atlas_pages());
+        }
+    }
+
+    pub(crate) fn atlas_near_capacity(&self) -> bool {
+        // Leave room for a frame's new glyphs in the 64-slot DX12 heap.
+        let pages = self.atlas_pages();
+        pages >= 48 && pages > self.first_frame_pages.unwrap_or_default()
+    }
+
     /// Drop size-keyed glyphs and reset the CPU atlas.
     pub fn clear_glyphs(&mut self) {
         self.rasterizer.clear();
         self.atlas = AtlasSet::new();
+        self.first_frame_pages = None;
         self.simple_ascii = [[None; 128]; 2];
         self.ascii_region = [[None; 128]; 2];
         self.ascii_region_px = 0.0;
@@ -369,6 +388,47 @@ impl GlyphCache {
 #[cfg(test)]
 mod tests {
     use super::parse_terminal_features;
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn fixed_size_output_reclaims_cold_pages_but_keeps_the_visible_grid() {
+        use crate::font::{FontStack, GlyphCache, GlyphContent, RasterizedGlyph};
+        let mut cache = GlyphCache::new(FontStack::load(None, 16.).unwrap());
+        let fill = |cache: &mut GlyphCache| {
+            for id in 0..48 {
+                cache
+                    .cell_mask(id, [512, 512], 1, || RasterizedGlyph {
+                        width: 512,
+                        height: 512,
+                        left: 0,
+                        top: 0,
+                        content: GlyphContent::Alpha,
+                        data: vec![255; 512 * 512],
+                    })
+                    .unwrap();
+            }
+            cache.finish_atlas_frame();
+        };
+        cache.finish_atlas_frame();
+        fill(&mut cache);
+        assert!(cache.atlas_near_capacity());
+        cache.clear_glyphs();
+        assert_eq!(cache.atlas_pages(), 0);
+        fill(&mut cache);
+        assert!(!cache.atlas_near_capacity());
+    }
+
+    #[test]
+    fn atlas_is_the_only_bitmap_cache() {
+        let mut cache = super::GlyphCache::new(super::FontStack::load(None, 16.).unwrap());
+        let (face, id) = cache.simple_glyph('M', false).unwrap();
+        cache.glyph(face, id, false).unwrap();
+        assert!(cache.contains(face, id, false));
+        assert!(cache.rasterizer.is_empty());
+        assert!(!cache.take_dirty().is_empty());
+        cache.glyph(face, id, false).unwrap();
+        assert!(cache.take_dirty().is_empty());
+    }
 
     #[test]
     fn parses_comma_separated_feature_entries() {

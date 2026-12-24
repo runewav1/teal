@@ -30,12 +30,6 @@ use vulkan::Vulkan;
 /// rate is supplied through [`Renderer::set_frame_interval`].
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// Soft cap on atlas pages before a pane zoom reclaims cached glyphs.
-///
-/// Vulkan has no descriptor-heap limit like DX12, so this mirrors the DX12
-/// three-quarter threshold rather than a hard backend requirement.
-const ATLAS_PAGE_SOFT_LIMIT: usize = 48;
-
 /// The focused pane whose cursor the trail follows, mirroring the DX12 reset
 /// and terminal-hopping conditions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,11 +298,9 @@ impl Renderer {
         Ok((metrics.cell_width.max(1), metrics.cell_height.max(1)))
     }
 
-    /// Reclaim old raster sizes before another pane zoom adds atlas pressure.
+    /// Reclaim cold glyphs between frames or before changing font sizes.
     pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
-        let atlas = self.glyph_cache.atlas();
-        let pages = atlas.alpha().pages().len() + atlas.color().pages().len();
-        if pages >= ATLAS_PAGE_SOFT_LIMIT {
+        if self.glyph_cache.atlas_near_capacity() {
             // The last submitted frame may still sample these textures.
             self.vk.invalidate_atlases()?;
             self.glyph_cache.clear_glyphs();
@@ -464,6 +456,7 @@ impl Renderer {
         tab_bar: Option<&TabBarFrame>,
         clear_rgb: [u8; 3],
     ) -> Result<()> {
+        self.prepare_pane_font_change()?;
         let opacity = self.frame_opacity();
         text::build_frame(
             &mut self.text_cache,
@@ -475,6 +468,7 @@ impl Renderer {
             opacity,
             self.config.background_opacity_cells,
         )?;
+        self.glyph_cache.finish_atlas_frame();
         self.glyph_cache
             .select_size(super::raster_font_px(
                 self.config.font_size,

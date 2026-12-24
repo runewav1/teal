@@ -621,9 +621,9 @@ impl Renderer {
         Ok((metrics.cell_width.max(1), metrics.cell_height.max(1)))
     }
 
-    /// Reclaim old raster sizes before another pane zoom adds atlas pressure.
+    /// Reclaim cold glyphs between frames or before changing font sizes.
     pub(crate) fn prepare_pane_font_change(&mut self) -> Result<()> {
-        if self.text.atlas_near_capacity() {
+        if self.glyph_cache.atlas_near_capacity() {
             // The last submitted frame may still sample these descriptors.
             self.wait_for_all_frames()?;
             self.glyph_cache.clear_glyphs();
@@ -875,6 +875,7 @@ impl Renderer {
 
     /// Render a frame, always rebuilding the cell geometry.
     pub fn render(&mut self, state: &RenderState) -> Result<()> {
+        self.prepare_pane_font_change()?;
         self.built_generation = None;
         let opacity = self.frame_opacity();
         self.present_frame(state, opacity, true)
@@ -885,6 +886,7 @@ impl Renderer {
     /// build. Animation-only frames, such as a moving cursor trail, then cost
     /// a clear and a few draws instead of a full rebuild.
     pub fn render_frame(&mut self, state: &RenderState, generation: u64) -> Result<()> {
+        self.prepare_pane_font_change()?;
         let rebuild = self.built_generation != Some(generation);
         let opacity = self.frame_opacity();
         self.present_frame(state, opacity, rebuild)?;
@@ -905,6 +907,7 @@ impl Renderer {
         tab_bar: Option<&TabBarFrame>,
         clear_rgb: [u8; 3],
     ) -> Result<()> {
+        self.prepare_pane_font_change()?;
         self.built_generation = None;
         let opacity = self.frame_opacity();
         self.present_panes(panes, tab_bar, clear_rgb, opacity)
@@ -1148,6 +1151,7 @@ impl Renderer {
         }
         self.frame_fences.submitted(index);
         self.text.atlas_uploads_submitted();
+        self.glyph_cache.finish_atlas_frame();
         self.images.submitted(&self.frames[index].images);
         self.buffer_states[index] = D3D12_RESOURCE_STATE_PRESENT;
         // Never block the UI thread on vsync: a stalled present clumps wheel

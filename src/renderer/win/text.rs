@@ -524,10 +524,6 @@ impl TextPipeline {
         self.invalidate_geometry();
     }
 
-    pub(super) const fn atlas_near_capacity(&self) -> bool {
-        self.next_srv >= MAX_SRV_DESCRIPTORS * 3 / 4
-    }
-
     /// Enable or disable per-pane geometry caching.
     ///
     /// Disabling is a development aid (`TEAL_RENDER_CACHE=0`) for comparing
