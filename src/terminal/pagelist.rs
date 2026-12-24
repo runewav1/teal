@@ -131,6 +131,8 @@ pub struct CompressedPage {
     pub page: Page,
     /// Exact encoded representation of the page memory.
     pub encoded: Box<[u8]>,
+    /// Row flags live in discarded backing; apply their reset on decode.
+    clear_dirty_on_decode: bool,
 }
 
 /// The physical representation of the page contents.
@@ -229,7 +231,7 @@ impl Node {
                     .expect("invalid page layout");
                 std::alloc::handle_alloc_error(layout);
             }
-            let Some(Data::Compressed(compressed)) = self.data.take() else {
+            let Some(Data::Compressed(mut compressed)) = self.data.take() else {
                 unreachable!();
             };
             // SAFETY: the retained mapping belongs to this page and is
@@ -239,6 +241,9 @@ impl Node {
             let bytes = unsafe { std::slice::from_raw_parts_mut(compressed.page.memory, len) };
             lz4::decompress(&compressed.encoded, bytes)
                 .expect("failed to restore compressed terminal page");
+            if compressed.clear_dirty_on_decode {
+                clear_page_dirty(&mut compressed.page);
+            }
             self.data = Some(Data::Resident(compressed.page));
         }
 
@@ -329,6 +334,9 @@ impl PageScratch {
         lz4::decompress(&compressed.encoded, output).map_err(|_| PageError::OutOfSpace)?;
         page.size = original.size;
         page.dirty = original.dirty;
+        if compressed.clear_dirty_on_decode {
+            clear_page_dirty(page);
+        }
         Ok(page)
     }
 }
@@ -4783,6 +4791,7 @@ impl PageList {
         if !opts.reflow {
             self.resize_without_reflow(opts)?;
             let limits = self.limits;
+            limits.enforce(self, LimitKey::Bytes, DestroyMode::Reclaim);
             limits.enforce(self, LimitKey::Lines, DestroyMode::Reclaim);
             return Ok(());
         }
@@ -4804,6 +4813,7 @@ impl PageList {
         }
 
         let limits = self.limits;
+        limits.enforce(self, LimitKey::Bytes, DestroyMode::Reclaim);
         limits.enforce(self, LimitKey::Lines, DestroyMode::Reclaim);
         self.assert_integrity();
         Ok(())
@@ -6493,7 +6503,11 @@ impl PageList {
             unreachable!();
         };
         self.node_mut(id)
-            .replace_data(Data::Compressed(CompressedPage { page, encoded }));
+            .replace_data(Data::Compressed(CompressedPage {
+                page,
+                encoded,
+                clear_dirty_on_decode: false,
+            }));
         true
     }
 
@@ -6560,12 +6574,12 @@ impl PageList {
     pub fn clear_dirty(&mut self) {
         let mut current = self.first;
         while let Some(id) = current {
-            let rows = self.node_rows(id);
-            let page = self.page(id);
-            page.dirty = false;
-            for y in 0..rows {
-                let row = page.get_row(y);
-                unsafe { (*row).set_dirty(false) };
+            match self.node_mut(id).data.as_mut().expect("node has no data") {
+                Data::Resident(page) => clear_page_dirty(page),
+                Data::Compressed(cold) => {
+                    cold.page.dirty = false;
+                    cold.clear_dirty_on_decode = true;
+                }
             }
             current = self.node(id).next;
         }
@@ -6603,6 +6617,13 @@ pub struct MemoryStats {
     pub resident_backing_bytes: usize,
     /// Encoded bytes retained for compressed pages.
     pub encoded_bytes: usize,
+}
+
+fn clear_page_dirty(page: &mut Page) {
+    page.dirty = false;
+    for y in 0..usize::from(page.size.rows) {
+        page.clear_row_dirty(y);
+    }
 }
 
 impl MemoryStats {
@@ -7380,6 +7401,26 @@ mod stage1_tests {
     }
 
     #[test]
+    fn resize_enforces_history_bytes_before_more_output() {
+        for reflow in [true, false] {
+            let limit = std_size() * 2;
+            let mut s = init(80, 24);
+            s.set_max_bytes(Some(limit));
+            s.grow_rows(989).unwrap();
+            s.scroll(Scroll::Row(2));
+            s.resize(Resize {
+                cols: Some(400),
+                reflow,
+                ..Resize::default()
+            })
+            .unwrap();
+            assert!(s.page_size() <= limit, "reflow={reflow}: {}", s.page_size());
+            assert!(s.total_rows() >= 24);
+            s.verify_integrity().unwrap();
+        }
+    }
+
+    #[test]
     fn set_max_bytes_prunes_and_raises() {
         let mut s = init(80, 4);
         s.grow_rows(2000).unwrap();
@@ -8048,6 +8089,22 @@ mod stage2_tests {
         s.scroll_clear().unwrap();
         assert_eq!(s.total_rows, before + 1);
         s.deinit();
+    }
+
+    #[test]
+    fn clearing_dirty_bits_does_not_restore_cold_pages() {
+        let mut s = init(20, 3);
+        let top = Point::Screen(Coordinate::default());
+        s.mark_dirty(top);
+        s.grow_rows(6000).unwrap();
+        let _ = s.compress(CompressionMode::Full);
+        let before = s.memory_stats();
+        assert!(before.compressed_pages > 0);
+        s.clear_dirty();
+        let after = s.memory_stats();
+        assert_eq!(before.compressed_pages, after.compressed_pages);
+        assert_eq!(before.resident_pages, after.resident_pages);
+        assert!(!s.is_dirty(top));
     }
 
     #[test]
