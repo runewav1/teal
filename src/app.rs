@@ -2085,7 +2085,7 @@ impl App {
         };
         let visible = match completion.placement {
             pane_spawn::Placement::Tab { .. } => focus,
-            pane_spawn::Placement::Split(_) | pane_spawn::Placement::Action => {
+            pane_spawn::Placement::Split(_) | pane_spawn::Placement::Float => {
                 tab_before == Some(completion.tab)
             }
         };
@@ -2118,8 +2118,8 @@ impl App {
                     }
                 }
             }
-            pane_spawn::Placement::Action => {
-                match workspace.insert_action_pane(index, completion.source, session, focus) {
+            pane_spawn::Placement::Float => {
+                match workspace.insert_float_at(index, completion.source, session, focus) {
                     Ok(pane) => (pane, None),
                     Err(session) => {
                         self.pane_spawner.discard(session);

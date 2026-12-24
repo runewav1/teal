@@ -729,6 +729,7 @@ pub enum Action {
 
     /// Create a new floating pane (Teal / Partty).
     NewFloatingPane,
+    NewFloatingPaneProfile(String),
     /// Edit session names on the focused pane's host.
     EditSessions(Option<String>),
     /// Run an action from the user's actions directory in a temporary pane.
@@ -1094,6 +1095,7 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::NewFloatingPane)
             }
+            "new_floating_pane_profile" => Ok(Self::NewFloatingPaneProfile(string(param)?)),
             "edit_sessions" => {
                 if let Some(host) = param {
                     crate::remote::ssh::validate(host).map_err(|_| Error::InvalidFormat)?;
@@ -1346,6 +1348,7 @@ impl Action {
             | Self::EqualizeSplits
             | Self::ToggleFloat
             | Self::NewFloatingPane
+            | Self::NewFloatingPaneProfile(_)
             | Self::RunAction(_)
             | Self::EditSessions(_)
             | Self::ToggleFloatFollow
@@ -1422,6 +1425,7 @@ impl Action {
             Self::EqualizeSplits => "equalize_splits",
             Self::ToggleFloat => "toggle_float",
             Self::NewFloatingPane => "new_floating_pane",
+            Self::NewFloatingPaneProfile(_) => "new_floating_pane_profile",
             Self::RunAction(_) => "run_action",
             Self::EditSessions(_) => "edit_sessions",
             Self::ToggleFloatFollow => "toggle_float_follow",
@@ -1558,6 +1562,7 @@ impl fmt::Display for Action {
             | Self::WriteSelectionFile(v) => write!(f, ":{v}"),
             Self::NewSplit(v) => write!(f, ":{v}"),
             Self::NewSplitProfile(direction, id) => write!(f, ":{direction}:{id}"),
+            Self::NewFloatingPaneProfile(id) => write!(f, ":{id}"),
             Self::GotoSplit(v) => write!(f, ":{v}"),
             Self::SwapSplit(v) => write!(f, ":{v}"),
             Self::GotoWindow(v) => write!(f, ":{v}"),

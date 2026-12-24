@@ -23,7 +23,7 @@ const MAX_PENDING_LAUNCHES: usize = 32;
 pub(crate) enum Placement {
     Tab { after_current: bool },
     Split(Direction),
-    Action,
+    Float,
 }
 
 pub(crate) struct Launch {

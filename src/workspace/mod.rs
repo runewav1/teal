@@ -384,11 +384,8 @@ impl Workspace {
 
     /// Create a new floating pane grafted beside a tiled anchor.
     pub fn new_floating_pane(&mut self, session: Session) -> Option<PaneId> {
-        let anchor = self.tiled_insert_anchor()?;
-        let tab = self.tabs.get(self.active_tab)?;
-        let at = tab.tree.locate(&anchor)?;
-        let state = FloatingState::cascade(tab.floating.values().chain(self.follow.values()));
-        Some(self.insert_float(self.active_tab, at, session, state, true))
+        self.insert_float_at(self.active_tab, self.focused, Box::new(session), true)
+            .ok()
     }
 
     const ACTION_FLOAT: FloatingState = FloatingState {
@@ -404,7 +401,12 @@ impl Workspace {
         Self::ACTION_FLOAT.to_rect(content)
     }
 
-    pub(crate) fn insert_action_pane(
+    pub(crate) fn float_bounds(&self, content: RectPx) -> RectPx {
+        let tab = &self.tabs[self.active_tab];
+        FloatingState::cascade(tab.floating.values().chain(self.follow.values())).to_rect(content)
+    }
+
+    pub(crate) fn insert_float_at(
         &mut self,
         index: usize,
         source: PaneId,
@@ -414,14 +416,23 @@ impl Workspace {
         if !self.panes.contains_key(&source) {
             return Err(session);
         }
-        let Some(at) = self
-            .tabs
-            .get(index)
-            .and_then(|tab| tab.tree.locate(&first_tiled_leaf(tab, &self.follow)?))
-        else {
+        let Some(tab) = self.tabs.get(index) else {
             return Err(session);
         };
-        Ok(self.insert_float(index, at, *session, Self::ACTION_FLOAT, activate))
+        let anchor = if session.action.is_some() || self.is_floating(source) {
+            first_tiled_leaf(tab, &self.follow)
+        } else {
+            Some(source)
+        };
+        let Some(at) = anchor.and_then(|id| tab.tree.locate(&id)) else {
+            return Err(session);
+        };
+        let state = if session.action.is_some() {
+            Self::ACTION_FLOAT
+        } else {
+            FloatingState::cascade(tab.floating.values().chain(self.follow.values()))
+        };
+        Ok(self.insert_float(index, at, *session, state, activate))
     }
 
     fn insert_float(
@@ -1153,15 +1164,6 @@ impl Workspace {
         let mut ids: HashSet<PaneId> = tab.floating.keys().copied().collect();
         ids.extend(self.follow.keys().copied());
         ids
-    }
-
-    fn tiled_insert_anchor(&self) -> Option<PaneId> {
-        let tab = self.tabs.get(self.active_tab)?;
-        let floating = self.floating_ids_for_tab(tab);
-        if !floating.contains(&self.focused) {
-            return Some(self.focused);
-        }
-        first_tiled_leaf(tab, &self.follow)
     }
 
     fn focused_slot_aspect(&self) -> f32 {

@@ -262,6 +262,21 @@ mod tests {
                 serde_json::from_str(&query.resolve(&owner, &mut pending)?)?;
             Ok::<_, anyhow::Error>((value, pending))
         };
+        let (actions, _) = call("action.list", json!({}))?;
+        for id in ["new_floating_pane", "toggle_float", "toggle_float_follow"] {
+            assert!(
+                actions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action["id"] == id)
+            );
+        }
+        for id in ["new_floating_pane", "new_floating_pane_profile:work"] {
+            let (reply, pending) = call("action.run", json!({"id":id}))?;
+            assert_eq!(reply["queued"], true);
+            assert!(matches!(pending, Some(Mutation::Action(action)) if action.to_string() == id));
+        }
         let (view, _) = call("workspace.view", json!({}))?;
         let (selected, _) = call("terminal.inspect", json!({}))?;
         assert_eq!(selected["id"], view["focused_pane"]);

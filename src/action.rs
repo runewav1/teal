@@ -31,7 +31,6 @@ use crate::input::{clipboard, winit_bridge};
 use crate::renderer::{Renderer, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
-use crate::terminal::pwd;
 use crate::workspace::{CloseResult, ContentLayout, RectPx, Workspace};
 
 /// Which inherit-working-directory flag applies when spawning a new surface.
@@ -203,6 +202,7 @@ pub(crate) fn can_perform(
         | Action::EqualizeSplits
         | Action::ToggleFloat
         | Action::NewFloatingPane
+        | Action::NewFloatingPaneProfile(_)
         | Action::ToggleFloatFollow
         | Action::NewTab
         | Action::PreviousTab
@@ -441,19 +441,25 @@ impl Context<'_> {
             }
             Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
-            Action::NewSplit(direction) | Action::NewSplitProfile(direction, _) => {
+            Action::NewSplit(_)
+            | Action::NewSplitProfile(..)
+            | Action::NewFloatingPane
+            | Action::NewFloatingPaneProfile(_) => {
                 if let Some((placement, bounds)) = self.workspace.as_ref().and_then(|workspace| {
-                    workspace.preview_split(*direction, self.content_bounds()?)
+                    let content = self.content_bounds()?;
+                    match action {
+                        Action::NewSplit(direction) | Action::NewSplitProfile(direction, _) => {
+                            let (dir, rect) = workspace.preview_split(*direction, content)?;
+                            Some((Placement::Split(dir), rect))
+                        }
+                        _ => Some((Placement::Float, workspace.float_bounds(content))),
+                    }
                 }) {
-                    self.pane_launch = self.prepare_launch(
-                        Placement::Split(placement),
-                        bounds,
-                        InheritKind::Split,
-                    );
+                    self.pane_launch = self.prepare_launch(placement, bounds, InheritKind::Split);
                     if let Some(launch) = &mut self.pane_launch {
                         use crate::app::pane_spawn::ProfileLaunch;
                         launch.profile = match action {
-                            Action::NewSplitProfile(_, id) => {
+                            Action::NewSplitProfile(_, id) | Action::NewFloatingPaneProfile(id) => {
                                 Some(ProfileLaunch::Named(id.clone()))
                             }
                             _ => self.workspace.as_ref().and_then(|workspace| {
@@ -530,14 +536,6 @@ impl Context<'_> {
                     .as_deref_mut()
                     .is_some_and(Workspace::toggle_float);
             }
-            Action::NewFloatingPane => {
-                let Some(session) = self.spawn_session_for(InheritKind::Split) else {
-                    return;
-                };
-                if let Some(workspace) = self.workspace.as_deref_mut() {
-                    self.layout_changed |= workspace.new_floating_pane(session).is_some();
-                }
-            }
             Action::RunAction(_) | Action::EditSessions(_) => {
                 use crate::user_actions::{Launch, Script};
                 let (Some(workspace), Some(bounds)) =
@@ -549,7 +547,7 @@ impl Context<'_> {
                     return;
                 }
                 let Some(mut launch) = self.prepare_launch(
-                    Placement::Action,
+                    Placement::Float,
                     Workspace::action_bounds(bounds),
                     InheritKind::Split,
                 ) else {
@@ -735,29 +733,6 @@ impl Context<'_> {
         }
     }
 
-    /// Spawn a session sized like the focused pane, optionally inheriting cwd.
-    fn spawn_session_for(&self, kind: InheritKind) -> Option<Session> {
-        let (cols, rows, cell_width, cell_height) = self.spawn_grid()?;
-        let cwd = self
-            .inherited_cwd(kind)
-            .filter(|cwd| pwd::is_spawnable_cwd(cwd));
-        match Session::spawn_with_config_cwd(
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            self.proxy.clone(),
-            self.config,
-            cwd.as_deref(),
-        ) {
-            Ok(session) => Some(session),
-            Err(err) => {
-                eprintln!("teal: failed to spawn pane: {err:#}");
-                None
-            }
-        }
-    }
-
     fn content_bounds(&self) -> Option<RectPx> {
         let size = self.window?.inner_size();
         Some(RectPx {
@@ -790,6 +765,7 @@ impl Context<'_> {
         })
     }
 
+    #[cfg(windows)]
     fn spawn_grid(&self) -> Option<(u16, u16, u32, u32)> {
         let (cell_width, cell_height) = self.renderer.as_ref()?.cell_size();
         let (cols, rows) = self

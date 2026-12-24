@@ -444,6 +444,22 @@ fn build_defaults() -> Vec<Command> {
     );
 
     command!(
+        Action::NewFloatingPane,
+        "New Floating Terminal",
+        "Open a floating terminal. Use new_floating_pane_profile:ID to select a profile."
+    );
+    command!(
+        Action::ToggleFloat,
+        "Toggle Floating",
+        "Move the focused terminal between the grid and floating layer."
+    );
+    command!(
+        Action::ToggleFloatFollow,
+        "Toggle Float Follow",
+        "Show the floating terminal on all tabs or just its own."
+    );
+
+    command!(
         Action::GotoSplit(SplitFocusDirection::Previous),
         "Focus Split: Previous",
         "Focus the previous split, if any."
