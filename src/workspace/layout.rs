@@ -18,6 +18,25 @@ pub struct RectPx {
 }
 
 impl RectPx {
+    /// Split odd gaps consistently across shared edges. Keep the window
+    /// perimeter flush and leave at least one pixel in very small panes.
+    pub(super) fn tile(self, slot: Slot, gap: u32) -> Self {
+        let mut rect = self.slot(slot);
+        let inset = |start: u32, size: u32, outer: u32, extent: u32| {
+            let before = if start > outer { gap / 2 } else { 0 };
+            let after = if start + size < outer + extent {
+                gap.div_ceil(2)
+            } else {
+                0
+            };
+            let used = (before + after).min(size - 1);
+            (start + before.min(used), size - used)
+        };
+        (rect.x, rect.width) = inset(rect.x, rect.width, self.x, self.width);
+        (rect.y, rect.height) = inset(rect.y, rect.height, self.y, self.height);
+        rect
+    }
+
     /// True when `(px, py)` lies inside this rectangle.
     #[must_use]
     pub const fn contains(self, px: u32, py: u32) -> bool {
@@ -142,6 +161,14 @@ impl ContentLayout {
                 (rank, outside_lane, distance)
             })
             .map(|(_, pane)| pane.id)
+    }
+
+    pub(crate) fn float_at(&self, x: u32, y: u32) -> Option<PaneRect> {
+        self.panes
+            .iter()
+            .rev()
+            .find(|pane| pane.floating && pane.rect.contains(x, y))
+            .copied()
     }
 
     pub(crate) fn dividers_at(&self, point: [f64; 2], slop: f64) -> [Option<Divider>; 2] {
@@ -401,7 +428,7 @@ pub(super) fn compute(workspace: &Workspace, window: RectPx, show_bar: bool) -> 
                 });
                 panes.push(PaneRect {
                     id: *id,
-                    rect: content.slot(slot),
+                    rect: content.tile(slot, workspace.gap),
                     z: 0,
                     floating: false,
                 });

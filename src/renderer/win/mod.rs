@@ -1293,7 +1293,11 @@ impl Renderer {
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
 
-        let tint = self.options.tint.unwrap_or(clear_rgb);
+        let tint = self
+            .config
+            .divider_color
+            .or(self.options.tint)
+            .unwrap_or(clear_rgb);
         let clear = [
             f32::from(tint[0]) / 255.0 * opacity,
             f32::from(tint[1]) / 255.0 * opacity,

@@ -2160,7 +2160,12 @@ impl App {
             return;
         }
         // The terminal is the only surface: no tab bar or chrome strip.
-        self.layout = self.workspace.as_ref().map(|workspace| {
+        self.layout = self.workspace.as_mut().map(|workspace| {
+            let scale = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor());
+            workspace.gap = self.config.background.gap_px(scale);
             workspace.layout(
                 RectPx {
                     x: 0,
@@ -2573,14 +2578,9 @@ impl App {
             let layout = self.layout.as_ref()?;
             let (x, y) = pane_pointer_point(position)?;
             let point = [position.x, position.y];
-            let pane = layout
-                .panes
-                .iter()
-                .rev()
-                .find(|pane| pane.rect.contains(x, y))?;
-            if pane.floating {
+            if let Some(pane) = layout.float_at(x, y) {
                 return (mods == ModifiersState::ALT)
-                    .then(|| FloatDrag::begin(*pane, layout.content, point))
+                    .then(|| FloatDrag::begin(pane, layout.content, point))
                     .flatten()
                     .map(|drag| resize_cursor(drag.edges).unwrap_or(CursorIcon::Grab));
             }
@@ -2589,7 +2589,10 @@ impl App {
             }
             resize_cursor(
                 layout
-                    .dividers_at(point, 4.0 * window.scale_factor())
+                    .dividers_at(
+                        point,
+                        self.config.background.divider_slop(window.scale_factor()),
+                    )
                     .map(|divider| i32::from(divider.is_some())),
             )
         });
@@ -2621,15 +2624,9 @@ impl App {
         if position.x < 0.0 || position.y < 0.0 {
             return false;
         }
-        let Some(id) = workspace.pane_at(layout, position.x as u32, position.y as u32) else {
-            return false;
-        };
-        let Some(&pane) = layout.panes.iter().find(|pane| pane.id == id) else {
-            return false;
-        };
         let point = [position.x, position.y];
         let before = workspace.focused_id();
-        let drag = if pane.floating {
+        let drag = if let Some(pane) = layout.float_at(position.x as u32, position.y as u32) {
             if mods != ModifiersState::ALT {
                 return false;
             }
@@ -2644,7 +2641,7 @@ impl App {
                 .window
                 .as_ref()
                 .map_or(1.0, |window| window.scale_factor());
-            let dividers = layout.dividers_at(point, 4.0 * dpi);
+            let dividers = layout.dividers_at(point, self.config.background.divider_slop(dpi));
             let ratios = workspace.divider_ratios(dividers);
             let grips = std::array::from_fn(|axis| dividers[axis].zip(ratios[axis]));
             if grips == [None; 2] {

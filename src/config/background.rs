@@ -92,6 +92,8 @@ pub struct BackgroundConfig {
     pub floating_pane_blur: u32,
     /// `pane:float-corner-radius`, in logical pixels; zero is square corners.
     pub floating_pane_corner_radius: f64,
+    /// `pane:gap`, in logical pixels between adjacent tiles.
+    pub pane_gap: u32,
     /// `pane:unfocused-opacity`, clamped to `0.15..=1.0`.
     pub unfocused_split_opacity: f64,
     /// `pane:unfocused-fill`.
@@ -114,6 +116,7 @@ impl Default for BackgroundConfig {
             floating_pane_opacity: None,
             floating_pane_blur: 0,
             floating_pane_corner_radius: 0.0,
+            pane_gap: 0,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
             split_divider_color: None,
@@ -123,6 +126,14 @@ impl Default for BackgroundConfig {
 }
 
 impl BackgroundConfig {
+    pub(crate) fn gap_px(&self, scale: f64) -> u32 {
+        (f64::from(self.pane_gap) * scale).round() as u32
+    }
+
+    pub(crate) fn divider_slop(&self, scale: f64) -> f64 {
+        (4.0 * scale).max(f64::from(self.gap_px(scale).div_ceil(2)))
+    }
+
     /// Clamp values that Ghostty clamps during `Config.finalize`.
     pub const fn finalize(&mut self) {
         self.unfocused_split_opacity = self.unfocused_split_opacity.clamp(0.15, 1.0);

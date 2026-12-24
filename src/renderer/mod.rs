@@ -688,6 +688,8 @@ pub struct RendererConfig {
     pub colors: ColorConfig,
     /// Apply the backdrop opacity to explicit cell background fills.
     pub background_opacity_cells: bool,
+    /// Window clear color visible between tiles.
+    pub divider_color: Option<[u8; 3]>,
     /// Dimming of unfocused panes in a multi-pane workspace.
     pub splits: SplitAppearance,
     /// Terminal cursor trail settings.
@@ -714,6 +716,7 @@ impl Default for RendererConfig {
             padding_color: PaddingColor::default(),
             colors: ColorConfig::default(),
             background_opacity_cells: false,
+            divider_color: None,
             splits: SplitAppearance::default(),
             cursor_trail: cursor_trail::CursorTrailOptions::default(),
         }
@@ -742,6 +745,11 @@ impl RendererConfig {
             padding_color: config.window.padding_color,
             colors: ColorConfig::from_config(config),
             background_opacity_cells: config.background.opacity_cells,
+            divider_color: config
+                .background
+                .split_divider_color
+                .filter(|_| config.background.pane_gap > 0)
+                .map(|color| [color.r, color.g, color.b]),
             cursor_trail: cursor_trail::CursorTrailOptions::from_config(config.cursor.trail),
             splits: SplitAppearance {
                 unfocused_opacity: config.background.unfocused_split_opacity,

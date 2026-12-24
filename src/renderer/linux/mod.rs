@@ -479,7 +479,11 @@ impl Renderer {
             width: self.width.max(1),
             height: self.height.max(1),
         };
-        let window_tint = self.options.tint.unwrap_or(clear_rgb);
+        let window_tint = self
+            .config
+            .divider_color
+            .or(self.options.tint)
+            .unwrap_or(clear_rgb);
         let now = Instant::now();
         let image_sources: HashMap<u64, &ImagePixels> = panes
             .iter()

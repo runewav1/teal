@@ -126,7 +126,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
          cursor-trail-decay = 0.4 0.1\ncursor-trail-start-threshold = 1,3\n\
          cursor-trail-color = ff0080\ncursor-trail-terminal-hopping = true\n\
          floating-pane-opacity = 0.5\npane:float-opacity = 0.3\n\
-         floating-pane-corner-radius = 12\n\
+         floating-pane-corner-radius = 12\npane:gap = 7\n\
          split-divider-color = ff0080\nunfocused-split-opacity = 0.8\n\
          window-inherit-working-directory = false\n\
          tab-inherit-working-directory = false\n\
@@ -157,9 +157,11 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert!(config.cursor.trail.terminal_hopping);
     assert_eq!(config.background.floating_pane_opacity, Some(0.3));
     assert_eq!(config.background.floating_pane_corner_radius, 12.0);
+    assert_eq!(config.background.gap_px(1.5), 11);
     let formatted = formatter::format(&config);
     assert!(formatted.contains("pane:float-opacity = 0.3"));
     assert!(formatted.contains("pane:float-corner-radius = 12"));
+    assert!(formatted.contains("pane:gap = 7"));
     assert!(formatted.contains("zoom:step = 0.25"));
     assert!(formatted.contains("cursor-trail:stationary = 3ms"));
     assert!(formatted.contains("window-inherit-working-directory = false"));
@@ -1343,6 +1345,7 @@ impl Config {
                 self.background.floating_pane_blur =
                     or_default(value, 0, value::parse_u32)?.min(32);
             }
+            "pane:gap" => self.background.pane_gap = or_default(value, 0, value::parse_u32)?,
             "pane:float-corner-radius" => {
                 let radius = or_default(value, 0.0, value::parse_f64)?;
                 self.background.floating_pane_corner_radius = if radius.is_finite() {

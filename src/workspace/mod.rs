@@ -145,6 +145,8 @@ pub struct Tab {
 
 /// All tabs, panes, and follow floats for one window.
 pub struct Workspace {
+    /// Physical pixels between tiled panes, updated with the window scale.
+    pub(crate) gap: u32,
     panes: HashMap<PaneId, Pane>,
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -175,6 +177,7 @@ impl Workspace {
             },
         );
         Self {
+            gap: 0,
             panes,
             tabs: vec![Tab {
                 id: tab_id,
@@ -345,7 +348,10 @@ impl Workspace {
         let tree = tab.tree.split(at, dir, 0.5, &SplitTree::new(new_id));
         let tiled = prune_floating(&tree, &self.floating_ids_for_tab(tab));
         let handle = tiled.locate(&new_id)?;
-        Some((dir, content.slot(tiled.spatial().slots[handle.idx()])))
+        Some((
+            dir,
+            content.tile(tiled.spatial().slots[handle.idx()], self.gap),
+        ))
     }
 
     pub(crate) fn insert_split_at(
@@ -1436,6 +1442,42 @@ mod tests {
             vec!["/bin/sh".into()]
         };
         Session::spawn_headless(80, 24, sender, &Default::default(), Some(&command)).unwrap()
+    }
+
+    #[test]
+    fn gap_matches_split_preview_and_keeps_dividers_draggable() {
+        let mut workspace = Workspace::new(shell());
+        workspace.gap = 9;
+        let bounds = RectPx {
+            width: 801,
+            height: 600,
+            ..Default::default()
+        };
+        let (_, preview) = workspace
+            .preview_split(SplitDirection::Right, bounds)
+            .unwrap();
+        let right = workspace.new_split(SplitDirection::Right, shell()).unwrap();
+        let layout = workspace.layout(bounds, false);
+        let rect = |id| layout.panes.iter().find(|pane| pane.id == id).unwrap().rect;
+        let left = rect(PaneId::FIRST);
+        assert_eq!(rect(right), preview);
+        assert_eq!(preview.x - (left.x + left.width), 9);
+        assert_eq!(preview.x + preview.width, bounds.width);
+        assert_eq!(left.x, 0);
+        assert_eq!(left.height, bounds.height);
+        assert_eq!(workspace.pane_at(&layout, 401, 20), None);
+        assert!(layout.dividers_at([401.0, 20.0], 4.0)[0].is_some());
+        assert_eq!(workspace.pane_at(&layout, preview.x, 20), Some(right));
+        workspace.gap = u32::MAX;
+        assert!(
+            workspace
+                .layout(bounds, false)
+                .panes
+                .iter()
+                .all(|pane| pane.rect.width == 1)
+        );
+        workspace.toggle_split_zoom();
+        assert_eq!(workspace.layout(bounds, false).panes[0].rect, bounds);
     }
 
     #[test]

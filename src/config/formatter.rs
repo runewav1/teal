@@ -532,6 +532,7 @@ fn write_all(config: &Config) -> String {
     writeln!(out, "fullscreen = {}", config.window.fullscreen).ok();
 
     // ---- Panes ------------------------------------------------------------
+    writeln!(out, "pane:gap = {}", config.background.pane_gap).ok();
     writeln!(
         out,
         "pane:focus-follows-mouse = {}",
