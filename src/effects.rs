@@ -46,6 +46,22 @@ pub enum HostEvent {
     RenderHold(bool),
 }
 
+impl HostEvent {
+    /// A stalled window must not accumulate a record per control sequence.
+    /// Keep the latest resize and hold state, and signal a burst of bells
+    /// or title changes once per drain.
+    pub(crate) fn enqueue(self, pending: &mut Vec<Self>) {
+        if let Some(previous) = pending
+            .iter_mut()
+            .find(|event| std::mem::discriminant(*event) == std::mem::discriminant(&self))
+        {
+            *previous = self;
+        } else {
+            pending.push(self);
+        }
+    }
+}
+
 /// Per-session state reachable from the effect callbacks.
 struct SessionHost {
     enquiry: Vec<u8>,
@@ -125,7 +141,7 @@ pub(crate) fn remember_paste(
 
 fn push(handler: &mut Handler, event: HostEvent) {
     if let Some(host) = host_mut(handler) {
-        host.events.push(event);
+        event.enqueue(&mut host.events);
     }
 }
 
@@ -327,6 +343,30 @@ fn reply_clipboard(
 mod tests {
     use super::*;
     use crate::terminal::terminal::{Options, Terminal};
+
+    #[test]
+    fn stalled_host_keeps_only_latest_effects() {
+        use HostEvent::*;
+        let mut pending = Vec::new();
+        for columns in 1..=10_000 {
+            Bell.enqueue(&mut pending);
+            TitleChanged.enqueue(&mut pending);
+            RenderHold(columns % 2 == 0).enqueue(&mut pending);
+            ResizeWindow { columns, rows: 24 }.enqueue(&mut pending);
+        }
+        assert_eq!(
+            pending,
+            [
+                Bell,
+                TitleChanged,
+                RenderHold(true),
+                ResizeWindow {
+                    columns: 10_000,
+                    rows: 24
+                }
+            ]
+        );
+    }
 
     #[test]
     fn clipboard_policy_defaults_to_write_only_and_honors_config() {

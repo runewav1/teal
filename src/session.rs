@@ -1219,7 +1219,7 @@ impl Session {
                     host_changed = true;
                 }
                 other => {
-                    self.events.push(other);
+                    other.enqueue(&mut self.events);
                     host_changed = true;
                 }
             }
