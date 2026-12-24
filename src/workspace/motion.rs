@@ -254,6 +254,8 @@ impl LayoutMotion {
 /// The last render state of a pane whose session was closed.
 pub(crate) struct ClosedPane {
     pub id: PaneId,
+    /// Keep the last focus styling while the snapshot fades out.
+    pub was_focused: bool,
     pub state: RenderState,
     pub generation: u64,
     pub font_size: Option<f32>,
@@ -261,9 +263,10 @@ pub(crate) struct ClosedPane {
 }
 
 impl ClosedPane {
-    pub(crate) fn take(id: PaneId, session: &mut Session) -> Self {
+    pub(crate) fn take(id: PaneId, session: &mut Session, was_focused: bool) -> Self {
         Self {
             id,
+            was_focused,
             state: std::mem::take(session.render_state_mut()),
             generation: session.render_generation(),
             font_size: session.font_size_override(),

@@ -665,7 +665,7 @@ impl Context<'_> {
         let id = workspace.focused_id();
         let snapshot = self
             .animate_closing
-            .then(|| crate::workspace::motion::ClosedPane::take(id, workspace.focused_mut()));
+            .then(|| crate::workspace::motion::ClosedPane::take(id, workspace.focused_mut(), true));
         let result = workspace.close_surface();
         match result {
             CloseResult::Empty => self.event_loop.exit(),

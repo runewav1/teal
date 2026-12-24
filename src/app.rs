@@ -2766,7 +2766,7 @@ impl App {
             let snapshot = if animate {
                 workspace
                     .session_mut(id)
-                    .map(|session| ClosedPane::take(id, session))
+                    .map(|session| ClosedPane::take(id, session, id == focused_before))
             } else {
                 None
             };
@@ -3943,6 +3943,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 for (index, exit) in self.pane_exits.iter().enumerate() {
                     let (rect, opacity) = exit.sample(now);
+                    let focused = self.focused && exit.pane.was_focused;
                     panes.push(PaneFrame {
                         id: exit.pane.id.get(),
                         viewport_generation: 0,
@@ -3960,14 +3961,14 @@ impl ApplicationHandler<SessionEvent> for App {
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         corner_radius: self.config.background.radius_px(exit.float_mix, scale),
-                        border: crate::renderer::pane_border(&self.config, false, scale),
+                        border: crate::renderer::pane_border(&self.config, focused, scale),
                         moving: true,
                         opacity,
                         font_size: exit.pane.font_size,
                         font_scale: 1.0,
                         font_origin: None,
                         scroll_offset: exit.pane.scroll_offset,
-                        focused: false,
+                        focused,
                     });
                 }
                 let bg = self.config.colors.background;
