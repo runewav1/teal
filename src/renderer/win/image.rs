@@ -172,32 +172,38 @@ pub(super) struct ImageDraws {
 
 impl ImageDraws {
     pub(super) fn viewer(image: crate::renderer::ViewerImage<'_>, surface: SurfaceRect) -> Self {
-        let width = image.pixels.width as f32;
-        let height = image.pixels.height as f32;
         let viewport = D3D12_VIEWPORT {
             Width: surface.width as f32,
             Height: surface.height as f32,
             MaxDepth: 1.0,
             ..Default::default()
         };
-        let mut constants = [0.0; CONSTANT_COUNT as usize];
-        constants[..4].copy_from_slice(&image.dst);
-        constants[6..12].copy_from_slice(&[
-            width,
-            height,
-            2.0 / viewport.Width,
-            -2.0 / viewport.Height,
-            1.0 / width,
-            1.0 / height,
-        ]);
+        let quads = image
+            .visible()
+            .map(|(tile, dst)| {
+                let width = tile.pixels.width as f32;
+                let height = tile.pixels.height as f32;
+                let mut constants = [0.0; CONSTANT_COUNT as usize];
+                constants[..4].copy_from_slice(&dst);
+                constants[6..12].copy_from_slice(&[
+                    width,
+                    height,
+                    2.0 / viewport.Width,
+                    -2.0 / viewport.Height,
+                    1.0 / width,
+                    1.0 / height,
+                ]);
+                ImageQuad {
+                    generation: tile.generation,
+                    layer: ImageLayer::BelowText,
+                    constants,
+                }
+            })
+            .collect();
         Self {
             clip: super::quad::scissor(image.clip),
             viewport,
-            quads: vec![ImageQuad {
-                generation: image.generation,
-                layer: ImageLayer::BelowText,
-                constants,
-            }],
+            quads,
         }
     }
 

@@ -95,16 +95,42 @@ impl SurfaceRect {
         }
     }
 }
+/// One independently cached texture in a viewer resolution level.
+pub struct ViewerTile {
+    pub generation: u64,
+    pub pixels: crate::terminal::render::ImagePixels,
+    pub origin: [u32; 2],
+}
+
 /// Full image in window coordinates, independent of the source grid.
 #[derive(Clone, Copy)]
 pub struct ViewerImage<'a> {
-    pub generation: u64,
-    pub pixels: &'a crate::terminal::render::ImagePixels,
+    pub tiles: &'a [ViewerTile],
+    pub level_size: [u32; 2],
     pub dst: [f32; 4],
     pub clip: SurfaceRect,
 }
 
-impl ViewerImage<'_> {
+impl<'a> ViewerImage<'a> {
+    /// Use identical bounds for upload and draw, including partial edge tiles.
+    pub(crate) fn visible(self) -> impl Iterator<Item = (&'a ViewerTile, [f32; 4])> {
+        let [x, y, w, h] = self.dst;
+        let sx = w / self.level_size[0] as f32;
+        let sy = h / self.level_size[1] as f32;
+        self.tiles.iter().filter_map(move |tile| {
+            let [i, j] = tile.origin;
+            let left = x + i as f32 * sx;
+            let top = y + j as f32 * sy;
+            let right = x + (i + tile.pixels.width) as f32 * sx;
+            let bottom = y + (j + tile.pixels.height) as f32 * sy;
+            (left < self.clip.width as f32
+                && top < self.clip.height as f32
+                && right > 0.
+                && bottom > 0.)
+                .then_some((tile, [left, top, right - left, bottom - top]))
+        })
+    }
+
     /// Overlay the label inside the bottom left corner without reserving space.
     pub(crate) fn label_origin(self, cell: (u32, u32)) -> [f32; 2] {
         [
@@ -175,7 +201,12 @@ impl PaneFrame<'_> {
             .image_pixels()
             .iter()
             .map(|(&id, pixels)| (id, pixels))
-            .chain(self.viewer.map(|image| (image.generation, image.pixels)))
+            .chain(
+                self.viewer
+                    .into_iter()
+                    .flat_map(ViewerImage::visible)
+                    .map(|(tile, _)| (tile.generation, &tile.pixels)),
+            )
     }
 
     pub(crate) fn border_widths(&self) -> [f32; 4] {

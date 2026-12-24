@@ -1,7 +1,7 @@
 //! Window-local image inspection. Only the pointer lookup depends on Kitty.
 use super::*;
-use crate::renderer::ViewerImage;
 use crate::renderer::animation::{Timeline, Tween};
+use crate::renderer::{ViewerImage, ViewerTile};
 use crate::terminal::kitty::graphics_storage::next_generation;
 use crate::terminal::render::{ImagePixels, RenderState};
 use crate::terminal::terminal::{Options, Terminal};
@@ -17,7 +17,7 @@ struct Zoom {
 }
 
 pub(super) struct Viewer {
-    generation: u64,
+    tiles: Vec<ViewerTile>,
     pixels: ImagePixels,
     clip: SurfaceRect,
     zoom: Option<f32>,
@@ -34,7 +34,11 @@ pub(super) struct Viewer {
 impl Viewer {
     fn new(generation: u64, pixels: ImagePixels) -> Self {
         Self {
-            generation,
+            tiles: vec![ViewerTile {
+                generation,
+                pixels: pixels.clone(),
+                origin: [0, 0],
+            }],
             pixels,
             clip: SurfaceRect::default(),
             zoom: None,
@@ -210,8 +214,8 @@ impl Viewer {
             viewport_generation: 0,
             state: &self.footer,
             viewer: Some(ViewerImage {
-                generation: self.generation,
-                pixels: &self.pixels,
+                tiles: &self.tiles,
+                level_size: [self.pixels.width, self.pixels.height],
                 dst,
                 clip: self.clip,
             }),
@@ -416,6 +420,26 @@ mod tests {
         let frame = view.frame(PhysicalSize::new(500, 340));
         assert_eq!(frame.viewer.unwrap().dst, [50., 70., 400., 200.]);
         assert_eq!(frame.viewer.unwrap().clip, frame.rect);
+    }
+
+    #[test]
+    fn only_visible_tiles_are_uploaded_and_drawn() {
+        let mut view = viewer();
+        view.tiles[0].pixels.width = 200;
+        view.tiles.push(ViewerTile {
+            generation: 8,
+            origin: [200, 0],
+            pixels: view.tiles[0].pixels.clone(),
+        });
+        view.zoom = Some(1.);
+        view.pan = [-100., 0.];
+        let frame = view.frame(PhysicalSize::new(200, 200));
+        assert_eq!(
+            frame.image_sources().map(|(id, _)| id).collect::<Vec<_>>(),
+            [8]
+        );
+        let (_, dst) = frame.viewer.unwrap().visible().next().unwrap();
+        assert_eq!(dst, [0., 0., 200., 200.]);
     }
 
     #[test]
