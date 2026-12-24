@@ -221,8 +221,8 @@ impl Viewer {
             z_index: u64::MAX,
             floating: true,
             float_mix: 1.,
-            floating_opacity: Some(0.86),
-            backdrop_blur: 0.,
+            floating_opacity: Some(0.35),
+            backdrop_blur: 12.,
             corner_radius: 0.,
             shared: Insets::default(),
             border: [0.; 4],
@@ -416,6 +416,18 @@ mod tests {
         let frame = view.frame(PhysicalSize::new(500, 340));
         assert_eq!(frame.viewer.unwrap().dst, [50., 70., 400., 200.]);
         assert_eq!(frame.viewer.unwrap().clip, frame.rect);
+    }
+
+    #[test]
+    fn viewer_blurs_only_the_backdrop_even_for_opaque_windows() {
+        let mut view = viewer();
+        let frame = view.frame(PhysicalSize::new(800, 600));
+        assert!(frame.is_composited(1.));
+        assert_eq!(
+            frame.blur(1.),
+            crate::renderer::effects::BackdropBlur::new(12.)
+        );
+        assert_eq!(frame.opacity, 1.);
     }
 
     #[test]
