@@ -504,6 +504,7 @@ struct App {
     file_drag: file_drop::Drag,
     link_hover: Option<LinkHover>,
     viewer: Option<viewer::Viewer>,
+    viewer_presented: bool,
     image_hover: bool,
     link_press: Option<LinkPress>,
     /// The pane that owns the held left button during local text selection.
@@ -649,6 +650,7 @@ impl App {
             cursor_inside: true,
             link_hover: None,
             viewer: None,
+            viewer_presented: false,
             image_hover: false,
             link_press: None,
             cursor_icon: CursorIcon::Default,
@@ -3053,6 +3055,7 @@ impl App {
         };
         self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
         self.viewer = None;
+        self.viewer_presented = false;
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             self.detached_size = Some(size);
@@ -3793,7 +3796,8 @@ impl ApplicationHandler<SessionEvent> for App {
                 // A hold has no complete frame. Presenting the last snapshot
                 // would spend a refresh slot and advance the pacing clock, so
                 // defer until the release wakeup requests the redraw.
-                if self.viewer.is_none() && self.all_panes_held() {
+                // A closing viewer must still reveal the last complete frame.
+                if self.viewer.is_none() && !self.viewer_presented && self.all_panes_held() {
                     self.content_redraw = false;
                     return;
                 }
@@ -4017,6 +4021,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     eprintln!("teal: render failed: {err:#}");
                     return;
                 }
+                self.viewer_presented = self.viewer.is_some();
                 self.content_redraw = false;
                 // Dirty flags were consumed by this Present; clear them so the
                 // next update only marks rows that change afterwards.
