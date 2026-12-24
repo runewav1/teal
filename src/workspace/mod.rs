@@ -1448,11 +1448,7 @@ mod tests {
     fn gap_matches_split_preview_and_keeps_dividers_draggable() {
         let mut workspace = Workspace::new(shell());
         workspace.gap = 9;
-        let bounds = RectPx {
-            width: 801,
-            height: 600,
-            ..Default::default()
-        };
+        let bounds = RectPx::content(801, 600, workspace.gap);
         let (_, preview) = workspace
             .preview_split(SplitDirection::Right, bounds)
             .unwrap();
@@ -1462,9 +1458,9 @@ mod tests {
         let left = rect(PaneId::FIRST);
         assert_eq!(rect(right), preview);
         assert_eq!(preview.x - (left.x + left.width), 9);
-        assert_eq!(preview.x + preview.width, bounds.width);
-        assert_eq!(left.x, 0);
-        assert_eq!(left.height, bounds.height);
+        assert_eq!(preview.x + preview.width, 801 - 9);
+        assert_eq!((left.x, left.y, left.height), (9, 9, 600 - 18));
+        assert_eq!(workspace.pane_at(&layout, 8, 20), None);
         assert_eq!(workspace.pane_at(&layout, 401, 20), None);
         assert!(layout.dividers_at([401.0, 20.0], 4.0)[0].is_some());
         assert_eq!(workspace.pane_at(&layout, preview.x, 20), Some(right));

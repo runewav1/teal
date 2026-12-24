@@ -485,18 +485,10 @@ impl Context<'_> {
                 }
             }
             Action::GotoSplit(direction) => {
-                if let (Some(workspace), Some(window)) =
-                    (self.workspace.as_deref_mut(), self.window)
+                if let (Some(bounds), Some(workspace)) =
+                    (self.content_bounds(), self.workspace.as_deref_mut())
                 {
-                    let size = window.inner_size();
-                    workspace.goto_split(
-                        *direction,
-                        RectPx {
-                            width: size.width,
-                            height: size.height,
-                            ..RectPx::default()
-                        },
-                    );
+                    workspace.goto_split(*direction, bounds);
                 }
                 self.request_redraw();
             }
@@ -734,13 +726,10 @@ impl Context<'_> {
     }
 
     fn content_bounds(&self) -> Option<RectPx> {
-        let size = self.window?.inner_size();
-        Some(RectPx {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        })
+        let window = self.window?;
+        let size = window.inner_size();
+        let gap = self.config.background.outer_gap_px(window.scale_factor());
+        Some(RectPx::content(size.width, size.height, gap))
     }
 
     fn prepare_launch(
@@ -844,27 +833,18 @@ impl Context<'_> {
             None => None,
         };
         {
-            let (Some(renderer), Some(workspace), Some(window)) = (
+            let (Some(bounds), Some(renderer), Some(workspace)) = (
+                self.content_bounds(),
                 self.renderer.as_deref_mut(),
                 self.workspace.as_deref_mut(),
-                self.window,
             ) else {
                 return;
             };
-            let window_size = window.inner_size();
-            if window_size.width == 0 || window_size.height == 0 {
+            if bounds.width == 0 || bounds.height == 0 {
                 return;
             }
             let id = workspace.focused_id();
-            let layout = workspace.layout(
-                RectPx {
-                    x: 0,
-                    y: 0,
-                    width: window_size.width,
-                    height: window_size.height,
-                },
-                false,
-            );
+            let layout = workspace.layout(bounds, false);
             let Some(pane) = layout.panes.iter().find(|pane| pane.id == id) else {
                 return;
             };

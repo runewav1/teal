@@ -767,7 +767,9 @@ impl RendererConfig {
                 .background
                 .split_divider_color
                 .filter(|_| {
-                    config.background.pane_gap > 0 || config.background.pane_corner_radius > 0.0
+                    config.background.pane_gap > 0
+                        || config.background.pane_outer_gap.unwrap_or(0) > 0
+                        || config.background.pane_corner_radius > 0.0
                 })
                 .map(|color| [color.r, color.g, color.b]),
             cursor_trail: cursor_trail::CursorTrailOptions::from_config(config.cursor.trail),

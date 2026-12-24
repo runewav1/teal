@@ -18,8 +18,20 @@ pub struct RectPx {
 }
 
 impl RectPx {
-    /// Split odd gaps consistently across shared edges. Keep the window
-    /// perimeter flush and leave at least one pixel in very small panes.
+    /// Reserve the outer gap once, before laying out splits and floats.
+    pub(crate) fn content(width: u32, height: u32, gap: u32) -> Self {
+        let x = gap.min(width.saturating_sub(1) / 2);
+        let y = gap.min(height.saturating_sub(1) / 2);
+        Self {
+            x,
+            y,
+            width: width - 2 * x,
+            height: height - 2 * y,
+        }
+    }
+
+    /// Split odd gaps consistently across shared edges, keeping the
+    /// perimeter flush with the content bounds.
     pub(super) fn tile(self, slot: Slot, gap: u32) -> Self {
         let mut rect = self.slot(slot);
         let inset = |start: u32, size: u32, outer: u32, extent: u32| {

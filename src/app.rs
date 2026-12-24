@@ -975,6 +975,7 @@ impl App {
             .request_inner_size(grid_inner_size(
                 workspace.focused().cell_size(),
                 renderer.padding_insets(),
+                self.config.background.outer_gap_px(window.scale_factor()),
                 columns,
                 rows,
             ))
@@ -2044,12 +2045,7 @@ impl App {
     }
 
     fn action_content_bounds(&self) -> Option<RectPx> {
-        let size = self.window.as_ref()?.inner_size();
-        Some(RectPx {
-            width: size.width,
-            height: size.height,
-            ..RectPx::default()
-        })
+        self.layout.as_ref().map(|layout| layout.content)
     }
 
     fn finish_pane_launch(&mut self, event_loop: &ActiveEventLoop) {
@@ -2166,15 +2162,8 @@ impl App {
                 .as_ref()
                 .map_or(1.0, |window| window.scale_factor());
             workspace.gap = self.config.background.gap_px(scale);
-            workspace.layout(
-                RectPx {
-                    x: 0,
-                    y: 0,
-                    width: size.width,
-                    height: size.height,
-                },
-                false,
-            )
+            let outer = self.config.background.outer_gap_px(scale);
+            workspace.layout(RectPx::content(size.width, size.height, outer), false)
         });
     }
 
@@ -2940,11 +2929,13 @@ impl App {
                 backdrop,
                 renderer_config,
                 |cell, padding| {
+                    let outer = self.config.background.outer_gap_px(window.scale_factor());
                     if sized_in_cells {
                         let columns = u16::try_from(window_config.width).unwrap_or(u16::MAX);
                         let rows = u16::try_from(window_config.height).unwrap_or(u16::MAX);
-                        let _ = window
-                            .request_inner_size(grid_inner_size(cell, padding, columns, rows));
+                        let _ = window.request_inner_size(grid_inner_size(
+                            cell, padding, outer, columns, rows,
+                        ));
                         #[cfg(windows)]
                         if !backdrop.enabled {
                             Renderer::show_startup_background(&window, startup_color);
@@ -2955,12 +2946,7 @@ impl App {
                     }
                     let size = window.inner_size();
                     let (cols, rows) = crate::renderer::GridFit {
-                        rect: SurfaceRect {
-                            x: 0,
-                            y: 0,
-                            width: size.width,
-                            height: size.height,
-                        },
+                        rect: surface_rect(RectPx::content(size.width, size.height, outer)),
                         padding,
                         balance,
                         cell,
@@ -4188,16 +4174,19 @@ const fn surface_rect(rect: RectPx) -> SurfaceRect {
     }
 }
 
-/// The window inner size that fits a `columns` x `rows` grid plus padding.
+/// The window inner size that fits a grid, pane padding and both outer gaps.
 fn grid_inner_size(
     (cell_width, cell_height): (u32, u32),
     padding: crate::renderer::Insets,
+    outer: u32,
     columns: u16,
     rows: u16,
 ) -> PhysicalSize<u32> {
     PhysicalSize::new(
-        u32::from(columns.max(1)) * cell_width + padding.left + padding.right,
-        u32::from(rows.max(1)) * cell_height + padding.top + padding.bottom,
+        (u32::from(columns.max(1)) * cell_width + padding.left + padding.right)
+            .saturating_add(outer.saturating_mul(2)),
+        (u32::from(rows.max(1)) * cell_height + padding.top + padding.bottom)
+            .saturating_add(outer.saturating_mul(2)),
     )
 }
 

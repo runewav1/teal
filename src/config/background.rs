@@ -96,6 +96,8 @@ pub struct BackgroundConfig {
     pub pane_corner_radius: f64,
     /// `pane:gap`, in logical pixels between adjacent tiles.
     pub pane_gap: u32,
+    /// `pane:outer-gap`, in logical pixels. Unset follows `pane:gap`.
+    pub pane_outer_gap: Option<u32>,
     /// `pane:border-width`, in logical pixels. A color enables the border.
     pub border_width: u32,
     /// `pane:border-color`, also used for focus unless overridden.
@@ -126,6 +128,7 @@ impl Default for BackgroundConfig {
             floating_pane_corner_radius: 0.0,
             pane_corner_radius: 0.0,
             pane_gap: 0,
+            pane_outer_gap: None,
             border_width: 1,
             border_color: None,
             focus_border_color: None,
@@ -175,6 +178,10 @@ impl BackgroundConfig {
 
     pub(crate) fn gap_px(&self, scale: f64) -> u32 {
         (f64::from(self.pane_gap) * scale).round() as u32
+    }
+
+    pub(crate) fn outer_gap_px(&self, scale: f64) -> u32 {
+        (f64::from(self.pane_outer_gap.unwrap_or(self.pane_gap)) * scale).round() as u32
     }
 
     pub(crate) fn divider_slop(&self, scale: f64) -> f64 {

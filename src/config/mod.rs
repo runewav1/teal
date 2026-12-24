@@ -191,11 +191,15 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.background.radius_px(0.5, 1.5), 12.0);
     assert_eq!(config.background.radius_px(1.0, 1.5), 18.0);
     assert_eq!(config.background.gap_px(1.5), 11);
+    assert_eq!(config.background.outer_gap_px(1.5), 11);
+    config.load_str("pane:outer-gap = 0\n", None);
+    assert_eq!(config.background.outer_gap_px(1.5), 0);
     let formatted = formatter::format(&config);
     assert!(formatted.contains("pane:float-opacity = 0.3"));
     assert!(formatted.contains("pane:float-corner-radius = 12"));
     assert!(formatted.contains("pane:corner-radius = 4"));
     assert!(formatted.contains("pane:gap = 7"));
+    assert!(formatted.contains("pane:outer-gap = 0"));
     assert!(formatted.contains("zoom:step = 0.25"));
     assert!(formatted.contains("cursor-trail:stationary = 3ms"));
     assert!(formatted.contains("window-inherit-working-directory = false"));
@@ -209,6 +213,8 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(copy.mouse, config.mouse);
     assert_eq!(copy.cursor, config.cursor);
     assert_eq!(copy.background, config.background);
+    copy.load_str("pane:outer-gap =\npane:gap = 4\n", None);
+    assert_eq!(copy.background.outer_gap_px(1.5), 6);
 }
 
 /// One location in a configuration source.
@@ -1390,6 +1396,9 @@ impl Config {
                     or_default(value, 0, value::parse_u32)?.min(32);
             }
             "pane:gap" => self.background.pane_gap = or_default(value, 0, value::parse_u32)?,
+            "pane:outer-gap" => {
+                self.background.pane_outer_gap = optional_enum(value, value::parse_u32)?
+            }
             key @ ("pane:corner-radius" | "pane:float-corner-radius") => {
                 let radius = or_default(value, 0.0, value::parse_f64)?;
                 let radius = if radius.is_finite() {

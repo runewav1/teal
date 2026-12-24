@@ -533,6 +533,11 @@ fn write_all(config: &Config) -> String {
 
     // ---- Panes ------------------------------------------------------------
     writeln!(out, "pane:gap = {}", config.background.pane_gap).ok();
+    if let Some(gap) = config.background.pane_outer_gap {
+        writeln!(out, "pane:outer-gap = {gap}").ok();
+    } else {
+        writeln!(out, "pane:outer-gap =").ok();
+    }
     writeln!(
         out,
         "pane:border-width = {}",
