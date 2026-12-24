@@ -1030,10 +1030,22 @@ impl Vulkan {
         // old textures and their descriptor sets are destroyed.
         unsafe { self.device.device_wait_idle() }
             .map_err(|err| anyhow!("failed to wait for the Vulkan device: {err:?}"))?;
-        self.image_textures.clear();
+        // Panning across a tile boundary should upload only the new tiles.
+        self.image_textures.retain(|texture| {
+            texture.uploaded
+                && sources.get(&texture.generation).is_some_and(|pixels| {
+                    pixels.width == texture.width && pixels.height == texture.height
+                })
+        });
 
         for (&generation, pixels) in sources {
-            if pixels.width == 0 || pixels.height == 0 {
+            if pixels.width == 0
+                || pixels.height == 0
+                || self
+                    .image_textures
+                    .iter()
+                    .any(|t| t.generation == generation)
+            {
                 continue;
             }
             let texture = self.create_texture(
