@@ -6,6 +6,9 @@ use crate::terminal::render::{ImagePixels, RenderState};
 use crate::terminal::terminal::{Options, Terminal};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey;
+mod export;
+use export::Export;
+use std::sync::mpsc;
 
 pub(super) struct Viewer {
     generation: u64,
@@ -18,6 +21,8 @@ pub(super) struct Viewer {
     footer: RenderState,
     label: String,
     revision: u64,
+    export: Option<mpsc::Receiver<String>>,
+    status: String,
 }
 
 impl Viewer {
@@ -33,6 +38,8 @@ impl Viewer {
             footer: RenderState::new(),
             label: String::new(),
             revision: 0,
+            export: None,
+            status: String::new(),
         }
     }
 
@@ -92,13 +99,56 @@ impl Viewer {
         }
     }
 
+    fn export(&mut self, action: Export, window: &Arc<Window>) {
+        if self.export.is_some() {
+            return;
+        }
+        let (send, receive) = mpsc::channel();
+        let pixels = self.pixels.clone();
+        let window = Arc::downgrade(window);
+        self.status = match action {
+            Export::Save => "Saving...",
+            Export::Copy => "Copying...",
+        }
+        .into();
+        self.export = Some(receive);
+        if let Err(error) = std::thread::Builder::new()
+            .name("image-export".into())
+            .spawn(move || {
+                let message = action.run(pixels).unwrap_or_else(|err| {
+                    eprintln!("teal: image export failed: {err:#}");
+                    "Image export failed".into()
+                });
+                if send.send(message).is_ok()
+                    && let Some(window) = window.upgrade()
+                {
+                    window.request_redraw();
+                }
+            })
+        {
+            self.export = None;
+            self.status = "Could not start image export".into();
+            eprintln!("teal: {error}");
+        }
+    }
+
     fn update_footer(&mut self) {
+        if let Some(receiver) = &self.export
+            && let Ok(message) = receiver.try_recv()
+        {
+            self.status = message;
+            self.export = None;
+        }
         let label = format!(
             "{} x {}   {:.1}%   {}",
             self.pixels.width,
             self.pixels.height,
             self.scale() * 100.,
-            "Drag: pan   Double-click: fit/1:1   Esc: close"
+            if self.status.is_empty() {
+                "Drag: pan   Double-click: fit/1:1   Ctrl+C: copy   Ctrl+S: save   Esc: close"
+            } else {
+                &self.status
+            }
         );
         if self.label == label {
             return;
@@ -295,6 +345,15 @@ impl App {
                     self.viewer = None;
                     self.update_resize_cursor(self.mouse_position);
                     self.refresh_link_hover();
+                } else if self.modifiers == ModifiersState::CONTROL
+                    && let Some(window) = &self.window
+                    && let Some(key) = event.logical_key.to_text()
+                {
+                    if key.eq_ignore_ascii_case("c") {
+                        view.export(Export::Copy, window);
+                    } else if key.eq_ignore_ascii_case("s") {
+                        view.export(Export::Save, window);
+                    }
                 }
             }
             WindowEvent::MouseInput { .. }
