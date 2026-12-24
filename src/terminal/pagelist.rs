@@ -4267,7 +4267,8 @@ impl PageList {
                 pin.y -= 1;
             }
         }
-        self.fixup_viewport(1);
+        // Only pins below the erased row move, possibly across pages.
+        self.viewport_pin_row_offset = None;
 
         while let Some(next) = self.node(node).next {
             let next_rows = self.node_rows(next);
@@ -4301,6 +4302,7 @@ impl PageList {
         let rows = self.node_rows(node);
         let page = self.page(node);
         unsafe { page.reset_row(page.get_row(rows - 1)) };
+        self.fixup_viewport(0);
         self.assert_integrity();
         Ok(())
     }
@@ -4542,7 +4544,9 @@ impl PageList {
                     self.invalidate_node_layout(chunk.node);
                     let page = self.page(chunk.node);
                     erased += usize::from(page.size.rows);
+                    let cols = page.size.cols;
                     page.reinit();
+                    page.size.cols = cols;
                     page.size.rows = 0;
                     break;
                 }
@@ -4562,37 +4566,40 @@ impl PageList {
 
             self.invalidate_node_layout(chunk.node);
             let node_rows = self.node_rows(chunk.node);
-            let scroll_amount = node_rows - usize::from(chunk.end);
+            // The first active row can share a page with history.
+            let count = chunk.end - chunk.start;
+            let remaining = node_rows - usize::from(count);
             let page = self.page(chunk.node);
 
             // SAFETY: rows are contiguous.
             let rows = unsafe { std::slice::from_raw_parts_mut(page.get_row(0), node_rows) };
-            for i in 0..scroll_amount {
-                rows.swap(i, i + usize::from(chunk.end));
-                rows[i].set_dirty(true);
+            let start = usize::from(chunk.start);
+            rows[start..].rotate_left(usize::from(count));
+            for row in &mut rows[start..remaining] {
+                row.set_dirty(true);
             }
-            for row in &mut rows[scroll_amount..node_rows] {
+            for row in &mut rows[remaining..] {
                 let ptr = row as *mut Row;
                 unsafe { page.reset_row(ptr) };
             }
-            page.size.rows = scroll_amount as CellCountInt;
+            page.size.rows = remaining as CellCountInt;
 
             for id in self.tracked_pins.clone() {
                 let pin = self.pin_mut(id);
-                if pin.node != chunk.node {
+                if pin.node != chunk.node || pin.y < chunk.start {
                     continue;
                 }
                 if pin.y >= chunk.end {
-                    pin.y -= chunk.end;
+                    pin.y -= count;
                 } else {
-                    pin.y = 0;
+                    pin.y = chunk.start.min((remaining - 1) as CellCountInt);
                     pin.x = 0;
                     if discard {
                         pin.garbage = true;
                     }
                 }
             }
-            erased += usize::from(chunk.end);
+            erased += usize::from(count);
         }
 
         self.total_rows = self.total_rows.saturating_sub(erased);
@@ -4605,7 +4612,7 @@ impl PageList {
             }
         }
 
-        self.fixup_viewport(erased);
+        self.fixup_viewport(if discard { erased } else { 0 });
         self.assert_integrity();
     }
 
@@ -8089,6 +8096,31 @@ mod stage2_tests {
         s.scroll_clear().unwrap();
         assert_eq!(s.total_rows, before + 1);
         s.deinit();
+    }
+
+    #[test]
+    fn erasing_active_rows_preserves_shared_history_and_viewport() {
+        let mut s = init(10, 5);
+        s.grow_rows(5).unwrap();
+        s.scroll(Scroll::Row(2));
+        let history = s.pin(Point::Screen(Coordinate::new(0, 2))).unwrap();
+        set_cell(&mut s, history, 65);
+        assert_eq!(s.scrollbar().offset, 2);
+        s.erase_row(point(0, 0)).unwrap();
+        assert_eq!(s.scrollbar().offset, 2);
+        s.erase_active(0);
+        assert_eq!(s.scrollbar().offset, 2);
+        assert_eq!(cell_cp(&mut s, history), 65);
+        assert_eq!(s.total_rows(), 10);
+        s.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn erasing_entire_active_page_keeps_resized_width() {
+        let mut s = init(10, 4);
+        s.resize(Resize::cols(5)).unwrap();
+        s.erase_active(3);
+        assert_eq!(s.node_cols(s.first().unwrap()), 5);
     }
 
     #[test]
