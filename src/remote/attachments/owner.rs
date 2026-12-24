@@ -85,13 +85,17 @@ pub(crate) fn serve(
     let prefix = write_frame(&mut stream, reply.as_bytes()).and_then(|()| {
         attachment::write_snapshot_prefix_with_version(&mut stream, &ready, version, ticket)
     });
+    // The update loop can last for the entire attachment. It only needs
+    // the prefix length to validate where the history begins.
+    let ready_len = ready.len();
+    drop(ready);
     match responses.recv().context("service closed during attach")? {
         AttachProgress::Done(Ok((id, attached))) => {
             if let Err(err) = prefix {
                 detach(&events, id, attached.viewer);
                 return Err(err.into());
             }
-            if attached.ready_len != ready.len() {
+            if attached.ready_len != ready_len {
                 detach(&events, id, attached.viewer);
                 bail!("terminal snapshot prefix length mismatch");
             }
