@@ -2871,11 +2871,9 @@ impl App {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            // Keep DWM's drop shadow on a borderless window; without it the
-            // client-side frame looks detached from the desktop.
-            let attributes = attributes
-                .with_no_redirection_bitmap(backdrop.enabled)
-                .with_undecorated_shadow(client_side);
+            // Leave the undecorated shadow off: winit shifts the restored
+            // client rect down one pixel, clipping the bottom of the grid.
+            let attributes = attributes.with_no_redirection_bitmap(backdrop.enabled);
             // The native sizing loop enforces the same minimum as the manual
             // border resize.
             if client_side {
