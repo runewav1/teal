@@ -68,6 +68,7 @@ pub(super) struct PanePlan {
 
 /// Isolated layer settings for one pane.
 pub(super) struct PaneComposite {
+    pub(super) replaces_clear: bool,
     pub(super) blur: BackdropBlur,
     /// Corner radii for the rounded mask, in physical pixels.
     pub(super) radii: [f32; 4],
@@ -662,7 +663,8 @@ impl Renderer {
                 } else {
                     pane.blur(opacity)
                 },
-                radii: pane_radii(pane, force_composite),
+                replaces_clear: pane.replaces_clear() && !force_composite,
+                radii: [pane.corner_radius; 4],
                 opacity: pane.opacity,
                 layer_dim: dim,
             });
@@ -761,13 +763,6 @@ impl Renderer {
 
 fn offset_cursor([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 4] {
     [left + x, top + y, right + x, bottom + y]
-}
-
-fn pane_radii(pane: &PaneFrame<'_>, force: bool) -> [f32; 4] {
-    // Floating panes round in as they separate; the forced test path rounds
-    // the full-surface pane so a frame dump shows the configured radius.
-    let amount = if force { 1.0 } else { pane.float_mix };
-    [pane.corner_radius * amount; 4]
 }
 
 fn padding_extension(

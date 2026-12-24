@@ -21,6 +21,7 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 windowClear;
 } pc;
 
 layout(binding = 0) uniform sampler2D belowTex;
@@ -71,6 +72,10 @@ void main() {
             : pc.layerDim.rgb;
         content.rgb = content.rgb * (1.0 - pc.layerDim.a) + dim * content.a;
         content *= pc.opacity;
+        if (pc.hasLayer == 2u) {
+            outColor = mix(pc.windowClear, content, coverage);
+            return;
+        }
         // The layer-only pipeline uses fixed-function premultiplied blending.
         if (pc.strength == 0.0) {
             outColor = content * coverage;

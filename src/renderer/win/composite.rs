@@ -141,6 +141,7 @@ pub(super) struct CompositeEffect {
     /// `Some` composites the isolated foreground, optionally with a premultiplied dim color.
     pub layer_dim: Option<[f32; 4]>,
     pub layer_opacity: f32,
+    pub clear: Option<[f32; 4]>,
 }
 
 impl Compositor {
@@ -333,6 +334,10 @@ impl Compositor {
             values[12] = 1.0;
             values[13] = effect.layer_opacity;
             values[16..20].copy_from_slice(&dim);
+            if let Some(clear) = effect.clear {
+                values[12] = 2.0;
+                values[20..24].copy_from_slice(&clear);
+            }
         }
         unsafe {
             list.OMSetRenderTargets(1, Some(&target_view), false, None);

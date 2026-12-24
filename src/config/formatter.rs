@@ -535,6 +535,12 @@ fn write_all(config: &Config) -> String {
     writeln!(out, "pane:gap = {}", config.background.pane_gap).ok();
     writeln!(
         out,
+        "pane:corner-radius = {}",
+        config.background.pane_corner_radius
+    )
+    .ok();
+    writeln!(
+        out,
         "pane:focus-follows-mouse = {}",
         config.window.focus_follows_mouse
     )

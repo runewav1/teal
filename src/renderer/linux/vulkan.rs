@@ -154,6 +154,7 @@ struct CompositePushConstants {
     layer_dim: [f32; 4],
     srgb_target: u32,
     _pad: [u32; 3],
+    window_clear: [f32; 4],
 }
 
 /// Debug-utils messenger kept alive while validation is enabled.
@@ -1255,8 +1256,7 @@ impl Vulkan {
                     pane_trails,
                     bands,
                     bg_base,
-                    clear_rgb,
-                    opacity,
+                    clear,
                 )?;
                 continue;
             }
@@ -1568,8 +1568,7 @@ impl Vulkan {
         pane_trails: &[Option<TrailQuad>],
         bands: &[CellBand],
         bg_base: u32,
-        clear_rgb: [u8; 3],
-        opacity: f32,
+        clear: [f32; 4],
     ) -> Result<()> {
         let composite = plan.composite.as_ref().expect("composited pane plan");
         let compositor = self.compositor.as_ref().expect("compositor was prepared");
@@ -1626,8 +1625,9 @@ impl Vulkan {
             }
         }
 
-        let (tint_rgb, tint_opacity) = plan.tint.unwrap_or((clear_rgb, opacity));
-        let layer_clear = clear_color(self.surface_format.format, tint_rgb, tint_opacity, true);
+        let layer_clear = plan.tint.map_or(clear, |(rgb, alpha)| {
+            clear_color(self.surface_format.format, rgb, alpha, true)
+        });
         // Make the previous frame's shader read visible before clearing/writing.
         transition_image(
             &self.device,
@@ -1683,7 +1683,14 @@ impl Vulkan {
         );
         self.set_viewport(command_buffer, self.extent);
         self.set_full_scissor(command_buffer);
-        self.draw_composite(command_buffer, compositor, plan, passes.as_ref(), visible);
+        self.draw_composite(
+            command_buffer,
+            compositor,
+            plan,
+            passes.as_ref(),
+            visible,
+            clear,
+        );
         Ok(())
     }
 
@@ -1948,9 +1955,10 @@ impl Vulkan {
         plan: &PanePlan,
         passes: Option<&BlurPasses>,
         visible: SurfaceRect,
+        window_clear: [f32; 4],
     ) {
         let composite = plan.composite.as_ref().expect("composited pane plan");
-        let pipeline = if passes.is_some() {
+        let pipeline = if passes.is_some() || composite.replaces_clear {
             self.composite_pipeline
         } else {
             self.composite_layer_pipeline
@@ -1986,7 +1994,8 @@ impl Vulkan {
             position_scale: self.position_scale(),
             strength,
             inverse_blur_scale,
-            has_layer: 1,
+            has_layer: if composite.replaces_clear { 2 } else { 1 },
+            window_clear,
             opacity: composite.opacity,
             blur_last_center,
             layer_dim,

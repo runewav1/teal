@@ -1105,7 +1105,7 @@ impl Renderer {
         if !needs_isolation && blur_scale.is_none() {
             return Ok(());
         }
-        if blur_scale.is_some() && self.composite_pipeline.is_none() {
+        if needs_isolation && self.composite_pipeline.is_none() {
             self.composite_pipeline = Some(Compositor::create_pipeline(&self.device)?);
         }
         if needs_isolation && self.layer_pipeline.is_none() {
@@ -1577,7 +1577,7 @@ impl Renderer {
                     premultiplied([r, g, b], f32::from(alpha) / 255.0)
                 });
                 let blur = pane.blur(opacity);
-                let pipeline = if blur.enabled() {
+                let pipeline = if blur.enabled() || pane.replaces_clear() {
                     &self.composite_pipeline
                 } else {
                     &self.layer_pipeline
@@ -1590,12 +1590,13 @@ impl Renderer {
                     rtv,
                     CompositeEffect {
                         mask: RoundedMask {
-                            radii: [pane.corner_radius * pane.float_mix; 4],
+                            radii: [pane.corner_radius; 4],
                             ..RoundedMask::rectangle(pane.rect)
                         },
                         blur,
                         layer_dim: Some(dim),
                         layer_opacity: pane.opacity,
+                        clear: pane.replaces_clear().then_some(clear),
                     },
                 );
             } else if let Some(color) = dim {

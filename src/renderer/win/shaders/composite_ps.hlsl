@@ -11,6 +11,7 @@ cbuffer Composite : register(b0)
     float opacity;
     float2 blurLastCenter;
     float4 layerDim;
+    float4 windowClear;
 };
 
 Texture2D<float4> below : register(t0);
@@ -28,6 +29,8 @@ float4 main(PSInput input) : SV_Target
         content = layer.Load(int3(pixel, 0));
         content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
         content *= opacity;
+        if (hasLayer == 2.0)
+            return lerp(windowClear, content, coverage);
         // The layer-only pipeline uses fixed-function premultiplied blending.
         if (strength == 0.0)
             return content * coverage;

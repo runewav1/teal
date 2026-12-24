@@ -124,7 +124,7 @@ pub struct PaneFrame<'a> {
     pub floating_opacity: Option<f32>,
     /// Blur radius for the layers underneath this floating pane, in physical pixels.
     pub backdrop_blur: f32,
-    /// Corner radius of the floating pane mask, in physical pixels.
+    /// Interpolated mask radius in physical pixels.
     pub corner_radius: f32,
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
@@ -152,9 +152,16 @@ impl PaneFrame<'_> {
         window_opacity * (1.0 - self.float_mix) + floating * self.float_mix
     }
 
-    /// Whether the floating pane needs to composite against lower layers.
+    /// A settled tile replaces the window clear. Blending its translucent
+    /// background over the same tint would apply window opacity twice.
+    pub(crate) fn replaces_clear(&self) -> bool {
+        !self.moving && self.float_mix == 0.0 && self.opacity == 1.0
+    }
+
+    /// Whether the pane needs an isolated layer.
     pub fn is_composited(&self, window_opacity: f32) -> bool {
-        self.opacity < 1.0
+        self.corner_radius > 0.0
+            || self.opacity < 1.0
             || (self.float_mix > 0.0
                 && self.background_opacity(window_opacity) < 1.0
                 && (self.floating_opacity.is_some()
@@ -748,7 +755,9 @@ impl RendererConfig {
             divider_color: config
                 .background
                 .split_divider_color
-                .filter(|_| config.background.pane_gap > 0)
+                .filter(|_| {
+                    config.background.pane_gap > 0 || config.background.pane_corner_radius > 0.0
+                })
                 .map(|color| [color.r, color.g, color.b]),
             cursor_trail: cursor_trail::CursorTrailOptions::from_config(config.cursor.trail),
             splits: SplitAppearance {

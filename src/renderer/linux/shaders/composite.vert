@@ -20,6 +20,7 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    vec4 windowClear;
 } pc;
 
 void main() {

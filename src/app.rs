@@ -3926,8 +3926,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             .floating_pane_opacity
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
-                        corner_radius: self.config.background.floating_pane_corner_radius as f32
-                            * scale,
+                        corner_radius: self.config.background.radius_px(visual.float_mix, scale),
                         moving: self.layout_motion.is_some(),
                         opacity: visual.opacity,
                         font_size: session.font_size_override(),
@@ -3955,8 +3954,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             .floating_pane_opacity
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
-                        corner_radius: self.config.background.floating_pane_corner_radius as f32
-                            * scale,
+                        corner_radius: self.config.background.radius_px(exit.float_mix, scale),
                         moving: true,
                         opacity,
                         font_size: exit.pane.font_size,
