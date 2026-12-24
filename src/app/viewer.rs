@@ -188,16 +188,13 @@ impl Viewer {
         self.revision = next_generation();
     }
 
-    pub(super) fn frame(&mut self, size: PhysicalSize<u32>, cell_height: u32) -> PaneFrame<'_> {
+    pub(super) fn frame(&mut self, size: PhysicalSize<u32>) -> PaneFrame<'_> {
         let rect = SurfaceRect {
             width: size.width,
             height: size.height,
             ..Default::default()
         };
-        self.clip = SurfaceRect {
-            height: size.height.saturating_sub(cell_height * 2).max(1),
-            ..rect
-        };
+        self.clip = rect;
         self.constrain();
         self.update_footer();
         let [w, h] = self.extent();
@@ -409,31 +406,31 @@ mod tests {
     #[test]
     fn fit_tracks_window_but_actual_size_survives_resize() {
         let mut view = viewer();
-        let frame = view.frame(PhysicalSize::new(200, 240), 20);
-        assert_eq!(frame.viewer.unwrap().dst, [0., 50., 200., 100.]);
+        let frame = view.frame(PhysicalSize::new(200, 240));
+        assert_eq!(frame.viewer.unwrap().dst, [0., 70., 200., 100.]);
         assert_eq!(view.label, "400 × 200   50.0%");
         let point = PhysicalPosition::new(100., 100.);
         for _ in 0..2 {
             view.press(point, Duration::from_secs(1));
         }
-        let frame = view.frame(PhysicalSize::new(500, 340), 20);
-        assert_eq!(frame.viewer.unwrap().dst, [50., 50., 400., 200.]);
-        assert_eq!(frame.viewer.unwrap().clip.height, 300);
+        let frame = view.frame(PhysicalSize::new(500, 340));
+        assert_eq!(frame.viewer.unwrap().dst, [50., 70., 400., 200.]);
+        assert_eq!(frame.viewer.unwrap().clip, frame.rect);
     }
 
     #[test]
     fn zoom_preserves_pointer_and_pan_stops_at_edges() {
         let mut view = viewer();
-        let size = PhysicalSize::new(200, 140);
-        view.frame(size, 20);
+        let size = PhysicalSize::new(200, 100);
+        assert_eq!(view.frame(size).viewer.unwrap().dst, [0., 0., 200., 100.]);
         view.zoom_at(1., PhysicalPosition::new(50., 25.));
         assert_eq!(
-            view.frame(size, 20).viewer.unwrap().dst,
+            view.frame(size).viewer.unwrap().dst,
             [-50., -25., 400., 200.]
         );
         view.pan = [-999., 999.];
         assert_eq!(
-            view.frame(size, 20).viewer.unwrap().dst,
+            view.frame(size).viewer.unwrap().dst,
             [-200., 0., 400., 200.]
         );
         view.zoom_at(0.25, PhysicalPosition::new(50., 25.));
@@ -443,7 +440,7 @@ mod tests {
     #[test]
     fn wheel_accumulates_steps_and_stops_scheduling_at_target() {
         let mut view = viewer();
-        view.frame(PhysicalSize::new(400, 240), 20);
+        view.frame(PhysicalSize::new(400, 240));
         let now = Instant::now();
         let interval = Duration::from_millis(16);
         for _ in 0..2 {

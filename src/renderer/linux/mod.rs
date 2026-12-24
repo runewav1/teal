@@ -569,7 +569,7 @@ impl Renderer {
             );
             let grid_origin = if let Some(viewer) = pane.viewer {
                 clip = surface;
-                [cell.0 as f32, (viewer.clip.height + cell.1 / 2) as f32]
+                viewer.label_origin(cell)
             } else if let Some([x, y]) = pane.font_origin {
                 let x = pane.rect.x as f32 + x;
                 let y = pane.rect.y as f32 + y;

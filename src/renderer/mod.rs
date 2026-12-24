@@ -104,6 +104,16 @@ pub struct ViewerImage<'a> {
     pub clip: SurfaceRect,
 }
 
+impl ViewerImage<'_> {
+    /// Overlay the label inside the bottom left corner without reserving space.
+    pub(crate) fn label_origin(self, cell: (u32, u32)) -> [f32; 2] {
+        [
+            cell.0 as f32,
+            self.clip.height.saturating_sub(cell.1 + cell.1 / 2) as f32,
+        ]
+    }
+}
+
 /// One pane to draw in a multi-pane frame.
 #[derive(Clone, Copy)]
 pub struct PaneFrame<'a> {

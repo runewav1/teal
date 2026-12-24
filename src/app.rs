@@ -4010,7 +4010,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     });
                 }
                 if let Some(viewer) = &mut self.viewer {
-                    panes.push(viewer.frame(size, renderer.cell_size().1));
+                    panes.push(viewer.frame(size));
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];

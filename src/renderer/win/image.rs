@@ -195,7 +195,7 @@ impl ImageDraws {
             viewport,
             quads: vec![ImageQuad {
                 generation: image.generation,
-                layer: ImageLayer::AboveText,
+                layer: ImageLayer::BelowText,
                 constants,
             }],
         }

@@ -39,7 +39,7 @@ impl ImageDraws {
             clip: image.clip,
             quads: vec![ImageQuad {
                 generation: image.generation,
-                layer: ImageLayer::AboveText,
+                layer: ImageLayer::BelowText,
                 dst: image.dst,
                 src: [0.0, 0.0, width, height],
                 texel: [1.0 / width, 1.0 / height],
