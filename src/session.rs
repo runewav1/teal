@@ -43,6 +43,8 @@ use crate::termio::{self, Termio};
 use crate::user_actions::Surface;
 
 mod capture;
+#[cfg(unix)]
+mod interruptible;
 mod stdio;
 pub(crate) use capture::{Capture, CellRange};
 pub(crate) mod theme;
@@ -693,6 +695,17 @@ impl Session {
                 let pid = pty.process_id();
                 let reader = pty.reader().context("failed to clone the PTY reader")?;
                 let writer = pty.take_writer().context("failed to take the PTY writer")?;
+                #[cfg(unix)]
+                let (reader, io) = {
+                    let fd = Arc::new(pty.poll_handle()?);
+                    interruptible::spawn(
+                        (reader, fd.clone()),
+                        (writer, fd),
+                        pty.resize_handle(),
+                        wake.clone(),
+                    )?
+                };
+                #[cfg(windows)]
                 let io = IoThread::spawn(writer, pty.resize_handle(), wake.clone())?;
                 (SessionBackend::Local(pty), program, pid, reader, io)
             }
@@ -704,15 +717,20 @@ impl Session {
                 let ((child, reader, writer), program) =
                     spawned.context("failed to spawn stdio action")?;
                 let pid = Some(child.id());
-                let mut io = IoThread::spawn(Box::new(writer), stdio::NoResize, wake.clone())?;
-                io.detach_writer();
-                (
-                    SessionBackend::Stdio(child),
-                    program,
-                    pid,
-                    Box::new(reader) as Box<dyn Read + Send>,
-                    io,
-                )
+                #[cfg(unix)]
+                let (reader, io) = interruptible::spawn(
+                    interruptible::pipe(reader)?,
+                    interruptible::pipe(writer)?,
+                    stdio::NoResize,
+                    wake.clone(),
+                )?;
+                #[cfg(windows)]
+                let (reader, io) = {
+                    let mut io = IoThread::spawn(Box::new(writer), stdio::NoResize, wake.clone())?;
+                    io.detach_writer();
+                    (Box::new(reader) as Box<dyn Read + Send>, io)
+                };
+                (SessionBackend::Stdio(child), program, pid, reader, io)
             }
         };
 

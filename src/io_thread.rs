@@ -259,6 +259,8 @@ pub struct IoThread {
     writer: IoWriter,
     events: Receiver<IoEvent>,
     handle: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    pub(crate) cancel: Option<io::PipeWriter>,
 }
 
 impl std::fmt::Debug for IoThread {
@@ -298,6 +300,8 @@ impl IoThread {
             },
             events,
             handle: Some(handle),
+            #[cfg(unix)]
+            cancel: None,
         })
     }
 
@@ -309,6 +313,7 @@ impl IoThread {
     /// A descendant can inherit a stdio action's stdin and keep a pipe write
     /// blocked after the action exits. Still request shutdown on drop, but
     /// never make the owner wait for that unrelated process to close its end.
+    #[cfg(windows)]
     pub(crate) fn detach_writer(&mut self) {
         self.handle.take();
     }
@@ -344,6 +349,8 @@ impl IoThread {
 
 impl Drop for IoThread {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        drop(self.cancel.take());
         let _ = self.writer.shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();

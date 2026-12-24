@@ -82,6 +82,20 @@ impl Pty {
             .try_clone_reader()
     }
 
+    /// A pollable duplicate of the master shared by both session workers.
+    #[cfg(unix)]
+    pub(crate) fn poll_handle(&self) -> anyhow::Result<std::fs::File> {
+        let master = self
+            .master_handle()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let master: &dyn MasterPty = master.as_ref();
+        let master = master
+            .downcast_ref::<portable_pty::unix::UnixMasterPty>()
+            .ok_or_else(|| anyhow::anyhow!("missing Unix PTY master"))?;
+        Ok(master.try_clone_output()?.as_file()?)
+    }
+
     /// A handle the IO thread can use to resize the PTY.
     ///
     /// A resize can borrow the master, but the IO thread must not keep it

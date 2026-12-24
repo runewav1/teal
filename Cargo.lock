@@ -3586,6 +3586,7 @@ dependencies = [
  "rcgen",
  "rpassword",
  "russh",
+ "rustix 1.1.7",
  "rustls",
  "rustybuzz",
  "schemars",
