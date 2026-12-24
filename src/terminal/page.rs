@@ -2001,6 +2001,21 @@ impl Page {
         map.get(&cell_offset)
     }
 
+    /// Resolve a cell and its OSC 8 URI while the owning page is borrowed.
+    pub(crate) fn hyperlink_at(&self, x: usize, y: usize) -> Option<(hyperlink::PageEntry, &str)> {
+        let rac = self.get_row_and_cell(x, y);
+        // SAFETY: the cell belongs to this page and its interned entry and
+        // string are backed by the same page for the duration of this borrow.
+        unsafe {
+            let id = self.lookup_hyperlink(rac.cell)?;
+            let entry = *self.hyperlink_set.get(self.memory, id);
+            Some((
+                entry,
+                std::str::from_utf8(entry.uri.slice(self.memory)).ok()?,
+            ))
+        }
+    }
+
     /// Clear the hyperlink from a cell.
     ///
     /// Call [`Page::update_row_hyperlink_flag`] after clearing the last

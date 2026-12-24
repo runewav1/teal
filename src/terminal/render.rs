@@ -1425,19 +1425,11 @@ impl RenderState {
         }
 
         let link_pin = row.pin;
-        let (link, link_memory) = {
+        let (link, link_memory, uri) = {
             let page = pages.page(link_pin.node);
-            let rac = page.get_row_and_cell(x, usize::from(link_pin.y));
-            // SAFETY: `rac.cell` belongs to this page.
-            let id = unsafe { page.lookup_hyperlink(rac.cell) }?;
-            // SAFETY: the id was interned by this page.
-            let entry = unsafe { *page.hyperlink_set.get(page.memory, id) };
-            (entry, page.memory)
+            let (entry, uri) = page.hyperlink_at(x, usize::from(link_pin.y))?;
+            (entry, page.memory, uri.to_owned())
         };
-        // SAFETY: the entry references its owning page, still resident here.
-        let uri = std::str::from_utf8(unsafe { link.uri.slice(link_memory) })
-            .ok()?
-            .to_owned();
 
         for (row_index, row) in self.row_data[vp_start..]
             .iter()

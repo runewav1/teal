@@ -77,34 +77,8 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate, visible_rows: u32) 
             .clone()
             .any(|offset| line.map.get(offset) == Some(pin))
     };
-    let mut gap_start = 0;
-    let mut found = None;
-    for url in url_ranges(&line.string) {
-        if under_pointer(&url) {
-            found = Some((url, true));
-            break;
-        }
-        if let Some(range) = path_in_gap(&line.string, gap_start..url.start, under_pointer) {
-            found = Some((range, false));
-            break;
-        }
-        gap_start = url.end;
-    }
-    let (range, is_uri) = found.or_else(|| {
-        path_in_gap(&line.string, gap_start..line.string.len(), under_pointer)
-            .map(|range| (range, false))
-    })?;
-    let text = &line.string[range.clone()];
-    let target = if !is_uri {
-        Target::Path(text.to_owned())
-    } else if text
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
-    {
-        Target::Url(format!("https://{text}"))
-    } else {
-        Target::uri(text.to_owned())
-    };
+    let (range, is_uri) = ranges(&line.string).find(|(range, _)| under_pointer(range))?;
+    let target = detected_target(&line.string[range.clone()], is_uri);
     let mut cells = CellSet::new();
     let mut previous = None;
     let mut row = None;
@@ -139,14 +113,32 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate, visible_rows: u32) 
     Some(Link { target, cells })
 }
 
-fn path_in_gap(
-    line: &str,
-    gap: Range<usize>,
-    under_pointer: impl Fn(&Range<usize>) -> bool,
-) -> Option<Range<usize>> {
-    path::ranges(&line[gap.clone()])
-        .map(|range| gap.start + range.start..gap.start + range.end)
-        .find(under_pointer)
+/// Match paths only in the gaps between URLs. The empty final range flushes
+/// the trailing gap without a separate scan.
+fn ranges(line: &str) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
+    let mut start = 0;
+    url_ranges(line)
+        .chain(std::iter::once(line.len()..line.len()))
+        .flat_map(move |url| {
+            let gap = start;
+            start = url.end;
+            path::ranges(&line[gap..url.start])
+                .map(move |range| (gap + range.start..gap + range.end, false))
+                .chain((!url.is_empty()).then_some((url, true)))
+        })
+}
+
+fn detected_target(text: &str, is_uri: bool) -> Target {
+    if !is_uri {
+        Target::Path(text.to_owned())
+    } else if text
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+    {
+        Target::Url(format!("https://{text}"))
+    } else {
+        Target::uri(text.to_owned())
+    }
 }
 
 const PREFIXES: &[&str] = &[
