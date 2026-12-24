@@ -5126,6 +5126,36 @@ mod tests {
     }
 
     #[test]
+    fn image_hits_follow_draw_order_and_pixel_bounds() {
+        let mut t = terminal(10, 5);
+        t.width_px = 100;
+        t.height_px = 50;
+        fixed_image(&mut t, 1);
+        fixed_placement(&mut t, 1, 0, 0, 1, 1);
+        let mut state = RenderState::new();
+        state.update(&mut t);
+        let base = state.kitty.placed[0];
+        let top = ImagePlacement {
+            image_generation: base.image_generation + 1,
+            z: base.z + 1,
+            offset_x: 3,
+            y: -1,
+            offset_y: 8,
+            ..base
+        };
+        let pixels = state.kitty.pixels[&base.image_generation].clone();
+        state.kitty.pixels.insert(top.image_generation, pixels);
+        state.kitty.placed.insert(0, top);
+        let hit = |x, y| state.image_at([x, y], [10, 10]).map(|(id, _)| id);
+        assert_eq!(hit(2, 0), Some(base.image_generation));
+        assert_eq!(hit(3, 0), Some(top.image_generation));
+        assert_eq!(hit(12, 7), Some(top.image_generation));
+        assert_eq!(hit(13, 7), None);
+        assert_eq!(hit(9, 8), Some(base.image_generation));
+        assert_eq!(hit(9, 10), None);
+    }
+
+    #[test]
     fn placements_generation_stable_on_a_quiet_update() {
         let mut t = terminal(10, 5);
         images_generation_scene(&mut t);
