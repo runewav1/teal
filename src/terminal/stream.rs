@@ -1369,7 +1369,7 @@ impl<H: Handler> Stream<H> {
                 // parser below so it can hold the command until the next byte
                 // completes or replaces ST.
                 if c == 0x07 {
-                    if let Some(cmd) = self.parser.osc_parser.end(Some(0x07)).cloned() {
+                    if let Some(cmd) = self.parser.osc_parser.finish(0x07) {
                         self.handler.osc_dispatch(&cmd);
                     }
                     self.parser.state = State::Ground;
@@ -3820,6 +3820,23 @@ mod tests {
         assert_eq!(source.handler.committed, restored.handler.committed);
         assert!(!source.handler.apc_active);
         assert!(!restored.handler.apc_active);
+    }
+
+    #[test]
+    fn completed_and_cancelled_osc_release_capture() {
+        for end in [b"\x07".as_slice(), b"\x1b\\", b"\x18", b"\x1a"] {
+            let mut stream = continuation_stream(8192);
+            stream.parser.osc_parser.has_allocator = true;
+            stream.next_slice(b"\x1b]52;c;");
+            stream.next_slice(&[b'A'; 4096]);
+            assert!(stream.parser.osc_parser.capture.is_some());
+            stream.next_slice(end);
+            assert!(stream.parser.osc_parser.capture.is_none());
+            assert!(matches!(
+                stream.parser.osc_parser.command,
+                osc::Command::Invalid
+            ));
+        }
     }
 
     #[test]

@@ -1097,6 +1097,15 @@ impl Parser {
         parsed?;
         Some(&self.command)
     }
+
+    /// Transfer the finished command to the stream and release the capture,
+    /// including on cancellation or a malformed payload.
+    pub(super) fn finish(&mut self, terminator: u8) -> Option<Command> {
+        let valid = self.end(Some(terminator)).is_some();
+        let command = std::mem::replace(&mut self.command, Command::Invalid);
+        self.reset();
+        valid.then_some(command)
+    }
 }
 
 /// Parse ASCII digits in the given base, rejecting digit separators and signs.

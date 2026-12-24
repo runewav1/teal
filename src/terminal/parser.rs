@@ -392,16 +392,12 @@ impl Parser {
             None
         } else {
             match self.state {
-                State::OscString if next_state != State::OscEscape => self
-                    .osc_parser
-                    .end(Some(c))
-                    .cloned()
-                    .map(Action::OscDispatch),
-                State::OscEscape if c == b'\\' => self
-                    .osc_parser
-                    .end(Some(0x1B))
-                    .cloned()
-                    .map(Action::OscDispatch),
+                State::OscString if next_state != State::OscEscape => {
+                    self.osc_parser.finish(c).map(Action::OscDispatch)
+                }
+                State::OscEscape if c == b'\\' => {
+                    self.osc_parser.finish(0x1B).map(Action::OscDispatch)
+                }
                 State::OscEscape => {
                     self.osc_parser.reset();
                     None
