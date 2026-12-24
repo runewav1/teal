@@ -228,6 +228,7 @@ impl Renderer {
 
         if family_changed || hinting_changed {
             self.glyph_cache = load_glyph_cache(&config, self.scale_factor)?;
+            self.text_cache.frame.pending_uploads.clear();
             self.vk.invalidate_atlases()?;
         } else if size_changed {
             self.prepare_pane_font_change()?;
@@ -311,6 +312,7 @@ impl Renderer {
             // The last submitted frame may still sample these textures.
             self.vk.invalidate_atlases()?;
             self.glyph_cache.clear_glyphs();
+            self.text_cache.frame.pending_uploads.clear();
             self.text_cache.invalidate_geometry();
         }
         Ok(())
@@ -705,7 +707,7 @@ impl Renderer {
         }
 
         self.vk.render_panes(
-            frame,
+            &mut self.text_cache.frame,
             &self.glyph_cache,
             &plans,
             &image_plans,

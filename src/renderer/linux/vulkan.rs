@@ -779,7 +779,7 @@ impl Vulkan {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_panes(
         &mut self,
-        frame: &TextFrame,
+        frame: &mut TextFrame,
         cache: &GlyphCache,
         plans: &[PanePlan],
         image_draws: &[ImageDraws],
@@ -852,6 +852,8 @@ impl Vulkan {
         self.prepare_image_textures(image_sources)?;
         self.ensure_cell_texture(&bands)?;
         self.upload_textures(cache, frame, &bands, image_sources)?;
+        // A skipped acquire leaves dirty regions pending for the next frame.
+        frame.pending_uploads.clear();
         self.log_image_layers(image_draws);
 
         let (bg_base, bg_instances) = self.build_bg_instances(frame, &bands);

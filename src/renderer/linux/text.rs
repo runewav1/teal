@@ -230,6 +230,7 @@ impl PaneCache {
 
     /// Drop every cached pane after font, DPI, padding, or color changes.
     pub(super) fn invalidate_geometry(&mut self) {
+        self.frame.clear();
         self.panes.clear();
         self.frame_keys.clear();
         self.frame_generations.clear();
@@ -281,9 +282,6 @@ pub(super) fn build_frame(
         cache_enabled,
     } = pane_cache;
     let cache_enabled = *cache_enabled;
-
-    // The previous frame consumed its atlas damage; start this build clean.
-    frame.pending_uploads.clear();
 
     if cache_enabled
         && *frame_valid
@@ -1608,6 +1606,40 @@ mod tests {
         let mut state = RenderState::new();
         state.update(&mut terminal);
         state
+    }
+
+    #[test]
+    fn skipped_submission_preserves_atlas_damage_across_rebuilds() {
+        let mut cache = GlyphCache::new(FontStack::load(None, 16.).unwrap());
+        let mut panes = PaneCache::new();
+        panes.cache_enabled = true;
+        let region = DirtyRegion {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        let damage = (AtlasKind::Alpha, 0, region);
+        panes.frame.pending_uploads.push(damage);
+        for _ in 0..2 {
+            build_frame(
+                &mut panes,
+                &mut cache,
+                &[],
+                &ColorConfig::default(),
+                12.,
+                1.,
+                1.,
+                false,
+            )
+            .unwrap();
+            assert_eq!(panes.frame.pending_uploads, [damage]);
+        }
+        let bg = Arc::new(vec![[0; 4]; 100]);
+        panes.frame.frame_bgs.push(bg.clone());
+        panes.invalidate_geometry();
+        assert_eq!(Arc::strong_count(&bg), 1);
+        assert_eq!(panes.frame.pending_uploads, [damage]);
     }
 
     #[test]
