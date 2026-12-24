@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Open {
-    /// Local image file or file:// URI. Relative paths use the local context terminal's cwd.
+    /// Local image file or file:// URI. Relative paths require a known local
+    /// terminal cwd. Historical rows do not carry their own working directory.
     path: Option<String>,
     /// Small encoded image, standard base64. The entire request must fit in 4096 bytes.
     base64: Option<String>,

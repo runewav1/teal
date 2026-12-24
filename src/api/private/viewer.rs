@@ -53,7 +53,7 @@ impl Owner<'_> {
             );
             let cwd = terminal
                 .cwd()
-                .context("terminal working directory unavailable")?;
+                .context("terminal working directory unavailable; supply an absolute image path")?;
             cwd.join(path)
         };
         ensure!(path.is_absolute(), "bad_request: expected a local path");
