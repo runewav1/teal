@@ -3860,6 +3860,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 .flatten()
                 .chain(self.pane_exits.iter().map(|exit| &exit.timeline))
                 .filter_map(|timeline| timeline.next_frame(now, self.motion_interval))
+                .chain(
+                    self.viewer
+                        .as_mut()
+                        .and_then(|viewer| viewer.advance(now, self.motion_interval)),
+                )
                 .min();
 
                 self.image_frame_at = None;

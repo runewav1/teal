@@ -1,6 +1,7 @@
 //! Window-local image inspection. Only the pointer lookup depends on Kitty.
 use super::*;
 use crate::renderer::ViewerImage;
+use crate::renderer::animation::{Timeline, Tween};
 use crate::terminal::kitty::graphics_storage::next_generation;
 use crate::terminal::render::{ImagePixels, RenderState};
 use crate::terminal::terminal::{Options, Terminal};
@@ -10,11 +11,18 @@ mod export;
 use export::Export;
 use std::sync::mpsc;
 
+struct Zoom {
+    timeline: Timeline,
+    scale: Tween<1>,
+    anchor: PhysicalPosition<f64>,
+}
+
 pub(super) struct Viewer {
     generation: u64,
     pixels: ImagePixels,
     clip: SurfaceRect,
     zoom: Option<f32>,
+    motion: Option<Zoom>,
     pan: [f32; 2],
     dragging: bool,
     click: Option<(Instant, PhysicalPosition<f64>)>,
@@ -32,6 +40,7 @@ impl Viewer {
             pixels,
             clip: SurfaceRect::default(),
             zoom: None,
+            motion: None,
             pan: [0.; 2],
             dragging: false,
             click: None,
@@ -74,9 +83,42 @@ impl Viewer {
         }
     }
 
-    fn zoom_at(&mut self, factor: f32, point: PhysicalPosition<f64>) {
+    fn wheel(
+        &mut self,
+        lines: f32,
+        anchor: PhysicalPosition<f64>,
+        now: Instant,
+        duration: Duration,
+    ) {
+        let target = self
+            .motion
+            .as_ref()
+            .map_or(self.scale(), |m| m.scale.sample(1.)[0] as f32);
+        let target = (target * 1.15_f32.powf(lines)).clamp(0.001, 65536.);
+        self.motion = Timeline::new(now, duration).map(|timeline| Zoom {
+            timeline,
+            anchor,
+            scale: Tween::new([self.scale().into()], [target.into()]),
+        });
+        if self.motion.is_none() {
+            self.zoom_at(target, anchor);
+        }
+    }
+
+    pub(super) fn advance(&mut self, now: Instant, interval: Duration) -> Option<Instant> {
+        let motion = self.motion.as_ref()?;
+        let [scale] = motion.scale.sample(motion.timeline.progress(now));
+        let next = motion.timeline.next_frame(now, interval);
+        self.zoom_at(scale as f32, motion.anchor);
+        if next.is_none() {
+            self.motion = None;
+        }
+        next
+    }
+
+    fn zoom_at(&mut self, scale: f32, point: PhysicalPosition<f64>) {
         let before = self.scale();
-        self.zoom = Some((before * factor).clamp(0.001, 65536.));
+        self.zoom = Some(scale);
         let ratio = self.scale() / before;
         let viewport = self.viewport();
         for (i, p) in [point.x, point.y].into_iter().enumerate() {
@@ -87,6 +129,7 @@ impl Viewer {
     }
 
     fn press(&mut self, point: PhysicalPosition<f64>, interval: Duration) {
+        self.motion = None;
         let now = Instant::now();
         if self.click.take().is_some_and(|(at, pos)| {
             now.duration_since(at) <= interval && (pos.x - point.x).hypot(pos.y - point.y) <= 5.
@@ -304,7 +347,15 @@ impl App {
                 if lines == 0. {
                     return true;
                 }
-                view.zoom_at(1.15_f32.powf(lines), self.mouse_position);
+                let duration = if matches!(delta, MouseScrollDelta::LineDelta(..))
+                    && !view.dragging
+                    && !crate::renderer::os_reduced_motion()
+                {
+                    workspace::motion::zoom_duration(&self.config.window)
+                } else {
+                    Duration::ZERO
+                };
+                view.wheel(lines, self.mouse_position, Instant::now(), duration);
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
@@ -406,7 +457,7 @@ mod tests {
         let mut view = viewer();
         let size = PhysicalSize::new(200, 140);
         view.frame(size, 20);
-        view.zoom_at(2., PhysicalPosition::new(50., 25.));
+        view.zoom_at(1., PhysicalPosition::new(50., 25.));
         assert_eq!(
             view.frame(size, 20).viewer.unwrap().dst,
             [-50., -25., 400., 200.]
@@ -418,5 +469,22 @@ mod tests {
         );
         view.zoom_at(0.25, PhysicalPosition::new(50., 25.));
         assert_eq!(view.pan, [0.; 2]);
+    }
+
+    #[test]
+    fn wheel_accumulates_steps_and_stops_scheduling_at_target() {
+        let mut view = viewer();
+        view.frame(PhysicalSize::new(400, 240), 20);
+        let now = Instant::now();
+        let interval = Duration::from_millis(16);
+        for _ in 0..2 {
+            view.wheel(1., PhysicalPosition::new(100., 50.), now, interval * 2);
+        }
+        assert_eq!(view.advance(now, interval), Some(now + interval));
+        view.advance(now + interval, interval);
+        assert!(view.scale() > 1. && view.scale() < 1.15 * 1.15);
+        assert_eq!(view.advance(now + interval * 2, interval), None);
+        assert_eq!(view.scale(), 1.15 * 1.15);
+        assert!(view.motion.is_none());
     }
 }
