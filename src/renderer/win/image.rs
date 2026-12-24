@@ -145,6 +145,9 @@ impl ImagePipeline {
                 ptr: start.ptr + texture.slot * self.descriptor_stride,
             };
             unsafe {
+                if let Some(clip) = quad.tile_clip {
+                    list.RSSetScissorRects(&[clip]);
+                }
                 list.SetGraphicsRoot32BitConstants(
                     0,
                     CONSTANT_COUNT,
@@ -155,10 +158,18 @@ impl ImagePipeline {
                 list.DrawInstanced(6, 1, 0, 0);
             }
         }
+        if draws
+            .quads
+            .first()
+            .is_some_and(|quad| quad.tile_clip.is_some())
+        {
+            unsafe { list.RSSetScissorRects(&[draws.clip]) };
+        }
     }
 }
 
 struct ImageQuad {
+    tile_clip: Option<RECT>,
     generation: u64,
     layer: ImageLayer,
     constants: [f32; CONSTANT_COUNT as usize],
@@ -180,7 +191,7 @@ impl ImageDraws {
         };
         let quads = image
             .visible()
-            .map(|(tile, dst)| {
+            .map(|(tile, dst, clip)| {
                 let width = tile.pixels.width as f32;
                 let height = tile.pixels.height as f32;
                 let mut constants = [0.0; CONSTANT_COUNT as usize];
@@ -194,6 +205,7 @@ impl ImageDraws {
                     1.0 / height,
                 ]);
                 ImageQuad {
+                    tile_clip: Some(super::quad::scissor(clip)),
                     generation: tile.generation,
                     layer: ImageLayer::BelowText,
                     constants,
@@ -245,6 +257,7 @@ impl ImageDraws {
                     quad_constants(placement, pixels, viewport, clip, origin, scale, cell)
                 {
                     quads.push(ImageQuad {
+                        tile_clip: None,
                         generation: placement.image_generation,
                         layer: placement.layer,
                         constants,

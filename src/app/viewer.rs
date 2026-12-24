@@ -73,7 +73,8 @@ impl Viewer {
     }
 
     fn extent(&self) -> [f32; 2] {
-        [self.pixels.width as f32, self.pixels.height as f32].map(|v| v * self.scale())
+        // Even a single-row panorama must cover a pixel when fitted.
+        [self.pixels.width as f32, self.pixels.height as f32].map(|v| (v * self.scale()).max(1.))
     }
 
     fn constrain(&mut self) {
@@ -470,7 +471,14 @@ mod tests {
     fn only_visible_tiles_are_uploaded_and_drawn() {
         let mut view = viewer();
         view.pixels.tiles[0].pixels.width = 200;
+        view.pixels.tiles[0].core.width = 200;
         view.pixels.tiles.push(ViewerTile {
+            core: SurfaceRect {
+                x: 200,
+                y: 0,
+                width: 200,
+                height: 200,
+            },
             generation: 8,
             origin: [200, 0],
             pixels: view.pixels.tiles[0].pixels.clone(),
@@ -482,7 +490,7 @@ mod tests {
             frame.image_sources().map(|(id, _)| id).collect::<Vec<_>>(),
             [8]
         );
-        let (_, dst) = frame.viewer.unwrap().visible().next().unwrap();
+        let (_, dst, _) = frame.viewer.unwrap().visible().next().unwrap();
         assert_eq!(dst, [0., 0., 200., 200.]);
     }
 

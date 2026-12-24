@@ -2134,7 +2134,9 @@ impl Vulkan {
             else {
                 continue;
             };
-            if !scissor_set {
+            if let Some(clip) = quad.tile_clip {
+                self.set_scissor(command_buffer, clip);
+            } else if !scissor_set {
                 self.set_scissor(command_buffer, draws.clip);
                 scissor_set = true;
             }
@@ -2176,6 +2178,13 @@ impl Vulkan {
                 );
                 self.device.cmd_draw(command_buffer, 6, 1, 0, 0);
             }
+        }
+        if draws
+            .quads
+            .first()
+            .is_some_and(|quad| quad.tile_clip.is_some() && quad.layer == layer)
+        {
+            self.set_scissor(command_buffer, draws.clip);
         }
     }
 

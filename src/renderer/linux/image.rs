@@ -11,6 +11,7 @@ use crate::terminal::render::{ImageLayer, ImagePixels, ImagePlacement, RenderSta
 /// One image rectangle ready for the Vulkan recorder.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ImageQuad {
+    pub(super) tile_clip: Option<SurfaceRect>,
     /// Globally unique image-content generation, the texture cache key.
     pub(super) generation: u64,
     pub(super) layer: ImageLayer,
@@ -37,10 +38,11 @@ impl ImageDraws {
             clip: image.clip,
             quads: image
                 .visible()
-                .map(|(tile, dst)| {
+                .map(|(tile, dst, clip)| {
                     let width = tile.pixels.width as f32;
                     let height = tile.pixels.height as f32;
                     ImageQuad {
+                        tile_clip: Some(clip),
                         generation: tile.generation,
                         layer: ImageLayer::BelowText,
                         dst,
@@ -128,6 +130,7 @@ fn quad(
         return None;
     }
     Some(ImageQuad {
+        tile_clip: None,
         generation: placement.image_generation,
         layer: placement.layer,
         dst: [x, y, width, height],

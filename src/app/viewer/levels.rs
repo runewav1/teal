@@ -1,5 +1,6 @@
 //! Decoded image pyramid. Only the native level is needed for export.
 use super::{ImagePixels, ViewerTile, next_generation};
+use crate::renderer::SurfaceRect;
 use crate::terminal::kitty::{graphics_command::Format, graphics_pixel::rgba_from_format};
 use image::RgbaImage;
 
@@ -19,6 +20,11 @@ impl Level {
             height: pixels.height,
             tiles: vec![ViewerTile {
                 generation,
+                core: SurfaceRect {
+                    width: pixels.width,
+                    height: pixels.height,
+                    ..Default::default()
+                },
                 pixels,
                 origin: [0, 0],
             }],
@@ -30,14 +36,23 @@ impl Level {
         let mut tiles = Vec::new();
         for y in (0..height).step_by(TILE as usize) {
             for x in (0..width).step_by(TILE as usize) {
-                let w = TILE.min(width - x);
-                let h = TILE.min(height - y);
+                let core = SurfaceRect {
+                    x,
+                    y,
+                    width: TILE.min(width - x),
+                    height: TILE.min(height - y),
+                };
+                let x = x.saturating_sub(1);
+                let y = y.saturating_sub(1);
+                let w = (core.x + core.width + 1).min(width) - x;
+                let h = (core.y + core.height + 1).min(height) - y;
                 let mut data = Vec::with_capacity((w * h * 4) as usize);
                 for row in y..y + h {
                     let offset = ((row * width + x) * 4) as usize;
                     data.extend_from_slice(&image.as_raw()[offset..offset + (w * 4) as usize]);
                 }
                 tiles.push(ViewerTile {
+                    core,
                     origin: [x, y],
                     generation: next_generation(),
                     pixels: ImagePixels {
@@ -115,6 +130,25 @@ mod tests {
         let image = RgbaImage::from_fn(32769, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
         let (native, levels) = pyramid(image.clone());
         assert_eq!(native.tiles.len(), 33);
+        assert_eq!(native.tiles[0].pixels.width, TILE + 1);
+        assert_eq!(native.tiles[1].origin, [TILE - 1, 0]);
+        let view = crate::renderer::ViewerImage {
+            tiles: &native.tiles,
+            level_size: [32769, 3],
+            dst: [-4096., 0., 32769. * 8., 24.],
+            clip: SurfaceRect {
+                width: 8192,
+                height: 24,
+                ..Default::default()
+            },
+        };
+        let mut draws = view.visible();
+        let (_, left, first) = draws.next().unwrap();
+        let (_, right, second) = draws.next().unwrap();
+        assert_eq!(left[0] + left[2] - right[0], 16.);
+        assert_eq!(first.x + first.width, second.x);
+        assert_eq!(first.width + second.width, 8192);
+        assert!(draws.next().is_none());
         assert_eq!(native.rgba(), image.into_raw());
         assert!(levels.last().unwrap().width <= 256);
     }

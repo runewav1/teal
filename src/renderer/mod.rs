@@ -100,7 +100,10 @@ impl SurfaceRect {
 pub struct ViewerTile {
     pub generation: u64,
     pub pixels: crate::terminal::render::ImagePixels,
+    /// Texture origin, including the one-texel filter margin.
     pub origin: [u32; 2],
+    /// Non-overlapping portion in level coordinates.
+    pub core: SurfaceRect,
 }
 
 /// Full image in window coordinates, independent of the source grid.
@@ -114,21 +117,34 @@ pub struct ViewerImage<'a> {
 
 impl<'a> ViewerImage<'a> {
     /// Use identical bounds for upload and draw, including partial edge tiles.
-    pub(crate) fn visible(self) -> impl Iterator<Item = (&'a ViewerTile, [f32; 4])> {
+    pub(crate) fn visible(self) -> impl Iterator<Item = (&'a ViewerTile, [f32; 4], SurfaceRect)> {
         let [x, y, w, h] = self.dst;
         let sx = w / self.level_size[0] as f32;
         let sy = h / self.level_size[1] as f32;
         self.tiles.iter().filter_map(move |tile| {
+            // Adjacent tiles sample overlapping texels. Round each shared edge
+            // once in surface coordinates so alpha is applied exactly once.
+            let core = tile.core;
+            let x_edge = |i: u32| (x + i as f32 * sx).round() as u32;
+            let y_edge = |j: u32| (y + j as f32 * sy).round() as u32;
+            let left = x_edge(core.x);
+            let top = y_edge(core.y);
+            let clip = SurfaceRect {
+                x: left,
+                y: top,
+                width: x_edge(core.x + core.width).saturating_sub(left),
+                height: y_edge(core.y + core.height).saturating_sub(top),
+            }
+            .intersection(self.clip);
+            if clip.is_empty() {
+                return None;
+            }
             let [i, j] = tile.origin;
             let left = x + i as f32 * sx;
             let top = y + j as f32 * sy;
             let right = x + (i + tile.pixels.width) as f32 * sx;
             let bottom = y + (j + tile.pixels.height) as f32 * sy;
-            (left < self.clip.width as f32
-                && top < self.clip.height as f32
-                && right > 0.
-                && bottom > 0.)
-                .then_some((tile, [left, top, right - left, bottom - top]))
+            Some((tile, [left, top, right - left, bottom - top], clip))
         })
     }
 
@@ -206,7 +222,7 @@ impl PaneFrame<'_> {
                 self.viewer
                     .into_iter()
                     .flat_map(ViewerImage::visible)
-                    .map(|(tile, _)| (tile.generation, &tile.pixels)),
+                    .map(|(tile, _, _)| (tile.generation, &tile.pixels)),
             )
     }
 
