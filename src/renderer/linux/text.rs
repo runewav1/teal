@@ -902,7 +902,7 @@ fn fill_pane_geometry(
     // Default cells keep the pane clear. Release the bitmap once the last
     // explicit fill or highlight is gone.
     if geometry.bg_row_count == 0 && !bg_cells.is_empty() {
-        bg_cells.clear();
+        *bg_cells = Vec::new();
     }
 
     let mut cursor_items = Vec::new();
