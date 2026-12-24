@@ -198,7 +198,7 @@ pub struct Session {
     is_config_editor: bool,
     paste_path_syntax: crate::input::clipboard::PathSyntax,
     image_pastes: crate::input::clipboard::ImagePastes,
-    dropped_files: Vec<Arc<crate::remote::transfer::Staged>>,
+    dropped_files: crate::remote::transfer::RetainedDirs,
     file_store: Arc<crate::remote::transfer::Store>,
 }
 
@@ -441,13 +441,13 @@ impl Session {
         match request {
             crate::attachment::ViewerRequest::Files(batch) => {
                 drop(terminal);
-                self.file_store.commit(batch.entries());
                 if let Some(event) = batch.event {
                     self.drop_files(event, &batch.paths)?;
                 } else {
                     self.paste_paths(&batch.paths, false)?;
                 }
-                self.dropped_files.push(Arc::clone(batch));
+                self.file_store.commit(batch.entries());
+                self.dropped_files.keep(batch);
             }
             crate::attachment::ViewerRequest::Input(bytes) => {
                 drop(terminal);
@@ -1908,7 +1908,7 @@ impl Session {
     }
 
     pub(crate) fn retain_download(&mut self, batch: crate::remote::transfer::Staged) {
-        self.dropped_files.push(Arc::new(batch));
+        self.dropped_files.keep(&batch);
     }
 
     fn upload_files(&mut self, paths: &[PathBuf], event: Option<dnd::MoveEvent>) -> Result<()> {

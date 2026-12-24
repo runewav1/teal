@@ -28,7 +28,7 @@ pub(crate) struct StagedFile {
     len: u64,
     modified: Option<SystemTime>,
     // Keep the batch directory alive as long as any staged file references it.
-    _dir: Arc<TempDir>,
+    dir: Arc<TempDir>,
 }
 
 impl StagedFile {
@@ -43,7 +43,7 @@ impl StagedFile {
             key,
             len: metadata.len(),
             modified: metadata.modified().ok(),
-            _dir: dir,
+            dir,
         })
     }
 
@@ -58,6 +58,22 @@ impl StagedFile {
         metadata.is_file()
             && metadata.len() == self.len
             && metadata.modified().ok() == self.modified
+    }
+}
+
+/// Keep paths already handed to a program valid even if the cache later
+/// invalidates a file. Reusing a staged upload needs no additional storage.
+#[derive(Default)]
+pub(crate) struct RetainedDirs(HashMap<PathBuf, Arc<TempDir>>);
+
+impl RetainedDirs {
+    pub(crate) fn keep(&mut self, batch: &super::Staged) {
+        for file in batch.entries() {
+            let path = file.dir.path();
+            if !self.0.contains_key(path) {
+                self.0.insert(path.to_owned(), Arc::clone(&file.dir));
+            }
+        }
     }
 }
 
@@ -165,6 +181,27 @@ mod tests {
         let dir = batch_dir()?;
         assert!(dir.path().starts_with(root()));
         assert!(root().ends_with(Path::new("teal").join("uploads")));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_drops_retain_only_the_directory() -> Result<()> {
+        let dir = Arc::new(tempfile::tempdir()?);
+        let path = dir.path().join("example");
+        std::fs::write(&path, b"data")?;
+        let file = Arc::new(StagedFile::create(dir, path.clone(), None)?);
+        let weak = Arc::downgrade(&file);
+        let batch = super::super::Staged::new(vec![file], None);
+        let mut dirs = RetainedDirs::default();
+        for _ in 0..1000 {
+            dirs.keep(&batch);
+        }
+        drop(batch);
+        assert_eq!(dirs.0.len(), 1);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(std::fs::read(&path)?, b"data");
+        drop(dirs);
+        assert!(!path.exists());
         Ok(())
     }
 

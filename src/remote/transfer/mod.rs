@@ -23,6 +23,7 @@ use tempfile::TempDir;
 
 mod download;
 mod store;
+pub(crate) use store::RetainedDirs;
 pub use store::Store;
 use store::{FileKey, StagedFile, batch_dir};
 
