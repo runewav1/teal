@@ -109,5 +109,9 @@ x11rb = { version = "0.13", features = ["xtest"] }
 
 [profile.release]
 strip = true
-lto = "fat"
+lto = "thin"
 codegen-units = 1
+
+[profile.prod]
+inherits = "release"
+lto = "fat"
