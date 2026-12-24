@@ -9,7 +9,6 @@ use winit::event::MouseButton;
 use winit::keyboard::NamedKey;
 mod export;
 use export::Export;
-use std::sync::mpsc;
 
 struct Zoom {
     timeline: Timeline,
@@ -29,8 +28,7 @@ pub(super) struct Viewer {
     footer: RenderState,
     label: String,
     revision: u64,
-    export: Option<mpsc::Receiver<String>>,
-    status: String,
+    export: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Viewer {
@@ -48,7 +46,6 @@ impl Viewer {
             label: String::new(),
             revision: 0,
             export: None,
-            status: String::new(),
         }
     }
 
@@ -142,56 +139,28 @@ impl Viewer {
         }
     }
 
-    fn export(&mut self, action: Export, window: &Arc<Window>) {
-        if self.export.is_some() {
+    fn export(&mut self, action: Export) {
+        if self.export.as_ref().is_some_and(|job| !job.is_finished()) {
             return;
         }
-        let (send, receive) = mpsc::channel();
         let pixels = self.pixels.clone();
-        let window = Arc::downgrade(window);
-        self.status = match action {
-            Export::Save => "Saving...",
-            Export::Copy => "Copying...",
-        }
-        .into();
-        self.export = Some(receive);
-        if let Err(error) = std::thread::Builder::new()
+        self.export = std::thread::Builder::new()
             .name("image-export".into())
             .spawn(move || {
-                let message = action.run(pixels).unwrap_or_else(|err| {
+                if let Err(err) = action.run(pixels) {
                     eprintln!("teal: image export failed: {err:#}");
-                    "Image export failed".into()
-                });
-                if send.send(message).is_ok()
-                    && let Some(window) = window.upgrade()
-                {
-                    window.request_redraw();
                 }
             })
-        {
-            self.export = None;
-            self.status = "Could not start image export".into();
-            eprintln!("teal: {error}");
-        }
+            .inspect_err(|err| eprintln!("teal: could not start image export: {err}"))
+            .ok();
     }
 
     fn update_footer(&mut self) {
-        if let Some(receiver) = &self.export
-            && let Ok(message) = receiver.try_recv()
-        {
-            self.status = message;
-            self.export = None;
-        }
         let label = format!(
-            "{} x {}   {:.1}%   {}",
+            "{} × {}   {:.1}%",
             self.pixels.width,
             self.pixels.height,
-            self.scale() * 100.,
-            if self.status.is_empty() {
-                "Drag: pan   Double-click: fit/1:1   Ctrl+C: copy   Ctrl+S: save   Esc: close"
-            } else {
-                &self.status
-            }
+            self.scale() * 100.
         );
         if self.label == label {
             return;
@@ -397,13 +366,12 @@ impl App {
                     self.update_resize_cursor(self.mouse_position);
                     self.refresh_link_hover();
                 } else if self.modifiers == ModifiersState::CONTROL
-                    && let Some(window) = &self.window
                     && let Some(key) = event.logical_key.to_text()
                 {
                     if key.eq_ignore_ascii_case("c") {
-                        view.export(Export::Copy, window);
+                        view.export(Export::Copy);
                     } else if key.eq_ignore_ascii_case("s") {
-                        view.export(Export::Save, window);
+                        view.export(Export::Save);
                     }
                 }
             }
@@ -443,6 +411,7 @@ mod tests {
         let mut view = viewer();
         let frame = view.frame(PhysicalSize::new(200, 240), 20);
         assert_eq!(frame.viewer.unwrap().dst, [0., 50., 200., 100.]);
+        assert_eq!(view.label, "400 × 200   50.0%");
         let point = PhysicalPosition::new(100., 100.);
         for _ in 0..2 {
             view.press(point, Duration::from_secs(1));

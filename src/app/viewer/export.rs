@@ -2,7 +2,7 @@
 use super::ImagePixels;
 use crate::terminal::kitty::graphics_pixel::rgba_from_format;
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) enum Export {
     Copy,
@@ -10,7 +10,7 @@ pub(super) enum Export {
 }
 
 impl Export {
-    pub(super) fn run(self, pixels: ImagePixels) -> Result<String> {
+    pub(super) fn run(self, pixels: ImagePixels) -> Result<()> {
         let rgba = rgba_from_format(pixels.format, &pixels.data);
         match self {
             Self::Copy => {
@@ -27,20 +27,19 @@ impl Export {
                         std::sync::Mutex::new(None);
                     *OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(clipboard);
                 }
-                Ok("Copied image".into())
             }
             Self::Save => {
                 let home = crate::config::path::home_dir().context("no home directory")?;
                 let dir = home.join("Pictures");
                 std::fs::create_dir_all(&dir)?;
-                let name = save_png(&dir, pixels.width, pixels.height, &rgba)?;
-                Ok(format!("Saved ~/Pictures/{name}"))
+                save_png(&dir, pixels.width, pixels.height, &rgba)?;
             }
         }
+        Ok(())
     }
 }
 
-fn save_png(dir: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<String> {
+fn save_png(dir: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<PathBuf> {
     let mut file = tempfile::Builder::new()
         .prefix("teal-")
         .suffix(".png")
@@ -53,7 +52,7 @@ fn save_png(dir: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<String> 
     writer.write_image_data(rgba)?;
     writer.finish()?;
     let (_, path) = file.keep()?;
-    Ok(path.file_name().unwrap().to_string_lossy().into_owned())
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -67,7 +66,7 @@ mod tests {
         let save = || save_png(directory.path(), 2, 1, &rgba).unwrap();
         let first = save();
         assert_ne!(first, save());
-        let file = std::fs::File::open(directory.path().join(first)).unwrap();
+        let file = std::fs::File::open(first).unwrap();
         let mut decoder = png::Decoder::new(std::io::BufReader::new(file))
             .read_info()
             .unwrap();
