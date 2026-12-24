@@ -288,7 +288,7 @@ fn upload_texture(
         "invalid terminal image dimensions or pixel length",
     );
     let converted;
-    let rgba = if pixels.format == Format::Rgba {
+    let rgba: &[u8] = if pixels.format == Format::Rgba {
         &pixels.data
     } else {
         converted = rgba_from_format(pixels.format, &pixels.data);

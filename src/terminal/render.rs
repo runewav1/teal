@@ -603,11 +603,12 @@ pub struct ImagePlacement {
 }
 
 /// Decoded pixels of an image generation referenced by the render snapshot.
+#[derive(Clone)]
 pub struct ImagePixels {
     pub width: u32,
     pub height: u32,
     pub format: super::kitty::graphics_command::Format,
-    pub data: Vec<u8>,
+    pub data: bytes::Bytes,
 }
 
 /// Iterates over the image placements found by the last update.
@@ -1245,6 +1246,26 @@ impl RenderState {
         }
     }
 
+    /// Topmost decoded image at a grid-relative pixel, including scroll offset.
+    pub fn image_at(&self, point: [u32; 2], cell: [u32; 2]) -> Option<(u64, &ImagePixels)> {
+        if self.kitty.pixels.is_empty() {
+            return None;
+        }
+        self.image_placement_iterator()
+            .filter(|p| {
+                let x = i64::from(point[0])
+                    - i64::from(p.x) * i64::from(cell[0])
+                    - i64::from(p.offset_x);
+                let y = i64::from(point[1])
+                    - i64::from(p.y) * i64::from(cell[1])
+                    - i64::from(p.offset_y);
+                (0..i64::from(p.width)).contains(&x) && (0..i64::from(p.height)).contains(&y)
+            })
+            .filter_map(|p| Some((p, self.kitty.pixels.get(&p.image_generation)?)))
+            .max_by_key(|(p, _)| (p.z, p.image_id, p.protocol.kitty().placement_id))
+            .map(|(p, pixels)| (p.image_generation, pixels))
+    }
+
     /// Returns an iterator over the image placements found by the last update.
     pub fn image_placement_iterator(&self) -> ImagePlacementIterator<'_> {
         let range = self.row_data_range();
@@ -1873,7 +1894,7 @@ fn capture_image_pixels(state: &mut RenderState, storage: &ImageStorage) {
                     width: image.width,
                     height: image.height,
                     format: image.format,
-                    data: bytes.to_vec(),
+                    data: bytes::Bytes::copy_from_slice(bytes),
                 },
             );
         }
@@ -5080,17 +5101,14 @@ mod tests {
             .image_generation;
         assert_eq!(2, placement_count(&state));
         assert_eq!(1, state.image_pixels().len());
-        assert_eq!(
-            [255, 0, 0],
-            state.image_pixels()[&generation].data.as_slice()
-        );
+        let (hit, pixels) = state.image_at([0, 0], [10, 20]).unwrap();
+        assert_eq!(hit, generation);
+        let retained = pixels.clone();
+        assert_eq!([255, 0, 0], state.image_pixels()[&generation].data.as_ref());
 
         fixed_image(&mut t, 1);
         fixed_placement(&mut t, 1, 0, 0, 1, 1);
-        assert_eq!(
-            [255, 0, 0],
-            state.image_pixels()[&generation].data.as_slice()
-        );
+        assert_eq!([255, 0, 0], state.image_pixels()[&generation].data.as_ref());
         state.update(&mut t);
         let replacement = state
             .image_placement_iterator()
@@ -5098,10 +5116,8 @@ mod tests {
             .unwrap()
             .image_generation;
         assert!(!state.image_pixels().contains_key(&generation));
-        assert_eq!(
-            [0, 0, 0],
-            state.image_pixels()[&replacement].data.as_slice()
-        );
+        assert_eq!(retained.data.as_ref(), &[255, 0, 0]);
+        assert_eq!([0, 0, 0], state.image_pixels()[&replacement].data.as_ref());
 
         let s = t.screens.active_mut();
         s.kitty_images.set_limit(&mut s.pages, 0);
