@@ -1,0 +1,363 @@
+//! Window-local image inspection. Only the pointer lookup depends on Kitty.
+use super::*;
+use crate::renderer::ViewerImage;
+use crate::terminal::kitty::graphics_storage::next_generation;
+use crate::terminal::render::{ImagePixels, RenderState};
+use crate::terminal::terminal::{Options, Terminal};
+use winit::event::MouseButton;
+use winit::keyboard::NamedKey;
+
+pub(super) struct Viewer {
+    generation: u64,
+    pixels: ImagePixels,
+    clip: SurfaceRect,
+    zoom: Option<f32>,
+    pan: [f32; 2],
+    dragging: bool,
+    click: Option<(Instant, PhysicalPosition<f64>)>,
+    footer: RenderState,
+    label: String,
+    revision: u64,
+}
+
+impl Viewer {
+    fn new(generation: u64, pixels: ImagePixels) -> Self {
+        Self {
+            generation,
+            pixels,
+            clip: SurfaceRect::default(),
+            zoom: None,
+            pan: [0.; 2],
+            dragging: false,
+            click: None,
+            footer: RenderState::new(),
+            label: String::new(),
+            revision: 0,
+        }
+    }
+
+    pub(super) fn cursor(&self) -> CursorIcon {
+        if self.dragging {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        self.zoom.unwrap_or_else(|| {
+            (self.clip.width.max(1) as f32 / self.pixels.width as f32)
+                .min(self.clip.height.max(1) as f32 / self.pixels.height as f32)
+        })
+    }
+
+    fn viewport(&self) -> [f32; 2] {
+        [self.clip.width as f32, self.clip.height as f32]
+    }
+
+    fn extent(&self) -> [f32; 2] {
+        [self.pixels.width as f32, self.pixels.height as f32].map(|v| v * self.scale())
+    }
+
+    fn constrain(&mut self) {
+        let size = self.extent();
+        for (i, span) in self.viewport().into_iter().enumerate() {
+            let bound = ((size[i] - span) * 0.5).max(0.);
+            self.pan[i] = self.pan[i].clamp(-bound, bound);
+        }
+    }
+
+    fn zoom_at(&mut self, factor: f32, point: PhysicalPosition<f64>) {
+        let before = self.scale();
+        self.zoom = Some((before * factor).clamp(0.001, 65536.));
+        let ratio = self.scale() / before;
+        let viewport = self.viewport();
+        for (i, p) in [point.x, point.y].into_iter().enumerate() {
+            let offset = p as f32 - viewport[i] * 0.5;
+            self.pan[i] += (offset - self.pan[i]) * (1. - ratio);
+        }
+        self.constrain();
+    }
+
+    fn press(&mut self, point: PhysicalPosition<f64>, interval: Duration) {
+        let now = Instant::now();
+        if self.click.take().is_some_and(|(at, pos)| {
+            now.duration_since(at) <= interval && (pos.x - point.x).hypot(pos.y - point.y) <= 5.
+        }) {
+            self.zoom = (self.zoom != Some(1.)).then_some(1.);
+            self.pan = [0.; 2];
+        } else {
+            self.click = Some((now, point));
+            self.dragging = true;
+        }
+    }
+
+    fn update_footer(&mut self) {
+        let label = format!(
+            "{} x {}   {:.1}%   {}",
+            self.pixels.width,
+            self.pixels.height,
+            self.scale() * 100.,
+            "Drag: pan   Double-click: fit/1:1   Esc: close"
+        );
+        if self.label == label {
+            return;
+        }
+        // Use the renderer's regular shaping and glyph cache for one line.
+        let Ok(mut line) = Terminal::init(Options {
+            cols: label.len() as u16 + 1,
+            rows: 1,
+            ..Default::default()
+        }) else {
+            return;
+        };
+        if line.print_string(label.as_bytes()).is_err() {
+            return;
+        }
+        self.footer = RenderState::new();
+        self.footer.update(&mut line);
+        self.footer.cursor.visible = false;
+        self.footer.colors.foreground = crate::terminal::color::RGB {
+            r: 220,
+            g: 223,
+            b: 230,
+        };
+        self.label = label;
+        self.revision = next_generation();
+    }
+
+    pub(super) fn frame(&mut self, size: PhysicalSize<u32>, cell_height: u32) -> PaneFrame<'_> {
+        let rect = SurfaceRect {
+            width: size.width,
+            height: size.height,
+            ..Default::default()
+        };
+        self.clip = SurfaceRect {
+            height: size.height.saturating_sub(cell_height * 2).max(1),
+            ..rect
+        };
+        self.constrain();
+        self.update_footer();
+        let [w, h] = self.extent();
+        let [vw, vh] = self.viewport();
+        let dst = [
+            ((vw - w) * 0.5 + self.pan[0]).round(),
+            ((vh - h) * 0.5 + self.pan[1]).round(),
+            w,
+            h,
+        ];
+        PaneFrame {
+            id: u64::MAX,
+            viewport_generation: 0,
+            state: &self.footer,
+            viewer: Some(ViewerImage {
+                generation: self.generation,
+                pixels: &self.pixels,
+                dst,
+                clip: self.clip,
+            }),
+            generation: self.revision,
+            rect,
+            layout_size: [size.width, size.height],
+            z_index: u64::MAX,
+            floating: true,
+            float_mix: 1.,
+            floating_opacity: Some(0.86),
+            backdrop_blur: 0.,
+            corner_radius: 0.,
+            shared: Insets::default(),
+            border: [0.; 4],
+            moving: false,
+            opacity: 1.,
+            font_size: None,
+            font_scale: 1.,
+            font_origin: None,
+            scroll_offset: 0,
+            focused: false,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn image_pointer(&self) -> Option<(u64, &ImagePixels)> {
+        use crate::config::terminal::ImageClick;
+        let mods = match self.config.terminal.image_click {
+            ImageClick::Disabled => return None,
+            ImageClick::Primary if cfg!(target_os = "macos") => ModifiersState::SUPER,
+            ImageClick::Primary | ImageClick::Ctrl => ModifiersState::CONTROL,
+            ImageClick::Super => ModifiersState::SUPER,
+            ImageClick::CtrlShift => ModifiersState::CONTROL | ModifiersState::SHIFT,
+        };
+        if !self.modifiers.contains(mods)
+            || !(mods | ModifiersState::SHIFT).contains(self.modifiers)
+            || !self.pressed_buttons.is_empty()
+            || self.viewer.is_some()
+        {
+            return None;
+        }
+        let (id, point, cell) = self.grid_pointer()?;
+        let session = self.workspace.as_ref()?.session(id)?;
+        if self.mouse_reporting_for(session) {
+            return None;
+        }
+        session.render_state().image_at(point, cell)
+    }
+
+    pub(super) fn open_image(&mut self) -> bool {
+        let Some((generation, pixels)) = self.image_pointer() else {
+            return false;
+        };
+        self.viewer = Some(Viewer::new(generation, pixels.clone()));
+        self.image_hover = false;
+        self.scroller.cancel();
+        self.clear_link_hover();
+        self.ime.reset();
+        self.show_cursor_after_typing();
+        self.sync_cursor();
+        self.request_content_redraw();
+        true
+    }
+
+    pub(super) fn viewer_event(&mut self, event: &WindowEvent) -> bool {
+        let Some(view) = self.viewer.as_mut() else {
+            return false;
+        };
+        match event {
+            WindowEvent::Focused(false) => {
+                view.dragging = false;
+                view.click = None;
+                return false;
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+                return true;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let last = std::mem::replace(&mut self.mouse_position, *position);
+                if !view.dragging {
+                    return true;
+                }
+                if view.click.is_some_and(|(_, start)| {
+                    (start.x - position.x).hypot(start.y - position.y) > 5.
+                }) {
+                    view.click = None;
+                }
+                view.pan[0] += (position.x - last.x) as f32;
+                view.pan[1] += (position.y - last.y) as f32;
+                view.constrain();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 80.,
+                };
+                if lines == 0. {
+                    return true;
+                }
+                view.zoom_at(1.15_f32.powf(lines), self.mouse_position);
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state.is_pressed() {
+                    let ms = self.config.terminal.click_repeat_interval;
+                    view.press(
+                        self.mouse_position,
+                        Duration::from_millis(u64::from(if ms == 0 {
+                            selection_click_interval()
+                        } else {
+                            ms
+                        })),
+                    );
+                } else {
+                    view.dragging = false;
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if *is_synthetic {
+                    return true;
+                }
+                if !event.state.is_pressed() {
+                    // A modifier pressed before opening still belongs to the PTY.
+                    return self.consumed_keys.remove(&event.physical_key).is_some();
+                }
+                if event.repeat {
+                    return true;
+                }
+                self.consumed_keys.insert(event.physical_key, true);
+                if event.logical_key == NamedKey::Escape {
+                    self.viewer = None;
+                    self.update_resize_cursor(self.mouse_position);
+                    self.refresh_link_hover();
+                }
+            }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::DroppedFile(_)
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::Touch(_)
+            | WindowEvent::PinchGesture { .. } => return true,
+            _ => return false,
+        }
+        self.sync_cursor();
+        self.request_content_redraw();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::kitty::graphics_command::Format;
+
+    fn viewer() -> Viewer {
+        Viewer::new(
+            7,
+            ImagePixels {
+                width: 400,
+                height: 200,
+                format: Format::Gray,
+                data: vec![0; 80000].into(),
+            },
+        )
+    }
+
+    #[test]
+    fn fit_tracks_window_but_actual_size_survives_resize() {
+        let mut view = viewer();
+        let frame = view.frame(PhysicalSize::new(200, 240), 20);
+        assert_eq!(frame.viewer.unwrap().dst, [0., 50., 200., 100.]);
+        let point = PhysicalPosition::new(100., 100.);
+        for _ in 0..2 {
+            view.press(point, Duration::from_secs(1));
+        }
+        let frame = view.frame(PhysicalSize::new(500, 340), 20);
+        assert_eq!(frame.viewer.unwrap().dst, [50., 50., 400., 200.]);
+        assert_eq!(frame.viewer.unwrap().clip.height, 300);
+    }
+
+    #[test]
+    fn zoom_preserves_pointer_and_pan_stops_at_edges() {
+        let mut view = viewer();
+        let size = PhysicalSize::new(200, 140);
+        view.frame(size, 20);
+        view.zoom_at(2., PhysicalPosition::new(50., 25.));
+        assert_eq!(
+            view.frame(size, 20).viewer.unwrap().dst,
+            [-50., -25., 400., 200.]
+        );
+        view.pan = [-999., 999.];
+        assert_eq!(
+            view.frame(size, 20).viewer.unwrap().dst,
+            [-200., 0., 400., 200.]
+        );
+        view.zoom_at(0.25, PhysicalPosition::new(50., 25.));
+        assert_eq!(view.pan, [0.; 2]);
+    }
+}

@@ -1187,7 +1187,10 @@ impl Renderer {
             &self.device,
             &self.command_list,
             frame_images,
-            std::iter::once(state),
+            state
+                .image_pixels()
+                .iter()
+                .map(|(&id, pixels)| (id, pixels)),
         )?;
         self.text.upload_atlases(
             &self.command_list,
@@ -1372,7 +1375,7 @@ impl Renderer {
             panes
                 .iter()
                 .filter(|pane| !pane.rect.intersection(surface).is_empty())
-                .map(|pane| pane.state),
+                .flat_map(PaneFrame::image_sources),
         )?;
         self.text.upload_atlases(
             &self.command_list,
@@ -1382,6 +1385,7 @@ impl Renderer {
 
         self.record_render_stats(now, &build, instances_uploaded);
 
+        let pane_count = panes.iter().filter(|pane| pane.viewer.is_none()).count();
         let trail_pane = panes
             .iter()
             .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none());
@@ -1444,7 +1448,11 @@ impl Renderer {
             }
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
-            let pane_tint = self.options.tint.unwrap_or(pane_bg);
+            let pane_tint = if pane.viewer.is_some() {
+                [10, 12, 16]
+            } else {
+                self.options.tint.unwrap_or(pane_bg)
+            };
             let pane_opacity = pane.background_opacity(opacity);
             let isolated = self
                 .compositor
@@ -1473,7 +1481,10 @@ impl Renderer {
                 .with_shared(pane.shared)
                 .place((pane.state.cols, pane.state.rows), pane.font_scale);
             let mut clip = placement.clip;
-            let grid_origin = if let Some([x, y]) = pane.font_origin {
+            let grid_origin = if let Some(viewer) = pane.viewer {
+                clip = surface;
+                [cell.0 as f32, (viewer.clip.height + cell.1 / 2) as f32]
+            } else if let Some([x, y]) = pane.font_origin {
                 let x = pane.rect.x as f32 + x;
                 let y = pane.rect.y as f32 + y;
                 clip.width = clip
@@ -1533,15 +1544,19 @@ impl Renderer {
                 None
             };
 
-            let image_draws = ImageDraws::new(
-                pane.state,
-                surface,
-                self.text.scissor(),
-                grid_origin,
-                pane.font_scale,
-                draw.cell_size,
-                scroll_offset,
-            );
+            let image_draws = if let Some(viewer) = pane.viewer {
+                ImageDraws::viewer(viewer, surface)
+            } else {
+                ImageDraws::new(
+                    pane.state,
+                    surface,
+                    self.text.scissor(),
+                    grid_origin,
+                    pane.font_scale,
+                    draw.cell_size,
+                    scroll_offset,
+                )
+            };
             let draw_images = |layer| {
                 self.images
                     .draw(&self.command_list, frame_images, &image_draws, layer);
@@ -1570,10 +1585,11 @@ impl Renderer {
             self.text
                 .draw_foreground_range(&self.command_list, &draw.batch_range);
             draw_images(ImageLayer::AboveText);
-            let dim = self
-                .config
-                .splits
-                .overlay(pane.focused, panes.len(), pane_bg);
+            let dim = self.config.splits.overlay(
+                pane.focused || pane.viewer.is_some(),
+                pane_count,
+                pane_bg,
+            );
             if let Some(compositor) = isolated {
                 let dim = dim.map_or([0.0; 4], |[r, g, b, alpha]| {
                     premultiplied([r, g, b], f32::from(alpha) / 255.0)

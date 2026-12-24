@@ -1499,6 +1499,13 @@ impl Config {
                 )?;
             }
             "mouse-reporting" => self.terminal.mouse_reporting = bool_value(value, true)?,
+            "image-click" => {
+                self.terminal.image_click = or_default(
+                    value,
+                    terminal::ImageClick::Primary,
+                    terminal::ImageClick::parse,
+                )?;
+            }
             "click-repeat-interval" => {
                 self.terminal.click_repeat_interval = or_default(value, 0, value::parse_u32)?;
             }

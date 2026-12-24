@@ -54,9 +54,9 @@ impl ImagePipeline {
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         frame: &mut FrameImages,
-        states: impl Iterator<Item = &'a RenderState>,
+        sources: impl Iterator<Item = (u64, &'a ImagePixels)>,
     ) -> Result<()> {
-        let sources: HashMap<_, _> = states.flat_map(RenderState::image_pixels).collect();
+        let sources: HashMap<_, _> = sources.collect();
         if sources.is_empty() {
             return Ok(());
         }
@@ -86,7 +86,7 @@ impl ImagePipeline {
         }
         let heap = frame.heap.as_ref().expect("image descriptor heap is ready");
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-        for (slot, (&generation, pixels)) in sources.into_iter().enumerate() {
+        for (slot, (generation, pixels)) in sources.into_iter().enumerate() {
             let resource = if let Some(texture) = self.resident.get(&generation) {
                 texture.resource.clone()
             } else {
@@ -171,6 +171,36 @@ pub(super) struct ImageDraws {
 }
 
 impl ImageDraws {
+    pub(super) fn viewer(image: crate::renderer::ViewerImage<'_>, surface: SurfaceRect) -> Self {
+        let width = image.pixels.width as f32;
+        let height = image.pixels.height as f32;
+        let viewport = D3D12_VIEWPORT {
+            Width: surface.width as f32,
+            Height: surface.height as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let mut constants = [0.0; CONSTANT_COUNT as usize];
+        constants[..4].copy_from_slice(&image.dst);
+        constants[6..12].copy_from_slice(&[
+            width,
+            height,
+            2.0 / viewport.Width,
+            -2.0 / viewport.Height,
+            1.0 / width,
+            1.0 / height,
+        ]);
+        Self {
+            clip: super::quad::scissor(image.clip),
+            viewport,
+            quads: vec![ImageQuad {
+                generation: image.generation,
+                layer: ImageLayer::AboveText,
+                constants,
+            }],
+        }
+    }
+
     pub(super) fn new(
         state: &RenderState,
         surface: SurfaceRect,

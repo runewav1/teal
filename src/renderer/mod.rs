@@ -95,6 +95,15 @@ impl SurfaceRect {
         }
     }
 }
+/// Full image in window coordinates, independent of the source grid.
+#[derive(Clone, Copy)]
+pub struct ViewerImage<'a> {
+    pub generation: u64,
+    pub pixels: &'a crate::terminal::render::ImagePixels,
+    pub dst: [f32; 4],
+    pub clip: SurfaceRect,
+}
+
 /// One pane to draw in a multi-pane frame.
 #[derive(Clone, Copy)]
 pub struct PaneFrame<'a> {
@@ -108,6 +117,8 @@ pub struct PaneFrame<'a> {
     pub viewport_generation: u64,
     /// Terminal render state.
     pub state: &'a crate::terminal::render::RenderState,
+    /// Only set on the topmost image viewer layer.
+    pub viewer: Option<ViewerImage<'a>>,
     /// [`crate::session::Session::render_generation`] for this pane.
     pub generation: u64,
     /// Destination rectangle in surface pixels.
@@ -147,6 +158,16 @@ pub struct PaneFrame<'a> {
 }
 
 impl PaneFrame<'_> {
+    pub(crate) fn image_sources(
+        &self,
+    ) -> impl Iterator<Item = (u64, &crate::terminal::render::ImagePixels)> {
+        self.state
+            .image_pixels()
+            .iter()
+            .map(|(&id, pixels)| (id, pixels))
+            .chain(self.viewer.map(|image| (image.generation, image.pixels)))
+    }
+
     pub(crate) fn border_widths(&self) -> [f32; 4] {
         border_widths(self.border[3], self.shared)
     }

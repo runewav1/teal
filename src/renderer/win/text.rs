@@ -2715,6 +2715,7 @@ fn cached_pane_updates_block_cursor_when_the_grid_is_clean() {
             id: 1,
             viewport_generation: 0,
             state: &state,
+            viewer: None,
             generation: index as u64,
             rect: SurfaceRect::default(),
             z_index: 0,

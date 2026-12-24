@@ -32,6 +32,22 @@ pub(super) struct ImageDraws {
 }
 
 impl ImageDraws {
+    pub(super) fn viewer(image: crate::renderer::ViewerImage<'_>) -> Self {
+        let width = image.pixels.width as f32;
+        let height = image.pixels.height as f32;
+        Self {
+            clip: image.clip,
+            quads: vec![ImageQuad {
+                generation: image.generation,
+                layer: ImageLayer::AboveText,
+                dst: image.dst,
+                src: [0.0, 0.0, width, height],
+                texel: [1.0 / width, 1.0 / height],
+                alpha: 1.0,
+            }],
+        }
+    }
+
     /// Collect one pane's image quads, mirroring the DX12 placement math.
     ///
     /// `grid_origin` is the unscrolled grid origin; `scroll_offset` is already

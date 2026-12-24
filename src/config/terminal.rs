@@ -43,6 +43,18 @@ flags_struct! {
 }
 
 config_enum! {
+    /// Modifier for opening the image under the pointer.
+    pub enum ImageClick {
+        #[default]
+        Primary = "primary",
+        Ctrl = "ctrl",
+        Super = "super",
+        CtrlShift = "ctrl-shift",
+        Disabled = "disabled",
+    }
+}
+
+config_enum! {
     /// Whether the running program can see the shift modifier with mouse
     /// events.
     ///
@@ -327,6 +339,8 @@ pub struct TerminalConfig {
     pub click_repeat_interval: u32,
     /// `mouse-shift-capture`.
     pub mouse_shift_capture: MouseShiftCapture,
+    /// `image-click`.
+    pub image_click: ImageClick,
     /// `mouse-reporting`.
     pub mouse_reporting: bool,
     /// `selection-clear-on-typing`.
@@ -400,6 +414,7 @@ impl Default for TerminalConfig {
             middle_click_action: MiddleClickAction::PrimaryPaste,
             click_repeat_interval: 0,
             mouse_shift_capture: MouseShiftCapture::False,
+            image_click: ImageClick::Primary,
             mouse_reporting: true,
             selection_clear_on_typing: true,
             selection_clear_on_copy: false,

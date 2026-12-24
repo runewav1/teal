@@ -40,6 +40,7 @@ use crate::workspace::{self, CloseResult, ContentLayout, PaneId, RectPx, TabId, 
 mod drag_out;
 mod file_drop;
 pub(crate) mod pane_spawn;
+mod viewer;
 
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
@@ -502,6 +503,8 @@ struct App {
     mouse_position: PhysicalPosition<f64>,
     file_drag: file_drop::Drag,
     link_hover: Option<LinkHover>,
+    viewer: Option<viewer::Viewer>,
+    image_hover: bool,
     link_press: Option<LinkPress>,
     /// The pane that owns the held left button during local text selection.
     selection_pane: Option<PaneId>,
@@ -645,6 +648,8 @@ impl App {
             // a window created under the pointer.
             cursor_inside: true,
             link_hover: None,
+            viewer: None,
+            image_hover: false,
             link_press: None,
             cursor_icon: CursorIcon::Default,
             ime: ime::State::new(),
@@ -1209,7 +1214,11 @@ impl App {
         else {
             return;
         };
-        let icon = if self.link_hover.as_ref().is_some_and(|hover| hover.openable) {
+        let icon = if let Some(viewer) = &self.viewer {
+            viewer.cursor()
+        } else if self.image_hover {
+            CursorIcon::ZoomIn
+        } else if self.link_hover.as_ref().is_some_and(|hover| hover.openable) {
             CursorIcon::Pointer
         } else {
             cursor::cursor_icon(
@@ -1336,7 +1345,7 @@ impl App {
         ))
     }
 
-    fn link_pointer(&self) -> Option<(PaneId, Coordinate)> {
+    fn grid_pointer(&self) -> Option<(PaneId, [u32; 2], [u32; 2])> {
         if !self.focused
             || !self.cursor_inside
             || self.hover_resize
@@ -1344,7 +1353,7 @@ impl App {
             || self.window_resize.is_some()
             || self.selection_pane.is_some()
             || self.pane_motion_active()
-            || !(self.config.link_osc8 || self.config.link_url)
+            || self.viewer.is_some()
         {
             return None;
         }
@@ -1354,13 +1363,31 @@ impl App {
         let session = workspace.session(id)?;
         let (rect, geometry) = self.mouse_geometry(session, id)?;
         let (cols, rows) = session.grid_size();
-        let x = x.checked_sub(rect.x)?.checked_sub(geometry.padding.left)? / geometry.cell.width;
+        let x = x.checked_sub(rect.x)?.checked_sub(geometry.padding.left)?;
         let y = y.checked_sub(rect.y)?.checked_sub(geometry.padding.top)?;
-        if x >= u32::from(cols) || y / geometry.cell.height >= u32::from(rows) {
+        if x / geometry.cell.width >= u32::from(cols) || y / geometry.cell.height >= u32::from(rows)
+        {
             return None;
         }
-        let y = y.saturating_add(session.scroll_offset_px()) / geometry.cell.height;
-        Some((id, Coordinate { x: x as u16, y }))
+        Some((
+            id,
+            [x, y.saturating_add(session.scroll_offset_px())],
+            [geometry.cell.width, geometry.cell.height],
+        ))
+    }
+
+    fn link_pointer(&self) -> Option<(PaneId, Coordinate)> {
+        if !(self.config.link_osc8 || self.config.link_url) {
+            return None;
+        }
+        let (id, [x, y], [width, height]) = self.grid_pointer()?;
+        Some((
+            id,
+            Coordinate {
+                x: (x / width) as u16,
+                y: y / height,
+            },
+        ))
     }
 
     fn link_gesture_pointer(&self) -> Option<(PaneId, Coordinate)> {
@@ -1398,14 +1425,20 @@ impl App {
     }
 
     fn refresh_link_hover(&mut self) -> bool {
-        let target = self.link_gesture_pointer();
-        let mut changed = false;
+        let image = self.image_pointer().is_some();
+        let mut changed = self.image_hover != image;
+        self.image_hover = image;
+        let target = if image {
+            None
+        } else {
+            self.link_gesture_pointer()
+        };
         if self
             .link_hover
             .as_ref()
             .is_some_and(|old| target.is_none_or(|(id, _)| id != old.pane))
         {
-            changed = self.clear_link_hover();
+            changed |= self.clear_link_hover();
         }
         if let Some((pane, point)) = target
             && let Some(session) = self.workspace.as_mut().and_then(|w| w.session_mut(pane))
@@ -3019,6 +3052,7 @@ impl App {
             return;
         };
         self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
+        self.viewer = None;
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             self.detached_size = Some(size);
@@ -3240,6 +3274,9 @@ impl ApplicationHandler<SessionEvent> for App {
         {
             return;
         }
+        if self.viewer_event(&event) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => self.detach_window(event_loop),
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -3455,7 +3492,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
                 if button == mouse::Button::Left
                     && state == ElementState::Pressed
-                    && self.handle_link_button(state)
+                    && (self.open_image() || self.handle_link_button(state))
                 {
                     return;
                 }
@@ -3756,7 +3793,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // A hold has no complete frame. Presenting the last snapshot
                 // would spend a refresh slot and advance the pacing clock, so
                 // defer until the release wakeup requests the redraw.
-                if self.all_panes_held() {
+                if self.viewer.is_none() && self.all_panes_held() {
                     self.content_redraw = false;
                     return;
                 }
@@ -3891,6 +3928,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         id: pane.id.get(),
                         viewport_generation: session.viewport_generation(),
                         state: session.render_state(),
+                        viewer: None,
                         generation: session.render_generation(),
                         rect: surface_rect(pane.rect),
                         layout_size: [target.rect.width, target.rect.height],
@@ -3933,6 +3971,7 @@ impl ApplicationHandler<SessionEvent> for App {
                         id: exit.pane.id.get(),
                         viewport_generation: 0,
                         state: &exit.pane.state,
+                        viewer: None,
                         generation: exit.pane.generation,
                         rect: surface_rect(rect),
                         layout_size: [exit.layout.rect.width, exit.layout.rect.height],
@@ -3960,6 +3999,9 @@ impl ApplicationHandler<SessionEvent> for App {
                         scroll_offset: exit.pane.scroll_offset,
                         focused,
                     });
+                }
+                if let Some(viewer) = &mut self.viewer {
+                    panes.push(viewer.frame(size, renderer.cell_size().1));
                 }
                 let bg = self.config.colors.background;
                 let clear_rgb = [bg.r, bg.g, bg.b];

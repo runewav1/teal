@@ -423,6 +423,7 @@ impl Renderer {
             id: 0,
             viewport_generation: 0,
             state,
+            viewer: None,
             generation,
             rect,
             layout_size: [rect.width, rect.height],
@@ -494,10 +495,10 @@ impl Renderer {
         let image_sources: HashMap<u64, &ImagePixels> = panes
             .iter()
             .filter(|pane| !pane.rect.intersection(surface).is_empty())
-            .flat_map(|pane| pane.state.image_pixels())
-            .map(|(generation, pixels)| (*generation, pixels))
+            .flat_map(PaneFrame::image_sources)
             .collect();
 
+        let pane_count = panes.iter().filter(|pane| pane.viewer.is_none()).count();
         let trail_pane = panes
             .iter()
             .find(|pane| pane.focused && !pane.moving && pane.font_origin.is_none());
@@ -566,7 +567,10 @@ impl Renderer {
                 (pane.state.cols, pane.state.rows),
                 pane.font_scale,
             );
-            let grid_origin = if let Some([x, y]) = pane.font_origin {
+            let grid_origin = if let Some(viewer) = pane.viewer {
+                clip = surface;
+                [cell.0 as f32, (viewer.clip.height + cell.1 / 2) as f32]
+            } else if let Some([x, y]) = pane.font_origin {
                 let x = pane.rect.x as f32 + x;
                 let y = pane.rect.y as f32 + y;
                 clip.width = clip
@@ -592,15 +596,19 @@ impl Renderer {
             let origin = [grid_origin[0], grid_origin[1] - scroll_offset];
             let clip = clip.intersection(pane.rect);
 
-            image_plans.push(image::ImageDraws::new(
-                pane.state,
-                surface,
-                clip,
-                grid_origin,
-                pane.font_scale,
-                draw.cell_size,
-                scroll_offset,
-            ));
+            image_plans.push(if let Some(viewer) = pane.viewer {
+                image::ImageDraws::viewer(viewer)
+            } else {
+                image::ImageDraws::new(
+                    pane.state,
+                    surface,
+                    clip,
+                    grid_origin,
+                    pane.font_scale,
+                    draw.cell_size,
+                    scroll_offset,
+                )
+            });
 
             let trail_quad = if pane.focused
                 && !pane.moving
@@ -640,7 +648,11 @@ impl Renderer {
             let pane_opacity = pane.background_opacity(opacity);
             let bg = pane.state.colors.background;
             let pane_bg = [bg.r, bg.g, bg.b];
-            let pane_tint = self.options.tint.unwrap_or(pane_bg);
+            let pane_tint = if pane.viewer.is_some() {
+                [10, 12, 16]
+            } else {
+                self.options.tint.unwrap_or(pane_bg)
+            };
             let composited = force_composite || pane.is_composited(opacity);
             let tint = (pane.floating || pane.moving || pane_tint != window_tint || composited)
                 .then_some((pane_tint, pane_opacity));
@@ -657,10 +669,11 @@ impl Renderer {
                 pane.scroll_offset,
                 cell.1,
             );
-            let dim = self
-                .config
-                .splits
-                .overlay(pane.focused, panes.len(), pane_bg);
+            let dim = self.config.splits.overlay(
+                pane.focused || pane.viewer.is_some(),
+                pane_count,
+                pane_bg,
+            );
             let composite = composited.then(|| PaneComposite {
                 // The forced path borrows the configured floating blur so a
                 // headless dump exercises the blur passes too.

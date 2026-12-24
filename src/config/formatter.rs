@@ -710,6 +710,7 @@ fn write_all(config: &Config) -> String {
     )
     .ok();
     writeln!(out, "mouse-reporting = {}", config.terminal.mouse_reporting).ok();
+    writeln!(out, "image-click = {}", config.terminal.image_click).ok();
     writeln!(
         out,
         "selection-clear-on-typing = {}",
