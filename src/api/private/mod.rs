@@ -7,6 +7,8 @@
 mod actions;
 mod inspection;
 mod terminal;
+mod viewer;
+pub(crate) use viewer::{ImageSource, ViewerChange, ViewerState};
 mod workspace;
 
 pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission};
@@ -27,6 +29,7 @@ use crate::workspace::{PaneId, Workspace};
 /// A state change resolved against a snapshot, to be applied by the owner
 /// event loop before the public call returns.
 pub(crate) enum Mutation {
+    Viewer(ViewerChange),
     Terminal(PaneId, TerminalChange),
     Action(Action),
     FocusPane(PaneId),
@@ -81,6 +84,7 @@ type AvailableInit<'a> = RefCell<Option<Box<dyn FnOnce() -> Vec<String> + 'a>>>;
 /// Terminal discovery and action availability are lazy because API discovery
 /// must be able to answer from schemas without touching live panes.
 pub(crate) struct Owner<'a> {
+    pub(crate) viewer: ViewerState,
     workspace: Option<&'a Workspace>,
     renderer: bool,
     terminals: OnceCell<Vec<TerminalRef<'a>>>,
@@ -97,6 +101,7 @@ impl<'a> Owner<'a> {
         available: impl FnOnce() -> Vec<String> + 'a,
     ) -> Self {
         Self {
+            viewer: ViewerState::default(),
             workspace,
             renderer,
             terminals: OnceCell::new(),

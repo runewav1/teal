@@ -504,6 +504,7 @@ struct App {
     file_drag: file_drop::Drag,
     link_hover: Option<LinkHover>,
     viewer: Option<viewer::Viewer>,
+    viewer_loader: viewer::Loader,
     viewer_presented: bool,
     image_hover: bool,
     link_press: Option<LinkPress>,
@@ -650,6 +651,7 @@ impl App {
             cursor_inside: true,
             link_hover: None,
             viewer: None,
+            viewer_loader: Default::default(),
             viewer_presented: false,
             image_hover: false,
             link_press: None,
@@ -1858,7 +1860,7 @@ impl App {
             let renderer = self.renderer.is_some();
             let mut pending = None;
             let value = {
-                let owner = crate::api::private::Owner::new(
+                let mut owner = crate::api::private::Owner::new(
                     Some(workspace),
                     renderer,
                     || crate::api::private::workspace_terminals(workspace),
@@ -1874,6 +1876,7 @@ impl App {
                         )
                     },
                 );
+                owner.viewer = self.viewer_state();
                 query.resolve(&owner, &mut pending)?
             };
             // Dispatch after releasing the API's immutable workspace snapshot.
@@ -1895,6 +1898,7 @@ impl App {
         let workspace = self.workspace.as_mut().context("Teal is not ready")?;
         let before = workspace.focused_id();
         match change {
+            Mutation::Viewer(change) => return self.change_viewer(change),
             Mutation::Terminal(id, change) => {
                 change.apply(workspace.session_mut(id).context("pane no longer exists")?)?;
                 if let Some(window) = &self.window {
@@ -3055,6 +3059,7 @@ impl App {
         };
         self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
         self.viewer = None;
+        self.viewer_loader.cancel();
         self.viewer_presented = false;
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
@@ -3138,6 +3143,7 @@ impl ApplicationHandler<SessionEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.finish_viewer_load();
         self.finish_file_drop();
         self.desktop_drag.pump();
         self.dispatch_drag();
@@ -3245,6 +3251,7 @@ impl ApplicationHandler<SessionEvent> for App {
             }
             SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {
+                self.finish_viewer_load();
                 let result = if Instant::now() >= request.expires_at {
                     Err(anyhow::anyhow!("action request expired"))
                 } else {
@@ -3783,6 +3790,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.finish_viewer_load();
                 let Some(window) = self.window.as_ref() else {
                     return;
                 };

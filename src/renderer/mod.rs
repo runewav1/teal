@@ -96,6 +96,7 @@ impl SurfaceRect {
     }
 }
 /// One independently cached texture in a viewer resolution level.
+#[derive(Clone)]
 pub struct ViewerTile {
     pub generation: u64,
     pub pixels: crate::terminal::render::ImagePixels,

@@ -8,7 +8,11 @@ use crate::terminal::terminal::{Options, Terminal};
 use winit::event::MouseButton;
 use winit::keyboard::NamedKey;
 mod export;
+mod levels;
+mod load;
 use export::Export;
+use levels::Level;
+pub(super) use load::Loader;
 
 struct Zoom {
     timeline: Timeline,
@@ -17,8 +21,8 @@ struct Zoom {
 }
 
 pub(super) struct Viewer {
-    tiles: Vec<ViewerTile>,
-    pixels: ImagePixels,
+    pixels: Level,
+    previews: Vec<Level>,
     clip: SurfaceRect,
     zoom: Option<f32>,
     motion: Option<Zoom>,
@@ -32,13 +36,9 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
-    fn new(generation: u64, pixels: ImagePixels) -> Self {
+    fn new(pixels: Level, previews: Vec<Level>) -> Self {
         Self {
-            tiles: vec![ViewerTile {
-                generation,
-                pixels: pixels.clone(),
-                origin: [0, 0],
-            }],
+            previews,
             pixels,
             clip: SurfaceRect::default(),
             zoom: None,
@@ -95,7 +95,7 @@ impl Viewer {
             .motion
             .as_ref()
             .map_or(self.scale(), |m| m.scale.sample(1.)[0] as f32);
-        let target = (target * 1.15_f32.powf(lines)).clamp(0.001, 65536.);
+        let target = (target * 1.15_f32.powf(lines)).clamp(0.000001, 65536.);
         self.motion = Timeline::new(now, duration).map(|timeline| Zoom {
             timeline,
             anchor,
@@ -209,13 +209,19 @@ impl Viewer {
             w,
             h,
         ];
+        let level = self
+            .previews
+            .iter()
+            .rev()
+            .find(|level| level.width as f32 >= w && level.height as f32 >= h)
+            .unwrap_or(&self.pixels);
         PaneFrame {
             id: u64::MAX,
             viewport_generation: 0,
             state: &self.footer,
             viewer: Some(ViewerImage {
-                tiles: &self.tiles,
-                level_size: [self.pixels.width, self.pixels.height],
+                tiles: &level.tiles,
+                level_size: [level.width, level.height],
                 dst,
                 clip: self.clip,
             }),
@@ -270,7 +276,22 @@ impl App {
         let Some((generation, pixels)) = self.image_pointer() else {
             return false;
         };
-        self.viewer = Some(Viewer::new(generation, pixels.clone()));
+        self.show_image(Viewer::new(
+            Level::inline(generation, pixels.clone()),
+            Vec::new(),
+        ));
+        true
+    }
+
+    fn show_image(&mut self, mut view: Viewer) {
+        self.viewer_loader.cancel();
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            view.clip.width = size.width;
+            view.clip.height = size.height;
+        }
+        self.viewer = Some(view);
+        self.hover_resize = false;
         self.image_hover = false;
         self.scroller.cancel();
         self.clear_link_hover();
@@ -278,10 +299,32 @@ impl App {
         self.show_cursor_after_typing();
         self.sync_cursor();
         self.request_content_redraw();
-        true
+    }
+
+    fn close_viewer(&mut self) {
+        self.viewer_loader.cancel();
+        self.viewer = None;
+        self.update_resize_cursor(self.mouse_position);
+        self.refresh_link_hover();
+        self.sync_cursor();
     }
 
     pub(super) fn viewer_event(&mut self, event: &WindowEvent) -> bool {
+        if self.viewer.is_none()
+            && self.viewer_loader.loading()
+            && let WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = event
+            && event.logical_key == NamedKey::Escape
+            && event.state.is_pressed()
+            && !event.repeat
+        {
+            self.consumed_keys.insert(event.physical_key, true);
+            self.viewer_loader.cancel();
+            return true;
+        }
         let Some(view) = self.viewer.as_mut() else {
             return false;
         };
@@ -363,9 +406,7 @@ impl App {
                 }
                 self.consumed_keys.insert(event.physical_key, true);
                 if event.logical_key == NamedKey::Escape {
-                    self.viewer = None;
-                    self.update_resize_cursor(self.mouse_position);
-                    self.refresh_link_hover();
+                    self.close_viewer();
                 } else if self.modifiers == ModifiersState::CONTROL
                     && let Some(key) = event.logical_key.to_text()
                 {
@@ -397,13 +438,16 @@ mod tests {
 
     fn viewer() -> Viewer {
         Viewer::new(
-            7,
-            ImagePixels {
-                width: 400,
-                height: 200,
-                format: Format::Gray,
-                data: vec![0; 80000].into(),
-            },
+            Level::inline(
+                7,
+                ImagePixels {
+                    width: 400,
+                    height: 200,
+                    format: Format::Gray,
+                    data: vec![0; 80000].into(),
+                },
+            ),
+            Vec::new(),
         )
     }
 
@@ -425,11 +469,11 @@ mod tests {
     #[test]
     fn only_visible_tiles_are_uploaded_and_drawn() {
         let mut view = viewer();
-        view.tiles[0].pixels.width = 200;
-        view.tiles.push(ViewerTile {
+        view.pixels.tiles[0].pixels.width = 200;
+        view.pixels.tiles.push(ViewerTile {
             generation: 8,
             origin: [200, 0],
-            pixels: view.tiles[0].pixels.clone(),
+            pixels: view.pixels.tiles[0].pixels.clone(),
         });
         view.zoom = Some(1.);
         view.pan = [-100., 0.];

@@ -1,6 +1,5 @@
 //! Export the retained frame, independent of the current zoom or crop.
-use super::ImagePixels;
-use crate::terminal::kitty::graphics_pixel::rgba_from_format;
+use super::Level;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -10,8 +9,8 @@ pub(super) enum Export {
 }
 
 impl Export {
-    pub(super) fn run(self, pixels: ImagePixels) -> Result<()> {
-        let rgba = rgba_from_format(pixels.format, &pixels.data);
+    pub(super) fn run(self, pixels: Level) -> Result<()> {
+        let rgba = pixels.rgba();
         match self {
             Self::Copy => {
                 let mut clipboard = arboard::Clipboard::new()?;

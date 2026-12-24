@@ -9,6 +9,7 @@ mod inspection;
 mod methods;
 mod protocol;
 mod resources;
+mod viewer;
 mod workspace;
 
 pub(crate) use protocol::{ENDPOINT_ENV, Operation, PREFIX, Query};
@@ -21,7 +22,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 7;
+pub(super) const API_REVISION: u32 = 8;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {
@@ -89,6 +90,7 @@ impl Query {
             if self.operation != Operation::Read {
                 registry.workspace_methods(owner, workspace, pending)?;
                 registry.action_methods(owner, self.token, pending)?;
+                registry.viewer_methods(owner, pending)?;
             }
         }
         registry.finish()

@@ -150,6 +150,10 @@ impl<'a> TerminalRef<'a> {
         self.session.is_remote_viewer()
     }
 
+    pub(crate) fn cwd(&self) -> Option<PathBuf> {
+        self.session.cwd()
+    }
+
     pub(crate) fn is_connecting(&self) -> bool {
         self.session.ssh_pending || self.session.ssh_prompt.is_some()
     }
