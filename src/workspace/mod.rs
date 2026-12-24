@@ -147,6 +147,8 @@ pub struct Tab {
 pub struct Workspace {
     /// Physical pixels between tiled panes, updated with the window scale.
     pub(crate) gap: u32,
+    /// Physical width contributed by a pair of adjacent tiled borders.
+    pub(crate) shared_border: u32,
     panes: HashMap<PaneId, Pane>,
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -178,6 +180,7 @@ impl Workspace {
         );
         Self {
             gap: 0,
+            shared_border: 0,
             panes,
             tabs: vec![Tab {
                 id: tab_id,

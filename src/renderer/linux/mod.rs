@@ -70,6 +70,7 @@ pub(super) struct PanePlan {
 pub(super) struct PaneComposite {
     pub(super) replaces_clear: bool,
     pub(super) border: [f32; 4],
+    pub(super) border_widths: [f32; 4],
     pub(super) blur: BackdropBlur,
     /// Corner radii for the rounded mask, in physical pixels.
     pub(super) radii: [f32; 4],
@@ -321,6 +322,7 @@ impl Renderer {
 
     pub(crate) fn grid_fit(&self, rect: SurfaceRect, cell: (u32, u32)) -> GridFit {
         GridFit {
+            shared: Insets::default(),
             rect,
             padding: self.padding,
             balance: self.config.padding_balance,
@@ -431,6 +433,7 @@ impl Renderer {
             backdrop_blur: 0.0,
             corner_radius: 0.0,
             border: [0.0; 4],
+            shared: Insets::default(),
             moving: false,
             opacity: 1.0,
             font_size: None,
@@ -555,6 +558,7 @@ impl Renderer {
                 },
                 cell,
             );
+            let fit = fit.with_shared(pane.shared);
             let placement = fit.place((pane.state.cols, pane.state.rows), pane.font_scale);
             let mut clip = self.placed_clip(
                 fit,
@@ -668,6 +672,7 @@ impl Renderer {
                 replaces_clear: pane.replaces_clear() && !force_composite,
                 radii: [pane.corner_radius; 4],
                 border: pane.border,
+                border_widths: pane.border_widths(),
                 opacity: pane.opacity,
                 layer_dim: dim,
             });

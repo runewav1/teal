@@ -128,6 +128,8 @@ pub struct PaneFrame<'a> {
     pub corner_radius: f32,
     /// Normalized sRGB and physical stroke width, drawn inside the mask.
     pub border: [f32; 4],
+    /// Space returned to the grid where a neighbor shares the stroke.
+    pub shared: Insets,
     /// Whether the workspace is presenting an animated layout.
     pub moving: bool,
     /// Opacity of the complete pane during presentation, independent of its material.
@@ -145,6 +147,10 @@ pub struct PaneFrame<'a> {
 }
 
 impl PaneFrame<'_> {
+    pub(crate) fn border_widths(&self) -> [f32; 4] {
+        border_widths(self.border[3], self.shared)
+    }
+
     /// Effective background opacity, including a floating pane's override.
     pub fn background_opacity(&self, window_opacity: f32) -> f32 {
         let floating = self
@@ -178,6 +184,10 @@ impl PaneFrame<'_> {
             BackdropBlur::default()
         }
     }
+}
+
+pub(crate) fn border_widths(width: f32, shared: Insets) -> [f32; 4] {
+    [shared.left, shared.top, shared.right, shared.bottom].map(|cut| (width - cut as f32).max(0.0))
 }
 
 pub(crate) fn pane_border(config: &Config, focused: bool, scale: f32) -> [f32; 4] {
@@ -326,6 +336,48 @@ pub struct Insets {
 }
 
 impl Insets {
+    /// Split a single physical stroke across adjacent tiles. The right/bottom
+    /// strokes keep the extra pixel at odd widths. Floats have no neighbors.
+    pub(crate) fn shared(
+        pane: &crate::workspace::PaneRect,
+        content: crate::workspace::RectPx,
+        width: u32,
+    ) -> Self {
+        if pane.floating {
+            return Self::default();
+        }
+        Self::shared_tile(pane.rect, content, width)
+    }
+
+    pub(crate) fn shared_tile(
+        rect: crate::workspace::RectPx,
+        content: crate::workspace::RectPx,
+        width: u32,
+    ) -> Self {
+        Self {
+            left: if rect.x > content.x {
+                width.div_ceil(2)
+            } else {
+                0
+            },
+            top: if rect.y > content.y {
+                width.div_ceil(2)
+            } else {
+                0
+            },
+            right: if rect.x + rect.width < content.x + content.width {
+                width / 2
+            } else {
+                0
+            },
+            bottom: if rect.y + rect.height < content.y + content.height {
+                width / 2
+            } else {
+                0
+            },
+        }
+    }
+
     /// Available physical pixels after reserving the configured insets.
     pub const fn available(self, rect: SurfaceRect) -> (u32, u32) {
         (
@@ -375,6 +427,7 @@ impl Insets {
 /// Physical-pixel sizing and positioning for a terminal within its pane.
 #[derive(Clone, Copy)]
 pub(crate) struct GridFit {
+    pub(crate) shared: Insets,
     pub(crate) rect: SurfaceRect,
     pub(crate) padding: Insets,
     pub(crate) balance: PaddingBalance,
@@ -382,6 +435,15 @@ pub(crate) struct GridFit {
 }
 
 impl GridFit {
+    pub(crate) fn with_shared(mut self, shared: Insets) -> Self {
+        self.shared = shared;
+        self.padding.left = self.padding.left.saturating_sub(shared.left);
+        self.padding.right = self.padding.right.saturating_sub(shared.right);
+        self.padding.top = self.padding.top.saturating_sub(shared.top);
+        self.padding.bottom = self.padding.bottom.saturating_sub(shared.bottom);
+        self
+    }
+
     pub(crate) fn grid_size(self) -> (u16, u16) {
         let (width, height) = self.padding.available(self.rect);
         (
@@ -415,20 +477,24 @@ impl GridFit {
             // within the pane. Preserve both edges on odd pixel counts.
             if available_width > 0 {
                 let remaining = self.rect.width - clip_width;
-                padding.left = remaining / 2;
+                let full = remaining + self.shared.left + self.shared.right;
+                padding.left = (full / 2).saturating_sub(self.shared.left).min(remaining);
                 padding.right = remaining - padding.left;
             }
             if available_height > 0 {
                 let remaining = self.rect.height - clip_height;
-                padding.top = remaining / 2;
+                let full = remaining + self.shared.top + self.shared.bottom;
+                padding.top = (full / 2).saturating_sub(self.shared.top).min(remaining);
                 if self.balance == PaddingBalance::True {
                     let cap = self
                         .padding
                         .left
                         .saturating_add(self.padding.right)
+                        .saturating_add(self.shared.left)
+                        .saturating_add(self.shared.right)
                         .saturating_add(scaled(self.cell.0))
                         / 2;
-                    padding.top = padding.top.min(cap);
+                    padding.top = padding.top.min(cap.saturating_sub(self.shared.top));
                 }
                 padding.bottom = remaining - padding.top;
             }
@@ -463,6 +529,7 @@ pub(crate) struct GridPlacement {
 #[test]
 fn zoom_fit_keeps_padding_and_balances_only_after_sizing_the_grid() {
     let fit = GridFit {
+        shared: Insets::default(),
         rect: SurfaceRect {
             x: 50,
             y: 20,
@@ -819,11 +886,13 @@ mod tests {
         assert!(config.diagnostics().is_empty());
         assert_eq!(pane_border(&config, false, 1.5), [0.0; 4]);
         assert_eq!(pane_border(&config, true, 1.5), [1.0, 0.0, 0.0, 3.0]);
+        assert_eq!(config.background.shared_border_px(1.5), 0);
         let padding = RendererConfig::from_config(&config).padding;
         assert_eq!(padding.left, original.left + 2);
         assert_eq!(padding.top, original.top + 2);
         assert_eq!(padding.scaled(1.5), Insets::from_config(&config, 1.5));
         config.load_str("pane:border-color = 00ff00\n", None);
+        assert_eq!(config.background.shared_border_px(1.5), 3);
         assert_eq!(pane_border(&config, false, 1.0), [0.0, 1.0, 0.0, 2.0]);
         assert_eq!(pane_border(&config, true, 1.0), [1.0, 0.0, 0.0, 2.0]);
         config.load_str("pane:focus-border-color =\n", None);
@@ -833,6 +902,120 @@ mod tests {
         );
         config.load_str("pane:border-width = 0\n", None);
         assert_eq!(Insets::from_config(&config, 1.0), original);
+    }
+
+    #[test]
+    fn shared_borders_split_the_configured_width_and_balance_padding() {
+        use crate::workspace::{PaneId, PaneRect, RectPx};
+        let content = RectPx {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 600,
+        };
+        let pane = |rect, floating| PaneRect {
+            id: PaneId::FIRST,
+            rect,
+            z: 0,
+            floating,
+        };
+        let left = pane(
+            RectPx {
+                width: 500,
+                height: 600,
+                ..content
+            },
+            false,
+        );
+        let right = pane(
+            RectPx {
+                x: 500,
+                width: 500,
+                height: 600,
+                ..content
+            },
+            false,
+        );
+        let split = |pane, width| Insets::shared(&pane, content, width);
+        assert_eq!(
+            split(left, 10),
+            Insets {
+                right: 5,
+                ..Insets::default()
+            }
+        );
+        assert_eq!(
+            split(right, 10),
+            Insets {
+                left: 5,
+                ..Insets::default()
+            }
+        );
+        assert_eq!(
+            border_widths(10.0, split(left, 10)),
+            [10.0, 10.0, 5.0, 10.0]
+        );
+        assert_eq!(
+            border_widths(10.0, split(right, 10)),
+            [5.0, 10.0, 10.0, 10.0]
+        );
+        let odd_left = split(left, 9);
+        let odd_right = split(right, 9);
+        assert_eq!(
+            border_widths(9.0, odd_left)[2] + border_widths(9.0, odd_right)[0],
+            9.0
+        );
+        assert_eq!(
+            split(pane(left.rect, true), 10),
+            Insets::default(),
+            "a float has no neighboring stroke to share"
+        );
+
+        let fit = |shared| {
+            GridFit {
+                rect: SurfaceRect {
+                    width: 500,
+                    height: 400,
+                    ..SurfaceRect::default()
+                },
+                padding: Insets {
+                    left: 10,
+                    right: 10,
+                    top: 10,
+                    bottom: 10,
+                },
+                balance: PaddingBalance::Equal,
+                cell: (10, 16),
+                shared,
+            }
+            .with_shared(shared)
+        };
+        assert_eq!(fit(split(left, 10)).grid_size(), (48, 23));
+        let left_placed = fit(split(left, 10)).place((48, 23), 1.0);
+        assert_eq!(
+            left_placed.padding,
+            Insets {
+                left: 12,
+                right: 8,
+                top: 16,
+                bottom: 16,
+            }
+        );
+        let right_placed = fit(split(right, 10)).place((48, 23), 1.0);
+        assert_eq!(
+            right_placed.padding,
+            Insets {
+                left: 7,
+                right: 13,
+                top: 16,
+                bottom: 16,
+            }
+        );
+        assert_eq!(left_placed.padding.left - 10, right_placed.padding.left - 5);
+        assert_eq!(
+            left_placed.padding.right - 5,
+            right_placed.padding.right - 10
+        );
     }
 
     #[test]

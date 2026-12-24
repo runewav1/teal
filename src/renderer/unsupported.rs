@@ -106,6 +106,7 @@ impl Renderer {
 
     pub(crate) fn grid_fit(&self, rect: SurfaceRect, cell: (u32, u32)) -> GridFit {
         GridFit {
+            shared: Insets::default(),
             rect,
             padding: self.padding_insets(),
             balance: Default::default(),

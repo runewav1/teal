@@ -28,7 +28,7 @@ use crate::config::window::WindowNewTabPosition;
 use crate::input::binding::{Action, MonitorDirection};
 use crate::input::paste;
 use crate::input::{clipboard, winit_bridge};
-use crate::renderer::{Renderer, SurfaceRect};
+use crate::renderer::{Insets, Renderer, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::modes::Mode;
 use crate::workspace::{CloseResult, ContentLayout, RectPx, Workspace};
@@ -741,7 +741,20 @@ impl Context<'_> {
         let workspace = self.workspace.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let (width, height) = renderer.cell_size();
-        let (cols, rows) = renderer.grid_size(bounds.width, bounds.height);
+        let shared = if matches!(placement, Placement::Split(_)) {
+            Insets::shared_tile(bounds, self.content_bounds()?, workspace.shared_border)
+        } else {
+            Insets::default()
+        };
+        let surface = SurfaceRect {
+            width: bounds.width,
+            height: bounds.height,
+            ..Default::default()
+        };
+        let (cols, rows) = renderer
+            .grid_fit(surface, (width, height))
+            .with_shared(shared)
+            .grid_size();
         Some(Launch {
             tab: workspace.tabs()[workspace.active_tab_index()].id,
             source: workspace.focused_id(),
@@ -854,6 +867,7 @@ impl Context<'_> {
                 width: pane.rect.width,
                 height: pane.rect.height,
             };
+            let shared = Insets::shared(pane, layout.content, workspace.shared_border);
             let session = workspace.focused_mut();
             if self
                 .zoomed
@@ -875,12 +889,12 @@ impl Context<'_> {
             } else {
                 renderer.cell_size()
             };
-            let usable = renderer.padding_insets().available(surface);
+            let old_fit = renderer.grid_fit(surface, old_cell).with_shared(shared);
+            let usable = old_fit.padding.available(surface);
             if !zoom_cell_fits(old_cell, cell, usable) {
                 return;
             }
-            let old_fit = renderer.grid_fit(surface, old_cell);
-            let new_fit = renderer.grid_fit(surface, cell);
+            let new_fit = renderer.grid_fit(surface, cell).with_shared(shared);
             let before = old_fit.place(session.grid_size(), 1.0).padding;
             let after = new_fit.place(new_fit.grid_size(), 1.0).padding;
             self.zoomed = Some(FontZoom {
@@ -1072,6 +1086,7 @@ pub(crate) fn commit_font_zoom(
     let Some(pane) = layout.panes.iter().find(|pane| pane.id == zoom.pane) else {
         return Ok(());
     };
+    let shared = Insets::shared(pane, layout.content, workspace.shared_border);
     let Some(session) = workspace.session_mut(zoom.pane) else {
         return Ok(());
     };
@@ -1091,7 +1106,11 @@ pub(crate) fn commit_font_zoom(
     if zoom_cell_fits(
         session.cell_size(),
         cell,
-        renderer.padding_insets().available(surface),
+        renderer
+            .grid_fit(surface, cell)
+            .with_shared(shared)
+            .padding
+            .available(surface),
     ) {
         renderer.prepare_pane_font_change()?;
         session.set_font_size_override(zoom.size);
@@ -1106,6 +1125,7 @@ pub(crate) fn fit_workspace_layout(
     layout: &ContentLayout,
 ) {
     for pane in &layout.panes {
+        let shared = Insets::shared(pane, layout.content, workspace.shared_border);
         if pane.rect.width == 0 || pane.rect.height == 0 {
             continue;
         }
@@ -1127,7 +1147,10 @@ pub(crate) fn fit_workspace_layout(
             } else {
                 renderer.cell_size()
             };
-            let (cols, rows) = renderer.grid_size_with_cell(surface, (cell_width, cell_height));
+            let (cols, rows) = renderer
+                .grid_fit(surface, (cell_width, cell_height))
+                .with_shared(shared)
+                .grid_size();
             if let Err(err) = session.resize_with_cell_size(cols, rows, cell_width, cell_height) {
                 eprintln!("teal: terminal resize failed: {err:#}");
             }

@@ -18,11 +18,11 @@ layout(push_constant) uniform Push {
     vec2 blurLastCenter;
     vec4 layerDim;
     uint srgbTarget;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    float borderR;
+    float borderG;
+    float borderB;
     vec4 windowClear;
-    vec4 border;
+    vec4 widths; // left, top, right, bottom
 } pc;
 
 layout(binding = 0) uniform sampler2D belowTex;
@@ -50,12 +50,12 @@ vec3 to_linear(vec3 c) {
     return pc.srgbTarget != 0u ? c : srgb_to_linear(c);
 }
 
-float rounded_mask_distance(vec2 local) {
-    vec2 halfSize = pc.rect.zw * 0.5;
+float rounded_mask_distance(vec2 local, vec2 size, vec4 radii) {
+    vec2 halfSize = size * 0.5;
     vec2 p = local - halfSize;
     float radius = (p.x < 0.0)
-        ? ((p.y < 0.0) ? pc.radii.x : pc.radii.w)
-        : ((p.y < 0.0) ? pc.radii.y : pc.radii.z);
+        ? ((p.y < 0.0) ? radii.x : radii.w)
+        : ((p.y < 0.0) ? radii.y : radii.z);
     radius = min(radius, min(halfSize.x, halfSize.y));
     vec2 q = abs(p) - halfSize + radius;
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
@@ -63,7 +63,8 @@ float rounded_mask_distance(vec2 local) {
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    float edge = rounded_mask_distance(gl_FragCoord.xy - pc.rect.xy);
+    vec2 local = gl_FragCoord.xy - pc.rect.xy;
+    float edge = rounded_mask_distance(local, pc.rect.zw, pc.radii);
     float coverage = clamp(0.5 - edge, 0.0, 1.0);
 
     vec4 content = vec4(0.0);
@@ -74,9 +75,14 @@ void main() {
             content = content * (1.0 - pc.layerDim.a) + pc.layerDim;
         else
             content.rgb = content.rgb * (1.0 - pc.layerDim.a) + pc.layerDim.rgb * content.a;
-        if (pc.border.w > 0.0) {
-            vec3 color = pc.srgbTarget != 0u ? srgb_to_linear(pc.border.rgb) : pc.border.rgb;
-            content = mix(content, vec4(color, 1.0), clamp(edge + pc.border.w + 0.5, 0.0, 1.0));
+        if (any(greaterThan(pc.widths, vec4(0.0)))) {
+            vec3 color = vec3(pc.borderR, pc.borderG, pc.borderB);
+            if (pc.srgbTarget != 0u) color = srgb_to_linear(color);
+            vec2 size = pc.rect.zw - pc.widths.xy - pc.widths.zw;
+            vec4 inset = min(pc.widths.xzzx, pc.widths.yyww);
+            float stroke = any(lessThanEqual(size, vec2(0.0))) ? 1.0 :
+                clamp(rounded_mask_distance(local - pc.widths.xy, size, max(pc.radii - inset, 0.0)) + 0.5, 0.0, 1.0);
+            content = mix(content, vec4(color, 1.0), stroke);
         }
         if (pc.hasLayer == 2u) {
             vec4 base = pc.windowClear;

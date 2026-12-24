@@ -153,9 +153,9 @@ struct CompositePushConstants {
     blur_last_center: [f32; 2],
     layer_dim: [f32; 4],
     srgb_target: u32,
-    _pad: [u32; 3],
+    border_rgb: [f32; 3],
     window_clear: [f32; 4],
-    border: [f32; 4],
+    border_widths: [f32; 4],
 }
 
 /// Debug-utils messenger kept alive while validation is enabled.
@@ -2007,12 +2007,16 @@ impl Vulkan {
             inverse_blur_scale,
             has_layer: if composite.replaces_clear { 2 } else { 1 },
             window_clear,
-            border: composite.border,
+            border_widths: composite.border_widths,
             opacity: composite.opacity,
             blur_last_center,
             layer_dim,
             srgb_target: self.srgb_target(),
-            _pad: [0; 3],
+            border_rgb: [
+                composite.border[0],
+                composite.border[1],
+                composite.border[2],
+            ],
         };
         self.set_scissor(command_buffer, visible);
         // SAFETY: the composite pipelines use the composite layout, set, and

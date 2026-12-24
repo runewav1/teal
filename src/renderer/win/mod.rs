@@ -639,6 +639,7 @@ impl Renderer {
 
     pub(crate) fn grid_fit(&self, rect: SurfaceRect, cell: (u32, u32)) -> GridFit {
         GridFit {
+            shared: Insets::default(),
             rect,
             padding: self.padding,
             balance: self.config.padding_balance,
@@ -1469,6 +1470,7 @@ impl Renderer {
                     },
                     cell,
                 )
+                .with_shared(pane.shared)
                 .place((pane.state.cols, pane.state.rows), pane.font_scale);
             let mut clip = placement.clip;
             let grid_origin = if let Some([x, y]) = pane.font_origin {
@@ -1598,6 +1600,7 @@ impl Renderer {
                         layer_opacity: pane.opacity,
                         clear: pane.replaces_clear().then_some(clear),
                         border: pane.border,
+                        border_widths: pane.border_widths(),
                     },
                 );
             } else if let Some(color) = dim {

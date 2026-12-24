@@ -98,7 +98,8 @@ pub struct BackgroundConfig {
     pub pane_gap: u32,
     /// `pane:outer-gap`, in logical pixels. Unset follows `pane:gap`.
     pub pane_outer_gap: Option<u32>,
-    /// `pane:border-width`, in logical pixels. A color enables the border.
+    /// `pane:border-width`, in logical pixels: outer width; adjacent tiles
+    /// share the configured total stroke.
     pub border_width: u32,
     /// `pane:border-color`, also used for focus unless overridden.
     pub border_color: Option<BorderColor>,
@@ -182,6 +183,16 @@ impl BackgroundConfig {
 
     pub(crate) fn outer_gap_px(&self, scale: f64) -> u32 {
         (f64::from(self.pane_outer_gap.unwrap_or(self.pane_gap)) * scale).round() as u32
+    }
+
+    /// Total stroke shared by two adjacent tiles. Focus-only outlines have no
+    /// neighboring stroke to combine with.
+    pub(crate) fn shared_border_px(&self, scale: f64) -> u32 {
+        if self.border_color.is_some() {
+            (f64::from(self.border_width) * scale).round() as u32
+        } else {
+            0
+        }
     }
 
     pub(crate) fn divider_slop(&self, scale: f64) -> f64 {

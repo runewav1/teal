@@ -25,7 +25,7 @@ use crate::config::window::{Fullscreen as ConfigFullscreen, WindowTheme};
 use crate::effects::HostEvent;
 use crate::input::binding::{Action, Value};
 use crate::input::{cursor, ime, key, mouse, mouse_encode, scroll, winit_bridge};
-use crate::renderer::{BackdropOptions, PaneFrame, Renderer, RendererConfig, SurfaceRect};
+use crate::renderer::{BackdropOptions, Insets, PaneFrame, Renderer, RendererConfig, SurfaceRect};
 use crate::session::{Session, SessionEvent};
 use crate::terminal::focus;
 use crate::terminal::modes::Mode;
@@ -1308,16 +1308,14 @@ impl App {
         id: PaneId,
     ) -> Option<(RectPx, mouse_encode::Size)> {
         let renderer = self.renderer.as_ref()?;
-        let rect = self
-            .layout
-            .as_ref()?
-            .panes
-            .iter()
-            .find(|pane| pane.id == id)?
-            .rect;
+        let layout = self.layout.as_ref()?;
+        let pane = layout.panes.iter().find(|pane| pane.id == id)?;
+        let rect = pane.rect;
+        let shared = Insets::shared(pane, layout.content, self.workspace.as_ref()?.shared_border);
         let (width, height) = session.cell_size();
         let padding = renderer
             .grid_fit(surface_rect(rect), (width, height))
+            .with_shared(shared)
             .place(session.grid_size(), 1.0)
             .padding;
         Some((
@@ -2162,6 +2160,7 @@ impl App {
                 .as_ref()
                 .map_or(1.0, |window| window.scale_factor());
             workspace.gap = self.config.background.gap_px(scale);
+            workspace.shared_border = self.config.background.shared_border_px(scale);
             let outer = self.config.background.outer_gap_px(scale);
             workspace.layout(RectPx::content(size.width, size.height, outer), false)
         });
@@ -2946,6 +2945,7 @@ impl App {
                     }
                     let size = window.inner_size();
                     let (cols, rows) = crate::renderer::GridFit {
+                        shared: Insets::default(),
                         rect: surface_rect(RectPx::content(size.width, size.height, outer)),
                         padding,
                         balance,
@@ -3911,6 +3911,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         corner_radius: self.config.background.radius_px(visual.float_mix, scale),
+                        shared: Insets::shared(target, backing.content, workspace.shared_border),
                         border: crate::renderer::pane_border(
                             &self.config,
                             self.focused && pane.id == focused_id,
@@ -3945,6 +3946,11 @@ impl ApplicationHandler<SessionEvent> for App {
                             .map(|a| a as f32),
                         backdrop_blur: self.config.background.floating_pane_blur as f32 * scale,
                         corner_radius: self.config.background.radius_px(exit.float_mix, scale),
+                        shared: Insets::shared(
+                            &exit.layout,
+                            layout.content,
+                            workspace.shared_border,
+                        ),
                         border: crate::renderer::pane_border(&self.config, focused, scale),
                         moving: true,
                         opacity,

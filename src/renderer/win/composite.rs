@@ -143,6 +143,7 @@ pub(super) struct CompositeEffect {
     pub layer_opacity: f32,
     pub clear: Option<[f32; 4]>,
     pub border: [f32; 4],
+    pub border_widths: [f32; 4],
 }
 
 impl Compositor {
@@ -339,6 +340,7 @@ impl Compositor {
             values[13] = effect.layer_opacity;
             values[16..20].copy_from_slice(&dim);
             values[24..28].copy_from_slice(&effect.border);
+            values[28..32].copy_from_slice(&effect.border_widths);
             if let Some(clear) = effect.clear {
                 values[12] = 2.0;
                 values[20..24].copy_from_slice(&clear);

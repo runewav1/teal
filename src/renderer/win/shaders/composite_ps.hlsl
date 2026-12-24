@@ -13,6 +13,7 @@ cbuffer Composite : register(b0)
     float4 layerDim;
     float4 windowClear;
     float4 border;
+    float4 widths; // left, top, right, bottom
 };
 
 Texture2D<float4> below : register(t0);
@@ -35,7 +36,15 @@ float4 main(PSInput input) : SV_Target
         else
             content.rgb = content.rgb * (1.0 - layerDim.a) + layerDim.rgb * content.a;
         if (border.w > 0.0)
-            content = lerp(content, float4(border.rgb, 1.0), saturate(edge + border.w + 0.5));
+        {
+            PSInput inner = input;
+            inner.local -= widths.xy;
+            inner.size -= widths.xy + widths.zw;
+            float4 inset = min(widths.xzzx, widths.yyww);
+            float stroke = any(inner.size <= 0.0) ? 1.0 :
+                saturate(rounded_mask_distance(inner, max(radii - inset, 0.0)) + 0.5);
+            content = lerp(content, float4(border.rgb, 1.0), stroke);
+        }
         if (hasLayer == 2.0)
         {
             float4 base = windowClear;

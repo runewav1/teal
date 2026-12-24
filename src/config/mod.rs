@@ -192,6 +192,7 @@ fn pane_interaction_and_cursor_trail_settings_round_trip() {
     assert_eq!(config.background.radius_px(1.0, 1.5), 18.0);
     assert_eq!(config.background.gap_px(1.5), 11);
     assert_eq!(config.background.outer_gap_px(1.5), 11);
+    assert_eq!(config.background.shared_border_px(1.5), 3);
     config.load_str("pane:outer-gap = 0\n", None);
     assert_eq!(config.background.outer_gap_px(1.5), 0);
     let formatted = formatter::format(&config);

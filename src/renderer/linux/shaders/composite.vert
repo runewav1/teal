@@ -17,11 +17,11 @@ layout(push_constant) uniform Push {
     vec2 blurLastCenter;
     vec4 layerDim;
     uint srgbTarget;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    float borderR;
+    float borderG;
+    float borderB;
     vec4 windowClear;
-    vec4 border;
+    vec4 widths;
 } pc;
 
 void main() {
