@@ -3198,10 +3198,16 @@ impl ApplicationHandler<SessionEvent> for App {
         }
         let pending = due.filter(|&at| at > now);
 
-        let wakeup = [self.scroller.next_wakeup(), pending, self.config_reload_at]
-            .into_iter()
-            .flatten()
-            .min();
+        let exit_expiry = PaneExit::expire(&mut self.pane_exits, now);
+        let wakeup = [
+            self.scroller.next_wakeup(),
+            pending,
+            self.config_reload_at,
+            exit_expiry,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop.set_control_flow(wakeup.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

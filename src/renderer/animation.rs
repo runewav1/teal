@@ -43,6 +43,10 @@ impl Timeline {
         })
     }
 
+    pub(crate) fn end(&self) -> Instant {
+        self.end
+    }
+
     pub(crate) fn finished(&self, now: Instant) -> bool {
         now >= self.end
     }

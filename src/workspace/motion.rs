@@ -285,6 +285,13 @@ pub(crate) struct PaneExit {
 }
 
 impl PaneExit {
+    /// A minimized or occluded window may never receive the final redraw.
+    /// Release expired render states and wake once at the next expiration.
+    pub(crate) fn expire(exits: &mut Vec<Self>, now: Instant) -> Option<Instant> {
+        exits.retain(|exit| !exit.timeline.finished(now));
+        exits.iter().map(|exit| exit.timeline.end()).min()
+    }
+
     pub(crate) fn new(
         pane: ClosedPane,
         layout: PaneRect,
@@ -352,6 +359,43 @@ fn rect_from_edges(edges: [f64; 4]) -> RectPx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_snapshots_expire_without_redrawing() {
+        let now = Instant::now();
+        let make_exit = |ms| {
+            let layout = PaneRect {
+                id: PaneId(1),
+                rect: RectPx::default(),
+                z: 0,
+                floating: false,
+            };
+            let pane = ClosedPane {
+                id: layout.id,
+                was_focused: false,
+                state: RenderState::default(),
+                generation: 0,
+                font_size: None,
+                scroll_offset: 0,
+            };
+            PaneExit::new(
+                pane,
+                layout,
+                layout.rect,
+                PaneVisual::settled(false),
+                now,
+                Duration::from_millis(ms),
+            )
+            .unwrap()
+        };
+        let mut exits = vec![make_exit(200), make_exit(100)];
+        let first = PaneExit::expire(&mut exits, now).unwrap();
+        assert_eq!(exits.len(), 2);
+        let last = PaneExit::expire(&mut exits, first).unwrap();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(PaneExit::expire(&mut exits, last), None);
+        assert!(exits.is_empty());
+    }
 
     #[test]
     fn docking_preserves_the_current_geometry_and_blends_the_float_material() {
