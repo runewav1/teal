@@ -82,12 +82,20 @@ impl TerminalChange {
     }
 }
 
-pub(crate) struct Page {
+pub(crate) struct Page<T = String> {
     pub start: usize,
     pub limit: usize,
     pub total: usize,
     pub viewport: usize,
-    pub content: String,
+    pub content: T,
+}
+
+pub(crate) struct LinkInfo {
+    pub text: String,
+    pub target: String,
+    pub path: bool,
+    pub osc8: bool,
+    pub range: super::Selection,
 }
 
 impl Page {
@@ -211,6 +219,40 @@ impl<'a> TerminalRef<'a> {
 
     pub(crate) fn modes(&self) -> super::Modes {
         self.session.with_terminal(super::Modes::read)
+    }
+
+    pub(crate) fn links(
+        &self,
+        start: usize,
+        limit: usize,
+        filenames: bool,
+    ) -> Result<Page<Vec<LinkInfo>>> {
+        ensure!(
+            (1..=1000).contains(&limit),
+            "bad_request: limit must be 1..=1000"
+        );
+        let (bar, links) = self.session.capture_links(start, limit, filenames)?;
+        let content = links
+            .into_iter()
+            .map(|link| LinkInfo {
+                text: link.text,
+                path: matches!(link.target, crate::input::link::Target::Path(_)),
+                target: link.target.into_text(),
+                osc8: link.osc8,
+                range: super::Selection {
+                    start: (link.start.y, link.start.x),
+                    end: (link.end.y, link.end.x),
+                    rectangular: false,
+                },
+            })
+            .collect();
+        Ok(Page {
+            start,
+            limit,
+            total: bar.total,
+            viewport: bar.offset,
+            content,
+        })
     }
 
     pub(crate) fn rows(&self, start: usize, limit: usize) -> Result<Page> {

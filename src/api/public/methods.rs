@@ -99,8 +99,8 @@ struct Pagination {
     next: Option<usize>,
 }
 
-impl From<&private::Page> for Pagination {
-    fn from(page: &private::Page) -> Self {
+impl<T> From<&private::Page<T>> for Pagination {
+    fn from(page: &private::Page<T>) -> Self {
         let count = page.total.saturating_sub(page.start).min(page.limit);
         let end = page.start + count;
         Self {
@@ -207,6 +207,11 @@ impl Resources<'_> {
             },
         )?;
         self.method(
+            "terminal.links",
+            "List URLs, paths and OSC 8 targets beginning in a page of retained rows, without scrolling",
+            |request: links::Request| request.run(owner, token),
+        )?;
+        self.method(
             "terminal.search",
             "Find literal text in one page of physical rows without moving the viewport",
             |search: Search| {
@@ -275,3 +280,5 @@ impl Resources<'_> {
         )
     }
 }
+
+mod links;

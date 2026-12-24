@@ -12,7 +12,20 @@ enum Shape {
     Bare,
 }
 
+#[cfg(test)]
 pub(super) fn ranges(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    ranges_with_filenames(line, false)
+}
+
+pub(super) fn ranges_with_filenames(
+    line: &str,
+    filenames: bool,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    let classify = move |name: &str| {
+        shape(name).or_else(|| {
+            (filenames && !name.contains(sep) && contains_extension(name)).then_some(Shape::Bare)
+        })
+    };
     let mut end = 0;
     let mut after_path_char = false;
     line.char_indices().filter_map(move |(start, ch)| {
@@ -26,7 +39,7 @@ pub(super) fn ranges(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             let inner_start = start + ch.len_utf8();
             if let Some((inner, _)) = line[inner_start..].split_once(ch)
                 && !inner.chars().any(char::is_control)
-                && shape(inner).is_some()
+                && classify(inner).is_some()
             {
                 let inner_end = inner_start + inner.len();
                 end = inner_end + ch.len_utf8();
@@ -42,7 +55,7 @@ pub(super) fn ranges(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
         // Do not retry a rejected token at each punctuation character in it.
         end = start + first.len();
         let name = trim(first);
-        let shape = shape(name)?;
+        let shape = classify(name)?;
         let mut length = first.len();
         if shape == Shape::Explicit {
             let dotted = contains_extension(name);
@@ -55,7 +68,7 @@ pub(super) fn ranges(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
                 let name = trim(word);
                 if name.is_empty()
                     || explicit_prefix(name)
-                    || (dotted && !name.contains(sep) && !contains_extension(name))
+                    || (dotted && (filenames || (!name.contains(sep) && !contains_extension(name))))
                 {
                     break;
                 }

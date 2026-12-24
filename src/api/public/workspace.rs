@@ -328,8 +328,16 @@ mod tests {
             json!({"id":id,"query":"nonexistent","limit":2}),
         )?;
         assert_eq!(search["matches"], json!([]));
+        let (links, _) = call(
+            "terminal.links",
+            json!({"id":id,"limit":2,"kind":"path","extensions":[".png","JPG"]}),
+        )?;
+        assert_eq!(links["links"], json!([]));
+        assert!(call("terminal.links", json!({"limit":0})).is_err());
+        assert!(call("terminal.links", json!({"extensions":["."]})).is_err());
         for field in ["start", "limit", "count", "total", "viewport", "next"] {
             assert_eq!(search[field], page[field]);
+            assert_eq!(links[field], page[field]);
         }
         let last = page["total"].as_u64().unwrap() - 1;
         let (tail, _) = call("terminal.rows", json!({"id":id,"start":last}))?;

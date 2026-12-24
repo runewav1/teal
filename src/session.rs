@@ -1660,6 +1660,24 @@ impl Session {
         Some(screen.selection_string(SelectionString { sel, trim }))
     }
 
+    /// Keep page pins valid for the entire link scan.
+    pub(crate) fn capture_links(
+        &self,
+        start: usize,
+        limit: usize,
+        filenames: bool,
+    ) -> Result<(
+        crate::terminal::pagelist::Scrollbar,
+        Vec<crate::input::link::Occurrence>,
+    )> {
+        let mut io = self.lock_termio();
+        let screen = io.terminal_mut().screens.active_mut();
+        let bar = screen.pages.scrollbar();
+        let end = start.saturating_add(limit).min(bar.total);
+        let links = crate::input::link::scan(screen, start..end, filenames)?;
+        Ok((bar, links))
+    }
+
     /// Capture physical rows and their viewport coordinates under one lock.
     pub(crate) fn capture_rows(
         &self,

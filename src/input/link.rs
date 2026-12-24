@@ -13,6 +13,8 @@ use crate::terminal::{
 };
 
 mod path;
+mod scan;
+pub(crate) use scan::{Occurrence, scan};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -77,7 +79,7 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate, visible_rows: u32) 
             .clone()
             .any(|offset| line.map.get(offset) == Some(pin))
     };
-    let (range, is_uri) = ranges(&line.string).find(|(range, _)| under_pointer(range))?;
+    let (range, is_uri) = ranges(&line.string, false).find(|(range, _)| under_pointer(range))?;
     let target = detected_target(&line.string[range.clone()], is_uri);
     let mut cells = CellSet::new();
     let mut previous = None;
@@ -115,14 +117,14 @@ pub(crate) fn detect(screen: &mut Screen, point: Coordinate, visible_rows: u32) 
 
 /// Match paths only in the gaps between URLs. The empty final range flushes
 /// the trailing gap without a separate scan.
-fn ranges(line: &str) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
+fn ranges(line: &str, filenames: bool) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
     let mut start = 0;
     url_ranges(line)
         .chain(std::iter::once(line.len()..line.len()))
         .flat_map(move |url| {
             let gap = start;
             start = url.end;
-            path::ranges(&line[gap..url.start])
+            path::ranges_with_filenames(&line[gap..url.start], filenames)
                 .map(move |range| (gap + range.start..gap + range.end, false))
                 .chain((!url.is_empty()).then_some((url, true)))
         })

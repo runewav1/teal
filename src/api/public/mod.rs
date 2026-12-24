@@ -207,6 +207,7 @@ mod tests {
         assert!(search["output_schema"]["properties"]["next"].is_object());
         for name in [
             "terminal.inspect",
+            "terminal.links",
             "terminal.cursor",
             "terminal.selection",
             "terminal.scrollback",

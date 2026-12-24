@@ -9,6 +9,7 @@ pub(crate) enum Capture {
     Text,
     Rows,
     Search,
+    Links,
 }
 
 impl Capture {
@@ -20,6 +21,7 @@ impl Capture {
             "terminal.read" | "terminal.format" => Some(Self::Text),
             "terminal.rows" => Some(Self::Rows),
             "terminal.search" => Some(Self::Search),
+            "terminal.links" => Some(Self::Links),
             _ => None,
         }
     }
@@ -32,7 +34,14 @@ impl Capture {
     ) -> anyhow::Result<()> {
         let value: Value = serde_json::from_str(reply)?;
         use anyhow::Context;
-        if matches!(self, Self::Search) {
+        if matches!(self, Self::Links) {
+            for link in value["links"].as_array().context("missing links")? {
+                let start = &link["start"];
+                let kind = link["kind"].as_str().context("missing target kind")?;
+                write!(out, "{}:{}\t{kind}\t", start["row"], start["col"])?;
+                content(out, link["target"].as_str().context("missing link target")?)?;
+            }
+        } else if matches!(self, Self::Search) {
             for item in value["matches"]
                 .as_array()
                 .context("missing search matches")?
@@ -144,6 +153,16 @@ mod tests {
         out.clear();
         write(&mut out, input, true).unwrap();
         assert_eq!(out, b"content\nempty\n");
+    }
+
+    #[test]
+    fn links_show_coordinates_and_escape_controls() {
+        let mut out = Vec::new();
+        let mut meta = Vec::new();
+        Capture::Links.write(&mut out,&mut meta,
+            r#"{"links":[{"start":{"row":8,"col":2},"kind":"path","target":"./a\u001b.png"}],"next":20}"#).unwrap();
+        assert_eq!(out, b"8:2\tpath\t./a\\u{1b}.png\n");
+        assert_eq!(meta, b"next=20\n");
     }
 
     #[test]
