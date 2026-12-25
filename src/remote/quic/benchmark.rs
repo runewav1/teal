@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use tokio::time::timeout;
 
-use super::{Authorizer, SERVER_NAME, identity::Identity, stream, tls};
+use super::{SERVER_NAME, stream, tls};
 use crate::remote::runtime;
 use crate::remote::transport::RequestWriter;
 
@@ -25,12 +25,12 @@ async fn connect() -> Result<(quinn::Connection, quinn::Connection)> {
 async fn connect_via(
     loss: Option<(&mut tokio::task::JoinSet<()>, Arc<AtomicBool>)>,
 ) -> Result<(quinn::Connection, quinn::Connection)> {
-    let host = Identity::generate()?;
-    let peer = Identity::generate()?;
-    let allowed = Authorizer::default();
-    allowed.authorize(peer.cert.clone());
+    let host = sshake::Service::new(sshake::ServiceIdentity::generate()?);
+    let pending = sshake::Pending::new()?;
+    let (_, reply) = host.accept_over_ssh("owner", pending.request(), Duration::from_secs(600))?;
+    let peer = pending.finish_over_ssh(&reply)?;
     let addr = "127.0.0.1:0".parse()?;
-    let server = quinn::Endpoint::server(tls::server(&host, &allowed)?, addr)?;
+    let server = quinn::Endpoint::server(tls::server(&host)?, addr)?;
     let client = quinn::Endpoint::client(addr)?;
     let mut destination = server.local_addr()?;
     if let Some((tasks, drop_next)) = loss {
@@ -54,10 +54,9 @@ async fn connect_via(
             }
         });
     }
-    let outbound =
-        client.connect_with(tls::client(&peer, &host.cert)?, destination, SERVER_NAME)?;
+    let outbound = client.connect_with(tls::client(&peer)?, destination, SERVER_NAME)?;
     let (tx, rx) = tokio::try_join!(outbound, async { server.accept().await.unwrap().await })?;
-    tls::check_peer(&tx, &[host.cert])?;
+    ensure!(sshake::quic::peer_id(&tx) == Some(host.identity_id()));
     Ok((tx, rx))
 }
 

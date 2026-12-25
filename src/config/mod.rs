@@ -1725,6 +1725,22 @@ impl Config {
                 self.app.ssh_backend =
                     or_default(value, app::SshBackend::default(), app::SshBackend::parse)?;
             }
+            "ssh-authorization-lifetime" => {
+                self.app.ssh_authorization_lifetime = match value {
+                    Some("never") => None,
+                    _ => {
+                        let duration = or_default(
+                            value,
+                            value::Duration::from_secs(12 * 3600),
+                            value::Duration::parse,
+                        )?;
+                        if duration.as_millis() < 60_000 {
+                            return Err(ApplyError::Invalid);
+                        }
+                        Some(duration)
+                    }
+                };
+            }
             "shell-integration" => {
                 self.app.shell_integration = or_default(
                     value,

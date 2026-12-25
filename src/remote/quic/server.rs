@@ -9,15 +9,13 @@ use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use super::authorizer::Authorizer;
-use super::identity::Identity;
 use super::{stream, tls};
 use crate::remote::{attachments::owner, runtime};
 use crate::session::SessionEvents;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// Accepts QUIC attachments from clients authorized by `Authorizer`.
+/// Accepts QUIC attachments for the per-user service.
 pub(crate) struct Listener {
     endpoint: quinn::Endpoint,
     _timer: super::timer::Resolution,
@@ -27,10 +25,9 @@ impl Listener {
     pub(crate) fn bind(
         address: SocketAddr,
         events: SessionEvents,
-        identity: &Identity,
-        authorizer: Authorizer,
+        service: sshake::Service,
     ) -> Result<Self> {
-        let config = tls::server(identity, &authorizer)?;
+        let config = tls::server(&service)?;
         let _enter = runtime()?.enter();
         let endpoint = quinn::Endpoint::server(config, address)?;
         let listener = Self {
@@ -51,20 +48,28 @@ impl Listener {
                 };
                 let events = events.clone();
                 let streams = streams.clone();
+                let service = service.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let Ok(Ok(connection)) = timeout(HANDSHAKE, incoming).await else {
                         return;
                     };
-                    while let Ok((send, recv)) = connection.accept_bi().await {
-                        let Ok(permit) = streams.clone().try_acquire_owned() else {
-                            continue;
-                        };
-                        let events = events.clone();
-                        tokio::spawn(async move {
-                            let _ = attach(send, recv, events, permit).await;
-                        });
-                    }
+                    let _ =
+                        sshake::quic::serve(&service, connection, |connection, grant| async move {
+                            while let Ok((send, recv)) = connection.accept_bi().await {
+                                if !grant.is_active() {
+                                    break;
+                                }
+                                let Ok(permit) = streams.clone().try_acquire_owned() else {
+                                    continue;
+                                };
+                                let events = events.clone();
+                                tokio::spawn(async move {
+                                    let _ = attach(send, recv, events, permit).await;
+                                });
+                            }
+                        })
+                        .await;
                 });
             }
         });

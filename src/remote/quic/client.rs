@@ -1,16 +1,12 @@
 //! Share one authenticated connection across active panes at a destination.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{
-    SERVER_NAME,
-    identity::{Cert, Identity},
-    stream, tls,
-};
+use super::{SERVER_NAME, stream, tls};
 use crate::remote::{
     attachments::{Selection, owner},
     runtime,
@@ -49,9 +45,14 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(address: &str, identity: Identity, server: Cert) -> Self {
+    pub(crate) fn new(address: &str, identity: sshake::Client) -> Self {
         Self {
-            peer: Peer::shared(address, identity, server),
+            peer: Arc::new(Peer {
+                address: address.into(),
+                identity,
+                connection: tokio::sync::Mutex::new(None),
+                _timer: super::timer::Resolution::acquire(),
+            }),
         }
     }
 
@@ -82,41 +83,18 @@ impl Client {
 
 struct Peer {
     address: String,
-    server: Cert,
-    identity: Identity,
+    identity: sshake::Client,
     connection: tokio::sync::Mutex<Option<quinn::Connection>>,
     _timer: super::timer::Resolution,
 }
 
 impl Peer {
-    fn shared(address: &str, identity: Identity, server: Cert) -> Arc<Self> {
-        static POOL: Mutex<Vec<Weak<Peer>>> = Mutex::new(Vec::new());
-        let mut pool = POOL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pool.retain(|p| p.strong_count() != 0);
-        if let Some(peer) = pool.iter().filter_map(Weak::upgrade).find(|p| {
-            p.address == address && p.server == server && p.identity.cert == identity.cert
-        }) {
-            return peer;
-        }
-        let peer = Arc::new(Self {
-            address: address.into(),
-            server,
-            identity,
-            connection: tokio::sync::Mutex::new(None),
-            _timer: super::timer::Resolution::acquire(),
-        });
-        pool.push(Arc::downgrade(&peer));
-        peer
-    }
-
     async fn connect(&self) -> Result<quinn::Connection> {
         let mut slot = self.connection.lock().await;
         if let Some(conn) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok(conn.clone());
         }
-        let config = tls::client(&self.identity, &self.server)?;
+        let config = tls::client(&self.identity)?;
         let mut last = None;
         for addr in tokio::net::lookup_host(&self.address).await? {
             let bind = if addr.is_ipv4() {
@@ -129,7 +107,10 @@ impl Peer {
                 let conn = endpoint
                     .connect_with(config.clone(), addr, SERVER_NAME)?
                     .await?;
-                tls::check_peer(&conn, std::slice::from_ref(&self.server))?;
+                anyhow::ensure!(
+                    sshake::quic::peer_id(&conn) == Some(self.identity.server().id()),
+                    "service identity mismatch"
+                );
                 Ok::<_, anyhow::Error>(conn)
             };
             match timeout(Duration::from_secs(5), attempt).await {
@@ -152,7 +133,7 @@ pub(crate) struct Connected {
 
 impl Connected {
     pub(crate) fn close(&self) {
-        self.connection.close(0u32.into(), b"client exiting");
+        sshake::quic::logout(&self.connection);
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -211,7 +192,7 @@ async fn open(
 mod tests {
     use super::*;
     use crate::attachment::{self, AttachProgress, OwnerRequest, PtyId, ViewerRequest};
-    use crate::remote::quic::{Authorizer, Listener, Store};
+    use crate::remote::quic::{Listener, Store};
     use crate::session::{Session, SessionEvent, SessionEvents};
     use std::sync::mpsc;
 
@@ -220,10 +201,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = Store::at(dir.path().join("host"))?;
         let host_identity = host.identity()?;
-        let viewer = Store::at(dir.path().join("client"))?;
-        let viewer_identity = viewer.identity()?;
-        let allowed = Authorizer::default();
-        allowed.authorize(viewer_identity.cert.clone());
+        let service = sshake::Service::new(host_identity);
+        let pending = sshake::Pending::new()?;
+        let (_, response) =
+            service.accept_over_ssh("owner", pending.request(), Duration::from_secs(300))?;
+        let viewer_identity = pending.finish_over_ssh(&response)?;
         let (sender, events) = mpsc::channel();
         let listener = Listener::bind(
             "127.0.0.1:0".parse()?,
@@ -231,11 +213,10 @@ mod tests {
                 sender: sender.clone(),
                 id: None,
             },
-            &host_identity,
-            allowed,
+            service.clone(),
         )?;
         let address = listener.address()?.to_string();
-        let client = Client::new(&address, viewer_identity, host_identity.cert.clone());
+        let client = Client::new(&address, viewer_identity);
         let peer = client.peer.clone();
         let next = || -> Result<_> {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Echo {
     key: russh::keys::PublicKey,
     bootstrap: bool,
-    reply: Bytes,
+    service: sshake::Service,
+    address: std::net::SocketAddr,
     requests: Arc<AtomicUsize>,
 }
 
@@ -81,7 +82,14 @@ impl server::Handler for Echo {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         if self.bootstrap {
-            session.data(id, self.reply.clone())?;
+            let token = std::str::from_utf8(data).unwrap().trim();
+            let reply = crate::remote::quic::bootstrap::accept(
+                &self.service,
+                token,
+                Some(Duration::from_secs(600)),
+            )
+            .unwrap();
+            session.data(id, Bytes::from(format!("{}\n{reply}\n", self.address)))?;
             session.eof(id)?;
             session.exit_status_request(id, 0)?;
             session.close(id)?;
@@ -112,24 +120,22 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
         t
     };
     use crate::remote::{client as manager, quic};
-    let store = quic::Store::at(dir.path().join("client"))?;
     let host = quic::Store::at(dir.path().join("server"))?.identity()?;
-    let allowed = quic::Authorizer::default();
-    allowed.authorize(quic::identity::decode(&store.identity()?.token())?);
+    let service = sshake::Service::new(host);
     let (sender, _events) = std::sync::mpsc::channel();
     let listener = quic::Listener::bind(
         "127.0.0.1:0".parse()?,
         crate::session::SessionEvents::Headless { sender, id: None },
-        &host,
-        allowed,
+        service.clone(),
     )?;
-    let reply = Bytes::from(format!("{}\n{}\n", listener.address()?, host.token()));
+    let address = listener.address()?;
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
     let make_echo = move |public| Echo {
         key: public,
         bootstrap: false,
-        reply: reply.clone(),
+        service: service.clone(),
+        address,
         requests: counter.clone(),
     };
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
@@ -200,7 +206,6 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     let connect = || -> Result<_> {
         Ok(manager::connect(
             Session::acquire(target()),
-            store.identity()?,
             Prompt::Terminal,
         )?)
     };

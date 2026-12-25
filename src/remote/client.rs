@@ -22,12 +22,10 @@ impl Route {
         }
     }
 
-    fn establish(
-        session: Arc<ssh::Session>,
-        identity: quic::identity::Identity,
-        prompt: Prompt,
-    ) -> Result<Self, AttachError> {
-        let (address, server) = match session.bootstrap(&identity.token(), prompt) {
+    fn establish(session: Arc<ssh::Session>, prompt: Prompt) -> Result<Self, AttachError> {
+        let pending = sshake::Pending::new().map_err(|_| AttachError::Authentication)?;
+        let token = quic::bootstrap::encode("pair", pending.request());
+        let (address, server) = match session.bootstrap(&token, prompt) {
             Ok(reply) => reply,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<AttachError>() {
@@ -40,8 +38,9 @@ impl Route {
                 return Err(AttachError::Closed);
             }
         };
-        let connected = quic::identity::decode(&server)
-            .and_then(|pin| quic::Client::new(&address, identity, pin).connect());
+        let connected = quic::bootstrap::response(&server).and_then(|(_, data)| {
+            quic::Client::new(&address, pending.finish_over_ssh(&data)?).connect()
+        });
         Ok(match connected {
             Ok(peer) => Self::Native(peer),
             Err(_) => Self::Bridge(session),
@@ -53,7 +52,6 @@ type Attempt = OnceLock<Result<Arc<Route>, AttachError>>;
 
 struct Destination {
     target: Arc<ssh::Target>,
-    token: String,
     attempt: Arc<Attempt>,
 }
 
@@ -69,7 +67,7 @@ pub(crate) fn shutdown() {
     }
 }
 
-fn acquire(target: &Arc<ssh::Target>, token: String) -> Arc<Attempt> {
+fn acquire(target: &Arc<ssh::Target>) -> Arc<Attempt> {
     let mut clients = CLIENTS.lock().unwrap();
     clients.retain(|entry| {
         entry
@@ -77,16 +75,12 @@ fn acquire(target: &Arc<ssh::Target>, token: String) -> Arc<Attempt> {
             .get()
             .is_none_or(|result| result.as_ref().is_ok_and(|route| route.alive()))
     });
-    if let Some(entry) = clients
-        .iter()
-        .find(|entry| entry.target == *target && entry.token == token)
-    {
+    if let Some(entry) = clients.iter().find(|entry| entry.target == *target) {
         return entry.attempt.clone();
     }
     let attempt = Arc::new(Attempt::new());
     clients.push(Destination {
         target: target.clone(),
-        token,
         attempt: attempt.clone(),
     });
     attempt
@@ -94,11 +88,10 @@ fn acquire(target: &Arc<ssh::Target>, token: String) -> Arc<Attempt> {
 
 pub(super) fn connect(
     session: Arc<ssh::Session>,
-    identity: quic::identity::Identity,
     prompt: Prompt,
 ) -> Result<Arc<Route>, AttachError> {
-    acquire(&session.target, identity.token())
-        .get_or_init(|| Route::establish(session, identity, prompt).map(Arc::new))
+    acquire(&session.target)
+        .get_or_init(|| Route::establish(session, prompt).map(Arc::new))
         .clone()
 }
 
@@ -111,8 +104,7 @@ pub(super) fn attach(
     state: &super::attachments::state::State,
 ) -> Result<Connection> {
     let session = ssh::Session::resolve(host)?;
-    let identity = quic::Store::local()?.identity()?;
-    let route = connect(session, identity, prompt.clone())?;
+    let route = connect(session, prompt.clone())?;
     // From here on, failure may mean a lost reply to an accepted creation.
     // Never replay an attachment over the other transport.
     match route.as_ref() {
@@ -147,16 +139,15 @@ mod tests {
                 known_hosts: Default::default(),
             })
         };
-        let attempt = |user, token: &str| acquire(&target(user), token.to_owned());
-        let first = attempt("one", "a");
-        let waiter = attempt("one", "a");
-        assert!(!Arc::ptr_eq(&first, &attempt("two", "a")));
-        assert!(!Arc::ptr_eq(&first, &attempt("one", "b")));
+        let attempt = |user| acquire(&target(user));
+        let first = attempt("one");
+        let waiter = attempt("one");
+        assert!(!Arc::ptr_eq(&first, &attempt("two")));
         let _ = first.get_or_init(|| Err(AttachError::Authentication));
         assert!(matches!(
             waiter.get(),
             Some(Err(AttachError::Authentication))
         ));
-        assert!(!Arc::ptr_eq(&first, &attempt("one", "a")));
+        assert!(!Arc::ptr_eq(&first, &attempt("one")));
     }
 }

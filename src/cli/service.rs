@@ -21,7 +21,7 @@ use sessions::{Pane, Panes};
 
 struct QuicBinding {
     listener: crate::remote::quic::Listener,
-    authorizer: crate::remote::quic::Authorizer,
+    service: sshake::Service,
 }
 
 fn bootstrap_quic(
@@ -30,27 +30,19 @@ fn bootstrap_quic(
     token: &str,
     events: SessionEvents,
     store: &crate::remote::quic::Store,
+    lifetime: Option<Duration>,
 ) -> Result<String> {
-    let cert = crate::remote::quic::identity::decode(token)?;
-    let identity = store.identity()?;
-    if let Some(binding) = binding.as_ref() {
-        binding.authorizer.authorize(cert);
+    let response = if let Some(binding) = binding.as_ref() {
+        crate::remote::quic::bootstrap::accept(&binding.service, token, lifetime)?
     } else {
-        let authorizer = crate::remote::quic::Authorizer::default();
-        authorizer.authorize(cert);
-        let listener =
-            crate::remote::quic::Listener::bind(address, events, &identity, authorizer.clone())?;
-        *binding = Some(QuicBinding {
-            listener,
-            authorizer,
-        });
-    }
+        let service = sshake::Service::new(store.identity()?);
+        let response = crate::remote::quic::bootstrap::accept(&service, token, lifetime)?;
+        let listener = crate::remote::quic::Listener::bind(address, events, service.clone())?;
+        *binding = Some(QuicBinding { listener, service });
+        response
+    };
     let binding = binding.as_ref().expect("QUIC binding exists");
-    Ok(format!(
-        "{}\n{}",
-        binding.listener.address()?,
-        identity.token()
-    ))
+    Ok(format!("{}\n{}", binding.listener.address()?, response))
 }
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
@@ -117,7 +109,10 @@ fn bootstrap_remote() -> Result<()> {
     ensure!(input.len() <= 4096, "bootstrap request is too large");
     let token = input.trim();
     ensure!(!token.is_empty(), "missing client identity");
-    crate::remote::quic::identity::decode(token)?;
+    ensure!(
+        token.starts_with("sshake1:") && !token.contains(['\r', '\n']),
+        "unsupported bootstrap protocol"
+    );
     let _ = start()?;
     let reply = service_request(&format!(
         "quic-bootstrap\n{}\n{token}",
@@ -488,7 +483,11 @@ fn run_child() -> Result<()> {
                             id: None,
                         };
                         let store = crate::remote::quic::Store::local()?;
-                        bootstrap_quic(&mut quic, address, token, events, &store)
+                        let lifetime = config
+                            .app
+                            .ssh_authorization_lifetime
+                            .map(|d| Duration::from_millis(d.as_millis()));
+                        bootstrap_quic(&mut quic, address, token, events, &store, lifetime)
                     })(),
                     "stop" => Ok(String::new()),
                     command if command.starts_with(crate::api::PREFIX) => (|| {
@@ -661,17 +660,18 @@ mod tests {
     fn bootstrap_authorizes_clients_and_reuses_the_listener() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = crate::remote::quic::Store::at(dir.path().join("host"))?;
-        let first = crate::remote::quic::Store::at(dir.path().join("first"))?;
-        let second = crate::remote::quic::Store::at(dir.path().join("second"))?;
+        use crate::remote::quic::bootstrap;
+        let first = sshake::Pending::new()?;
+        let second = sshake::Pending::new()?;
 
         let (sender, _events) = mpsc::channel();
         let events = || SessionEvents::Headless {
             sender: sender.clone(),
             id: None,
         };
-        let first_token = first.identity()?.token();
-        let second_token = second.identity()?.token();
-        let host_token = host.identity()?.token();
+        let first_token = bootstrap::encode("pair", first.request());
+        let second_token = bootstrap::encode("pair", second.request());
+        let host_id = host.identity()?.peer().id();
         let mut binding = None;
         let response = bootstrap_quic(
             &mut binding,
@@ -679,19 +679,15 @@ mod tests {
             &first_token,
             events(),
             &host,
+            Some(Duration::from_secs(600)),
         )?;
         let (address, server_token) = response
             .split_once('\n')
             .context("missing server identity")?;
         assert!(address.parse::<std::net::SocketAddr>().is_ok());
-        assert_eq!(server_token, host_token);
-        assert!(
-            binding
-                .as_ref()
-                .expect("listener bound")
-                .authorizer
-                .contains(crate::remote::quic::identity::decode(&first_token)?.as_ref())
-        );
+        let first = first.finish_over_ssh(&bootstrap::response(server_token)?.1)?;
+        assert_eq!(first.server().id(), host_id);
+        assert!(binding.as_ref().unwrap().service.is_authorized(first.id()));
 
         let again = bootstrap_quic(
             &mut binding,
@@ -699,18 +695,14 @@ mod tests {
             &second_token,
             events(),
             &host,
+            Some(Duration::from_secs(600)),
         )?;
         let (again_address, again_token) =
             again.split_once('\n').context("missing server identity")?;
         assert_eq!(again_address, address);
-        assert_eq!(again_token, server_token);
-        assert!(
-            binding
-                .as_ref()
-                .expect("listener bound")
-                .authorizer
-                .contains(crate::remote::quic::identity::decode(&second_token)?.as_ref())
-        );
+        let second = second.finish_over_ssh(&bootstrap::response(again_token)?.1)?;
+        assert_eq!(second.server().id(), host_id);
+        assert!(binding.as_ref().unwrap().service.is_authorized(second.id()));
         Ok(())
     }
 }

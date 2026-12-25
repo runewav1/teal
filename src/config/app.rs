@@ -398,6 +398,7 @@ pub struct AppConfig {
     /// `shell-integration`.
     pub shell_integration: ShellIntegration,
     pub ssh_backend: SshBackend,
+    pub ssh_authorization_lifetime: Option<Duration>,
     /// `shell-integration-features`.
     pub shell_integration_features: ShellIntegrationFeatures,
     /// `config-default-files`. CLI-only in effect.
@@ -438,6 +439,7 @@ impl Default for AppConfig {
             auto_update_channel: None,
             shell_integration: ShellIntegration::Detect,
             ssh_backend: SshBackend::default(),
+            ssh_authorization_lifetime: Some(Duration::from_secs(12 * 3600)),
             shell_integration_features: ShellIntegrationFeatures::default(),
             config_default_files: true,
             confirm_close_surface: ConfirmCloseSurface::True,
@@ -461,6 +463,26 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_authorization_lifetime_round_trips() {
+        let mut config = crate::config::Config::default();
+        assert_eq!(
+            config.app.ssh_authorization_lifetime,
+            Some(Duration::from_secs(43200))
+        );
+        config.load_str("ssh-authorization-lifetime = 2h\n", None);
+        assert_eq!(
+            config.app.ssh_authorization_lifetime,
+            Some(Duration::from_secs(7200))
+        );
+        config.load_str("ssh-authorization-lifetime = never\n", None);
+        assert_eq!(config.app.ssh_authorization_lifetime, None);
+        assert!(
+            crate::config::formatter::format(&config)
+                .contains("ssh-authorization-lifetime = never")
+        );
+    }
 
     #[test]
     fn ssh_backend_defaults_to_embedded_and_round_trips() {

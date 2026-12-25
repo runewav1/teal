@@ -99,10 +99,13 @@ fn loopback_pty() -> Result<()> {
 }
 
 fn run(host: &str, hostname: &str, mut input: impl Write, output: impl Read) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let identity = quic::Store::at(dir.path().join("client"))?.identity()?;
+    let pending = sshake::Pending::new()?;
     input.write_all(SCRIPT.as_bytes())?;
-    writeln!(input, "{}", identity.token())?;
+    writeln!(
+        input,
+        "{}",
+        quic::bootstrap::encode("pair", pending.request())
+    )?;
     input.flush()?;
     let mut reader = BufReader::new(output.take(4096));
     let mut response = String::new();
@@ -114,7 +117,10 @@ fn run(host: &str, hostname: &str, mut input: impl Write, output: impl Read) -> 
     }
     let (address, server) = ssh::parse_bootstrap_response(response.as_bytes(), hostname)?;
     // Deliberately bypass SSH fallback: an unreachable UDP endpoint must fail the run.
-    let client = quic::Client::new(&address, identity, quic::identity::decode(&server)?);
+    let client = quic::Client::new(
+        &address,
+        pending.finish_over_ssh(&quic::bootstrap::response(&server)?.1)?,
+    );
     let config = crate::config::Config::default();
     let state = State::new((120, 40, 9, 18), &config);
     let transport = client.attach(Selection::NewIfBusy, &state.frame()?)?;

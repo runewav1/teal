@@ -1042,6 +1042,11 @@ fn write_all(config: &Config) -> String {
         writeln!(out, "auto-update-channel =").ok();
     }
     writeln!(out, "ssh-backend = {}", config.app.ssh_backend).ok();
+    match config.app.ssh_authorization_lifetime {
+        Some(duration) => writeln!(out, "ssh-authorization-lifetime = {duration}"),
+        None => writeln!(out, "ssh-authorization-lifetime = never"),
+    }
+    .ok();
     writeln!(out, "shell-integration = {}", config.app.shell_integration).ok();
     writeln!(
         out,

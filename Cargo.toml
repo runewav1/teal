@@ -26,8 +26,7 @@ getrandom = "0.4"
 notify = "9"
 portable-pty = { path = "vendor/portable-pty" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring", "zeroize"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sshake = { path = "../../../../Libraries/Rust/shake", features = ["quinn"] }
 data-encoding = "2"
 sha2 = "0.11"
 rustybuzz = "0.20"

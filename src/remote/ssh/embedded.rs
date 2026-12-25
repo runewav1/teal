@@ -84,6 +84,13 @@ impl Session {
 
     async fn request(&self, command: String, input: &[u8], prompt: Prompt) -> Result<Vec<u8>> {
         let mut channel = self.open_channel(command, prompt).await?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                _ => anyhow::bail!("SSH command rejected"),
+            }
+        }
         channel.data_bytes(input.to_vec()).await?;
         channel.eof().await?;
         let mut response = Vec::new();
@@ -102,13 +109,20 @@ impl Session {
                     let remaining = super::MAX_DIAGNOSTIC - stderr.len();
                     stderr.extend_from_slice(&data[..data.len().min(remaining)]);
                 }
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status as i32),
-                ChannelMsg::Failure => anyhow::bail!("SSH command rejected"),
+                ChannelMsg::ExitStatus { exit_status } if status.is_none() => {
+                    status = Some(exit_status as i32)
+                }
+                ChannelMsg::Failure
+                | ChannelMsg::ExitSignal { .. }
+                | ChannelMsg::ExitStatus { .. } => anyhow::bail!("SSH command failed"),
+                ChannelMsg::Close => {
+                    super::check_status(status, &stderr)?;
+                    return Ok(response);
+                }
                 _ => {}
             }
         }
-        super::check_status(status, &stderr)?;
-        Ok(response)
+        anyhow::bail!("SSH session ended before channel close")
     }
 }
 

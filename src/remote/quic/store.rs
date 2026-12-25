@@ -9,10 +9,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use data_encoding::BASE64URL_NOPAD;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use sshake::{Peer, ServiceIdentity};
 use zeroize::Zeroizing;
-
-use super::identity::Identity;
 
 pub(crate) struct Store(PathBuf);
 
@@ -47,15 +45,15 @@ impl Store {
         Ok(Self(dir))
     }
 
-    pub(crate) fn identity(&self) -> Result<Identity> {
-        let path = self.0.join("identity");
+    pub(crate) fn identity(&self) -> Result<ServiceIdentity> {
+        let path = self.0.join("service-sshake");
         if !path.try_exists()? {
-            let identity = Identity::generate()?;
+            let identity = ServiceIdentity::generate()?;
             // Publish the certificate and PKCS#8 key together. Concurrent
             // creators always read back the winner, never replace an identity.
             let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
-            writeln!(file, "{}", BASE64URL_NOPAD.encode(identity.cert.as_ref()))?;
-            file.write_all(identity.key.secret_der())?;
+            writeln!(file, "{}", BASE64URL_NOPAD.encode(identity.peer().as_der()))?;
+            file.write_all(identity.secret_pkcs8())?;
             file.as_file().sync_all()?;
             if let Err(err) = file.persist_noclobber(&path)
                 && err.error.kind() != ErrorKind::AlreadyExists
@@ -68,9 +66,8 @@ impl Store {
             .iter()
             .position(|&b| b == b'\n')
             .context("invalid Teal identity")?;
-        let cert = CertificateDer::from(BASE64URL_NOPAD.decode(&data[..end])?);
-        let key = PrivateKeyDer::try_from(data[end + 1..].to_vec()).map_err(anyhow::Error::msg)?;
-        Ok(Identity { cert, key })
+        let cert = Peer::from_der(&BASE64URL_NOPAD.decode(&data[..end])?)?;
+        Ok(ServiceIdentity::from_pkcs8(cert, &data[end + 1..])?)
     }
 }
 
@@ -84,8 +81,7 @@ mod tests {
         let store = Store::at(dir.path().join("store"))?;
         let first = store.identity()?;
         let second = store.identity()?;
-        assert_eq!(first.token(), second.token());
-        assert!(first.token().starts_with("teal1:"));
+        assert_eq!(first.peer().id(), second.peer().id());
         Ok(())
     }
 }
