@@ -3492,6 +3492,8 @@ dependencies = [
 [[package]]
 name = "sshake"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c6161e76657d564943b6acc157c2b4d60b4fefeeb7ce613bde1503ac3909509"
 dependencies = [
  "quinn",
  "rcgen",
