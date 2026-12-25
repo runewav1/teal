@@ -289,25 +289,12 @@ fn read_position(input: &mut impl Read) -> io::Result<Option<MoveEvent>> {
     }))
 }
 
-fn create_file(
-    dir: &TempDir,
-    index: usize,
-    name: &str,
-    size: u64,
-    reply: &mut impl Write,
-) -> Result<(PathBuf, File)> {
+fn create_file(dir: &TempDir, index: usize, name: &str) -> Result<(PathBuf, File)> {
     // Separate directories preserve duplicate basenames without overwriting.
     let parent = dir.path().join(index.to_string());
     std::fs::create_dir(&parent)?;
     let path = parent.join(name);
     let file = File::create_new(&path)?;
-    #[cfg(unix)]
-    if size > available(&file)? {
-        respond(reply, NO_SPACE)?;
-        bail!("insufficient disk space");
-    }
-    #[cfg(not(unix))]
-    let _ = (size, reply);
     Ok((path, file))
 }
 
@@ -331,7 +318,11 @@ fn receive_file_data(
     }
     if let (Some(hasher), Some(expected)) = (hasher, expected) {
         let actual: [u8; 32] = hasher.finalize().into();
-        ensure!(actual == expected, "file changed during upload");
+        if actual != expected {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "file changed during upload").into(),
+            );
+        }
     }
     Ok(())
 }
@@ -358,7 +349,12 @@ fn receive_files(
         let mut size = [0; 8];
         input.read_exact(&mut size)?;
         let size = u64::from_le_bytes(size);
-        let (path, mut file) = create_file(&dir, files.len(), name, size, reply)?;
+        let (path, mut file) = create_file(&dir, files.len(), name)?;
+        #[cfg(unix)]
+        if size > available(&file)? {
+            respond(reply, NO_SPACE)?;
+            bail!("insufficient disk space");
+        }
         respond(reply, SEND)?;
         receive_file_data(input, &mut file, size, None, &mut buf)?;
         drop(file);
@@ -372,9 +368,12 @@ pub(crate) fn serve(
     mut output: impl Write,
     events: SessionEvents,
 ) -> Result<()> {
-    let _permit = TRANSFERS
-        .try_acquire()
-        .context("too many simultaneous transfers")?;
+    let Ok(_permit) = TRANSFERS.try_acquire() else {
+        if direction == Direction::Upload {
+            respond(&mut output, upload::BUSY)?;
+        }
+        bail!("too many simultaneous transfers");
+    };
     if direction == Direction::Download {
         owner::write_frame(&mut output, b"ok\n")?;
     }
@@ -387,9 +386,12 @@ pub(crate) fn serve(
         })),
         "service closed"
     );
-    let (id, viewer, store) = response
-        .recv_timeout(owner::ATTACH_TIMEOUT)?
-        .context("viewer disconnected")?;
+    let Ok(Some((id, viewer, store))) = response.recv_timeout(owner::ATTACH_TIMEOUT) else {
+        if direction == Direction::Upload {
+            respond(&mut output, upload::STALE_VIEWER)?;
+        }
+        bail!("viewer disconnected");
+    };
     if direction == Direction::Download {
         respond(&mut output, SEND)?;
         let position = read_position(&mut input)?.context("drag requires a pointer position")?;
@@ -406,21 +408,21 @@ pub(crate) fn serve(
         let request = response.recv_timeout(owner::ATTACH_TIMEOUT)??;
         return download::serve(&mut input, &mut output, request);
     }
-    let batch = receive(&mut input, &mut output, &store)?;
+    let batch = receive(&mut input, &mut output, &store).inspect_err(|err| {
+        let code = upload::failure_code(err);
+        let _ = respond(&mut output, code);
+    })?;
     let (reply, response) = mpsc::channel();
-    ensure!(
-        events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
-            id,
-            viewer,
-            request: ViewerRequest::Files(Arc::new(batch)),
-            reply,
-        })),
-        "service closed"
-    );
-    ensure!(
-        response.recv_timeout(owner::ATTACH_TIMEOUT)??.is_none(),
-        "unexpected deferred drop"
-    );
+    let sent = events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
+        id,
+        viewer,
+        request: ViewerRequest::Files(Arc::new(batch)),
+        reply,
+    }));
+    if !sent || !matches!(response.recv_timeout(owner::ATTACH_TIMEOUT), Ok(Ok(None))) {
+        respond(&mut output, upload::DELIVERY_FAILED)?;
+        bail!("upload delivery failed");
+    }
     respond(&mut output, SEND)?;
     Ok(())
 }
@@ -707,6 +709,63 @@ mod tests {
     }
 
     #[test]
+    fn rejected_viewer_returns_a_status_before_staging() -> Result<()> {
+        let (sender, events) = mpsc::channel();
+        let ticket = Ticket::new()?;
+        let mut reply = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                serve(
+                    Direction::Upload,
+                    ticket.0.as_slice(),
+                    &mut reply,
+                    SessionEvents::Headless { sender, id: None },
+                )
+            });
+            let SessionEvent::Attachment(OwnerRequest::Transfer {
+                ticket: received,
+                reply,
+            }) = events.recv_timeout(owner::ATTACH_TIMEOUT)?
+            else {
+                bail!("expected transfer request");
+            };
+            assert_eq!(received, ticket);
+            reply.send(None).ok();
+            assert!(worker.join().unwrap().is_err());
+            Ok(())
+        })?;
+        assert_eq!(reply, [upload::STALE_VIEWER]);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_errors_distinguish_a_silent_host_from_a_stale_ticket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"data")?;
+        let alive = Arc::new(());
+        for (mut response, expected) in [
+            (&[][..], "service version"),
+            (&[upload::STALE_VIEWER][..], "disconnected"),
+            (&[upload::STAGING_FAILED][..], "stage files"),
+            (&[upload::CHANGED][..], "file changed"),
+            (&[upload::DELIVERY_FAILED][..], "delivery"),
+        ] {
+            let err = send(
+                &mut io::sink(),
+                &mut response,
+                Ticket::new()?,
+                std::slice::from_ref(&path),
+                None,
+                Arc::downgrade(&alive),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn upload_rejects_digest_mismatch() {
         let mut wire = vec![0; 16];
         wire.push(1);
@@ -756,7 +815,8 @@ mod tests {
         wire.extend([0; 32]);
         wire.push(0);
         let mut reply = Vec::new();
-        assert!(receive(&mut wire.as_slice(), &mut reply, &Store::default()).is_err());
-        assert_eq!(reply, [NO_SPACE]);
+        let err = receive(&mut wire.as_slice(), &mut reply, &Store::default()).unwrap_err();
+        assert_eq!(upload::failure_code(&err), NO_SPACE);
+        assert!(reply.is_empty());
     }
 }

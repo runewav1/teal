@@ -6,6 +6,41 @@ use super::*;
 
 pub(super) const INLINE: u64 = 256 * 1024;
 const COMMIT: u8 = 0xff;
+pub(super) const BUSY: u8 = 4;
+pub(super) const STALE_VIEWER: u8 = 5;
+pub(super) const STAGING_FAILED: u8 = 6;
+pub(super) const DELIVERY_FAILED: u8 = 7;
+pub(super) const CHANGED: u8 = 8;
+
+pub(super) fn failure_code(err: &anyhow::Error) -> u8 {
+    match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(io::ErrorKind::StorageFull) => NO_SPACE,
+        Some(io::ErrorKind::InvalidData) => CHANGED,
+        _ => STAGING_FAILED,
+    }
+}
+
+// Only fixed local messages reach the UI. EOF is ambiguous: in particular
+// a pre-v3 daemon still issues tickets but closes an unknown upload stream.
+fn status(reply: &mut impl Read) -> Result<u8> {
+    let mut byte = [0];
+    if let Err(err) = reply.read_exact(&mut byte) {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            bail!("Upload unconfirmed. Check the remote Teal service version.");
+        }
+        return Err(err.into());
+    }
+    match byte[0] {
+        SEND | REUSE => Ok(byte[0]),
+        NO_SPACE => bail!("insufficient space on the host"),
+        BUSY => bail!("too many active transfers"),
+        STALE_VIEWER => bail!("Viewer disconnected. Reconnect to upload."),
+        STAGING_FAILED => bail!("host could not stage files"),
+        DELIVERY_FAILED => bail!("terminal did not confirm delivery"),
+        CHANGED => bail!("file changed during upload"),
+        _ => bail!("invalid upload response"),
+    }
+}
 
 pub(super) struct Batch {
     header: Vec<u8>,
@@ -96,10 +131,7 @@ impl Batch {
         } else {
             out.flush()?;
             let mut decisions = [0; MAX_FILES];
-            decisions[0] = read_code(reply)?;
-            if decisions[0] == NO_SPACE {
-                bail!("insufficient space on the host");
-            }
+            decisions[0] = status(reply)?;
             reply.read_exact(&mut decisions[1..pending.len()])?;
             for ((mut file, mut left), decision) in pending.into_iter().zip(decisions) {
                 match decision {
@@ -121,7 +153,11 @@ impl Batch {
         ensure_active(&alive)?;
         out.write_all(&[COMMIT])?;
         out.flush()?;
-        ack(reply)
+        ensure!(
+            status(reply)? == SEND,
+            "the host did not confirm the upload"
+        );
+        Ok(())
     }
 }
 
@@ -168,8 +204,7 @@ pub(super) fn receive(
         let dir = store.batch_dir()?;
         #[cfg(unix)]
         if needed > available(&File::open(dir.path())?)? {
-            respond(reply, NO_SPACE)?;
-            bail!("insufficient disk space");
+            return Err(io::Error::from(io::ErrorKind::StorageFull).into());
         }
         Some(Arc::new(dir))
     } else {
@@ -203,7 +238,7 @@ pub(super) fn receive(
             continue;
         }
         let batch = dir.as_ref().context("missing staging directory")?;
-        let (path, mut file) = create_file(batch, files.len(), &key.name, key.len, reply)?;
+        let (path, mut file) = create_file(batch, files.len(), &key.name)?;
         receive_file_data(&mut input, &mut file, key.len, Some(key.digest), &mut buf)?;
         drop(file);
         files.push(Arc::new(StagedFile::create(
