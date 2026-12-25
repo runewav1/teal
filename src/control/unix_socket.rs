@@ -415,6 +415,11 @@ fn serve(mut stream: UnixStream, proxy: &SessionEvents, service: bool) -> Result
         std::thread::Builder::new()
             .name("teal-upload".into())
             .spawn(move || {
+                if direction == crate::remote::transfer::Direction::Upload
+                    && write_frame(&mut stream, b"ok\n").is_err()
+                {
+                    return;
+                }
                 let _ = crate::remote::transfer::serve(direction, &stream, &stream, events);
             })?;
         return Ok(());

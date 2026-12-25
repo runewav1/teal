@@ -67,9 +67,9 @@ pub(super) fn run(args: &[String]) -> Result<u8> {
             control::request_service("stop")?;
         }
         #[cfg(unix)]
-        [command @ ("__upload" | "__download")] => {
+        [command @ ("__upload-v3" | "__download")] => {
             use crate::remote::transfer::Direction;
-            let direction = if *command == "__upload" {
+            let direction = if *command == "__upload-v3" {
                 Direction::Upload
             } else {
                 Direction::Download

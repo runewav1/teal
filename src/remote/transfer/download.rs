@@ -30,6 +30,7 @@ impl Uploader {
                     out.flush()?;
                     ack(input)?;
                     write_position(out, position)?;
+                    out.flush()?;
                     let (offer, staged) = read_offer(input, out, position)?;
                     let result = match publish(offer, staged) {
                         Outcome::Cancelled => [0, 0],

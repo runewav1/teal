@@ -191,7 +191,7 @@ mod tests {
         assert!(snapshot["context"].is_null());
         assert_eq!(snapshot["owner"]["renderer_attached"], false);
         assert_eq!(snapshot["protocols"]["attachment"]["version"], 5);
-        assert_eq!(snapshot["protocols"]["transfer"]["upload"]["version"], 2);
+        assert_eq!(snapshot["protocols"]["transfer"]["upload"]["version"], 3);
         let descriptions = service(Query {
             operation: Operation::Describe,
             ..Query::default()

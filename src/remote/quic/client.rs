@@ -255,24 +255,35 @@ impl Connected {
 }
 
 async fn open(peer: &Arc<Peer>, command: &str, state: &[u8]) -> Result<Transport> {
+    use crate::remote::transfer::Direction;
     let active = peer.active.read().await;
     let conn = active.connection.as_ref().context("no active connection")?;
     timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        if crate::remote::transfer::Direction::parse(command).is_some() {
+        let transfer = Direction::parse(command);
+        if transfer.is_some() {
             send.set_priority(stream::TRANSFER)?;
         }
         let mut request = Vec::with_capacity(4 + command.len() + state.len());
         request.extend((command.len() as u32).to_le_bytes());
         request.extend(command.as_bytes());
         request.extend(state);
-        send.write_chunk(request.into()).await?;
-        let reply = stream::frame(&mut recv, 4096).await?;
-        let handle = reply
-            .strip_prefix("ok\n")
-            .with_context(|| format!("Teal attachment rejected: {reply:?}"))?;
-        let resume = (!handle.is_empty()).then(|| handle.parse()).transpose()?;
-        let (reader, writer, stop) = stream::tracked(&peer.links, send, recv, None)?;
+        let upload = transfer == Some(Direction::Upload);
+        let resume = if upload {
+            None
+        } else {
+            send.write_all(&request).await?;
+            let reply = stream::frame(&mut recv, 4096).await?;
+            let handle = reply
+                .strip_prefix("ok\n")
+                .with_context(|| format!("Teal attachment rejected: {reply:?}"))?;
+            (!handle.is_empty()).then(|| handle.parse()).transpose()?
+        };
+        let (reader, mut writer, stop) = stream::tracked(&peer.links, send, recv, None)?;
+        if upload {
+            // Flush the command alongside the viewer ticket and manifest.
+            std::io::Write::write_all(&mut writer, &request)?;
+        }
         Ok(Transport {
             input: Box::new(writer),
             output: Box::new(reader),
