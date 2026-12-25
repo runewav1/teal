@@ -7,7 +7,7 @@ use quinn::{Connection, RecvStream, SendStream};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
 const MAX_DRAIN: usize = 16 * 1024 * 1024;
-const MAX_STREAMS: usize = 64;
+pub(super) const MAX_STREAMS: u32 = 64;
 
 pub(super) struct Incoming {
     stream: RecvStream,
@@ -28,7 +28,11 @@ impl Incoming {
         let n = if self.buffered.is_empty() {
             self.stream.read(buf).await?.unwrap_or(0)
         } else {
-            io::Read::read(&mut self.buffered, buf)?
+            let n = io::Read::read(&mut self.buffered, buf)?;
+            if self.buffered.is_empty() {
+                self.buffered = VecDeque::new();
+            }
+            n
         };
         if self.grant.as_ref().is_some_and(|grant| !grant.is_active()) {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -59,9 +63,14 @@ impl Links {
         id: u64,
         send: &Arc<AsyncMutex<SendStream>>,
         recv: &Arc<AsyncMutex<Incoming>>,
-    ) -> watch::Receiver<bool> {
+    ) -> Result<watch::Receiver<bool>> {
+        let mut links = self.live();
+        ensure!(
+            links.len() < MAX_STREAMS as usize,
+            "too many active streams"
+        );
         let (pause, paused) = watch::channel(false);
-        self.live().insert(
+        links.insert(
             id,
             Link {
                 send: Arc::downgrade(send),
@@ -69,17 +78,18 @@ impl Links {
                 pause,
             },
         );
-        paused
-    }
-
-    fn snapshot(&self) -> Result<BTreeMap<u64, Link>> {
-        let links = self.live();
-        ensure!(links.len() <= MAX_STREAMS, "too many active streams");
-        Ok(links.clone())
+        Ok(paused)
     }
 }
 
 struct Pause(watch::Sender<bool>);
+
+impl Pause {
+    fn start(link: &Link) -> Self {
+        link.pause.send_replace(true);
+        Self(link.pause.clone())
+    }
+}
 
 impl Drop for Pause {
     fn drop(&mut self) {
@@ -88,9 +98,9 @@ impl Drop for Pause {
 }
 
 struct Frozen {
+    link: Link,
     send: OwnedMutexGuard<SendStream>,
     recv: OwnedMutexGuard<Incoming>,
-    _pause: Pause,
     replacement: (SendStream, RecvStream),
 }
 
@@ -105,13 +115,11 @@ impl Link {
     }
 
     async fn freeze(
-        &self,
+        self,
         send: OwnedMutexGuard<SendStream>,
         replacement: (SendStream, RecvStream),
     ) -> Result<Frozen> {
         replacement.0.set_priority(send.priority()?)?;
-        let pause = Pause(self.pause.clone());
-        pause.0.send_replace(true);
         let recv = self
             .recv
             .upgrade()
@@ -119,9 +127,9 @@ impl Link {
             .lock_owned()
             .await;
         Ok(Frozen {
+            link: self,
             send,
             recv,
-            _pause: pause,
             replacement,
         })
     }
@@ -141,6 +149,10 @@ impl Drop for Cutover<'_> {
 
 async fn barrier(send: &mut SendStream, recv: &mut RecvStream, phase: u8) -> Result<()> {
     send.write_all(&[phase]).await?;
+    expect(recv, phase).await
+}
+
+async fn expect(recv: &mut RecvStream, phase: u8) -> Result<()> {
     let mut ack = [0];
     recv.read_exact(&mut ack).await?;
     ensure!(ack == [phase], "unexpected handoff phase");
@@ -164,10 +176,15 @@ pub(super) async fn migrate(
 ) -> Result<()> {
     let server = transition.is_some();
     let (tx, rx) = &mut control;
-    let current = links.snapshot()?;
-    barrier(tx, rx, current.len() as u8).await?;
+    let current = links.live().clone();
+    let count = current.len() as u8;
+    tx.write_all(&[count]).await?;
+    // Send stream IDs alongside the count exchange. The server checks the
+    // count first so a missing stream cannot stall accept_bi on a mismatch.
+    if server {
+        expect(rx, count).await?;
+    }
     let mut replacements = Vec::with_capacity(current.len());
-    let mut updated = BTreeMap::new();
     for (id, link) in current {
         let streams = if server {
             let (send, mut recv) = next.accept_bi().await?;
@@ -180,8 +197,10 @@ pub(super) async fn migrate(
             send.write_all(&id.to_be_bytes()).await?;
             (send, recv)
         };
-        updated.insert(streams.0.id().index(), link.clone());
         replacements.push((link, streams));
+    }
+    if !server {
+        expect(rx, count).await?;
     }
     // Keep readers running until every in-flight write has flow-control credit.
     let mut writers = Vec::with_capacity(replacements.len());
@@ -189,6 +208,11 @@ pub(super) async fn migrate(
         writers.push((link.lock_writer().await?, link, streams));
     }
     barrier(tx, rx, 0xef).await?;
+    // Wake every idle reader before waiting for any one worker to yield.
+    let _pauses: Vec<_> = writers
+        .iter()
+        .map(|(_, link, _)| Pause::start(link))
+        .collect();
     let mut frozen = Vec::with_capacity(writers.len());
     for (send, link, streams) in writers {
         frozen.push(link.freeze(send, streams).await?);
@@ -206,7 +230,11 @@ pub(super) async fn migrate(
             .context("handoff backlog exceeded")?;
         let tail = stream.recv.stream.read_to_end(budget).await?;
         budget -= tail.len();
-        stream.recv.buffered.extend(tail);
+        if stream.recv.buffered.is_empty() {
+            stream.recv.buffered = tail.into();
+        } else {
+            stream.recv.buffered.extend(tail);
+        }
     }
     // FIN in each direction establishes an exact byte boundary, including
     // partial frames. Buffered bytes are consumed before the new stream.
@@ -218,11 +246,11 @@ pub(super) async fn migrate(
         }
         tx.write_all(&[0xf2]).await?;
     } else {
-        let mut ack = [0];
-        rx.read_exact(&mut ack).await?;
-        ensure!(ack == [0xf2], "handoff not committed");
+        expect(rx, 0xf2).await?;
     }
+    let mut updated = BTreeMap::new();
     for mut stream in frozen {
+        updated.insert(stream.replacement.0.id().index(), stream.link);
         *stream.send = stream.replacement.0;
         stream.recv.stream = stream.replacement.1;
     }

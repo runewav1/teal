@@ -22,7 +22,10 @@ fn transport(streams: u32) -> Arc<quinn::TransportConfig> {
 
 pub(super) fn server(service: &sshake::Service) -> Result<quinn::ServerConfig> {
     let mut server = sshake::quic::server_config(service)?;
-    server.transport_config(transport(65)).max_incoming(32);
+    server
+        // One control stream in addition to all live application streams.
+        .transport_config(transport(super::handoff::MAX_STREAMS + 1))
+        .max_incoming(32);
     Ok(server)
 }
 

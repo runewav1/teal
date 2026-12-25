@@ -154,7 +154,7 @@ async fn attach(
     if let Some(direction) = crate::remote::transfer::Direction::parse(&command) {
         // Each direction of a QUIC stream has its own scheduler.
         send.set_priority(stream::TRANSFER)?;
-        let (reader, writer, stop) = stream::tracked(&links, send, recv, Some(grant));
+        let (reader, writer, stop) = stream::tracked(&links, send, recv, Some(grant))?;
         return tokio::task::spawn_blocking(move || {
             let _guard = (permit, stop);
             crate::remote::transfer::serve(
@@ -177,7 +177,7 @@ async fn attach(
         anyhow::Ok((selection, state::State::decode(&bytes)?))
     })
     .await??;
-    let (reader, writer, stop) = stream::tracked(&links, send, recv, Some(grant.clone()));
+    let (reader, writer, stop) = stream::tracked(&links, send, recv, Some(grant.clone()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         anyhow::ensure!(grant.is_active(), "attachment authorization ended");

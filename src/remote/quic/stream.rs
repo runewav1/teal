@@ -44,6 +44,7 @@ pub(super) struct Writer {
     cancelled: watch::Receiver<()>,
     pending: Vec<u8>,
     request_priority: i32,
+    priority_change: Option<i32>,
 }
 
 pub(super) struct Stop(watch::Sender<()>);
@@ -62,7 +63,7 @@ impl Drop for Stop {
 
 #[cfg(test)]
 pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader, Writer, Stop) {
-    tracked(&Links::default(), send, recv, None)
+    tracked(&Links::default(), send, recv, None).unwrap()
 }
 
 pub(super) fn tracked(
@@ -70,14 +71,14 @@ pub(super) fn tracked(
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     grant: Option<sshake::Authorization>,
-) -> (Reader, Writer, Stop) {
+) -> anyhow::Result<(Reader, Writer, Stop)> {
     let (cancel, cancelled) = watch::channel(());
     let id = send.id().index();
     let send = Arc::new(Mutex::new(send));
     let recv = Arc::new(Mutex::new(Incoming::new(recv, grant)));
-    let pause = links.register(id, &send, &recv);
+    let pause = links.register(id, &send, &recv)?;
     let handle = Handle::current();
-    (
+    Ok((
         Reader {
             handle: handle.clone(),
             stream: recv,
@@ -91,9 +92,10 @@ pub(super) fn tracked(
             cancelled,
             pending: Vec::new(),
             request_priority: NORMAL,
+            priority_change: None,
         },
         Stop(cancel),
-    )
+    ))
 }
 
 impl Reader {
@@ -105,32 +107,34 @@ impl Reader {
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = async {
+            loop {
+                // A handoff must interrupt even an idle reader to take the lock.
+                if *self.pause.borrow_and_update() {
+                    let _ = self.pause.changed().await;
+                    continue;
+                }
+                let mut stream = self.stream.lock().await;
+                tokio::select! {
+                    biased;
+                    Ok(()) = self.pause.changed() => continue,
+                    result = stream.read(buf) => return result,
+                }
+            }
+        };
         self.handle.block_on(async {
-            tokio::select! {
-                biased;
-                _ = self.cancelled.changed() => Ok(0),
-                read = async {
-                    let read = async {
-                        loop {
-                            // A migration takes the receive lock even when the terminal
-                            // worker is blocked waiting for its next byte.
-                            if *self.pause.borrow_and_update() {
-                                let _ = self.pause.changed().await;
-                                continue;
-                            }
-                            let mut stream = self.stream.lock().await;
-                            tokio::select! {
-                                biased;
-                                Ok(()) = self.pause.changed() => continue,
-                                result = stream.read(buf) => return result,
-                            }
-                        }
-                    };
-                    match self.timeout {
-                        Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| io::ErrorKind::TimedOut)?,
-                        None => read.await,
-                    }
-                } => read,
+            let cancellable = async {
+                tokio::select! {
+                    biased;
+                    _ = self.cancelled.changed() => Ok(0),
+                    result = read => result,
+                }
+            };
+            match self.timeout {
+                Some(timeout) => tokio::time::timeout(timeout, cancellable)
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)?,
+                None => cancellable.await,
             }
         })
     }
@@ -141,13 +145,7 @@ impl crate::remote::transport::RequestWriter for Writer {
         // Stay on the pane's reliable stream: Ctrl+C must never overtake a
         // command, split a paste, or be replayed on a subsequent command.
         let next = priority(&request);
-        if next != self.request_priority {
-            self.stream
-                .blocking_lock()
-                .set_priority(next)
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            self.request_priority = next;
-        }
+        self.priority_change = (next != self.request_priority).then_some(next);
         attachment::write_request(self, request)
     }
 }
@@ -174,7 +172,14 @@ impl Write for Writer {
             tokio::select! {
                 biased;
                 _ = self.cancelled.changed() => Err(io::ErrorKind::BrokenPipe.into()),
-                written = async { self.stream.lock().await.write_chunk(data).await } => written.map_err(io::Error::from),
+                written = async {
+                    let mut stream = self.stream.lock().await;
+                    if let Some(next) = self.priority_change.take() {
+                        stream.set_priority(next).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        self.request_priority = next;
+                    }
+                    stream.write_chunk(data).await.map_err(io::Error::from)
+                } => written,
             }
         })
     }

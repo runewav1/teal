@@ -272,7 +272,7 @@ async fn open(peer: &Arc<Peer>, command: &str, state: &[u8]) -> Result<Transport
             .strip_prefix("ok\n")
             .with_context(|| format!("Teal attachment rejected: {reply:?}"))?;
         let resume = (!handle.is_empty()).then(|| handle.parse()).transpose()?;
-        let (reader, writer, stop) = stream::tracked(&peer.links, send, recv, None);
+        let (reader, writer, stop) = stream::tracked(&peer.links, send, recv, None)?;
         Ok(Transport {
             input: Box::new(writer),
             output: Box::new(reader),
