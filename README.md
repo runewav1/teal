@@ -125,18 +125,6 @@ Teal implements it's own ssh client and server embedded within the same binary. 
 so using [russh](https://github.com/Eugeny/russh). Teal will try using QUIC (via [quinn](https://github.com/quinn-rs/quinn)) as the transport protocol if possible,
 but will fallback to using TCP (wrapping system SSH if available) when it's not. 
 
-The embedded SSH client uses `sshake` to authorize a fresh, in-memory QUIC identity
-for each destination. Restarting Teal requires SSH authentication again. The remote
-service keeps its own identity and the PTYs.
-
-Set `ssh-authorization-lifetime` in the **remote service's** config before starting
-it. The default is `12h`; the minimum is `1m`. `never` disables automatic expiration
-and renewal. For finite lifetimes, Teal starts a fresh SSH login with a quarter of
-the lifetime remaining, up to 15 minutes before expiry. A successful renewal moves
-open panes and transfers to the new connection without reattaching the PTYs.
-If SSH requires interaction, Teal leaves the current session running until expiry
-and asks for credentials on reconnect. It never reads a password from a live PTY.
-
 The PTY will send bytes directly to the client of that connection. The terminal parses and
 renders as usual, so practically speaking, it's just like the regular old ssh you know. The 
 difference is in that you can *detach* from this session by either closing the terminal
