@@ -6,32 +6,34 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{SERVER_NAME, stream, tls};
+use super::{
+    SERVER_NAME, bootstrap,
+    handoff::{self, Links},
+    stream, tls,
+};
 use crate::remote::{
+    attachments::connection::AttachError,
     attachments::{Selection, owner},
-    runtime,
+    prompt::InteractionRequired,
+    runtime, ssh,
     transport::{Process, Transport},
 };
 
 pub(crate) struct Channel {
     pub(crate) resume: Option<crate::attachment::Resume>,
     _stop: stream::Stop,
-    _peer: Arc<Peer>,
-    connection: quinn::Connection,
+    peer: Arc<Peer>,
     _timer: super::timer::Resolution,
 }
 
 impl Channel {
     pub(crate) fn disconnected(&self) -> bool {
-        self.connection.close_reason().is_some()
+        !self.peer.alive()
     }
 
     pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
-        let peer = self._peer.clone();
-        let connection = self.connection.clone();
-        Arc::new(move |direction| {
-            runtime()?.block_on(open(&peer, &connection, direction.command(), &[]))
-        })
+        let peer = self.peer.clone();
+        Arc::new(move |direction| runtime()?.block_on(open(&peer, direction.command(), &[])))
     }
 }
 
@@ -49,19 +51,21 @@ impl Client {
         Self {
             peer: Arc::new(Peer {
                 address: address.into(),
-                identity,
-                connection: tokio::sync::Mutex::new(None),
+                active: tokio::sync::RwLock::new(Active {
+                    identity,
+                    connection: None,
+                }),
+                links: Links::default(),
                 _timer: super::timer::Resolution::acquire(),
             }),
         }
     }
 
     pub(crate) fn connect(&self) -> Result<Connected> {
-        let connection = runtime()?
+        runtime()?
             .block_on(async { timeout(Duration::from_secs(15), self.peer.connect()).await? })?;
         Ok(Connected {
             peer: self.peer.clone(),
-            connection,
         })
     }
 
@@ -73,8 +77,9 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> quinn::ConnectionStats {
         self.peer
+            .active
+            .blocking_read()
             .connection
-            .blocking_lock()
             .as_ref()
             .expect("connected client")
             .stats()
@@ -83,18 +88,73 @@ impl Client {
 
 struct Peer {
     address: String,
-    identity: sshake::Client,
-    connection: tokio::sync::Mutex<Option<quinn::Connection>>,
+    active: tokio::sync::RwLock<Active>,
+    links: Links,
     _timer: super::timer::Resolution,
 }
 
-impl Peer {
-    async fn connect(&self) -> Result<quinn::Connection> {
-        let mut slot = self.connection.lock().await;
-        if let Some(conn) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
-            return Ok(conn.clone());
+struct Active {
+    identity: sshake::Client,
+    connection: Option<quinn::Connection>,
+}
+
+impl Active {
+    fn logout(&self) {
+        self.identity.logout();
+        if let Some(conn) = &self.connection {
+            sshake::quic::logout(conn);
         }
-        let config = tls::client(&self.identity)?;
+    }
+}
+
+impl Peer {
+    async fn renew(&self, target: Arc<ssh::Target>) -> Result<Option<Duration>> {
+        let pending = self.active.read().await.identity.prepare()?;
+        let token = bootstrap::encode("prepare", pending.request());
+        let (address, response) = timeout(
+            Duration::from_secs(90),
+            ssh::Session::prepare_renewal(target, token),
+        )
+        .await??;
+        anyhow::ensure!(address == self.address, "remote listener changed");
+        let (lifetime, bytes) = bootstrap::response(&response)?;
+        let replacement = pending.finish_over_ssh(&bytes)?;
+        timeout(bootstrap::TRANSITION, self.replace(replacement)).await??;
+        Ok(lifetime)
+    }
+
+    fn alive(&self) -> bool {
+        self.active.try_read().map_or(true, |slot| {
+            slot.connection
+                .as_ref()
+                .is_some_and(|conn| conn.close_reason().is_none())
+        })
+    }
+
+    async fn connect(&self) -> Result<()> {
+        let mut slot = self.active.write().await;
+        if slot.connection.is_none() {
+            slot.connection = Some(self.dial(&slot.identity).await?);
+        }
+        Ok(())
+    }
+
+    async fn replace(&self, identity: sshake::Client) -> Result<()> {
+        let next = self.dial(&identity).await?;
+        let mut slot = self.active.write().await;
+        let old = slot.connection.as_ref().context("no active connection")?;
+        let (mut send, recv) = next.open_bi().await?;
+        send.write_all(&handoff::binding(old)?).await?;
+        handoff::migrate(old, &next, &self.links, (send, recv), None).await?;
+        *slot = Active {
+            identity,
+            connection: Some(next),
+        };
+        Ok(())
+    }
+
+    async fn dial(&self, identity: &sshake::Client) -> Result<quinn::Connection> {
+        let config = tls::client(identity)?;
         let mut last = None;
         for addr in tokio::net::lookup_host(&self.address).await? {
             let bind = if addr.is_ipv4() {
@@ -108,16 +168,13 @@ impl Peer {
                     .connect_with(config.clone(), addr, SERVER_NAME)?
                     .await?;
                 anyhow::ensure!(
-                    sshake::quic::peer_id(&conn) == Some(self.identity.server().id()),
+                    sshake::quic::peer_id(&conn) == Some(identity.server().id()),
                     "service identity mismatch"
                 );
                 Ok::<_, anyhow::Error>(conn)
             };
             match timeout(Duration::from_secs(5), attempt).await {
-                Ok(Ok(conn)) => {
-                    *slot = Some(conn.clone());
-                    return Ok(conn);
-                }
+                Ok(Ok(conn)) => return Ok(conn),
                 Ok(Err(err)) => last = Some(err),
                 Err(err) => last = Some(err.into()),
             }
@@ -128,34 +185,78 @@ impl Peer {
 
 pub(crate) struct Connected {
     peer: Arc<Peer>,
-    connection: quinn::Connection,
 }
 
 impl Connected {
+    #[cfg(test)]
+    pub(crate) async fn renew_now(&self, target: Arc<ssh::Target>) -> Result<Option<Duration>> {
+        self.peer.renew(target).await
+    }
+
+    pub(crate) fn schedule_renewal(
+        &self,
+        target: Arc<ssh::Target>,
+        mut lifetime: Duration,
+    ) -> Result<()> {
+        let peer = Arc::downgrade(&self.peer);
+        runtime()?.spawn(async move {
+            loop {
+                let margin = (lifetime / 4).min(Duration::from_secs(900));
+                tokio::time::sleep(lifetime - margin).await;
+                let Some(peer) = peer.upgrade().filter(|p| p.alive()) else {
+                    return;
+                };
+                let deadline = tokio::time::Instant::now() + margin;
+                let mut retry = Duration::from_secs(5);
+                loop {
+                    match peer.renew(target.clone()).await {
+                        Ok(Some(next)) => {
+                            lifetime = next;
+                            break;
+                        }
+                        Ok(None) => return,
+                        // A live terminal must never collect passwords or MFA answers.
+                        Err(err) if err.is::<InteractionRequired>() => return,
+                        Err(err)
+                            if matches!(
+                                err.root_cause().downcast_ref::<AttachError>(),
+                                Some(AttachError::Authentication)
+                            ) || err.downcast_ref::<AttachError>()
+                                == Some(&AttachError::HostKey) =>
+                        {
+                            peer.active.read().await.logout();
+                            return;
+                        }
+                        Err(_) => {
+                            if !peer.alive() || tokio::time::Instant::now() + retry >= deadline {
+                                return;
+                            }
+                            tokio::time::sleep(retry).await;
+                            retry = (retry * 2).min(Duration::from_secs(60));
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     pub(crate) fn close(&self) {
-        sshake::quic::logout(&self.connection);
+        self.peer.active.blocking_read().logout();
     }
 
     pub(crate) fn alive(&self) -> bool {
-        self.connection.close_reason().is_none()
+        self.peer.alive()
     }
 
     pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
-        runtime()?.block_on(open(
-            &self.peer,
-            &self.connection,
-            &owner::command(&selection),
-            state,
-        ))
+        runtime()?.block_on(open(&self.peer, &owner::command(&selection), state))
     }
 }
 
-async fn open(
-    peer: &Arc<Peer>,
-    conn: &quinn::Connection,
-    command: &str,
-    state: &[u8],
-) -> Result<Transport> {
+async fn open(peer: &Arc<Peer>, command: &str, state: &[u8]) -> Result<Transport> {
+    let active = peer.active.read().await;
+    let conn = active.connection.as_ref().context("no active connection")?;
     timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
         if crate::remote::transfer::Direction::parse(command).is_some() {
@@ -171,15 +272,14 @@ async fn open(
             .strip_prefix("ok\n")
             .with_context(|| format!("Teal attachment rejected: {reply:?}"))?;
         let resume = (!handle.is_empty()).then(|| handle.parse()).transpose()?;
-        let (reader, writer, stop) = stream::split(send, recv);
+        let (reader, writer, stop) = stream::tracked(&peer.links, send, recv, None);
         Ok(Transport {
             input: Box::new(writer),
             output: Box::new(reader),
             process: Process::native(Channel {
                 resume,
                 _stop: stop,
-                _peer: peer.clone(),
-                connection: conn.clone(),
+                peer: peer.clone(),
                 _timer: super::timer::Resolution::acquire(),
             }),
         })
@@ -305,8 +405,9 @@ mod tests {
         let mut two = spawn()?;
         let first = connect(&mut one, 1, Selection::NewIfBusy)?;
         let connection = || {
-            peer.connection
-                .blocking_lock()
+            peer.active
+                .blocking_read()
+                .connection
                 .as_ref()
                 .unwrap()
                 .stable_id()
@@ -315,6 +416,23 @@ mod tests {
         two.feed_output(b"\x1b]72;t=o:x=1:i=4\x1b\\");
         let (mut second, expected_ticket, target) = connect(&mut two, 2, Selection::NewIfBusy)?;
         assert_eq!(original, connection());
+        let rotate = || -> Result<()> {
+            let pending = peer.active.blocking_read().identity.prepare()?;
+            let response = service.prepare_over_ssh(
+                "owner",
+                pending.request(),
+                Duration::from_secs(300),
+                bootstrap::TRANSITION,
+            )?;
+            let replacement = pending.finish_over_ssh(&response)?;
+            runtime()?.block_on(async {
+                timeout(Duration::from_secs(5), peer.replace(replacement)).await?
+            })
+        };
+        rotate()?;
+        assert_ne!(original, connection());
+        let original = connection();
+        assert!(one.has_viewer() && two.has_viewer());
         drop(first);
         let OwnerRequest::Detach {
             id: PtyId(1),
@@ -370,7 +488,10 @@ mod tests {
             anyhow::bail!("expected transfer on independent stream")
         };
         assert_eq!(ticket, expected_ticket);
-        // Hold the upload handshake open while input uses the original stream.
+        // Rotate again with a live transfer and a detached sibling.
+        rotate()?;
+        assert_ne!(original, connection());
+        let original = connection();
         let sequence = [b"typing".as_slice(), &[b'x'; 4096], b"\x03", b"next"];
         for bytes in sequence {
             std::io::Write::write_all(&mut second.input, bytes)?;

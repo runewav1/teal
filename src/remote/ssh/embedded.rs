@@ -23,6 +23,23 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) async fn prepare_renewal(
+        target: Arc<Target>,
+        token: String,
+    ) -> Result<(String, String)> {
+        // Never open a renewal channel on an already authenticated SSH session.
+        let fresh = Self {
+            target,
+            client: AsyncMutex::new(None),
+        };
+        let command = super::service_command("__bootstrap");
+        let input = format!("{token}\n");
+        let response = fresh
+            .request(command, input.as_bytes(), Prompt::Background)
+            .await?;
+        parse_bootstrap_response(&response, &fresh.target.host)
+    }
+
     pub(crate) fn connected(&self) -> bool {
         self.client
             .try_lock()

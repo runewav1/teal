@@ -227,10 +227,18 @@ fn verifies_host_and_shares_only_the_authenticated_connection() -> Result<()> {
     let manager::Route::Native(peer) = route.as_ref() else {
         anyhow::bail!("expected a live QUIC connection")
     };
-    peer.close();
-    assert!(!Arc::ptr_eq(&route, &connect()?));
+    assert_eq!(
+        rt.block_on(peer.renew_now(Arc::new(target())))?,
+        Some(Duration::from_secs(600))
+    );
+    assert!(peer.alive());
+    assert!(Arc::ptr_eq(&route, &connect()?));
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     assert_eq!(connections.load(Ordering::SeqCst), before + 2);
+    peer.close();
+    assert!(!Arc::ptr_eq(&route, &connect()?));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(connections.load(Ordering::SeqCst), before + 3);
 
     let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     std::fs::write(

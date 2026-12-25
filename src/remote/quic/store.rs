@@ -1,4 +1,4 @@
-//! Persistent Teal installation identity.
+//! Persistent service identity. Viewer keys stay in memory.
 //!
 //! The identity file lives in the user's private Teal config directory. Only
 //! the certificate leaves the machine; the private key stays on disk.

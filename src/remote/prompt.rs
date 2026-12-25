@@ -12,7 +12,19 @@ use crate::session::SessionEvent;
 pub(crate) enum Prompt {
     Terminal,
     Pane(u64, EventLoopProxy<SessionEvent>),
+    Background,
 }
+
+#[derive(Debug)]
+pub(crate) struct InteractionRequired;
+
+impl std::fmt::Display for InteractionRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH requires an interactive login")
+    }
+}
+
+impl std::error::Error for InteractionRequired {}
 
 #[derive(Debug)]
 pub struct Request {
@@ -24,6 +36,7 @@ impl Prompt {
     pub async fn ask(&self, message: String) -> Result<Zeroizing<String>> {
         let text = prompt_text(&message);
         match self {
+            Self::Background => Err(InteractionRequired.into()),
             Self::Pane(token, proxy) => {
                 let (reply, answer) = oneshot::channel();
                 let request = Request {

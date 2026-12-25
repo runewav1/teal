@@ -38,8 +38,12 @@ impl Route {
                 return Err(AttachError::Closed);
             }
         };
-        let connected = quic::bootstrap::response(&server).and_then(|(_, data)| {
-            quic::Client::new(&address, pending.finish_over_ssh(&data)?).connect()
+        let connected = quic::bootstrap::response(&server).and_then(|(lifetime, data)| {
+            let peer = quic::Client::new(&address, pending.finish_over_ssh(&data)?).connect()?;
+            if let Some(lifetime) = lifetime {
+                peer.schedule_renewal(session.target.clone(), lifetime)?;
+            }
+            Ok(peer)
         });
         Ok(match connected {
             Ok(peer) => Self::Native(peer),

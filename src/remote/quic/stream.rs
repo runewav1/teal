@@ -2,8 +2,11 @@
 //! Cancellation is per stream: disconnecting a pane leaves its siblings alone.
 
 use std::io::{self, IoSlice, Read, Write};
+use std::sync::Arc;
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
+
+use super::handoff::{Incoming, Links};
 
 use crate::attachment::{self, ViewerRequest};
 
@@ -30,13 +33,14 @@ fn priority(request: &ViewerRequest<'_>) -> i32 {
 
 pub(super) struct Reader {
     handle: Handle,
-    stream: quinn::RecvStream,
+    stream: Arc<Mutex<Incoming>>,
+    pause: watch::Receiver<bool>,
     cancelled: watch::Receiver<()>,
     timeout: Option<std::time::Duration>,
 }
 pub(super) struct Writer {
     handle: Handle,
-    stream: quinn::SendStream,
+    stream: Arc<Mutex<quinn::SendStream>>,
     cancelled: watch::Receiver<()>,
     pending: Vec<u8>,
     request_priority: i32,
@@ -56,13 +60,28 @@ impl Drop for Stop {
     }
 }
 
+#[cfg(test)]
 pub(super) fn split(send: quinn::SendStream, recv: quinn::RecvStream) -> (Reader, Writer, Stop) {
+    tracked(&Links::default(), send, recv, None)
+}
+
+pub(super) fn tracked(
+    links: &Links,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    grant: Option<sshake::Authorization>,
+) -> (Reader, Writer, Stop) {
     let (cancel, cancelled) = watch::channel(());
+    let id = send.id().index();
+    let send = Arc::new(Mutex::new(send));
+    let recv = Arc::new(Mutex::new(Incoming::new(recv, grant)));
+    let pause = links.register(id, &send, &recv);
     let handle = Handle::current();
     (
         Reader {
             handle: handle.clone(),
             stream: recv,
+            pause,
             cancelled: cancelled.clone(),
             timeout: None,
         },
@@ -91,12 +110,27 @@ impl Read for Reader {
                 biased;
                 _ = self.cancelled.changed() => Ok(0),
                 read = async {
-                    let read = self.stream.read(buf);
+                    let read = async {
+                        loop {
+                            // A migration takes the receive lock even when the terminal
+                            // worker is blocked waiting for its next byte.
+                            if *self.pause.borrow_and_update() {
+                                let _ = self.pause.changed().await;
+                                continue;
+                            }
+                            let mut stream = self.stream.lock().await;
+                            tokio::select! {
+                                biased;
+                                Ok(()) = self.pause.changed() => continue,
+                                result = stream.read(buf) => return result,
+                            }
+                        }
+                    };
                     match self.timeout {
                         Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| io::ErrorKind::TimedOut)?,
                         None => read.await,
-                    }.map_err(io::Error::from)
-                } => Ok(read?.unwrap_or(0)),
+                    }
+                } => read,
             }
         })
     }
@@ -109,6 +143,7 @@ impl crate::remote::transport::RequestWriter for Writer {
         let next = priority(&request);
         if next != self.request_priority {
             self.stream
+                .blocking_lock()
                 .set_priority(next)
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             self.request_priority = next;
@@ -139,7 +174,7 @@ impl Write for Writer {
             tokio::select! {
                 biased;
                 _ = self.cancelled.changed() => Err(io::ErrorKind::BrokenPipe.into()),
-                written = self.stream.write_chunk(data) => written.map_err(io::Error::from),
+                written = async { self.stream.lock().await.write_chunk(data).await } => written.map_err(io::Error::from),
             }
         })
     }

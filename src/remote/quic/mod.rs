@@ -1,9 +1,10 @@
-//! Native transport for mutually authorized Teal installations.
+//! Native transport for SSH-authorized Teal clients.
 
 #[cfg(test)]
 mod benchmark;
 pub(crate) mod bootstrap;
 mod client;
+mod handoff;
 mod server;
 mod store;
 mod stream;
