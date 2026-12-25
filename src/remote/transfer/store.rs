@@ -1,8 +1,7 @@
 //! Session-local staged uploads and the shared Teal upload directory.
 //!
-//! All temporary files live under `<temp>/teal/uploads` so they have one
-//! predictable lifetime and location. The in-memory cache only indexes
-//! already staged files; file contents stay on disk.
+//! Application uploads live under `<temp>/teal/uploads`. Files published
+//! into a shell's directory belong to the user and outlive the session.
 
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
@@ -27,8 +26,10 @@ pub(crate) struct StagedFile {
     key: Option<FileKey>,
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(target_os = "linux")]
+    published_id: Option<(u64, u64, i64, i64)>,
     // Keep the batch directory alive as long as any staged file references it.
-    dir: Arc<TempDir>,
+    pub(super) dir: Option<Arc<TempDir>>,
 }
 
 impl StagedFile {
@@ -43,7 +44,9 @@ impl StagedFile {
             key,
             len: metadata.len(),
             modified: metadata.modified().ok(),
-            dir,
+            #[cfg(target_os = "linux")]
+            published_id: None,
+            dir: Some(dir),
         })
     }
 
@@ -51,14 +54,41 @@ impl StagedFile {
         self.key.as_ref()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn published(&mut self, path: PathBuf) -> Result<()> {
+        self.published_id = Some(identity(&std::fs::symlink_metadata(&path)?));
+        self.path = path;
+        self.dir = None;
+        Ok(())
+    }
+
     fn is_valid(&self) -> bool {
         let Ok(metadata) = std::fs::symlink_metadata(&self.path) else {
             return false;
         };
+        #[cfg(target_os = "linux")]
+        if self
+            .published_id
+            .is_some_and(|id| id != identity(&metadata))
+        {
+            return false;
+        }
         metadata.is_file()
             && metadata.len() == self.len
             && metadata.modified().ok() == self.modified
     }
+}
+
+// Editors can replace a published file while preserving its size and mtime.
+#[cfg(target_os = "linux")]
+fn identity(metadata: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
 }
 
 /// Keep paths already handed to a program valid even if the cache later
@@ -69,9 +99,10 @@ pub(crate) struct RetainedDirs(HashMap<PathBuf, Arc<TempDir>>);
 impl RetainedDirs {
     pub(crate) fn keep(&mut self, batch: &super::Staged) {
         for file in batch.entries() {
-            let path = file.dir.path();
+            let Some(dir) = &file.dir else { continue };
+            let path = dir.path();
             if !self.0.contains_key(path) {
-                self.0.insert(path.to_owned(), Arc::clone(&file.dir));
+                self.0.insert(path.to_owned(), Arc::clone(dir));
             }
         }
     }
@@ -80,6 +111,8 @@ impl RetainedDirs {
 /// Per-session cache of staged files. Dropping the store releases its entries
 /// and their temporary directories.
 pub struct Store {
+    #[cfg(target_os = "linux")]
+    pub(super) shell: Option<super::prompt::Shell>,
     root: PathBuf,
     cache: Mutex<HashMap<FileKey, Arc<StagedFile>>>,
 }
@@ -87,6 +120,8 @@ pub struct Store {
 impl Default for Store {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            shell: None,
             root: root(),
             cache: Mutex::new(HashMap::new()),
         }
@@ -99,12 +134,22 @@ impl Store {
     }
 
     pub(crate) fn lookup(&self, key: &FileKey) -> Option<Arc<StagedFile>> {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = cache.get(key)?;
+        let entry = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()?;
         if entry.is_valid() {
-            return Some(Arc::clone(entry));
+            return Some(entry);
         }
-        cache.remove(key);
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            cache.remove(key);
+        }
         None
     }
 
@@ -112,7 +157,7 @@ impl Store {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         for file in files {
             if let Some(key) = file.key() {
-                cache.entry(key.clone()).or_insert_with(|| Arc::clone(file));
+                cache.insert(key.clone(), Arc::clone(file));
             }
         }
     }

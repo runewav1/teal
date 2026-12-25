@@ -170,9 +170,12 @@ pub(super) fn receive(
     input: &mut impl Read,
     reply: &mut impl Write,
     store: &Store,
+    _viewer: Option<&crate::session::Viewer>,
 ) -> Result<Staged> {
     let mut input = io::BufReader::new(input);
     let event = read_position(&mut input)?;
+    #[cfg(target_os = "linux")]
+    let prompt = _viewer.and_then(|viewer| store.shell.as_ref()?.destination(viewer));
     let mut manifest = Vec::new();
     let mut total = 0u64;
     let mut needed = 0u64;
@@ -193,6 +196,11 @@ pub(super) fn receive(
         total = total.checked_add(len).context("upload too large")?;
         let key = FileKey { name, len, digest };
         let hit = store.lookup(&key);
+        #[cfg(target_os = "linux")]
+        let hit = hit.filter(|file| match &prompt {
+            Some(dest) => file.dir.is_none() && file.path.parent() == Some(&dest.path),
+            None => file.dir.is_some(),
+        });
         if hit.is_none() {
             needed += len;
         }
@@ -201,6 +209,12 @@ pub(super) fn receive(
     ensure!(!manifest.is_empty(), "empty file drop");
     let inline = total <= INLINE;
     let dir = if manifest.iter().any(|(_, hit)| hit.is_none()) {
+        #[cfg(target_os = "linux")]
+        let dir = match &prompt {
+            Some(dest) => dest.stage()?,
+            None => store.batch_dir()?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let dir = store.batch_dir()?;
         #[cfg(unix)]
         if needed > available(&File::open(dir.path())?)? {
@@ -248,5 +262,10 @@ pub(super) fn receive(
         )?));
     }
     ensure!(read_code(&mut input)? == COMMIT, "incomplete upload");
+    #[cfg(target_os = "linux")]
+    // Keep the directory descriptor open until the staging directory drops.
+    if let Some(dest) = &prompt {
+        dest.publish(&mut files)?;
+    }
     Ok(Staged::new(files, event))
 }

@@ -19,12 +19,17 @@ use std::sync::{Arc, Weak, mpsc};
 use tempfile::TempDir;
 
 mod download;
+#[cfg(target_os = "linux")]
+mod prompt;
 mod store;
 mod upload;
 pub(crate) use store::RetainedDirs;
 pub use store::Store;
 use store::{FileKey, StagedFile, batch_dir};
-use upload::receive;
+#[cfg(test)]
+fn receive(input: &mut impl Read, reply: &mut impl Write, store: &Store) -> Result<Staged> {
+    upload::receive(input, reply, store, None)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
@@ -294,7 +299,14 @@ fn create_file(dir: &TempDir, index: usize, name: &str) -> Result<(PathBuf, File
     let parent = dir.path().join(index.to_string());
     std::fs::create_dir(&parent)?;
     let path = parent.join(name);
-    let file = File::create_new(&path)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
     Ok((path, file))
 }
 
@@ -408,10 +420,11 @@ pub(crate) fn serve(
         let request = response.recv_timeout(owner::ATTACH_TIMEOUT)??;
         return download::serve(&mut input, &mut output, request);
     }
-    let batch = receive(&mut input, &mut output, &store).inspect_err(|err| {
-        let code = upload::failure_code(err);
-        let _ = respond(&mut output, code);
-    })?;
+    let batch =
+        upload::receive(&mut input, &mut output, &store, Some(&viewer)).inspect_err(|err| {
+            let code = upload::failure_code(err);
+            let _ = respond(&mut output, code);
+        })?;
     let (reply, response) = mpsc::channel();
     let sent = events.send_event(SessionEvent::Attachment(OwnerRequest::Control {
         id,
@@ -440,6 +453,93 @@ mod tests {
         alive: Weak<()>,
     ) -> Result<()> {
         upload::prepare(ticket, paths, event, alive)?.send(out, reply)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prompt_uploads_follow_the_foreground_shell_and_survive_detach() -> Result<()> {
+        use std::fs;
+        use std::time::{Duration, Instant};
+        let cwd = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("photo.png");
+        fs::write(&path, b"new")?;
+        fs::write(cwd.path().join("photo.png"), b"old")?;
+        let script = format!(
+            "set -m; cd '{}' && : > ready && read line && /bin/sh -c ': > running; read line'; wait",
+            cwd.path().display()
+        );
+        let (sender, _receiver) = mpsc::channel();
+        let mut session = crate::session::Session::spawn_headless(
+            80,
+            24,
+            sender,
+            &Default::default(),
+            Some(&["/bin/sh".into(), "-c".into(), script]),
+        )?;
+        let attached = session.attach()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cwd.path().join("ready").exists() {
+            ensure!(Instant::now() < deadline, "shell did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alive = Arc::new(());
+        let mut wire = Vec::new();
+        send(
+            &mut wire,
+            &mut &[SEND][..],
+            Ticket::new()?,
+            &[path],
+            None,
+            Arc::downgrade(&alive),
+        )?;
+        let store = session.file_store();
+        let upload = |bytes: &[u8]| {
+            upload::receive(
+                &mut &bytes[16..],
+                &mut io::sink(),
+                &store,
+                Some(&attached.viewer),
+            )
+        };
+        assert!(upload(&wire)?.paths[0].starts_with(store::root()));
+        session.feed_output(b"\x1b]7;file:///tmp\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let expected = cwd.path().join("photo (1).png");
+        assert!(upload(&wire[..wire.len() - 1]).is_err());
+        assert!(!expected.exists());
+        let batch = upload(&wire)?;
+        assert_eq!(batch.paths, std::slice::from_ref(&expected));
+        store.commit(batch.entries());
+        assert_eq!(upload(&wire)?.paths, batch.paths);
+        let modified = expected.metadata()?.modified()?;
+        let replacement = cwd.path().join("replacement");
+        fs::write(&replacement, b"zzz")?;
+        File::open(&replacement)?.set_modified(modified)?;
+        fs::rename(replacement, &expected)?;
+        let next = cwd.path().join("photo (2).png");
+        assert_eq!(upload(&wire)?.paths, std::slice::from_ref(&next));
+        session.feed_output(b"\x1b[?1049h\x1b]133;B\x07");
+        assert!(upload(&wire)?.paths[0].starts_with(store::root()));
+        session.feed_output(b"\x1b[?1049l\x1b]133;C\x07");
+        assert!(upload(&wire)?.paths[0].starts_with(store::root()));
+        session.write_input(b"\r")?;
+        while !cwd.path().join("running").exists() {
+            ensure!(
+                Instant::now() < deadline,
+                "foreground command did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.feed_output(b"\x1b]133;A\x07\x1b]133;B\x07");
+        assert!(upload(&wire)?.paths[0].starts_with(store::root()));
+        drop(batch);
+        drop(store);
+        drop(session);
+        assert_eq!(fs::read(expected)?, b"zzz");
+        assert_eq!(fs::read(next)?, b"new");
+        assert_eq!(fs::read(cwd.path().join("photo.png"))?, b"old");
+        assert_eq!(fs::read_dir(cwd.path())?.count(), 5);
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -941,6 +941,11 @@ impl Session {
         spawn_cwd: Option<PathBuf>,
         paste_path_syntax: crate::input::clipboard::PathSyntax,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let file_store = match &backend {
+            SessionBackend::Local(pty) => crate::remote::transfer::Store::for_pty(pty, &termio),
+            _ => Default::default(),
+        };
         Self {
             token: 0,
             ssh_pending: false,
@@ -975,6 +980,9 @@ impl Session {
             paste_path_syntax,
             image_pastes: crate::input::clipboard::ImagePastes::default(),
             dropped_files: Default::default(),
+            #[cfg(target_os = "linux")]
+            file_store: Arc::new(file_store),
+            #[cfg(not(target_os = "linux"))]
             file_store: Default::default(),
         }
     }
