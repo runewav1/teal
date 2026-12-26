@@ -92,11 +92,11 @@ fn draw_character(
     // Block and box characters are cell-aligned by design. Drawing their font
     // glyphs at a scale leaves the font's side bearings visible as seams
     // between adjacent cells, so synthesize the same shapes as ordinary grid
-    // cells, sized to the scaled block. Rounded and diagonal strokes are not
-    // synthesized here and still use the font.
+    // cells, sized to the scaled block.
     let builtin = cell.grapheme.is_empty()
-        && (0x2500..=0x259F).contains(&cell.raw.codepoint())
+        && crate::renderer::cell_glyph::builtin(cache, cell.raw.codepoint())
         && push_cell_glyph(
+            cache,
             cell.raw.codepoint(),
             origin,
             width,
@@ -206,12 +206,11 @@ fn draw_character(
     }
 }
 
-/// Push cell-aligned rectangles for a block/box codepoint.
-///
-/// Returns false when the codepoint is not synthesized (for example rounded
-/// or diagonal strokes), so the caller can fall back to the font glyph.
+/// Push cell-aligned rectangles or a cached mask, falling back to the font
+/// when the shape is unsupported or too large for an atlas page.
 #[allow(clippy::too_many_arguments)]
 fn push_cell_glyph(
+    cache: &mut GlyphCache,
     codepoint: u32,
     origin: [f32; 2],
     block_width: f32,
@@ -245,7 +244,25 @@ fn push_cell_glyph(
             });
         },
     );
-    handled && emitted
+    if handled {
+        return emitted || codepoint == 0x2800;
+    }
+    if let Some(region) = super::cell_glyph::mask(
+        cache,
+        codepoint,
+        [draw_width as u32, draw_height as u32],
+        thickness,
+    ) {
+        glyphs.push(Quad {
+            kind: QuadKind::Glyph(region.kind, region.page),
+            position: [left, top],
+            size: [draw_width, draw_height],
+            uv: region.uv(),
+            color,
+        });
+        return true;
+    }
+    false
 }
 
 pub(super) fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) -> Vec<ShapedRun> {
@@ -327,9 +344,14 @@ pub(super) fn clip_quad(
 mod tests {
     use super::*;
 
+    fn cache() -> GlyphCache {
+        GlyphCache::new(crate::font::FontStack::load(None, 16.).unwrap())
+    }
+
     fn cell_quads(codepoint: u32, width: f32, height: f32) -> Vec<Quad> {
         let mut quads = Vec::new();
         assert!(push_cell_glyph(
+            &mut cache(),
             codepoint,
             [0.0, 0.0],
             width,
@@ -355,6 +377,7 @@ mod tests {
         // A block placed at the right edge starts exactly where this one ends.
         let mut next = Vec::new();
         assert!(push_cell_glyph(
+            &mut cache(),
             '█' as u32,
             [14.0, 0.0],
             14.0,
@@ -398,6 +421,7 @@ mod tests {
     fn fractional_block_cells_stay_inside_the_block() {
         let mut quads = Vec::new();
         assert!(push_cell_glyph(
+            &mut cache(),
             '█' as u32,
             [0.0, 0.0],
             14.0,
@@ -415,9 +439,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_strokes_fall_back_to_the_font() {
+    fn scaled_corners_use_the_same_cell_mask_as_normal_text() {
         let mut quads = Vec::new();
-        assert!(!push_cell_glyph(
+        assert!(push_cell_glyph(
+            &mut cache(),
             '╭' as u32,
             [0.0, 0.0],
             14.0,
@@ -429,7 +454,11 @@ mod tests {
             [255; 4],
             &mut quads,
         ));
-        assert!(quads.is_empty());
+        assert_eq!(quads[0].size, [14., 28.]);
+        assert!(matches!(
+            quads[0].kind,
+            QuadKind::Glyph(AtlasKind::Alpha, _)
+        ));
     }
 
     #[test]

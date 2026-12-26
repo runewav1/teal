@@ -5,6 +5,72 @@ const RIGHT: u8 = 2;
 const UP: u8 = 4;
 const DOWN: u8 = 8;
 
+/// Custom font mappings take priority over built-in terminal graphics.
+pub(super) fn builtin(cache: &crate::font::GlyphCache, cp: u32) -> bool {
+    matches!(cp, 0x2500..=0x259f | 0x2800..=0x28ff | 0xe0b0..=0xe0b3 | 0x1fb00..=0x1fb3b)
+        && !cache.stack().has_mapping(cp)
+}
+
+/// Cache curved strokes, Braille dots and Powerline separators as one mask
+/// per cell shape, independent of the selected font and its side bearings.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn mask(
+    cache: &mut crate::font::GlyphCache,
+    cp: u32,
+    size: [u32; 2],
+    thickness: u32,
+) -> Option<crate::font::AtlasRegion> {
+    if !matches!(cp, 0x256d..=0x2573 | 0x2801..=0x28ff | 0xe0b0..=0xe0b3) {
+        return None;
+    }
+    cache.cell_mask(cp, size, thickness, || match cp {
+        0x256d..=0x2570 => rounded_corner(cp, size, thickness),
+        0x2571..=0x2573 => diagonal(cp, size, thickness),
+        _ => symbol(cp, size, thickness),
+    })
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn symbol(cp: u32, [width, height]: [u32; 2], thickness: u32) -> crate::font::RasterizedGlyph {
+    let (w, h) = (width as f32, height as f32);
+    let mut data = vec![0; (width * height) as usize];
+    for (i, pixel) in data.iter_mut().enumerate() {
+        let x = (i as u32 % width) as f32 + 0.5;
+        let y = (i as u32 / width) as f32 + 0.5;
+        let distance = if cp <= 0x28ff {
+            // Unicode numbers the first three dots down each column, then
+            // the bottom pair left to right.
+            let col = (x * 2. / w) as usize;
+            let row = (y * 4. / h) as usize;
+            let bit = [[0, 1, 2, 6], [3, 4, 5, 7]][col][row];
+            if cp & (1 << bit) == 0 {
+                continue;
+            }
+            let dx = x - (col as f32 + 0.5) * w / 2.;
+            let dy = y - (row as f32 + 0.5) * h / 4.;
+            (w / 2.).min(h / 4.) * 0.35 - dx.hypot(dy)
+        } else {
+            let x = if cp >= 0xe0b2 { w - x } else { x };
+            let slope = 2. * w / h;
+            let edge = (w - x - (y - h / 2.).abs() * slope) / slope.hypot(1.);
+            if cp & 1 == 0 {
+                edge
+            } else {
+                thickness as f32 / 2. - edge.abs()
+            }
+        };
+        *pixel = ((distance + 0.5).clamp(0., 1.) * 255.).round() as u8;
+    }
+    crate::font::RasterizedGlyph {
+        width,
+        height,
+        left: 0,
+        top: 0,
+        content: crate::font::GlyphContent::Alpha,
+        data,
+    }
+}
+
 /// Emit disjoint pixel rectangles `[left, top, right, bottom]` and coverage.
 /// Returns false for characters that should still use the font atlas.
 pub fn rectangles(
@@ -23,6 +89,25 @@ pub fn rectangles(
     let mid_y = height.div_ceil(2);
 
     match codepoint {
+        0x2800 => {} // Braille pattern blank
+        0x1fb00..=0x1fb3b => {
+            // Sextants count in row-major bit order, omitting the two
+            // existing half blocks (masks 21 and 42).
+            let mut bits = codepoint - 0x1fb00 + 1;
+            bits += u32::from(bits >= 21);
+            bits += u32::from(bits >= 42);
+            for row in 0..3 {
+                let top = (row * height + 1) / 3;
+                let bottom = ((row + 1) * height + 1) / 3;
+                if bits & 1 != 0 {
+                    rect([0, top, mid_x, bottom], 255);
+                }
+                if bits & 2 != 0 {
+                    rect([mid_x, top, width, bottom], 255);
+                }
+                bits >>= 2;
+            }
+        }
         0x2504..=0x250B | 0x254C..=0x254F => {
             let (horizontal, count, weight) = dash_spec(codepoint);
             let thickness = box_thickness * weight;
@@ -722,6 +807,28 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn braille_and_separators_follow_grid_coordinates() {
+        for (bit, x, y) in [(0, 2, 2), (3, 7, 2), (6, 2, 17), (7, 7, 17)] {
+            let glyph = symbol(0x2800 | (1 << bit), [10, 20], 1);
+            assert_eq!(glyph.data[y * 10 + x], 255);
+            assert_eq!(glyph.data.iter().filter(|&&a| a > 0).count(), 21);
+        }
+        for cp in [0xe0b0, 0xe0b1] {
+            let right = symbol(cp, [9, 18], 1);
+            let left = symbol(cp + 2, [9, 18], 1);
+            assert!(right.data.iter().eq(left.data.iter().rev()));
+        }
+    }
+
+    #[test]
+    fn sextants_are_distinct_on_odd_grids() {
+        let mut masks = std::collections::HashSet::new();
+        for cp in (0x1fb00..=0x1fb3b).chain([0x258c, 0x2590]) {
+            assert!(masks.insert(rasterize(cp, [9, 17], 1)));
         }
     }
 

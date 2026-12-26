@@ -907,6 +907,8 @@ impl TextPipeline {
                         .link_highlight
                         .contains(&crate::terminal::point::Coordinate { x: x as u16, y });
                 let codepoint = cell.raw.codepoint();
+                let cell_shape = cell.grapheme.is_empty()
+                    && crate::renderer::cell_glyph::builtin(cache, codepoint);
                 let plain = plain_row
                     && !link
                     && !is_text_block
@@ -917,7 +919,7 @@ impl TextPipeline {
                         ContentTag::BgColorPalette | ContentTag::BgColorRgb
                     )
                     && wide != Wide::SpacerHead
-                    && !((0x2500..=0x259F).contains(&codepoint) && cell.grapheme.is_empty());
+                    && !cell_shape;
                 if plain {
                     push_terminal_glyphs(
                         cache,
@@ -1078,9 +1080,7 @@ impl TextPipeline {
                     run.flush(cache, [cell_width, baseline], &mut items);
                 }
                 let glyph_start = items.len();
-                let codepoint = cell.raw.codepoint();
-                let builtin = (0x2500..=0x259F).contains(&codepoint)
-                    && cell.grapheme.is_empty()
+                let builtin = cell_shape
                     && crate::renderer::cell_glyph::rectangles(
                         codepoint,
                         [cell_width_px as u32, metrics.cell_height],
@@ -1121,24 +1121,13 @@ impl TextPipeline {
                     );
                 if !builtin {
                     let cell_size = [cell_width_px as u32, metrics.cell_height];
-                    if (0x256D..=0x2573).contains(&codepoint)
-                        && cell.grapheme.is_empty()
-                        && let Some(region) =
-                            cache.cell_mask(codepoint, cell_size, metrics.box_thickness, || {
-                                if codepoint <= 0x2570 {
-                                    crate::renderer::cell_glyph::rounded_corner(
-                                        codepoint,
-                                        cell_size,
-                                        metrics.box_thickness,
-                                    )
-                                } else {
-                                    crate::renderer::cell_glyph::diagonal(
-                                        codepoint,
-                                        cell_size,
-                                        metrics.box_thickness,
-                                    )
-                                }
-                            })
+                    if cell_shape
+                        && let Some(region) = crate::renderer::cell_glyph::mask(
+                            cache,
+                            codepoint,
+                            cell_size,
+                            metrics.box_thickness,
+                        )
                     {
                         items.push((
                             Layer::Text,
