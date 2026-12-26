@@ -261,10 +261,6 @@ impl FontStack {
             coverage_cache: HashMap::new(),
         };
 
-        let face = stack.face_for_cluster_style("M", true);
-        if stack.is_bold_face(face) {
-            stack.bold = Some(face);
-        }
         for family in options
             .fallbacks
             .iter()
@@ -288,6 +284,10 @@ impl FontStack {
             stack.fallbacks.push(Fallback { id, emoji: false });
         }
 
+        let face = stack.face_for_cluster_style("M", true);
+        if stack.is_bold_face(face) {
+            stack.bold = Some(face);
+        }
         if ligatures {
             stack.warn_if_missing_ligatures();
         }

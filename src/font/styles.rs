@@ -179,9 +179,23 @@ impl FontStack {
         if !allowed || f.emoji || self.options.enabled(style) != style {
             return Attributes::default();
         }
+        // An explicit lighter weight or upright axis is intentional. Don't
+        // undo it with a second, synthetic transformation during rasterization.
+        let overridden = |tag: &[u8; 4]| {
+            self.options.axes[style.index()].iter().any(|setting| {
+                setting.id == *tag
+                    && setting.value.is_finite()
+                    && f.swash_ref()
+                        .variations()
+                        .any(|a| a.tag() == u32::from_be_bytes(*tag))
+            })
+        };
         Attributes {
-            bold: style.bold && !f.attributes.bold,
-            italic: style.italic && !f.attributes.italic,
+            bold: style.bold && !f.attributes.bold && !overridden(b"wght"),
+            italic: style.italic
+                && !f.attributes.italic
+                && !overridden(b"ital")
+                && !overridden(b"slnt"),
         }
     }
 }
@@ -243,6 +257,39 @@ mod tests {
         bold: false,
         italic: true,
     };
+
+    #[test]
+    fn explicit_variable_weight_survives_shaping_and_raster_selection() {
+        let mut options = FaceOptions::default();
+        options.axes[1].push(FontVariation {
+            id: *b"wght",
+            value: 500.,
+        });
+        let mut stack =
+            FontStack::load_configured(Some("Ubuntu Sans Mono"), 16., false, &options).unwrap();
+        let primary = stack.primary();
+        let Some(axis) = stack.face(primary).swash_ref().variations().find(|a| {
+            a.tag() == u32::from_be_bytes(*b"wght")
+                && a.min_value() <= 500.
+                && a.max_value() >= 500.
+        }) else {
+            return;
+        };
+        let expected = axis.normalize(500.);
+        let face = stack.instance(primary, true.into());
+        assert!(stack.face(face).coords.contains(&expected));
+        assert!(!stack.synthetic(face, true.into()).bold);
+        if expected != 0 {
+            assert_ne!(face, primary);
+            assert!(
+                stack
+                    .face(face)
+                    .variations
+                    .iter()
+                    .any(|v| v.tag.to_bytes() == *b"wght" && v.value == 500.)
+            );
+        }
+    }
 
     #[test]
     fn disabling_italic_suppresses_both_real_and_synthetic_slant() {
