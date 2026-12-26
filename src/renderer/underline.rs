@@ -23,13 +23,19 @@ pub(super) fn draw(
         Underline::None | Underline::Single => rect([x, y + line], [width, t]),
         Underline::Double if height >= 3. => {
             let t = t.min((height / 3.).floor());
-            let top = (line - t).clamp(0., height - 3. * t);
+            let top = line.min(height - 3. * t);
             rect([x, y + top], [width, t]);
             rect([x, y + top + 2. * t], [width, t]);
         }
         Underline::Double => rect([x, y + line], [width, t]),
         Underline::Dotted | Underline::Dashed | Underline::Curly => {
-            let unit = if kind == Underline::Dashed { 3. * t } else { t };
+            // A one-pixel dot every other pixel looks almost solid at high DPI.
+            let spacing = (metrics.cell_width as f32 * scale / 7.).round().max(t);
+            let unit = if kind == Underline::Dashed {
+                3. * spacing
+            } else {
+                spacing
+            };
             let end = x + width;
             let mut left = x;
             let mut step = (x / unit).floor() as i64;
@@ -37,7 +43,7 @@ pub(super) fn draw(
                 let right = ((step + 1) as f32 * unit).min(end);
                 if kind == Underline::Curly {
                     let offset = [0., 1., 2., 1.][step.rem_euclid(4) as usize];
-                    let top = (line - t).clamp(0., (height - 3. * t).max(0.));
+                    let top = line.min((height - 3. * t).max(0.));
                     rect(
                         [left, y + (top + offset * t).min(height - t)],
                         [right - left, t],
