@@ -41,6 +41,10 @@ pub struct SimpleGlyph {
     pub top: f32,
 }
 
+// Keep the four style tables off the Windows event thread's stack when
+// moving the renderer through initialization and shutdown.
+type AsciiTable<T> = Box<[[Option<T>; 128]]>;
+
 /// Owns the font stack, rasterizer, and atlases for one surface.
 pub struct GlyphCache {
     stack: FontStack,
@@ -52,12 +56,12 @@ pub struct GlyphCache {
     /// Indexed by `[style][codepoint]`. Face selection and the cmap lookup are
     /// stable for a loaded stack, so the cell walk can skip the emoji/fallback
     /// checks and the charmap query on every full repaint.
-    simple_ascii: [[Option<(FaceId, u16)>; 128]; 4],
+    simple_ascii: AsciiTable<(FaceId, u16)>,
     /// Atlas region for the same ASCII cells at [`Self::ascii_region_px`].
     ///
     /// Saves the per-cell glyph-key hash during full repaints. Cleared when
     /// the shaping size changes or the atlas is reset.
-    ascii_region: [[Option<SimpleGlyph>; 128]; 4],
+    ascii_region: AsciiTable<SimpleGlyph>,
     ascii_region_px: f32,
     terminal_ligatures: bool,
     terminal_features: Vec<rustybuzz::Feature>,
@@ -84,8 +88,8 @@ impl GlyphCache {
             rasterizer: Rasterizer::with_hinting(hinting),
             atlas: AtlasSet::new(),
             first_frame_pages: None,
-            simple_ascii: [[None; 128]; 4],
-            ascii_region: [[None; 128]; 4],
+            simple_ascii: vec![[None; 128]; 4].into_boxed_slice(),
+            ascii_region: vec![[None; 128]; 4].into_boxed_slice(),
             ascii_region_px: 0.0,
             terminal_ligatures: false,
             terminal_features: Vec::new(),
@@ -364,7 +368,7 @@ impl GlyphCache {
     /// Switch shaping size without discarding size-keyed atlas entries.
     pub fn select_size(&mut self, size_px: f32) -> anyhow::Result<()> {
         if (size_px - self.ascii_region_px).abs() > f32::EPSILON {
-            self.ascii_region = [[None; 128]; 4];
+            self.ascii_region.fill([None; 128]);
             self.ascii_region_px = size_px;
             self.shaped_ascii.clear();
         }
@@ -394,8 +398,8 @@ impl GlyphCache {
         self.rasterizer.clear();
         self.atlas = AtlasSet::new();
         self.first_frame_pages = None;
-        self.simple_ascii = [[None; 128]; 4];
-        self.ascii_region = [[None; 128]; 4];
+        self.simple_ascii.fill([None; 128]);
+        self.ascii_region.fill([None; 128]);
         self.ascii_region_px = 0.0;
         self.shaped_ascii.clear();
     }
