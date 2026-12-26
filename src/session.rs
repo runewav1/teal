@@ -1165,13 +1165,13 @@ impl Session {
         generation != storage.generation
     }
 
-    pub(crate) fn animation_deadline(&mut self, now: Instant) -> Option<Instant> {
+    pub(crate) fn animation_deadline(&mut self, now: Instant, focused: bool) -> Option<Instant> {
         if self.render_held {
             return None;
         }
         let before = self.render_state.blink_hidden;
         let toggle = self.blink_at.is_some_and(|at| now >= at);
-        if self.render_state.update_blink(before ^ toggle) {
+        if self.render_state.update_blink(before ^ toggle, focused) {
             if toggle || self.blink_at.is_none() {
                 self.blink_at = Some(now + Duration::from_millis(500));
             }
@@ -3106,6 +3106,47 @@ mod tests {
                 _ => panic!("unexpected session event: {event:?}"),
             }
         }
+    }
+
+    #[test]
+    fn blinking_cursor_drives_frames_only_while_focused() -> Result<()> {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let command = if cfg!(windows) {
+            vec!["cmd.exe".into(), "/d".into(), "/q".into()]
+        } else {
+            vec!["/bin/sh".into()]
+        };
+        let mut session = Session::spawn_headless_with_id(
+            (10, 3, 1, 1),
+            sender,
+            &Config::default(),
+            Some(&command),
+            None,
+            None,
+            None,
+        )?;
+        session.feed_output(b"\x1b[1 q");
+        let now = Instant::now();
+        assert!(session.render_state.cursor.blinking);
+        assert_eq!(session.animation_deadline(now, false), None);
+        let generation = session.render_generation;
+        let deadline = session.animation_deadline(now, true);
+        assert_eq!(deadline, Some(now + Duration::from_millis(500)));
+        assert_eq!(session.render_generation, generation);
+
+        let next = session
+            .animation_deadline(deadline.unwrap(), true)
+            .expect("blink timer");
+        assert!(session.render_state.blink_hidden);
+        assert_ne!(session.render_generation, generation);
+        assert_eq!(next, deadline.unwrap() + Duration::from_millis(500));
+
+        assert_eq!(
+            session.animation_deadline(deadline.unwrap() + Duration::from_millis(1), false),
+            None
+        );
+        assert!(!session.render_state.blink_hidden);
+        Ok(())
     }
 
     #[test]

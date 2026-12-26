@@ -3902,13 +3902,16 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 }
                 let capture_start = Instant::now();
+                let window_focused = self.focused;
+                let focused_id = workspace.focused_id();
                 for pane in &target_layout.panes {
                     if pane.rect.width != 0
                         && pane.rect.height != 0
                         && let Some(session) = workspace.session_mut(pane.id)
                     {
                         session.capture_output(capture_start);
-                        if let Some(at) = session.animation_deadline(capture_start) {
+                        let focused = window_focused && pane.id == focused_id;
+                        if let Some(at) = session.animation_deadline(capture_start, focused) {
                             self.terminal_frame_at =
                                 Some(self.terminal_frame_at.map_or(at, |other| at.min(other)));
                         }
@@ -3928,7 +3931,6 @@ impl ApplicationHandler<SessionEvent> for App {
                     .layout_motion
                     .as_ref()
                     .map_or(target_layout, |motion| &motion.backing);
-                let focused_id = workspace.focused_id();
                 let mut panes = Vec::with_capacity(layout.panes.len() + self.pane_exits.len());
                 for (index, (pane, target)) in layout.panes.iter().zip(&backing.panes).enumerate() {
                     if pane.rect.width == 0 || pane.rect.height == 0 {

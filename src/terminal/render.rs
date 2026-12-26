@@ -735,7 +735,8 @@ pub struct RenderState {
 
     /// Visible cells underlined by the host's current link hover.
     pub(crate) link_highlight: CellSet,
-    /// Presentation phase for SGR 5. Captured styles remain unchanged.
+    /// Presentation phase shared by SGR 5 text and blinking cursors. Captured
+    /// styles remain unchanged.
     pub(crate) blink_hidden: bool,
 
     /// The screen this state represents.
@@ -1222,20 +1223,23 @@ impl RenderState {
         self.pending_styles.clear();
     }
 
-    /// Return whether visible text needs a blink timer. Only invalidate rows
-    /// with blinking ink when the presentation phase changes.
-    pub(crate) fn update_blink(&mut self, hidden: bool) -> bool {
+    /// Update the presentation blink phase. Only rows with blinking ink are
+    /// invalidated when the phase changes. `cursor_focused` is true when the
+    /// visible cursor is in the focused pane and may blink. Returns whether
+    /// visible text or the cursor still needs a blink timer.
+    pub(crate) fn update_blink(&mut self, hidden: bool, cursor_focused: bool) -> bool {
         let start = self.viewport_start();
         let rows = usize::from(self.rows) + usize::from(self.overscan.below);
-        let mut active = false;
+        let phase_changed = self.blink_hidden != hidden;
+        let mut text_active = false;
         for row in self.row_data.iter_mut().skip(start).take(rows) {
             if row
                 .applied_styles
                 .iter()
                 .any(|run| run.style.blink() && !run.style.invisible())
             {
-                active = true;
-                if self.blink_hidden == hidden {
+                text_active = true;
+                if !phase_changed {
                     break;
                 }
                 row.dirty = true;
@@ -1244,6 +1248,11 @@ impl RenderState {
                 }
             }
         }
+        let cursor_active = cursor_focused
+            && self.cursor.blinking
+            && self.cursor.visible
+            && self.cursor.viewport.is_some();
+        let active = text_active || cursor_active;
         self.blink_hidden = active && hidden;
         active
     }
@@ -2363,16 +2372,33 @@ mod tests {
         let mut state = RenderState::empty();
         state.update(&mut t);
         state.clean();
-        assert!(state.update_blink(true));
+        assert!(state.update_blink(true, false));
         assert_eq!(state.dirty, Dirty::Partial);
         assert!(state.row_data[0].dirty);
         assert!(!state.row_data[1].dirty);
         assert!(state.row_data[0].cell(0).unwrap().style.blink());
         state.clean();
-        assert!(state.update_blink(true));
+        assert!(state.update_blink(true, false));
         assert_eq!(state.dirty, Dirty::False);
-        assert!(state.update_blink(false));
+        assert!(state.update_blink(false, false));
         assert!(state.row_data[0].dirty);
+    }
+
+    #[test]
+    fn cursor_blink_activates_presentation_without_dirtying_rows() {
+        let mut t = terminal(10, 3);
+        t.set_cursor_style(crate::terminal::ansi::CursorStyle::BlinkingBlock);
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        state.clean();
+        assert!(state.cursor.blinking);
+        assert!(state.update_blink(true, true));
+        assert!(state.blink_hidden);
+        assert_eq!(state.dirty, Dirty::False);
+        assert!(state.update_blink(false, true));
+        assert!(!state.blink_hidden);
+        assert!(!state.update_blink(false, false));
+        assert!(!state.blink_hidden);
     }
 
     #[test]

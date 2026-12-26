@@ -112,8 +112,8 @@ struct Batch {
     count: u32,
 }
 
-/// The cursor as drawn in the last [`TextPipeline::build`], for effects that
-/// track it.
+/// The cursor geometry in the last [`TextPipeline::build`], even while a blink
+/// phase hides it, for effects that track it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct DrawnCursor {
     /// `[left, top, right, bottom]` in pixels.
@@ -2483,6 +2483,8 @@ struct CursorState {
     text_color: Option<CellColor>,
     cell_width: f32,
     cell_height: f32,
+    /// Blink phase suppresses drawing while keeping trail geometry.
+    hidden: bool,
 }
 
 impl CursorState {
@@ -2539,11 +2541,12 @@ impl CursorState {
             text_color,
             cell_width,
             cell_height,
+            hidden: state.cursor.blinking && state.blink_hidden,
         })
     }
 
     fn is_block(&self) -> bool {
-        self.style == cursor::Style::Block
+        self.style == cursor::Style::Block && !self.hidden
     }
 
     fn covers_row(&self, y: u32) -> bool {
@@ -2584,6 +2587,9 @@ impl CursorState {
     }
 
     fn push_items(&self, items: &mut Vec<(Layer, BatchKind, Instance)>) {
+        if self.hidden {
+            return;
+        }
         let [x, y, right, bottom] = self.grid_rect();
         let width = right - x;
         let height = bottom - y;
@@ -2657,6 +2663,116 @@ fn only_focused_panes_build_cursor_geometry() {
             focused
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blinking_cursor_keeps_trail_geometry_but_skips_drawing() {
+    use crate::terminal::render::CursorViewport;
+
+    let mut state = RenderState::new();
+    state.cursor.viewport = Some(CursorViewport {
+        x: 1,
+        y: 1,
+        wide_tail: false,
+    });
+    state.cursor.blinking = true;
+    let colors = ColorConfig::default();
+    let visible = CursorState::new(&state, &colors, [8.0, 16.0], true).unwrap();
+    let mut items = Vec::new();
+    visible.push_items(&mut items);
+    assert!(!items.is_empty());
+    assert!(visible.is_block());
+
+    state.blink_hidden = true;
+    let hidden = CursorState::new(&state, &colors, [8.0, 16.0], true).unwrap();
+    let mut items = Vec::new();
+    hidden.push_items(&mut items);
+    assert!(items.is_empty());
+    assert!(!hidden.is_block());
+    assert_eq!(hidden.drawn(), visible.drawn());
+}
+
+#[cfg(test)]
+#[test]
+fn blink_hidden_cursor_restores_cell_colors_and_preserves_trail_rect() {
+    use crate::font::FontStack;
+    use crate::terminal::ansi::CursorStyle;
+    use crate::terminal::terminal::{Options, Terminal};
+
+    let mut terminal = Terminal::init(Options {
+        cols: 8,
+        rows: 2,
+        ..Options::default()
+    })
+    .unwrap();
+    terminal.set_cursor_style(CursorStyle::BlinkingBlock);
+    let mut stream = unsafe { terminal.vt_stream() };
+    stream.next_slice_with(b"A\x1b[1;1H", &mut terminal);
+    let mut state = RenderState::new();
+    state.update(&mut terminal);
+    state.clean();
+    let colors = ColorConfig {
+        cursor_text: Some(CellColor::Rgb(RGB::new(10, 11, 12))),
+        ..Default::default()
+    };
+    let mut cache = GlyphCache::new(FontStack::load(None, 16.0).unwrap());
+    let mut geometry = TextPipeline::build_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        true,
+        &mut Vec::new(),
+        1.0,
+        false,
+    )
+    .unwrap()
+    .0;
+    let glyph_color = |geometry: &PaneGeometry| {
+        geometry.rows[0]
+            .items
+            .iter()
+            .find(|(layer, _, _)| *layer == Layer::Text)
+            .unwrap()
+            .2
+            .color
+    };
+    let cursor = geometry.cursor.unwrap();
+    assert_eq!(glyph_color(&geometry), [10, 11, 12, 255]);
+
+    state.blink_hidden = true;
+    TextPipeline::fill_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        true,
+        &mut geometry,
+        &mut Vec::new(),
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(glyph_color(&geometry), rgba(state.colors.foreground, 255));
+    assert_eq!(geometry.cursor.unwrap().drawn(), cursor.drawn());
+    let mut items = Vec::new();
+    geometry.cursor.unwrap().push_items(&mut items);
+    assert!(items.is_empty());
+
+    state.blink_hidden = false;
+    TextPipeline::fill_pane_geometry(
+        &mut cache,
+        &state,
+        &colors,
+        true,
+        &mut geometry,
+        &mut Vec::new(),
+        false,
+        1.0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(glyph_color(&geometry), [10, 11, 12, 255]);
 }
 
 #[cfg(test)]
