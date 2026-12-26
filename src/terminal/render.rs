@@ -735,6 +735,8 @@ pub struct RenderState {
 
     /// Visible cells underlined by the host's current link hover.
     pub(crate) link_highlight: CellSet,
+    /// Presentation phase for SGR 5. Captured styles remain unchanged.
+    pub(crate) blink_hidden: bool,
 
     /// The screen this state represents.
     pub screen: screen_set::Key,
@@ -776,6 +778,7 @@ impl RenderState {
             row_data: Vec::new(),
             dirty: Dirty::False,
             link_highlight: CellSet::new(),
+            blink_hidden: false,
             screen: screen_set::Key::Primary,
             viewport_pin: None,
             overscan_request: Overscan::default(),
@@ -1217,6 +1220,32 @@ impl RenderState {
             }
         }
         self.pending_styles.clear();
+    }
+
+    /// Return whether visible text needs a blink timer. Only invalidate rows
+    /// with blinking ink when the presentation phase changes.
+    pub(crate) fn update_blink(&mut self, hidden: bool) -> bool {
+        let start = self.viewport_start();
+        let rows = usize::from(self.rows) + usize::from(self.overscan.below);
+        let mut active = false;
+        for row in self.row_data.iter_mut().skip(start).take(rows) {
+            if row
+                .applied_styles
+                .iter()
+                .any(|run| run.style.blink() && !run.style.invisible())
+            {
+                active = true;
+                if self.blink_hidden == hidden {
+                    break;
+                }
+                row.dirty = true;
+                if self.dirty == Dirty::False {
+                    self.dirty = Dirty::Partial;
+                }
+            }
+        }
+        self.blink_hidden = active && hidden;
+        active
     }
 
     /// Mark every piece of state as consumed by the renderer.
@@ -2324,6 +2353,26 @@ mod tests {
         assert_eq!('C' as u32, state.row_data[0].cells[2].codepoint());
         assert_eq!('D' as u32, state.row_data[0].cells[3].codepoint());
         assert_eq!(0, state.row_data[0].cells[4].codepoint());
+    }
+
+    #[test]
+    fn blinking_dirties_only_affected_rows_without_changing_the_style() {
+        let mut t = terminal(10, 3);
+        attr(&mut t, Attribute::Blink);
+        print(&mut t, "B");
+        let mut state = RenderState::empty();
+        state.update(&mut t);
+        state.clean();
+        assert!(state.update_blink(true));
+        assert_eq!(state.dirty, Dirty::Partial);
+        assert!(state.row_data[0].dirty);
+        assert!(!state.row_data[1].dirty);
+        assert!(state.row_data[0].cell(0).unwrap().style.blink());
+        state.clean();
+        assert!(state.update_blink(true));
+        assert_eq!(state.dirty, Dirty::False);
+        assert!(state.update_blink(false));
+        assert!(state.row_data[0].dirty);
     }
 
     #[test]

@@ -471,7 +471,7 @@ struct App {
     layout: Option<ContentLayout>,
     layout_motion: Option<LayoutMotion>,
     motion_frame_at: Option<Instant>,
-    image_frame_at: Option<Instant>,
+    terminal_frame_at: Option<Instant>,
     motion_interval: Duration,
     presented_motion: Option<ContentLayout>,
     pane_exits: Vec<PaneExit>,
@@ -616,7 +616,7 @@ impl App {
             layout: None,
             layout_motion: None,
             motion_frame_at: None,
-            image_frame_at: None,
+            terminal_frame_at: None,
             motion_interval: Duration::from_millis(16),
             presented_motion: None,
             pane_exits: Vec::new(),
@@ -3071,7 +3071,7 @@ impl App {
         self.desktop_drag = Default::default();
         self.window = None;
         self.layout = None;
-        self.image_frame_at = None;
+        self.terminal_frame_at = None;
         self.content_redraw = false;
     }
 
@@ -3170,13 +3170,13 @@ impl ApplicationHandler<SessionEvent> for App {
             }
         }
 
-        // Merge cursor, workspace, and terminal image animation deadlines.
+        // Merge cursor, workspace, and terminal animation deadlines.
         let animation = self
             .renderer
             .as_ref()
             .and_then(Renderer::next_frame_deadline);
         let now = Instant::now();
-        let animation = [animation, self.motion_frame_at, self.image_frame_at]
+        let animation = [animation, self.motion_frame_at, self.terminal_frame_at]
             .into_iter()
             .flatten()
             .min();
@@ -3803,7 +3803,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let size = window.inner_size();
                 if window.is_minimized() == Some(true) || size.width == 0 || size.height == 0 {
                     self.motion_frame_at = None;
-                    self.image_frame_at = None;
+                    self.terminal_frame_at = None;
                     self.content_redraw = false;
                     return;
                 }
@@ -3881,7 +3881,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 )
                 .min();
 
-                self.image_frame_at = None;
+                self.terminal_frame_at = None;
                 let (Some(renderer), Some(workspace)) =
                     (self.renderer.as_mut(), self.workspace.as_mut())
                 else {
@@ -3908,9 +3908,9 @@ impl ApplicationHandler<SessionEvent> for App {
                         && let Some(session) = workspace.session_mut(pane.id)
                     {
                         session.capture_output(capture_start);
-                        if let Some(at) = session.image_frame_deadline() {
-                            self.image_frame_at =
-                                Some(self.image_frame_at.map_or(at, |other| at.min(other)));
+                        if let Some(at) = session.animation_deadline(capture_start) {
+                            self.terminal_frame_at =
+                                Some(self.terminal_frame_at.map_or(at, |other| at.min(other)));
                         }
                     }
                 }

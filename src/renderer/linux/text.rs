@@ -682,10 +682,15 @@ fn fill_pane_geometry(
             };
             let block_alpha = (block_opacity * 255.0).round() as u16;
 
+            let hidden = state.blink_hidden && cell.style.blink();
             if is_text_block {
                 if !row.text_blocks.is_empty() {
+                    let mut style = cell.style;
+                    if hidden {
+                        style.set_invisible(true);
+                    }
                     block_paint[x] = BlockPaint {
-                        style: cell.style,
+                        style,
                         color: fg,
                         underline_color: cell
                             .style
@@ -699,7 +704,7 @@ fn fill_pane_geometry(
                 }
                 continue;
             }
-            if wide == Wide::SpacerHead || cell.style.invisible() {
+            if wide == Wide::SpacerHead || cell.style.invisible() || hidden {
                 continue;
             }
 

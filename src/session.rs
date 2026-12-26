@@ -188,6 +188,7 @@ pub struct Session {
     /// one. Used as [`Self::cwd`]'s fallback while a new pane has no report.
     spawn_cwd: Option<PathBuf>,
     image_frame_at: Option<Instant>,
+    blink_at: Option<Instant>,
     /// Effect events collected from the handler by the host drain.
     events: Vec<HostEvent>,
     /// The host has observed output that has not reached a snapshot yet.
@@ -971,6 +972,7 @@ impl Session {
             spawned_at: Instant::now(),
             spawn_cwd,
             image_frame_at: None,
+            blink_at: None,
             events: Vec::new(),
             snapshot_pending: false,
             render_held: false,
@@ -1163,8 +1165,23 @@ impl Session {
         generation != storage.generation
     }
 
-    pub(crate) fn image_frame_deadline(&self) -> Option<Instant> {
-        self.image_frame_at.filter(|_| !self.render_held)
+    pub(crate) fn animation_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.render_held {
+            return None;
+        }
+        let before = self.render_state.blink_hidden;
+        let toggle = self.blink_at.is_some_and(|at| now >= at);
+        if self.render_state.update_blink(before ^ toggle) {
+            if toggle || self.blink_at.is_none() {
+                self.blink_at = Some(now + Duration::from_millis(500));
+            }
+        } else {
+            self.blink_at = None;
+        }
+        if self.render_state.blink_hidden != before {
+            self.render_generation = self.render_generation.wrapping_add(1);
+        }
+        self.image_frame_at.into_iter().chain(self.blink_at).min()
     }
 
     fn begin_render_update(&mut self, termio: &mut Termio) {
