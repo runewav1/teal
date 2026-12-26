@@ -18,8 +18,8 @@ if (has-env TEAL_SHELL_XDG_DIR) {
 var cursor = ''
 if (has-env TEAL_SHELL_FEATURES) {
   var features = [(str:split ',' $E:TEAL_SHELL_FEATURES)]
-  if (has-value $features 'cursor:blink') { set cursor = '5' }
-  if (has-value $features 'cursor:steady') { set cursor = '6' }
+  if (has-value $features 'cursor:blink') { set cursor = '0' }
+  if (has-value $features 'cursor:steady') { set cursor = '0' }
 }
 
 fn report-cwd {

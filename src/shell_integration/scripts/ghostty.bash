@@ -157,13 +157,10 @@ function __ghostty_precmd() {
       PS1="${PS1//\\n/\\n$'\\[\\e]133;P;k=s\\a\\]'}"
     fi
 
-    # Cursor
+    # Cursor: restore the configured default shape at the prompt.
     if [[ "$GHOSTTY_SHELL_FEATURES" == *"cursor"* ]]; then
-      builtin local cursor=5  # blinking bar
-      [[ "$GHOSTTY_SHELL_FEATURES" == *"cursor:steady"* ]] && cursor=6  # steady bar
-
-      [[ "$PS1" != *"\[\e[${cursor} q\]"* ]] && PS1=$PS1"\[\e[${cursor} q\]"
-      [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]' # reset
+      [[ "$PS1" != *'\[\e[0 q\]'* ]] && PS1=$PS1'\[\e[0 q\]'
+      [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]'
     fi
 
   fi

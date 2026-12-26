@@ -593,6 +593,20 @@ mod tests {
     }
 
     #[test]
+    fn unix_cursor_integration_restores_the_configured_default() {
+        for script in [
+            include_str!("scripts/zsh/teal.zsh"),
+            include_str!("scripts/ghostty.bash"),
+            include_str!("scripts/fish/vendor_conf.d/teal.fish"),
+            include_str!("scripts/elvish/lib/teal-integration.elv"),
+        ] {
+            assert!(script.contains("\\e[0 q"), "{script}");
+            assert!(!script.contains("\\e[5 q"), "{script}");
+            assert!(!script.contains("\\e[6 q"), "{script}");
+        }
+    }
+
+    #[test]
     fn injects_pwsh_command_dot_source() {
         let mut config = Config::default();
         config.app.shell_integration = ShellIntegration::Detect;

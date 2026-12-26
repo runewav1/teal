@@ -112,7 +112,7 @@ flags_struct! {
     ///
     /// Mirrors `Config.ShellIntegrationFeatures`.
     pub struct ShellIntegrationFeatures {
-        /// Set the cursor shape at the prompt.
+        /// Restore the configured cursor shape at the prompt.
         cursor = "cursor" : true,
         /// Enable sudo detection.
         sudo = "sudo" : false,

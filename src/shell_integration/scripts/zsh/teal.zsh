@@ -20,10 +20,9 @@ _teal_zsh_precmd() {
 
 _teal_zsh_line_init() {
     builtin printf '\e]133;B\a'
-    case ",$TEAL_SHELL_FEATURES," in
-        (*,cursor:blink,*) builtin printf '\e[5 q' ;;
-        (*,cursor:steady,*) builtin printf '\e[6 q' ;;
-    esac
+    if [[ ",$TEAL_SHELL_FEATURES," == *,cursor:*,* ]]; then
+        builtin printf '\e[0 q'
+    fi
 }
 
 _teal_zsh_preexec() {

@@ -23,11 +23,8 @@ end
 function __teal_fish_prompt
     printf '\e]133;A\a'
     if not functions -q fish_vi_cursor_handle
-        switch (string split , -- "$TEAL_SHELL_FEATURES")
-            case cursor:blink
-                printf '\e[5 q'
-            case cursor:steady
-                printf '\e[6 q'
+        if string match -q 'cursor:*' -- (string split , -- "$TEAL_SHELL_FEATURES")
+            printf '\e[0 q'
         end
     end
 end
