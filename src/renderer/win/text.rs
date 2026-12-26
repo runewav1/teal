@@ -2178,11 +2178,11 @@ impl CellGlyphRun {
         if self.text.is_empty() {
             return;
         }
-        let bold = self.style.bold();
+        let style = crate::font::Attributes::from(self.style);
         if self.text.len() == 1
             && !cache.has_terminal_features()
             && let Some(glyph) =
-                cache.simple_glyph_region(char::from(self.text.as_bytes()[0]), bold)
+                cache.simple_glyph_region(char::from(self.text.as_bytes()[0]), style)
         {
             push_simple_glyph(
                 glyph,
@@ -2197,11 +2197,27 @@ impl CellGlyphRun {
         let anchor = [self.start as f32 * cell_width, baseline];
         // Printable ASCII is the common case. Cached runs skip face parsing
         // and shaping for text that has already been drawn.
-        if let Some(runs) = cache.shape_ascii_cached(&self.text, bold) {
-            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+        if let Some(runs) = cache.shape_ascii_cached(&self.text, style) {
+            position_cell_run(
+                cache,
+                &runs,
+                style,
+                anchor,
+                cell_width,
+                self.paint.fg,
+                items,
+            );
         } else {
-            let runs = cache.shape_terminal(&self.text, bold);
-            position_cell_run(cache, &runs, bold, anchor, cell_width, self.paint.fg, items);
+            let runs = cache.shape_terminal(&self.text, style);
+            position_cell_run(
+                cache,
+                &runs,
+                style,
+                anchor,
+                cell_width,
+                self.paint.fg,
+                items,
+            );
         }
         self.text.clear();
     }
@@ -2262,7 +2278,7 @@ fn push_cell_glyphs(
     if cell.raw.codepoint() == crate::terminal::kitty::graphics_unicode::PLACEHOLDER {
         return;
     }
-    let bold = cell.style.bold();
+    let style = crate::font::Attributes::from(cell.style);
     // OSC 66 can store a naturally wide grapheme in one grid cell. Infer
     // that width override from the stored shape, including after reflow or
     // snapshot restore. Keep the entire glyph inside its assigned cell.
@@ -2288,7 +2304,7 @@ fn push_cell_glyphs(
         && let Some(ch) = char::from_u32(cell.raw.codepoint())
         && ch != '\0'
         && ch != ' '
-        && let Some(glyph) = cache.simple_glyph_region(ch, bold)
+        && let Some(glyph) = cache.simple_glyph_region(ch, style)
     {
         push_simple_glyph(glyph, cell_origin_x, baseline, fg, items);
         return;
@@ -2297,7 +2313,7 @@ fn push_cell_glyphs(
     let runs = cell_shaped_runs(cache, cell);
     let first_instance = items.len();
     position_glyph_runs(
-        |face, id| cache.glyph(face, id, bold),
+        |face, id| cache.glyph(face, id, style),
         &runs,
         [cell_origin_x, baseline],
         None,
@@ -2382,14 +2398,14 @@ fn transform_glyphs(
 fn position_cell_run(
     cache: &mut GlyphCache,
     runs: &[ShapedRun],
-    bold: bool,
+    style: crate::font::Attributes,
     anchor: [f32; 2],
     cell_width: f32,
     color: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
     position_glyph_runs(
-        |face, id| cache.glyph(face, id, bold),
+        |face, id| cache.glyph(face, id, style),
         runs,
         anchor,
         Some(cell_width),

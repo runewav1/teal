@@ -839,6 +839,8 @@ impl SplitAppearance {
 pub struct RendererConfig {
     /// The first configured font family, or `None` for the default search.
     pub font_family: Option<String>,
+    /// Styled faces, fallback families, codepoint maps and variation axes.
+    pub font_faces: crate::font::FaceOptions,
     /// The requested font size in logical pixels.
     pub font_size: f32,
     /// Whether Swash hints glyph outlines.
@@ -871,6 +873,7 @@ impl Default for RendererConfig {
         // scale factor 1.
         Self {
             font_family: None,
+            font_faces: Default::default(),
             font_size: 16.0,
             font_hinting: true,
             font_ligatures: false,
@@ -900,6 +903,7 @@ impl RendererConfig {
     pub fn from_config(config: &Config) -> Self {
         Self {
             font_family: config.font.family.0.first().cloned(),
+            font_faces: (&config.font).into(),
             font_size: config.font.size,
             font_hinting: config.font.freetype_load_flags.hinting,
             font_ligatures: config.font.ligatures,

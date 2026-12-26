@@ -49,16 +49,16 @@ pub struct ShapedRun {
 pub(super) fn shape_text(
     stack: &mut FontStack,
     text: &str,
-    bold: bool,
+    style: super::Attributes,
     features: &[Feature],
 ) -> Vec<ShapedRun> {
-    shape_direction(stack, text, bold, features, Direction::LeftToRight)
+    shape_direction(stack, text, style, features, Direction::LeftToRight)
 }
 
 fn shape_direction(
     stack: &mut FontStack,
     text: &str,
-    bold: bool,
+    style: super::Attributes,
     features: &[Feature],
     direction: Direction,
 ) -> Vec<ShapedRun> {
@@ -68,7 +68,7 @@ fn shape_direction(
 
     let mut runs: Vec<(FaceId, usize, usize)> = Vec::new();
     for range in grapheme_ranges(text) {
-        let face = stack.face_for_cluster_style(&text[range.clone()], bold);
+        let face = stack.face_for_cluster_style(&text[range.clone()], style);
         if let Some(last) = runs.last_mut()
             && last.0 == face
             && last.2 == range.start
@@ -97,7 +97,7 @@ fn shape_run(
     direction: Direction,
 ) -> Option<ShapedRun> {
     let face = stack.face(face_id);
-    let rb_face = RustybuzzFace::from_slice(&face.data, face.index)?;
+    let rb_face = face.shaping_face()?;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(run);

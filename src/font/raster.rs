@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use swash::scale::image::{Content, Image};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::Format;
+use swash::zeno::{Angle, Format, Transform};
 
 use super::{FaceData, FaceId};
 
@@ -47,6 +47,8 @@ pub struct GlyphKey {
 
     /// Whether synthetic bold was requested.
     pub bold: bool,
+    /// Shear an upright outline about its baseline.
+    pub italic: bool,
 }
 
 /// Storage format of a rasterized glyph.
@@ -180,10 +182,18 @@ fn render(
 ) -> Option<RasterizedGlyph> {
     let font = face.swash_ref();
     let size_px = key.size.to_px();
-    let mut scaler = context.builder(font).size(size_px).hint(hinting).build();
+    let mut scaler = context
+        .builder(font)
+        .size(size_px)
+        .hint(hinting)
+        .normalized_coords(&face.coords)
+        .build();
 
     let mut render = Render::new(SOURCES);
     render.format(Format::Alpha);
+    if key.italic {
+        render.transform(Some(Transform::skew(Angle::from_degrees(12.), Angle::ZERO)));
+    }
     if key.bold {
         // Match Ghostty's FreeType synthetic bold: ceil(height_26_6 * 64/2048)
         // in 26.6 units ≈ size_px/32 device pixels when height ≈ size.

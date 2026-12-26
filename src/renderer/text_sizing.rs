@@ -78,7 +78,7 @@ fn draw_character(
     origin: [f32; 2],
     glyphs: &mut Vec<Quad>,
 ) {
-    let bold = paint.style.bold();
+    let style = paint.style.into();
     let layout = block.layout;
     let factor = f32::from(layout.scale);
     let fraction = layout.fraction.map_or(1.0, FractionalSize::factor);
@@ -128,7 +128,7 @@ fn draw_character(
         for run in cell_shaped_runs(cache, &cell) {
             for glyph in run.glyphs {
                 if let Some(region) =
-                    cache.glyph_at_size(run.face, glyph.glyph_id, bold, font_size * raster_scale)
+                    cache.glyph_at_size(run.face, glyph.glyph_id, style, font_size * raster_scale)
                 {
                     let x = (pen_x + glyph.x_offset * raster_scale).round() + region.left as f32;
                     let y = (baseline - glyph.y_offset * raster_scale).round() - region.top as f32;
@@ -239,7 +239,7 @@ fn push_cell_glyph(
 }
 
 pub(super) fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) -> Vec<ShapedRun> {
-    let bold = cell.style.bold();
+    let style = crate::font::Attributes::from(cell.style);
     let codepoint = cell.raw.codepoint();
     if cell.grapheme.is_empty() {
         let Some(ch) = char::from_u32(codepoint) else {
@@ -249,12 +249,12 @@ pub(super) fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) ->
             return Vec::new();
         }
         if !cache.has_terminal_features()
-            && let Some(run) = cache.shape_simple_style(ch, bold)
+            && let Some(run) = cache.shape_simple_style(ch, style)
         {
             return vec![run];
         }
         let mut tmp = [0u8; 4];
-        return cache.shape_terminal(ch.encode_utf8(&mut tmp), bold);
+        return cache.shape_terminal(ch.encode_utf8(&mut tmp), style);
     }
 
     let text: String = std::iter::once(codepoint)
@@ -266,14 +266,14 @@ pub(super) fn cell_shaped_runs(cache: &mut GlyphCache, cell: &RenderCell<'_>) ->
         return Vec::new();
     }
     if !cache.has_terminal_features()
-        && bold
+        && style.bold
         && text.chars().count() == 1
         && let Some(ch) = text.chars().next()
-        && let Some(run) = cache.shape_simple_style(ch, true)
+        && let Some(run) = cache.shape_simple_style(ch, style)
     {
         return vec![run];
     }
-    cache.shape_terminal(&text, bold)
+    cache.shape_terminal(&text, style)
 }
 
 pub(super) fn alignment(size: FractionalSize) -> [f32; 2] {

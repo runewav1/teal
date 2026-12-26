@@ -11,6 +11,7 @@ mod cache;
 mod metrics;
 mod raster;
 mod shape;
+mod styles;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ pub use cache::{GlyphCache, SimpleGlyph};
 pub use metrics::{FaceMetrics, Metrics};
 pub use raster::{GlyphContent, GlyphKey, PixelSize, RasterizedGlyph, Rasterizer};
 pub use shape::{ShapedGlyph, ShapedRun};
+pub use styles::{Attributes, FaceOptions};
 
 /// Families tried in order when the user has not configured a font.
 ///
@@ -97,6 +99,7 @@ const FALLBACK_FAMILIES: &[&str] = &[
 pub struct FaceId(pub usize);
 
 /// One loaded face and its backing data.
+#[derive(Clone)]
 pub struct FaceData {
     /// Identity inside the owning stack.
     pub id: FaceId,
@@ -116,6 +119,9 @@ pub struct FaceData {
     /// Whether this face is a color emoji/symbol face.
     pub emoji: bool,
 
+    attributes: Attributes,
+    variations: Vec<rustybuzz::Variation>,
+    coords: Vec<swash::NormalizedCoord>,
     swash_offset: u32,
     swash_key: swash::CacheKey,
 }
@@ -154,6 +160,9 @@ pub struct FontStack {
     /// Bold face for the primary family, when a real bold weight exists.
     /// Prefer this over synthetic embolden so SGR bold matches other terminals.
     bold: Option<FaceId>,
+    options: FaceOptions,
+    variants: HashMap<(FaceId, Attributes), FaceId>,
+    mapped: Vec<(std::ops::RangeInclusive<u32>, fontdb::ID)>,
     fallbacks: Vec<Fallback>,
     size_px: f32,
     metrics: Metrics,
@@ -186,18 +195,47 @@ impl FontStack {
         size_px: f32,
         ligatures: bool,
     ) -> Result<Self> {
+        Self::load_configured(family, size_px, ligatures, &FaceOptions::default())
+    }
+
+    pub(crate) fn load_configured(
+        family: Option<&str>,
+        size_px: f32,
+        ligatures: bool,
+        options: &FaceOptions,
+    ) -> Result<Self> {
         let size_px = size_px.max(1.0);
         let mut db = Database::new();
         db.load_system_fonts();
 
-        let primary_id = resolve_primary(&db, family)?;
+        let primary_id = family
+            .into_iter()
+            .chain(options.fallbacks.iter().map(String::as_str))
+            .find_map(|name| {
+                styles::query_face(&db, name, Attributes::default(), &options.names[0])
+            })
+            .map_or_else(|| resolve_primary(&db, None), Ok)?;
         let mut source_data = HashMap::new();
         let primary = FaceId(0);
-        let primary_face = load_face(&db, &mut source_data, primary_id, primary, None)
+        let mut primary_face = load_face(&db, &mut source_data, primary_id, primary, None)
             .context("failed to read the primary font face")?;
+        primary_face.apply_axes(Attributes::default(), &options.axes[0]);
         let metrics = Metrics::from_face(&primary_face, size_px)
             .context("failed to compute metrics for the primary font face")?;
         let mut stack = Self {
+            options: options.clone(),
+            variants: HashMap::new(),
+            mapped: options
+                .maps
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    Some((
+                        entry.range.start..=entry.range.end,
+                        query_family(&db, &entry.family)?,
+                    ))
+                })
+                .collect(),
             db,
             source_faces: HashMap::from([(primary_id, primary)]),
             source_data,
@@ -210,18 +248,16 @@ impl FontStack {
             coverage_cache: HashMap::new(),
         };
 
-        // Prefer a real bold weight for the primary family (Cascadia Mono Bold,
-        // Consolas Bold, …). Ghostty and Windows Terminal do the same; only
-        // fall back to synthetic embolden when no bold face exists.
-        if let Some(id) = resolve_bold(&stack.db, primary_id, family)
-            && let Some(face) = stack.activate_face(id, None)
-        {
+        let face = stack.variant(primary, stack.options.enabled(true.into()));
+        if stack.is_bold_face(face) {
             stack.bold = Some(face);
-            // Keep the pre-existing order: bold can cover characters missing
-            // from the regular face, but does not join the emoji priority list.
-            stack.fallbacks.push(Fallback { id, emoji: false });
         }
-        for family in FALLBACK_FAMILIES {
+        for family in options
+            .fallbacks
+            .iter()
+            .map(String::as_str)
+            .chain(FALLBACK_FAMILIES.iter().copied())
+        {
             if let Some(id) = query_family(&stack.db, family)
                 && id != primary_id
                 && !stack.fallbacks.iter().any(|fallback| fallback.id == id)
@@ -280,7 +316,7 @@ impl FontStack {
 
     /// Whether `id` is the loaded primary bold face (not a synthetic bold).
     pub fn is_bold_face(&self, id: FaceId) -> bool {
-        self.bold == Some(id)
+        self.face(id).attributes.bold
     }
 
     /// A face by identity.
@@ -338,33 +374,35 @@ impl FontStack {
         self.face_for_cluster_style(cluster, false)
     }
 
-    /// Resolve the face for a cluster, preferring the bold face when `bold`.
-    pub fn face_for_cluster_style(&mut self, cluster: &str, bold: bool) -> FaceId {
+    /// Resolve a styled face without changing the regular grid metrics.
+    pub fn face_for_cluster_style(
+        &mut self,
+        cluster: &str,
+        style: impl Into<Attributes>,
+    ) -> FaceId {
+        let style = self.options.enabled(style.into());
         let Some(ch) = cluster.chars().next() else {
-            return if bold {
-                self.bold.unwrap_or(self.primary)
-            } else {
-                self.primary
-            };
+            return self.variant(self.primary, style);
         };
 
-        let emoji_pref = cluster.chars().any(|c| {
-            let cp = c as u32;
-            cp == 0xFE0F
-                || cp == 0x200D
-                || crate::terminal::unicode::is_emoji_presentation(cp)
-                || crate::terminal::unicode::is_emoji_modifier(cp)
-        });
+        let emoji_pref = !cluster.contains('\u{fe0e}')
+            && cluster.chars().any(|c| {
+                let cp = c as u32;
+                cp == 0xFE0F
+                    || crate::terminal::unicode::is_emoji_presentation(cp)
+                    || crate::terminal::unicode::is_emoji_modifier(cp)
+            });
 
-        if bold
-            && !emoji_pref
-            && let Some(bold_face) = self.bold
-            && self.has_glyph(bold_face, ch)
-        {
-            return bold_face;
+        let base = self.face_for_char(ch, emoji_pref);
+        if self.face(base).emoji || style == Attributes::default() {
+            return base;
         }
-
-        self.face_for_char(ch, emoji_pref)
+        let face = self.variant(base, style);
+        if face == base || self.has_glyph(face, ch) {
+            face
+        } else {
+            base
+        }
     }
 
     fn face_for_char(&mut self, ch: char, emoji_pref: bool) -> FaceId {
@@ -373,8 +411,15 @@ impl FontStack {
             return face;
         }
 
-        let chosen = self
-            .find_fallback(ch, emoji_pref)
+        let mapped = self
+            .mapped
+            .iter()
+            .rev()
+            .find(|(range, _)| range.contains(&(ch as u32)))
+            .map(|(_, id)| *id);
+        let chosen = mapped
+            .and_then(|id| self.activate_face(id, Some(ch)))
+            .or_else(|| self.find_fallback(ch, emoji_pref))
             .or_else(|| self.load_system_fallback(ch))
             .unwrap_or(self.primary);
         // Input can span the entire Unicode range, even for missing glyphs
@@ -477,8 +522,8 @@ impl FontStack {
     }
 
     /// Shape complete graphemes with the same face preference as simple cells.
-    pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
-        shape::shape_text(self, text, bold, &[])
+    pub fn shape_style(&mut self, text: &str, style: impl Into<Attributes>) -> Vec<ShapedRun> {
+        shape::shape_text(self, text, style.into(), &[])
     }
 }
 
@@ -554,29 +599,6 @@ fn face_has_ligatures(data: &[u8], index: u32) -> bool {
     false
 }
 
-/// Find a bold weight for the same family as the primary face.
-fn resolve_bold(db: &Database, primary: fontdb::ID, family: Option<&str>) -> Option<fontdb::ID> {
-    // The resolved primary face's family wins over the requested name: the
-    // requested family may not exist at all (resolution fell back to a
-    // default), in which case its bold must still come from the family that
-    // was actually resolved, not from querying a missing name.
-    let family_name = db
-        .face(primary)
-        .and_then(|face| face.families.first())
-        .map(|(name, _)| name.clone())
-        .or_else(|| family.map(str::to_owned))?;
-    let bold = db.query(&Query {
-        families: &[Family::Name(family_name.as_str())],
-        weight: Weight::BOLD,
-        stretch: Stretch::Normal,
-        style: Style::Normal,
-    })?;
-    if bold == primary {
-        return None;
-    }
-    Some(bold)
-}
-
 fn query_family(db: &Database, family: &str) -> Option<fontdb::ID> {
     db.query(&query(&[Family::Name(family)]))
 }
@@ -625,6 +647,12 @@ fn load_face(
         index: info.index,
         monospace: info.monospaced,
         emoji,
+        attributes: Attributes {
+            bold: info.weight >= Weight::SEMIBOLD,
+            italic: info.style != Style::Normal,
+        },
+        variations: Vec::new(),
+        coords: Vec::new(),
         swash_offset,
         swash_key,
     })

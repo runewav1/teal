@@ -482,6 +482,7 @@ mod tests {
                         glyph_id,
                         size: PixelSize::from_px(16.0),
                         bold: false,
+                        italic: false,
                     },
                     &RasterizedGlyph {
                         width,

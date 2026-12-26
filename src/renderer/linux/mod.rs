@@ -214,7 +214,8 @@ impl Renderer {
     /// Apply a new text and layout configuration.
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
         let font_px = super::raster_font_px(config.font_size, self.scale_factor);
-        let family_changed = config.font_family != self.config.font_family;
+        let family_changed = config.font_family != self.config.font_family
+            || config.font_faces != self.config.font_faces;
         let hinting_changed = config.font_hinting != self.config.font_hinting;
         let size_changed =
             (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
@@ -808,10 +809,11 @@ fn load_glyph_cache(config: &RendererConfig, scale_factor: f32) -> Result<GlyphC
     let font_px = super::raster_font_px(config.font_size, scale_factor);
     // Load with ligature validation: resolution itself is unchanged, but a
     // ligature-less primary face is reported when ligatures are enabled.
-    let stack = FontStack::load_with_ligatures(
+    let stack = FontStack::load_configured(
         config.font_family.as_deref(),
         font_px,
         config.font_ligatures,
+        &config.font_faces,
     )
     .context("failed to load a terminal font")?;
     let mut cache = GlyphCache::with_hinting(stack, config.font_hinting);

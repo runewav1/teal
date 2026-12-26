@@ -6,8 +6,8 @@
 //! the three pieces separately.
 
 use super::{
-    AtlasKind, AtlasRegion, AtlasSet, DirtyRegion, FaceId, FontStack, GlyphKey, Metrics, PixelSize,
-    Rasterizer, ShapedGlyph, ShapedRun,
+    AtlasKind, AtlasRegion, AtlasSet, Attributes, DirtyRegion, FaceId, FontStack, GlyphKey,
+    Metrics, PixelSize, Rasterizer, ShapedGlyph, ShapedRun,
 };
 
 /// Parse `font-feature` entries, which may hold several comma-separated
@@ -49,15 +49,15 @@ pub struct GlyphCache {
     first_frame_pages: Option<usize>,
     /// Resolved `(face, glyph id)` for single-codepoint ASCII cells.
     ///
-    /// Indexed by `[bold][codepoint]`. Face selection and the cmap lookup are
+    /// Indexed by `[style][codepoint]`. Face selection and the cmap lookup are
     /// stable for a loaded stack, so the cell walk can skip the emoji/fallback
     /// checks and the charmap query on every full repaint.
-    simple_ascii: [[Option<(FaceId, u16)>; 128]; 2],
+    simple_ascii: [[Option<(FaceId, u16)>; 128]; 4],
     /// Atlas region for the same ASCII cells at [`Self::ascii_region_px`].
     ///
     /// Saves the per-cell glyph-key hash during full repaints. Cleared when
     /// the shaping size changes or the atlas is reset.
-    ascii_region: [[Option<SimpleGlyph>; 128]; 2],
+    ascii_region: [[Option<SimpleGlyph>; 128]; 4],
     ascii_region_px: f32,
     terminal_ligatures: bool,
     terminal_features: Vec<rustybuzz::Feature>,
@@ -66,7 +66,7 @@ pub struct GlyphCache {
     ascii_plans: std::collections::HashMap<FaceId, rustybuzz::ShapePlan>,
     /// Recently shaped ASCII runs, keyed by their text. Terminal output often
     /// repeats whole words or lines; a hit skips face parsing and shaping.
-    shaped_ascii: std::collections::HashMap<Box<str>, (bool, std::sync::Arc<[ShapedRun]>)>,
+    shaped_ascii: std::collections::HashMap<Box<str>, (Attributes, std::sync::Arc<[ShapedRun]>)>,
 }
 
 /// Maximum shaped ASCII runs retained per surface.
@@ -84,8 +84,8 @@ impl GlyphCache {
             rasterizer: Rasterizer::with_hinting(hinting),
             atlas: AtlasSet::new(),
             first_frame_pages: None,
-            simple_ascii: [[None; 128]; 2],
-            ascii_region: [[None; 128]; 2],
+            simple_ascii: [[None; 128]; 4],
+            ascii_region: [[None; 128]; 4],
             ascii_region_px: 0.0,
             terminal_ligatures: false,
             terminal_features: Vec::new(),
@@ -138,8 +138,8 @@ impl GlyphCache {
     }
 
     /// Shape styled text with per-cluster fallback.
-    pub fn shape_style(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
-        self.stack.shape_style(text, bold)
+    pub fn shape_style(&mut self, text: &str, style: impl Into<Attributes>) -> Vec<ShapedRun> {
+        self.stack.shape_style(text, style)
     }
 
     pub(crate) fn set_terminal_shaping(&mut self, ligatures: bool, features: &[String]) {
@@ -157,8 +157,8 @@ impl GlyphCache {
         !self.terminal_features.is_empty()
     }
 
-    pub(crate) fn shape_terminal(&mut self, text: &str, bold: bool) -> Vec<ShapedRun> {
-        super::shape::shape_text(&mut self.stack, text, bold, &self.terminal_features)
+    pub(crate) fn shape_terminal(&mut self, text: &str, style: Attributes) -> Vec<ShapedRun> {
+        super::shape::shape_text(&mut self.stack, text, style, &self.terminal_features)
     }
 
     /// Shape a run of printable ASCII, reusing a previous result for the same
@@ -167,20 +167,20 @@ impl GlyphCache {
     pub(crate) fn shape_ascii_cached(
         &mut self,
         text: &str,
-        bold: bool,
+        style: Attributes,
     ) -> Option<std::sync::Arc<[ShapedRun]>> {
-        if let Some((cached_bold, runs)) = self.shaped_ascii.get(text)
-            && *cached_bold == bold
+        if let Some((cached_style, runs)) = self.shaped_ascii.get(text)
+            && *cached_style == style
         {
             return Some(std::sync::Arc::clone(runs));
         }
-        let run = self.shape_ascii_run(text, bold)?;
+        let run = self.shape_ascii_run(text, style)?;
         let runs: std::sync::Arc<[ShapedRun]> = std::sync::Arc::from([run]);
         if self.shaped_ascii.len() >= SHAPED_ASCII_CACHE_LIMIT {
             self.shaped_ascii.clear();
         }
         self.shaped_ascii
-            .insert(text.into(), (bold, std::sync::Arc::clone(&runs)));
+            .insert(text.into(), (style, std::sync::Arc::clone(&runs)));
         Some(runs)
     }
 
@@ -188,10 +188,13 @@ impl GlyphCache {
     ///
     /// Returns `None` when the chosen face does not cover every character, so
     /// the caller can use per-cluster fallback shaping instead.
-    fn shape_ascii_run(&mut self, text: &str, bold: bool) -> Option<ShapedRun> {
-        let face = self.stack.face_for_cluster_style(text, bold);
+    fn shape_ascii_run(&mut self, text: &str, style: Attributes) -> Option<ShapedRun> {
+        if !self.stack.mapped.is_empty() {
+            return None;
+        }
+        let face = self.stack.face_for_cluster_style(text, style);
         let data = self.stack.face(face);
-        let rb_face = rustybuzz::Face::from_slice(&data.data, data.index)?;
+        let rb_face = data.shaping_face()?;
         // Reuse the parsed face for coverage; parsing it per character would
         // dominate a row repaint.
         if !text.chars().all(|ch| rb_face.glyph_index(ch).is_some()) {
@@ -220,9 +223,13 @@ impl GlyphCache {
         self.shape_simple_style(ch, false)
     }
 
-    /// Like [`Self::shape_simple`], preferring the bold face when `bold`.
-    pub fn shape_simple_style(&mut self, ch: char, bold: bool) -> Option<ShapedRun> {
-        let (face, glyph_id) = self.simple_glyph(ch, bold)?;
+    /// Like [`Self::shape_simple`], with terminal weight and slant.
+    pub fn shape_simple_style(
+        &mut self,
+        ch: char,
+        style: impl Into<Attributes>,
+    ) -> Option<ShapedRun> {
+        let (face, glyph_id) = self.simple_glyph(ch, style)?;
         Some(ShapedRun {
             face,
             byte_range: 0..ch.len_utf8(),
@@ -241,23 +248,28 @@ impl GlyphCache {
     /// This is the allocation-free half of [`Self::shape_simple_style`]; the
     /// renderer uses it for the common single-codepoint cell path so a
     /// full-screen repaint does not allocate two `Vec`s per cell.
-    pub fn simple_glyph(&mut self, ch: char, bold: bool) -> Option<(FaceId, u16)> {
+    pub fn simple_glyph(
+        &mut self,
+        ch: char,
+        style: impl Into<Attributes>,
+    ) -> Option<(FaceId, u16)> {
         if ch == '\0' || ch == ' ' {
             return None;
         }
-        let bold_index = usize::from(bold);
+        let style = style.into();
+        let index = style.index();
         if ch.is_ascii()
-            && let Some((face, glyph_id)) = self.simple_ascii[bold_index][ch as usize]
+            && let Some((face, glyph_id)) = self.simple_ascii[index][ch as usize]
         {
             return Some((face, glyph_id));
         }
 
         let mut tmp = [0u8; 4];
         let cluster = ch.encode_utf8(&mut tmp);
-        let face = self.stack.face_for_cluster_style(cluster, bold);
+        let face = self.stack.face_for_cluster_style(cluster, style);
         let glyph_id = self.stack.glyph_id(face, ch)?;
         if ch.is_ascii() {
-            self.simple_ascii[bold_index][ch as usize] = Some((face, glyph_id));
+            self.simple_ascii[index][ch as usize] = Some((face, glyph_id));
         }
         Some((face, glyph_id))
     }
@@ -266,16 +278,21 @@ impl GlyphCache {
     ///
     /// Returns `None` for non-ASCII characters or glyphs that need the normal
     /// fallback path.
-    pub fn simple_glyph_region(&mut self, ch: char, bold: bool) -> Option<SimpleGlyph> {
+    pub fn simple_glyph_region(
+        &mut self,
+        ch: char,
+        style: impl Into<Attributes>,
+    ) -> Option<SimpleGlyph> {
         if !ch.is_ascii() || ch == '\0' || ch == ' ' {
             return None;
         }
-        let bold_index = usize::from(bold);
-        if let Some(glyph) = self.ascii_region[bold_index][ch as usize] {
+        let style = style.into();
+        let index = style.index();
+        if let Some(glyph) = self.ascii_region[index][ch as usize] {
             return Some(glyph);
         }
-        let (face, glyph_id) = self.simple_glyph(ch, bold)?;
-        let region = self.glyph(face, glyph_id, bold)?;
+        let (face, glyph_id) = self.simple_glyph(ch, style)?;
+        let region = self.glyph(face, glyph_id, style)?;
         let glyph = SimpleGlyph {
             kind: region.kind,
             page: region.page,
@@ -284,31 +301,36 @@ impl GlyphCache {
             left: region.left as f32,
             top: region.top as f32,
         };
-        self.ascii_region[bold_index][ch as usize] = Some(glyph);
+        self.ascii_region[index][ch as usize] = Some(glyph);
         Some(glyph)
     }
 
     /// Get or rasterize a glyph and place it in the atlas.
     ///
-    /// `bold` requests synthetic embolden only when `face` is not already the
-    /// primary bold face (Ghostty / WT use a real bold weight when available).
-    pub fn glyph(&mut self, face: FaceId, glyph_id: u16, bold: bool) -> Option<AtlasRegion> {
-        self.glyph_at_size(face, glyph_id, bold, self.stack.size_px())
+    /// Only synthesize attributes the selected face lacks.
+    pub fn glyph(
+        &mut self,
+        face: FaceId,
+        glyph_id: u16,
+        style: impl Into<Attributes>,
+    ) -> Option<AtlasRegion> {
+        self.glyph_at_size(face, glyph_id, style.into(), self.stack.size_px())
     }
 
     pub(crate) fn glyph_at_size(
         &mut self,
         face: FaceId,
         glyph_id: u16,
-        bold: bool,
+        style: Attributes,
         size_px: f32,
     ) -> Option<AtlasRegion> {
-        let synthetic = bold && !self.stack.is_bold_face(face);
+        let synthetic = self.stack.synthetic(face, style);
         let key = GlyphKey {
             face,
             glyph_id,
             size: PixelSize::from_px(size_px),
-            bold: synthetic,
+            bold: synthetic.bold,
+            italic: synthetic.italic,
         };
 
         if let Some(region) = self.atlas.get(&key) {
@@ -322,13 +344,14 @@ impl GlyphCache {
     }
 
     /// Whether a glyph is already in the atlas.
-    pub fn contains(&self, face: FaceId, glyph_id: u16, bold: bool) -> bool {
-        let synthetic = bold && !self.stack.is_bold_face(face);
+    pub fn contains(&self, face: FaceId, glyph_id: u16, style: impl Into<Attributes>) -> bool {
+        let synthetic = self.stack.synthetic(face, style.into());
         let key = GlyphKey {
             face,
             glyph_id,
             size: PixelSize::from_px(self.stack.size_px()),
-            bold: synthetic,
+            bold: synthetic.bold,
+            italic: synthetic.italic,
         };
         self.atlas.get(&key).is_some()
     }
@@ -341,7 +364,7 @@ impl GlyphCache {
     /// Switch shaping size without discarding size-keyed atlas entries.
     pub fn select_size(&mut self, size_px: f32) -> anyhow::Result<()> {
         if (size_px - self.ascii_region_px).abs() > f32::EPSILON {
-            self.ascii_region = [[None; 128]; 2];
+            self.ascii_region = [[None; 128]; 4];
             self.ascii_region_px = size_px;
             self.shaped_ascii.clear();
         }
@@ -371,8 +394,8 @@ impl GlyphCache {
         self.rasterizer.clear();
         self.atlas = AtlasSet::new();
         self.first_frame_pages = None;
-        self.simple_ascii = [[None; 128]; 2];
-        self.ascii_region = [[None; 128]; 2];
+        self.simple_ascii = [[None; 128]; 4];
+        self.ascii_region = [[None; 128]; 4];
         self.ascii_region_px = 0.0;
         self.shaped_ascii.clear();
     }
@@ -388,6 +411,63 @@ impl GlyphCache {
 #[cfg(test)]
 mod tests {
     use super::parse_terminal_features;
+    use crate::font::{Attributes, FontStack, GlyphCache};
+
+    #[test]
+    fn style_survives_ascii_cache_ligatures_and_graphemes() {
+        let mut cache = GlyphCache::new(FontStack::load(None, 20.).unwrap());
+        let grid = *cache.metrics();
+        for bold in [false, true] {
+            let italic = Attributes { bold, italic: true };
+            let normal = cache.simple_glyph_region('f', bold).unwrap();
+            let slanted = cache.simple_glyph_region('f', italic).unwrap();
+            assert_ne!(normal.uv, slanted.uv);
+            assert_eq!(normal.uv, cache.simple_glyph_region('f', bold).unwrap().uv);
+            let face = cache.simple_glyph('f', italic).unwrap().0;
+            cache.shape_ascii_cached("fi", bold.into()).unwrap();
+            assert_eq!(
+                cache.shape_ascii_cached("fi", italic).unwrap()[0].face,
+                face
+            );
+            assert_eq!(cache.shape_terminal("f\u{301}", italic)[0].face, face);
+            let actual = cache.stack.face(face).attributes;
+            let synthetic = cache.stack.synthetic(face, italic);
+            assert_ne!(actual.italic, synthetic.italic);
+            assert_eq!(actual.bold || synthetic.bold, bold);
+            assert_eq!(*cache.metrics(), grid);
+        }
+    }
+
+    #[test]
+    fn synthetic_italic_slants_upright_ink_to_the_right() {
+        use crate::font::{GlyphKey, PixelSize, Rasterizer};
+        let stack = FontStack::load(None, 32.).unwrap();
+        let key = GlyphKey {
+            face: stack.primary(),
+            glyph_id: stack.glyph_id(stack.primary(), 'I').unwrap(),
+            size: PixelSize::from_px(32.),
+            bold: false,
+            italic: true,
+        };
+        let glyph = Rasterizer::new()
+            .rasterize_uncached(stack.primary_face(), key)
+            .unwrap();
+        let center = |row: &[u8]| {
+            let sum: f32 = row.iter().map(|&v| v as f32).sum();
+            row.iter()
+                .enumerate()
+                .map(|(x, &v)| x as f32 * v as f32)
+                .sum::<f32>()
+                / sum
+        };
+        let rows: Vec<_> = glyph
+            .data
+            .chunks(glyph.stride())
+            .map(center)
+            .filter(|x| x.is_finite())
+            .collect();
+        assert!(rows[1] > rows[rows.len() - 2] + 1.);
+    }
 
     #[test]
     #[cfg(any(windows, target_os = "linux"))]

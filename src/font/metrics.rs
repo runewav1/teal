@@ -49,8 +49,8 @@ impl FaceMetrics {
     /// Read metrics from a loaded face at `size_px`.
     pub fn from_face(face: &FaceData, size_px: f32) -> Option<Self> {
         let font = FontRef::from_index(&face.data, face.index as usize)?;
-        let metrics = font.metrics(&[]).scale(size_px);
-        let glyph_metrics = font.glyph_metrics(&[]).scale(size_px);
+        let metrics = font.metrics(&face.coords).scale(size_px);
+        let glyph_metrics = font.glyph_metrics(&face.coords).scale(size_px);
         let charmap = font.charmap();
 
         let mut cell_width = 0.0f32;

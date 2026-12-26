@@ -346,10 +346,11 @@ impl Renderer {
     ) -> Result<(Self, T)> {
         let scale_factor = window.scale_factor() as f32;
         let font_px = super::raster_font_px(config.font_size, scale_factor);
-        let font_stack = FontStack::load_with_ligatures(
+        let font_stack = FontStack::load_configured(
             config.font_family.as_deref(),
             font_px,
             config.font_ligatures,
+            &config.font_faces,
         )
         .context("failed to load a terminal font")?;
         let mut glyph_cache = GlyphCache::with_hinting(font_stack, config.font_hinting);
@@ -681,16 +682,18 @@ impl Renderer {
     /// and size-keyed atlas. Padding changes apply on the next frame.
     pub fn apply_config(&mut self, config: RendererConfig) -> Result<()> {
         let font_px = super::raster_font_px(config.font_size, self.scale_factor);
-        let family_changed = config.font_family != self.config.font_family;
+        let family_changed = config.font_family != self.config.font_family
+            || config.font_faces != self.config.font_faces;
         let size_changed =
             (font_px - super::raster_font_px(self.config.font_size, self.scale_factor)).abs()
                 > f32::EPSILON;
         let hinting_changed = config.font_hinting != self.config.font_hinting;
         if family_changed {
-            let stack = FontStack::load_with_ligatures(
+            let stack = FontStack::load_configured(
                 config.font_family.as_deref(),
                 font_px,
                 config.font_ligatures,
+                &config.font_faces,
             )
             .context("failed to reload the terminal font")?;
             self.wait_for_all_frames()?;
