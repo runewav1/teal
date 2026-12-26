@@ -3379,9 +3379,14 @@ mod tests {
         let mut t = terminal(80, 24);
         let mut s = stream_with(&mut t, |h| h.effects.write_pty = Some(write_pty));
 
-        // Su;Smol;Smulx;hs;mc5i;Rmol: reply to both supported keys in order.
+        // Su;Smol;Smulx;hs;mc5i;Rmol: skip status line and printer capabilities.
         s.next_slice(b"\x1bP+q5375;536D6F6C;536D756C78;6873;6D633569;526D6F6C\x1b\\");
-        expect_write("\x1bP1+r536D6F6C=1B5B35336D\x1b\\\x1bP1+r526D6F6C=1B5B35356D\x1b\\");
+        expect_write(concat!(
+            "\x1bP1+r5375\x1b\\",
+            "\x1bP1+r536D6F6C=1B5B35336D\x1b\\",
+            "\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\",
+            "\x1bP1+r526D6F6C=1B5B35356D\x1b\\"
+        ));
     }
 
     #[test]

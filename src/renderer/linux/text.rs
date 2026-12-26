@@ -712,15 +712,20 @@ fn fill_pane_geometry(
                     .resolved_underline_color(&state.colors.palette)
                     .map(|color| rgba(color, alpha))
                     .unwrap_or(fg);
-                items.push((
-                    Layer::Background,
-                    BatchKind::Solid,
-                    solid_instance(
-                        [cell_origin_x, row_top + metrics.underline_position as f32],
-                        [cell_width_px, metrics.underline_thickness.max(1) as f32],
-                        color,
-                    ),
-                ));
+                crate::renderer::underline::draw(
+                    cell.style.underline(),
+                    &metrics,
+                    [cell_origin_x, row_top],
+                    cell_width_px,
+                    1.,
+                    |pos, size| {
+                        items.push((
+                            Layer::Background,
+                            BatchKind::Solid,
+                            solid_instance(pos, size, color),
+                        ));
+                    },
+                );
             }
             if cell.style.overline() {
                 items.push((

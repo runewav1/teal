@@ -171,12 +171,22 @@ fn draw_character(
         color,
     };
     if paint.link || paint.style.underline() != crate::terminal::sgr::Underline::None {
-        glyphs.push(decoration(
-            metrics.underline_position as f32,
-            metrics.underline_thickness,
-            paint.underline_color,
-            QuadKind::Decoration,
-        ));
+        super::underline::draw(
+            paint.style.underline(),
+            &metrics,
+            target,
+            width * fraction,
+            scale,
+            |position, size| {
+                glyphs.push(Quad {
+                    kind: QuadKind::Decoration,
+                    position,
+                    size,
+                    uv: [0.; 4],
+                    color: paint.underline_color,
+                })
+            },
+        );
     }
     if paint.style.overline() {
         glyphs.push(decoration(

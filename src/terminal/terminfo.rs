@@ -19,10 +19,6 @@
 //!
 //! - `hs` (status line): Teal accepts DECSASD but drops status-line output.
 //! - `mc5i` (printer): media-copy printer control is not implemented.
-//! - `Su` and `Smulx`: the renderer draws only solid underlines, so colored
-//!   underline support does not imply styled underlines. `Setulc` remains
-//!   advertised because underline colors are rendered, as do `Smol`/`Rmol`
-//!   for overlines.
 
 /// A terminfo source entry.
 #[derive(Debug, Clone, Copy)]
@@ -251,7 +247,7 @@ fn decode_value(value: &str) -> Vec<u8> {
 
 pub const NAMES: [&str; 2] = [DEFAULT_TERM, "Teal terminal emulator"];
 
-pub const CAPABILITIES: [Capability; 266] = [
+pub const CAPABILITIES: [Capability; 268] = [
     Capability {
         name: "am",
         value: Value::Boolean,
@@ -335,8 +331,16 @@ pub const CAPABILITIES: [Capability; 266] = [
         value: Value::String("\\E[55m"),
     },
     Capability {
+        name: "Su",
+        value: Value::Boolean,
+    },
+    Capability {
+        name: "Smulx",
+        value: Value::String("\\E[4:%p1%dm"),
+    },
+    Capability {
         name: "Setulc",
-        value: Value::String("\\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"),
+        value: Value::String("\\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm"),
     },
     Capability {
         name: "Ss",

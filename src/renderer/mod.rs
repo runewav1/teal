@@ -19,6 +19,8 @@ pub mod padding;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod text_sizing;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod underline;
 
 // The trail compares floating-point decays directly to mirror Kitty; the
 // negated comparisons deliberately treat NaN as "no motion".
