@@ -38,7 +38,7 @@ impl From<crate::terminal::style::Style> for Attributes {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FaceOptions {
     pub(super) fallbacks: Vec<String>,
-    families: [Vec<String>; 4],
+    pub(super) families: [Vec<String>; 4],
     pub(super) names: [FontStyle; 4],
     pub(super) axes: [Vec<FontVariation>; 4],
     synthetic: FontSyntheticStyle,
@@ -92,10 +92,28 @@ pub(super) fn query_face(
     if let FontStyle::Name(name) = name {
         let normalize = |s: &str| s.replace([' ', '-'], "").to_lowercase();
         let wanted = normalize(&format!("{family}{name}"));
-        if let Some(face) = db
-            .faces()
-            .find(|f| normalize(&f.post_script_name) == wanted)
-        {
+        let subfamily = normalize(name);
+        if let Some(face) = db.faces().find(|f| {
+            if !f
+                .families
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(family))
+            {
+                return false;
+            }
+            normalize(&f.post_script_name) == wanted
+                || db
+                    .with_face_data(f.id, |bytes, index| {
+                        use swash::StringId::{SubFamily, TypographicSubFamily};
+                        swash::FontRef::from_index(bytes, index as usize).is_some_and(|font| {
+                            font.localized_strings().any(|s| {
+                                matches!(s.id(), SubFamily | TypographicSubFamily)
+                                    && normalize(&s.to_string()) == subfamily
+                            })
+                        })
+                    })
+                    .unwrap_or(false)
+        }) {
             return Some(face.id);
         }
     }
@@ -124,23 +142,29 @@ impl FontStack {
         }
         let i = style.index();
         let name = &self.options.names[i];
-        let configured = self.options.families[i]
-            .iter()
-            .filter(|_| base == self.primary)
-            .find_map(|family| query_face(&self.db, family, style, name));
-        let id = configured.or_else(|| query_face(&self.db, &self.face(base).family, style, name));
-        let mut face = id
+        let id = query_face(&self.db, &self.face(base).family, style, name);
+        let source = id
             .and_then(|id| self.activate_face(id, None))
             .unwrap_or(base);
+        let face = self.instance(source, style);
+        self.variants.insert((base, style), face);
+        face
+    }
+
+    pub(super) fn instance(&mut self, source: FaceId, style: Attributes) -> FaceId {
+        if let Some(&face) = self.instances.get(&(source, style)) {
+            return face;
+        }
+        let mut face = source;
         let mut instance = self.face(face).clone();
-        instance.apply_axes(style, &self.options.axes[i]);
+        instance.apply_axes(style, &self.options.axes[style.index()]);
         // Each instance needs a distinct shaping plan and atlas identity.
         if instance.variations != self.face(face).variations {
             face = FaceId(self.faces.len());
             instance.id = face;
             self.faces.push(instance);
         }
-        self.variants.insert((base, style), face);
+        self.instances.insert((source, style), face);
         face
     }
 
@@ -185,10 +209,11 @@ impl FaceData {
                 b"slnt" if style.italic && !has_ital => -12.,
                 _ => axis.default_value(),
             };
-            let value = settings
+            let explicit = settings
                 .iter()
                 .rev()
-                .find(|v| v.id == id && v.value.is_finite())
+                .find(|v| v.id == id && v.value.is_finite());
+            let value = explicit
                 .map_or(automatic, |v| v.value as f32)
                 .clamp(axis.min_value(), axis.max_value());
             match &id {
@@ -207,5 +232,62 @@ impl FaceData {
         self.attributes = attributes;
         self.coords = coords;
         self.variations = variations;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ITALIC: Attributes = Attributes {
+        bold: false,
+        italic: true,
+    };
+
+    #[test]
+    fn disabling_italic_suppresses_both_real_and_synthetic_slant() {
+        let mut options = FaceOptions::default();
+        options.names[2] = FontStyle::Disabled;
+        let mut stack = FontStack::load_configured(None, 16., false, &options).unwrap();
+        let face = stack.face_for_cluster_style("A", ITALIC);
+        assert_eq!(face, stack.primary());
+        assert_eq!(stack.synthetic(face, ITALIC), Attributes::default());
+    }
+
+    #[test]
+    fn configured_fallback_mapping_and_oblique_faces_survive_shaping() {
+        #[cfg(windows)]
+        let (primary, alternate) = ("Consolas", "Arial");
+        #[cfg(not(windows))]
+        let (primary, alternate) = ("DejaVu Sans Mono", "DejaVu Serif");
+        let mut config = FontConfig::default();
+        config.family.0 = vec!["Missing-Teal-Test-Family".into(), primary.into()];
+        config
+            .codepoint_map
+            .parse(&format!("U+0042={alternate}"))
+            .unwrap();
+        config.finalize();
+        let mut stack =
+            FontStack::load_configured(Some(&config.family.0[0]), 16., false, &(&config).into())
+                .unwrap();
+        if super::super::query_family(&stack.db, primary).is_none()
+            || super::super::query_family(&stack.db, alternate).is_none()
+        {
+            return;
+        }
+        assert_eq!(stack.primary_face().family, primary);
+        let runs = stack.shape_style("ABA", ITALIC);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(stack.face(runs[0].face).family, primary);
+        assert_eq!(stack.face(runs[1].face).family, alternate);
+        assert_eq!(runs[0].face, runs[2].face);
+        for run in runs {
+            let face = stack.face(run.face);
+            let id = query_face(&stack.db, &face.family, ITALIC, &FontStyle::Default).unwrap();
+            if stack.db.face(id).unwrap().style != Style::Normal {
+                assert!(face.attributes.italic);
+                assert!(!stack.synthetic(run.face, ITALIC).italic);
+            }
+        }
     }
 }

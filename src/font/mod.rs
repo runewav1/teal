@@ -162,6 +162,8 @@ pub struct FontStack {
     bold: Option<FaceId>,
     options: FaceOptions,
     variants: HashMap<(FaceId, Attributes), FaceId>,
+    instances: HashMap<(FaceId, Attributes), FaceId>,
+    styled_families: [Vec<fontdb::ID>; 4],
     mapped: Vec<(std::ops::RangeInclusive<u32>, fontdb::ID)>,
     fallbacks: Vec<Fallback>,
     size_px: f32,
@@ -225,6 +227,17 @@ impl FontStack {
         let mut stack = Self {
             options: options.clone(),
             variants: HashMap::new(),
+            instances: HashMap::new(),
+            styled_families: std::array::from_fn(|i| {
+                let style = Attributes {
+                    bold: i & 1 != 0,
+                    italic: i & 2 != 0,
+                };
+                options.families[i]
+                    .iter()
+                    .filter_map(|name| styles::query_face(&db, name, style, &options.names[i]))
+                    .collect()
+            }),
             mapped: options
                 .maps
                 .entries
@@ -248,7 +261,7 @@ impl FontStack {
             coverage_cache: HashMap::new(),
         };
 
-        let face = stack.variant(primary, stack.options.enabled(true.into()));
+        let face = stack.face_for_cluster_style("M", true);
         if stack.is_bold_face(face) {
             stack.bold = Some(face);
         }
@@ -394,15 +407,43 @@ impl FontStack {
             });
 
         let base = self.face_for_char(ch, emoji_pref);
-        if self.face(base).emoji || style == Attributes::default() {
-            return base;
+        if !emoji_pref && !self.has_mapping(ch as u32) {
+            let i = style.index();
+            for n in 0..self.styled_families[i].len() {
+                let id = self.styled_families[i][n];
+                if let Some(source) = self.activate_face(id, Some(ch))
+                    && self.face(source).covers_marks(cluster)
+                {
+                    return self.instance(source, style);
+                }
+            }
         }
-        let face = self.variant(base, style);
-        if face == base || self.has_glyph(face, ch) {
-            face
-        } else {
-            base
+        let mut selected = base;
+        // A base glyph alone isn't enough when a different font covers the
+        // whole grapheme. Keep the base as a last resort for composition.
+        if !self.face(base).covers_marks(cluster) {
+            for n in 0..self.fallbacks.len() {
+                let fallback = self.fallbacks[n];
+                if let Some(face) = self.activate_face(fallback.id, Some(ch))
+                    && self.face(face).covers_marks(cluster)
+                {
+                    selected = face;
+                    break;
+                }
+            }
         }
+        if self.face(selected).emoji || style == Attributes::default() {
+            return selected;
+        }
+        let face = self.variant(selected, style);
+        if face != selected && self.has_glyph(face, ch) && self.face(face).covers_marks(cluster) {
+            return face;
+        }
+        selected
+    }
+
+    pub(crate) fn has_mapping(&self, cp: u32) -> bool {
+        self.mapped.iter().any(|(range, _)| range.contains(&cp))
     }
 
     fn face_for_char(&mut self, ch: char, emoji_pref: bool) -> FaceId {
@@ -438,7 +479,7 @@ impl FontStack {
         }
         for index in 0..self.fallbacks.len() {
             let fallback = self.fallbacks[index];
-            if fallback.emoji
+            if fallback.emoji == emoji_pref
                 && let Some(face) = self.activate_face(fallback.id, Some(ch))
             {
                 return Some(face);
@@ -449,7 +490,7 @@ impl FontStack {
         }
         for index in 0..self.fallbacks.len() {
             let fallback = self.fallbacks[index];
-            if !fallback.emoji
+            if fallback.emoji != emoji_pref
                 && let Some(face) = self.activate_face(fallback.id, Some(ch))
             {
                 return Some(face);
@@ -671,6 +712,20 @@ fn is_emoji_family(family: &str) -> bool {
 
 fn face_has_glyph(face: &FaceData, ch: char) -> bool {
     face_glyph_id(face, ch).is_some()
+}
+
+impl FaceData {
+    fn covers_marks(&self, cluster: &str) -> bool {
+        let mut marks = cluster.chars().skip(1).filter(|&ch| {
+            !matches!(ch as u32,
+            0x200c | 0x200d | 0xfe00..=0xfe0f | 0xe0020..=0xe007f | 0xe0100..=0xe01ef)
+        });
+        if let Some(first) = marks.next() {
+            let map = self.swash_ref().charmap();
+            return map.map(first) != 0 && marks.all(|ch| map.map(ch) != 0);
+        }
+        true
+    }
 }
 
 fn face_glyph_id(face: &FaceData, ch: char) -> Option<u16> {

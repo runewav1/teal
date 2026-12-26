@@ -189,10 +189,10 @@ impl GlyphCache {
     /// Returns `None` when the chosen face does not cover every character, so
     /// the caller can use per-cluster fallback shaping instead.
     fn shape_ascii_run(&mut self, text: &str, style: Attributes) -> Option<ShapedRun> {
-        if !self.stack.mapped.is_empty() {
+        if !self.stack.mapped.is_empty() && text.bytes().any(|b| self.stack.has_mapping(b.into())) {
             return None;
         }
-        let face = self.stack.face_for_cluster_style(text, style);
+        let face = self.stack.face_for_cluster_style(text.get(..1)?, style);
         let data = self.stack.face(face);
         let rb_face = data.shaping_face()?;
         // Reuse the parsed face for coverage; parsing it per character would
