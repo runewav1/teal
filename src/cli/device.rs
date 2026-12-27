@@ -153,11 +153,11 @@ fn host(options: &[&str]) -> Result<()> {
             .context("service exited during startup")?;
         address
     };
-    eprintln!("Teal is listening on {address}. Allow TCP and UDP from your viewer.");
+    eprintln!("Teal is listening on {address}. Allow TCP and UDP from your viewers.");
     if invite {
         request(&["invite"])?;
     } else {
-        eprintln!("Run teal +device invite to authorize a viewer.");
+        eprintln!("Your first teal +ssh connection can now log in with the host account password.");
     }
     Ok(())
 }

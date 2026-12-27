@@ -1838,7 +1838,6 @@ impl App {
             }
             _ => {}
         }
-        #[cfg(feature = "tpm")]
         if let Some(name) = command.strip_prefix("device-logout\n") {
             crate::remote::logout(name)?;
             return Ok(String::new());

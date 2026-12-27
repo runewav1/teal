@@ -151,7 +151,6 @@ async fn attach(
 ) -> Result<()> {
     use crate::attachment::state;
     let command = timeout(HANDSHAKE, stream::frame(&mut recv, 512)).await??;
-    #[cfg(feature = "tpm")]
     if command == "check" {
         anyhow::ensure!(grant.is_active(), "authorization ended");
         let mut send = send;

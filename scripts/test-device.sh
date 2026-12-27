@@ -9,7 +9,7 @@ for tool in swtpm dbus-run-session gnome-keyring-daemon tpm2_getcap cargo; do
 done
 
 cd "$(dirname "$0")/.."
-cargo build --locked --features tpm --bin teal
+cargo build --locked --bin teal
 export TEAL_TEST_BIN
 TEAL_TEST_BIN=$(realpath "${CARGO_TARGET_DIR:-target}/debug/teal")
 root=$(mktemp -d)

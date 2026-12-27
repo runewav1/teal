@@ -22,6 +22,7 @@ pub(super) struct Registry {
 
 impl Registry {
     pub fn open() -> Result<Self> {
+        keys::ensure_key(keys::HOST).context("prepare host TPM identity")?;
         let lock = keys::lock(keys::HOST)?;
         let identity = keys::open(keys::HOST)?;
         let id = HEXLOWER.encode(identity.peer().id().as_bytes());

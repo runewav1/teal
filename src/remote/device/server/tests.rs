@@ -13,10 +13,9 @@ fn simulated_tpm_profile() -> Result<()> {
     device::prepare_host()?;
     assert!(device::create("host", &[]).is_err());
     let (sender, _receiver) = std::sync::mpsc::channel();
-    let host = Listener::start(
+    let host = Listener::bind(
         "127.0.0.1:0".parse()?,
         SessionEvents::Headless { sender, id: None },
-        Registry::open()?,
     )?;
     let address = host.address()?;
     let code = BASE64URL_NOPAD.decode(host.command("invite")?.as_bytes())?;
@@ -48,14 +47,69 @@ fn join(address: &str, code: &str) -> Result<Client> {
 }
 
 #[test]
+fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
+    use sshake::enrollment::bootstrap;
+    use sshake::{Client, Identity};
+    use zeroize::Zeroizing;
+
+    let dir = tempfile::tempdir()?;
+    let registry = Registry::temporary(dir.path().join("registry"))?;
+    let host_peer = registry.service.peer().clone();
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let host = Listener::start_with_verify(
+        "127.0.0.1:0".parse()?,
+        SessionEvents::Headless { sender, id: None },
+        registry,
+        |user, password| {
+            if user == "owner" && password == "correct horse" {
+                Ok(())
+            } else {
+                anyhow::bail!("rejected")
+            }
+        },
+    )?;
+    let address = host.address()?;
+    let tcp = runtime()?.block_on(stream(&address.to_string(), BOOTSTRAP))?;
+    let wrong = runtime()?.block_on(bootstrap(
+        tcp,
+        Identity::generate()?,
+        "owner",
+        |_| true,
+        |_| Ok(Zeroizing::new("wrong".into())),
+    ));
+    assert!(wrong.is_err());
+    assert!(host.command("list")?.is_empty());
+
+    let device = Identity::generate()?;
+    let tcp = runtime()?.block_on(stream(&address.to_string(), BOOTSTRAP))?;
+    let host_peer_from_bootstrap = runtime()?.block_on(bootstrap(
+        tcp,
+        device.clone(),
+        "owner",
+        |_| true,
+        |_| Ok(Zeroizing::new("correct horse".into())),
+    ))?;
+    assert_eq!(host_peer_from_bootstrap, host_peer);
+    assert_eq!(host.command("list")?.lines().count(), 1);
+
+    let tcp = runtime()?.block_on(stream(&address.to_string(), LOGIN))?;
+    let login = runtime()?.block_on(enrollment::login(tcp, &Client::direct(device, host_peer)?))?;
+    let peer = quic::Client::new(&address.to_string(), login).connect()?;
+    peer.check()?;
+    peer.close();
+    Ok(())
+}
+
+#[test]
 fn invitations_login_and_device_management() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let registry = Registry::temporary(dir.path().join("registry"))?;
     let (sender, _receiver) = std::sync::mpsc::channel();
-    let host = Listener::start(
+    let host = Listener::start_with_verify(
         "127.0.0.1:0".parse()?,
         SessionEvents::Headless { sender, id: None },
         registry,
+        |_, _| Ok(()),
     )?;
     let address = host.address()?.to_string();
     let cancelled = host.command("invite")?;

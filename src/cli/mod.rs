@@ -25,7 +25,6 @@
 pub mod args;
 
 mod api;
-#[cfg(feature = "tpm")]
 mod device;
 mod edit_config;
 mod edit_sessions;
@@ -69,7 +68,7 @@ pub enum Action {
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
-    /// Manage experimental TPM device authentication.
+    /// Manage first-contact automatic enrollment and TPM device access.
     Device,
     /// Manage the SSH terminfo cache.
     SshCache,
@@ -168,7 +167,7 @@ impl Action {
             Self::Profiles => "List terminal profiles",
             Self::Api => "Query the running owner's API",
             Self::Ssh => "Attach to a remote service using SSH or a device profile",
-            Self::Device => "Manage experimental TPM device access",
+            Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
             Self::ShowConfig => "Print the effective configuration",
@@ -197,9 +196,7 @@ impl Action {
 
     /// Whether the action is shown in general help.
     pub const fn is_listed(self) -> bool {
-        self.is_implemented()
-            && !matches!(self, Self::Service)
-            && (cfg!(feature = "tpm") || !matches!(self, Self::Device))
+        self.is_implemented() && !matches!(self, Self::Service)
     }
 }
 
@@ -261,12 +258,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Device => {
-            #[cfg(feature = "tpm")]
-            return device::run(&args::command_args(args));
-            #[cfg(not(feature = "tpm"))]
-            anyhow::bail!("device authentication requires --features tpm")
-        }
+        Action::Device => device::run(&args::command_args(args)),
         Action::Ssh => {
             let args = args::command_args(args);
             let config = crate::config::Config::load();
@@ -320,7 +312,7 @@ fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {
     crate::remote::ssh::Management::new(host, crate::config::Config::load().app.ssh_backend)
 }
 
-const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device | --join] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
+const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device|auto | --join] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {

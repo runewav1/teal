@@ -4,7 +4,6 @@ pub mod attachments;
 #[cfg(test)]
 mod benchmark;
 mod client;
-#[cfg(feature = "tpm")]
 pub(crate) mod device;
 pub(crate) mod prompt;
 pub(crate) mod quic;
@@ -13,7 +12,6 @@ pub mod transfer;
 
 mod transport;
 pub use attachments::connection::Connection;
-#[cfg(feature = "tpm")]
 pub(crate) use client::logout;
 pub(crate) use client::shutdown;
 

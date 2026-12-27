@@ -78,9 +78,10 @@ flags_struct! {
 config_enum! {
     /// Authentication selected for +ssh attachments.
     pub enum SshAuth {
-        #[default]
         Ssh = "ssh",
         Device = "device",
+        #[default]
+        Auto = "auto",
     }
 }
 
@@ -496,15 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn ssh_auth_defaults_to_ssh_and_round_trips() {
+    fn ssh_auth_defaults_to_auto_and_round_trips() {
         let mut config = crate::config::Config::default();
-        assert_eq!(config.app.ssh_auth, SshAuth::Ssh);
+        assert_eq!(config.app.ssh_auth, SshAuth::Auto);
         config.load_str("ssh-auth = device\n", None);
         assert!(config.diagnostics().is_empty());
         assert_eq!(config.app.ssh_auth, SshAuth::Device);
         assert!(crate::config::formatter::format(&config).contains("ssh-auth = device"));
-        config.load_str("ssh-auth =\n", None);
+        config.load_str("ssh-auth = ssh\n", None);
         assert_eq!(config.app.ssh_auth, SshAuth::Ssh);
+        config.load_str("ssh-auth =\n", None);
+        assert_eq!(config.app.ssh_auth, SshAuth::Auto);
     }
 
     #[test]

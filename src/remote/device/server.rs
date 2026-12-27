@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use sshake::enrollment::{DeviceAcceptor, Invitation, MAX_WINDOW};
+use sshake::enrollment::{BootstrapAcceptor, DeviceAcceptor, Invitation, MAX_WINDOW};
 use sshake::{Device, Expiration, Service};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use super::{JOIN, LIFETIME, LOGIN, quic, registry::Registry, runtime};
+use super::{BOOTSTRAP, JOIN, LIFETIME, LOGIN, quic, registry::Registry, runtime};
 use crate::session::SessionEvents;
 
 #[cfg(test)]
@@ -37,6 +37,8 @@ impl Invitations {
     }
 }
 
+type Verify = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+
 pub(crate) struct Listener {
     registry: Arc<Registry>,
     invitations: Arc<Invitations>,
@@ -50,19 +52,53 @@ impl Listener {
             address.port() != 0 && !address.ip().is_unspecified(),
             "specify a local IP and nonzero port"
         );
-        Self::start(address, events, Registry::open()?)
+        Self::start(
+            address,
+            events,
+            Registry::open()?,
+            Arc::new(super::auth::verify),
+        )
     }
 
-    fn start(address: SocketAddr, events: SessionEvents, registry: Registry) -> Result<Self> {
+    fn start(
+        address: SocketAddr,
+        events: SessionEvents,
+        registry: Registry,
+        verify: Verify,
+    ) -> Result<Self> {
         let registry = Arc::new(registry);
         let invitations = Arc::new(Invitations::default());
         let acceptor = DeviceAcceptor::new(&registry.service)?;
-        let tcp = runtime()?.block_on(TcpListener::bind(address))?;
-        let quic = quic::Listener::bind(tcp.local_addr()?, events, registry.service.clone())?;
+        let bootstrap = BootstrapAcceptor::new(&registry.service)?;
+        let attempts = if address.port() == 0 { 32 } else { 1 };
+        let mut last = None;
+        let mut bound = None;
+        for _ in 0..attempts {
+            let tcp = match runtime()?.block_on(TcpListener::bind(address)) {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    last = Some(error.into());
+                    continue;
+                }
+            };
+            match quic::Listener::bind(tcp.local_addr()?, events.clone(), registry.service.clone())
+            {
+                Ok(quic) => {
+                    bound = Some((tcp, quic));
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        let (tcp, quic) = bound.ok_or_else(|| {
+            last.unwrap_or_else(|| anyhow::anyhow!("could not bind device listener"))
+        })?;
         let endpoint = Arc::new(Mutex::new(Some(quic)));
         let task = runtime()?.spawn(serve(
             tcp,
             acceptor,
+            bootstrap,
+            verify,
             registry.clone(),
             invitations.clone(),
             endpoint.clone(),
@@ -73,6 +109,16 @@ impl Listener {
             task,
             endpoint,
         })
+    }
+
+    #[cfg(test)]
+    fn start_with_verify(
+        address: SocketAddr,
+        events: SessionEvents,
+        registry: Registry,
+        verify: impl Fn(&str, &str) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::start(address, events, registry, Arc::new(verify))
     }
 
     pub(crate) fn address(&self) -> Result<SocketAddr> {
@@ -168,6 +214,8 @@ fn find(service: &Service, target: &str) -> Result<Device> {
 async fn serve(
     listener: TcpListener,
     acceptor: DeviceAcceptor,
+    bootstrap: BootstrapAcceptor,
+    verify: Verify,
     registry: Arc<Registry>,
     invitations: Arc<Invitations>,
     endpoint: Arc<Mutex<Option<quic::Listener>>>,
@@ -187,8 +235,13 @@ async fn serve(
                 let registry = registry.clone();
                 let invitations = invitations.clone();
                 let acceptor = acceptor.clone();
+                let bootstrap = bootstrap.clone();
+                let verify = verify.clone();
                 tasks.spawn(async move {
-                    if authorize(stream, &acceptor, &invitations).await.is_ok() {
+                    if authorize(stream, &acceptor, &bootstrap, &verify, &invitations)
+                        .await
+                        .is_ok()
+                    {
                         tokio::task::spawn_blocking(move || registry.save()).await??;
                     }
                     anyhow::Ok(())
@@ -202,9 +255,25 @@ async fn serve(
 async fn authorize(
     mut stream: TcpStream,
     acceptor: &DeviceAcceptor,
+    bootstrap: &BootstrapAcceptor,
+    verify: &Verify,
     invitations: &Invitations,
 ) -> Result<()> {
     match timeout(Duration::from_secs(5), stream.read_u8()).await?? {
+        BOOTSTRAP => {
+            let verify = verify.clone();
+            bootstrap
+                .accept(stream, move |username, password| async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || verify(&username, password.as_str()))
+                            .await;
+                    match result {
+                        Ok(Ok(())) => Ok("owner".to_owned()),
+                        _ => Err(sshake::Error::Denied),
+                    }
+                })
+                .await?;
+        }
         JOIN => {
             let invite = invitations.current()?;
             let candidate = invite.accept(stream).await?;

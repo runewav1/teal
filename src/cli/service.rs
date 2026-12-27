@@ -341,7 +341,6 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
             return Err(error);
         }
     };
-    #[cfg(feature = "tpm")]
     let mut devices = _address
         .map(|address| {
             crate::remote::device::Listener::bind(
@@ -468,14 +467,10 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
                 shutdowns.retain(|thread: &std::thread::JoinHandle<()>| !thread.is_finished());
                 let stop = request.command == "stop";
-                #[cfg(feature = "tpm")]
                 let stop = stop || (devices.is_some() && request.command == "device\nstop");
                 let result = match request.command.as_str() {
-                    #[cfg(feature = "tpm")]
                     "device\nstop" if devices.is_some() => Ok(String::new()),
-                    #[cfg(feature = "tpm")]
                     "device\naddress" if devices.is_none() => Ok(String::new()),
-                    #[cfg(feature = "tpm")]
                     command if command.starts_with("device\nlisten ") => (|| {
                         let address = command["device\nlisten ".len()..].parse()?;
                         if let Some(listener) = &devices {
@@ -495,7 +490,6 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                         }
                         Ok(address.to_string())
                     })(),
-                    #[cfg(feature = "tpm")]
                     command if command.starts_with("device\n") => devices
                         .as_ref()
                         .context("device listener disabled")
@@ -567,7 +561,6 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
         }
     }
     drop(quic);
-    #[cfg(feature = "tpm")]
     drop(devices);
     close_all(&mut panes);
     for thread in shutdowns {

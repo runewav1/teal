@@ -57,7 +57,6 @@ type Attempt = OnceLock<Result<Arc<Route>, AttachError>>;
 #[derive(PartialEq)]
 enum Profile {
     Ssh(Arc<ssh::Target>),
-    #[cfg(feature = "tpm")]
     Device(super::device::Profile),
 }
 
@@ -68,7 +67,6 @@ struct Destination {
 
 static CLIENTS: Mutex<Vec<Destination>> = Mutex::new(Vec::new());
 
-#[cfg(feature = "tpm")]
 pub(crate) fn logout(name: &str) -> Result<()> {
     let routes: Vec<_> = CLIENTS
         .lock()
@@ -131,7 +129,6 @@ pub(super) fn connect(
         .clone()
 }
 
-#[cfg(feature = "tpm")]
 pub(super) fn attach_device(
     name: &str,
     selection: Selection,

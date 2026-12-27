@@ -114,7 +114,6 @@ impl Active {
 
 pub(crate) enum Renewal {
     Ssh(Arc<ssh::Target>),
-    #[cfg(feature = "tpm")]
     Device(Box<sshake::Client>),
 }
 
@@ -122,7 +121,6 @@ impl Peer {
     async fn renew(&self, target: &Renewal) -> Result<Option<Duration>> {
         let (replacement, lifetime) = match target {
             Renewal::Ssh(target) => self.prepare_ssh(target.clone()).await?,
-            #[cfg(feature = "tpm")]
             Renewal::Device(device) => {
                 use crate::remote::device;
                 let active = self.active.read().await;
@@ -283,7 +281,6 @@ impl Connected {
         self.peer.alive()
     }
 
-    #[cfg(feature = "tpm")]
     pub(crate) fn check(&self) -> Result<()> {
         runtime()?.block_on(async {
             let active = self.peer.active.read().await;
@@ -362,7 +359,6 @@ mod tests {
         exercise_panes(false)
     }
 
-    #[cfg(feature = "tpm")]
     #[test]
     fn device_renewal_migrates_live_panes_and_transfers() -> Result<()> {
         exercise_panes(true)
@@ -374,32 +370,43 @@ mod tests {
         let host_identity = host.identity()?;
         let service = sshake::Service::new(host_identity);
         let (sender, events) = mpsc::channel();
-        // Bind TCP before UDP, as the real device listener does. On Windows,
-        // letting UDP choose an ephemeral port first can select one that TCP
-        // refuses with access-denied.
-        #[cfg(feature = "tpm")]
-        let tcp = if _device_login {
-            Some(runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?)
-        } else {
-            None
-        };
-        #[cfg(feature = "tpm")]
-        let bind_address = match &tcp {
-            Some(tcp) => tcp.local_addr()?,
-            None => "127.0.0.1:0".parse()?,
-        };
-        #[cfg(not(feature = "tpm"))]
-        let bind_address = "127.0.0.1:0".parse()?;
-        let listener = Listener::bind(
-            bind_address,
-            SessionEvents::Headless {
-                sender: sender.clone(),
-                id: None,
-            },
-            service.clone(),
-        )?;
+        let mut last = None;
+        let mut setup = None;
+        for _ in 0..32 {
+            let tcp = if _device_login {
+                match runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")) {
+                    Ok(tcp) => Some(tcp),
+                    Err(error) => {
+                        last = Some(error.into());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let bind_address = match &tcp {
+                Some(tcp) => tcp.local_addr()?,
+                None => "127.0.0.1:0".parse()?,
+            };
+            match Listener::bind(
+                bind_address,
+                SessionEvents::Headless {
+                    sender: sender.clone(),
+                    id: None,
+                },
+                service.clone(),
+            ) {
+                Ok(listener) => {
+                    setup = Some((tcp, listener));
+                    break;
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        let (tcp, listener) = setup.ok_or_else(|| {
+            last.unwrap_or_else(|| anyhow::anyhow!("could not bind test listener"))
+        })?;
         let address = listener.address()?.to_string();
-        #[cfg(feature = "tpm")]
         let renewal = tcp
             .map(|tcp| crate::remote::device::test_login(&service, tcp))
             .transpose()?;
@@ -409,15 +416,12 @@ mod tests {
                 service.accept_over_ssh("owner", pending.request(), Duration::from_secs(300))?;
             Ok(pending.finish_over_ssh(&response)?)
         };
-        #[cfg(feature = "tpm")]
         let viewer_identity = match &renewal {
             Some(Renewal::Device(device)) => {
                 runtime()?.block_on(crate::remote::device::login(&address, device, None))?
             }
             _ => ssh_login()?,
         };
-        #[cfg(not(feature = "tpm"))]
-        let viewer_identity = ssh_login()?;
         let client = Client::new(&address, viewer_identity);
         let peer = client.peer.clone();
         let next = || -> Result<_> {
@@ -519,7 +523,6 @@ mod tests {
         let (mut second, expected_ticket, target) = connect(&mut two, 2, Selection::NewIfBusy)?;
         assert_eq!(original, connection());
         let rotate = || -> Result<()> {
-            #[cfg(feature = "tpm")]
             if let Some(renewal) = &renewal {
                 runtime()?.block_on(peer.renew(renewal))?;
                 return Ok(());

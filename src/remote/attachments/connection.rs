@@ -24,7 +24,6 @@ use crate::termio::{self, Termio};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AttachError {
     Native,
-    #[cfg(feature = "tpm")]
     Device,
     MissingTeal,
     StartFailed,
@@ -41,7 +40,6 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Native => "Teal connection failed. Check the address, session name and listener.",
-            #[cfg(feature = "tpm")]
             Self::Device => "Device login failed. Check the profile, TPM, service address and enrollment status.",
             Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
             Self::StartFailed => "Could not start or contact the remote Teal service; check the target Teal installation",
@@ -90,13 +88,8 @@ impl Connection {
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
         let result = match (target, backend) {
-            #[cfg(feature = "tpm")]
             (Target::Device(name), _) => {
                 crate::remote::client::attach_device(name, selection, start, timeout, state)
-            }
-            #[cfg(not(feature = "tpm"))]
-            (Target::Device(name), _) => {
-                anyhow::bail!("device profile {name} requires a Teal build with --features tpm")
             }
             (Target::Ssh(host), SshBackend::Embedded) => {
                 crate::remote::client::attach(host, selection, prompt, start, timeout, state)

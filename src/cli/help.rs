@@ -252,12 +252,14 @@ Usage: teal +device host [IP:PORT] [--invite]
        teal +device create NAME [PARENT_HEX HANDLE_HEX | --init-parent]
        teal +device delete-key NAME --confirm
 
-Build with --features tpm. On the host run teal +device host --invite.
-On the viewer run teal +ssh home --join and paste the invitation privately.
-It grants persistent owner access to the first viewer within five minutes.
-Host runs in the background. Serve stays in the foreground. Both default
-to the sole private IPv4 address on TCP and UDP port 4443.
-Host and join create missing TPM keys. On Linux, Teal reuses a compatible
+On the host run teal +device host once to start the listener in the background.
+On a viewer run teal +ssh NAME: the first connection asks for the host ACCOUNT
+password after confirming its TPM host fingerprint, enrolls the viewer's TPM
+key for permanent owner access, and subsequent connections use fast mTLS.
+--invite/--join redeem a legacy private invitation for recovery instead.
+Serve stays in the foreground. Both listener forms default to the routed
+IPv4 address on TCP and UDP port 4443 (or pass IP:PORT, or HOST:PORT on +ssh).
+Teal creates missing TPM keys automatically. On Linux it reuses a compatible
 standard owner storage root or creates one; --init-parent requests that
 explicitly. Check NAME tests login and QUIC without opening a shell.
 Logout disconnects this GUI's panes. Forget removes only the local profile.
@@ -265,18 +267,22 @@ Deleting a key is irreversible. Stop ends the whole per-user service."
         }
         Action::Ssh => {
             "\
-Usage: teal +ssh HOST [--auth=ssh|device] [--id NAME]
+Usage: teal +ssh HOST [--auth=ssh|device|auto] [--id NAME]
        teal +ssh PROFILE --join [--id NAME]
        teal +ssh HOST --list
        teal +ssh HOST --edit
        teal +ssh HOST --kill <NAME|*>
        teal +ssh HOST --stop
 
-Attach to a remote Teal service. SSH is the default. Set ssh-auth = device
-in Teal's config to use enrolled profile names by default, or pass
---auth=ssh / --auth=device for one connection.
-Use --join to enroll a new profile from a private invitation and connect.
-Device login requires --features tpm and never falls back to SSH.
+Attach to a remote Teal service or manage its sessions.
+With the default ssh-auth = auto, an existing device profile connects with
+fast TPM mTLS. With no profile, Teal connects to the host's native listener,
+confirms the host fingerprint, prompts for the host account password, enrolls
+this viewer, and then connects. If no native listener is reachable, auto uses
+SSH as before. --auth=device requires native access with no SSH fallback;
+--auth=ssh forces SSH. --join redeems a legacy private invitation instead.
+Device login uses TPM and never falls back to SSH after a native authentication
+failure or host-key mismatch.
 Session management commands always use SSH.
 
 From a Teal pane, attaching replaces that pane; closing the connection

@@ -29,14 +29,7 @@ pub fn run() -> Result<u8> {
     println!("  - font engine : fontdb + rustybuzz");
     println!("  - renderer    : {}", renderer());
     println!("  - app runtime : winit");
-    println!(
-        "  - device auth : {}",
-        if cfg!(feature = "tpm") {
-            "TPM"
-        } else {
-            "disabled"
-        }
-    );
+    println!("  - device auth : TPM");
 
     Ok(0)
 }
