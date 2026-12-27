@@ -27,6 +27,7 @@ const MISSING_TEAL: i32 = 127;
 pub(crate) fn validate(host: &str) -> Result<()> {
     anyhow::ensure!(
         !host.is_empty()
+            && !host.starts_with("device:")
             && !host.starts_with('-')
             && !host.chars().any(|c| c.is_whitespace() || c.is_control()),
         "expected an SSH host alias or user@host"

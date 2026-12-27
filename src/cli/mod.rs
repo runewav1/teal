@@ -25,6 +25,8 @@
 pub mod args;
 
 mod api;
+#[cfg(feature = "tpm")]
+mod device;
 mod edit_config;
 mod edit_sessions;
 mod explain_config;
@@ -66,6 +68,8 @@ pub enum Action {
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
+    /// Manage experimental TPM device authentication.
+    Device,
     /// Manage the SSH terminfo cache.
     SshCache,
     /// Edit the configuration file in the configured editor.
@@ -102,6 +106,7 @@ impl Action {
         Self::Profiles,
         Self::Api,
         Self::Ssh,
+        Self::Device,
         Self::SshCache,
         Self::EditConfig,
         Self::ShowConfig,
@@ -127,6 +132,7 @@ impl Action {
             Self::Profiles => "profiles",
             Self::Api => "api",
             Self::Ssh => "ssh",
+            Self::Device => "device",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
             Self::ShowConfig => "show-config",
@@ -161,6 +167,7 @@ impl Action {
             Self::Profiles => "List terminal profiles",
             Self::Api => "Query the running owner's API",
             Self::Ssh => "Attach to a remote service over SSH",
+            Self::Device => "Manage experimental TPM device access",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
             Self::ShowConfig => "Print the effective configuration",
@@ -189,7 +196,9 @@ impl Action {
 
     /// Whether the action is shown in general help.
     pub const fn is_listed(self) -> bool {
-        self.is_implemented() && !matches!(self, Self::Service)
+        self.is_implemented()
+            && !matches!(self, Self::Service)
+            && (cfg!(feature = "tpm") || !matches!(self, Self::Device))
     }
 }
 
@@ -251,21 +260,17 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
+        Action::Device => {
+            #[cfg(feature = "tpm")]
+            return device::run(&args::command_args(args));
+            #[cfg(not(feature = "tpm"))]
+            anyhow::bail!("device authentication requires --features tpm")
+        }
         Action::Ssh => {
             let args = args::command_args(args);
             match parse_remote_command(&args)? {
                 RemoteCommand::Attach { host, id } => {
-                    if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
-                        let token: u64 = token.parse()?;
-                        let id = id.map(|id| id.to_string()).unwrap_or_default();
-                        crate::control::request(
-                            None,
-                            &format!("attach-ssh\n{token}\n{host}\n{id}"),
-                        )?;
-                    } else {
-                        let target = crate::remote::Target::Ssh(host.into());
-                        crate::app::run_remote(target, id)?;
-                    }
+                    attach(crate::remote::Target::Ssh(host.into()), id)?;
                 }
                 RemoteCommand::List { host } => {
                     let output = management(host)?.request("__list", &[])?;
@@ -291,6 +296,21 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         | Action::NewWindow
         | Action::ToggleQuickTerminal => not_implemented(action),
     }
+}
+
+fn attach(target: crate::remote::Target, id: Option<crate::attachment::SessionName>) -> Result<()> {
+    if let Ok(token) = std::env::var(crate::session::PANE_TOKEN_ENV) {
+        let token: u64 = token.parse()?;
+        let id = id.map(|id| id.to_string()).unwrap_or_default();
+        let (kind, host) = match target {
+            crate::remote::Target::Ssh(host) => ("attach-ssh", host),
+            crate::remote::Target::Device(name) => ("attach-device", name),
+        };
+        crate::control::request(None, &format!("{kind}\n{token}\n{host}\n{id}"))?;
+    } else {
+        crate::app::run_remote(target, id)?;
+    }
+    Ok(())
 }
 
 fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {

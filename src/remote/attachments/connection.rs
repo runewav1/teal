@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 use super::{self as attachment, ViewerRequest};
 use crate::config::app::SshBackend;
+use crate::remote::Target;
 use crate::remote::prompt::Prompt;
 use crate::remote::transfer;
 pub use crate::remote::transport::Process;
@@ -23,6 +24,8 @@ use crate::termio::{self, Termio};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AttachError {
     Native,
+    #[cfg(feature = "tpm")]
+    Device,
     MissingTeal,
     StartFailed,
     TimedOut,
@@ -38,6 +41,8 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Native => "Teal connection failed. Check the address, session name and listener.",
+            #[cfg(feature = "tpm")]
+            Self::Device => "Device login failed. Check the profile, TPM, service address and enrollment status.",
             Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
             Self::StartFailed => "Could not start or contact the remote Teal service; check the target Teal installation",
             Self::TimedOut => "SSH connection timed out; check authentication and the remote host",
@@ -67,7 +72,7 @@ impl Connection {
     pub fn open(host: &str, id: Option<attachment::SessionName>) -> Result<Self> {
         let state = attachment::state::State::new((80, 24, 1, 1), &Default::default());
         Self::open_with_backend(
-            host,
+            &Target::restore(host.into()),
             id.into(),
             SshBackend::default(),
             Prompt::Terminal,
@@ -76,7 +81,7 @@ impl Connection {
     }
 
     pub(crate) fn open_with_backend(
-        host: &str,
+        target: &Target,
         selection: attachment::Selection,
         backend: SshBackend,
         prompt: Prompt,
@@ -84,17 +89,30 @@ impl Connection {
     ) -> Result<Self> {
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
-        let result = match backend {
-            SshBackend::Embedded => {
+        let result = match (target, backend) {
+            #[cfg(feature = "tpm")]
+            (Target::Device(name), _) => {
+                crate::remote::client::attach_device(name, selection, start, timeout, state)
+            }
+            #[cfg(not(feature = "tpm"))]
+            (Target::Device(name), _) => {
+                anyhow::bail!("device profile {name} requires a Teal build with --features tpm")
+            }
+            (Target::Ssh(host), SshBackend::Embedded) => {
                 crate::remote::client::attach(host, selection, prompt, start, timeout, state)
             }
-            SshBackend::OpenSsh => {
+            (Target::Ssh(host), SshBackend::OpenSsh) => {
                 let frame = state.frame()?;
                 let transport = Transport::system(crate::remote::ssh::command(host, selection)?)?;
                 Self::ssh_handshake(transport, &frame, timeout.saturating_sub(start.elapsed()))
             }
         };
-        result.with_context(|| format!("could not attach to the Teal service on {host}"))
+        result.with_context(|| {
+            format!(
+                "could not attach to the Teal service on {}",
+                target.destination()
+            )
+        })
     }
 
     pub(crate) fn ssh_handshake(

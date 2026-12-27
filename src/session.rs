@@ -573,11 +573,17 @@ impl Session {
         if let [program, action, args @ ..] = argv.as_slice()
             && (program.eq_ignore_ascii_case("teal")
                 || (cfg!(windows) && program.eq_ignore_ascii_case("teal.exe")))
-            && action == "+ssh"
+            && (action == "+ssh"
+                || (action == "+device" && args.first().is_some_and(|s| s == "connect")))
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let (host, id) = crate::cli::remote_target(&args)?;
-            let target = crate::remote::Target::Ssh(host.into());
+            let device = action == "+device";
+            let (host, id) = crate::cli::remote_target(&args[usize::from(device)..])?;
+            let target = if device {
+                crate::remote::Target::Device(host.into())
+            } else {
+                crate::remote::Target::Ssh(host.into())
+            };
             let mut session =
                 Self::attach_remote(&target, id.into(), proxy, config, None, grid, None)?;
             session.profile = Some(profile);
@@ -805,13 +811,12 @@ impl Session {
         cwd: Option<String>,
     ) -> Result<Self> {
         use crate::remote::prompt::Prompt;
-        let crate::remote::Target::Ssh(host) = target;
         let prompt = pane.map_or(Prompt::Terminal, |token| Prompt::Pane(token, proxy.clone()));
         let mut state = crate::attachment::state::State::new(grid, config);
         state.cwd = cwd;
         state.create = matches!(selection, crate::attachment::Selection::New);
         let connection = crate::remote::Connection::open_with_backend(
-            host,
+            target,
             selection,
             config.app.ssh_backend,
             prompt,
@@ -819,7 +824,7 @@ impl Session {
         )?;
         Self::from_remote(
             connection,
-            host,
+            &target.destination(),
             config,
             state.theme,
             SessionEvents::Window(proxy),

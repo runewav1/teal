@@ -57,7 +57,7 @@ impl ProfileLaunch {
             Self::Remote { host, cwd } => {
                 // A sibling must not take over the parent's selected PTY.
                 return Session::attach_remote(
-                    &crate::remote::Target::Ssh(host),
+                    &crate::remote::Target::restore(host),
                     crate::attachment::Selection::New,
                     proxy,
                     config,

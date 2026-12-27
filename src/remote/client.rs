@@ -41,7 +41,7 @@ impl Route {
         let connected = quic::bootstrap::response(&server).and_then(|(lifetime, data)| {
             let peer = quic::Client::new(&address, pending.finish_over_ssh(&data)?).connect()?;
             if let Some(lifetime) = lifetime {
-                peer.schedule_renewal(session.target.clone(), lifetime)?;
+                peer.schedule_renewal(quic::Renewal::Ssh(session.target.clone()), lifetime)?;
             }
             Ok(peer)
         });
@@ -54,12 +54,44 @@ impl Route {
 
 type Attempt = OnceLock<Result<Arc<Route>, AttachError>>;
 
+#[derive(PartialEq)]
+enum Profile {
+    Ssh(Arc<ssh::Target>),
+    #[cfg(feature = "tpm")]
+    Device(super::device::Profile),
+}
+
 struct Destination {
-    target: Arc<ssh::Target>,
+    target: Profile,
     attempt: Arc<Attempt>,
 }
 
 static CLIENTS: Mutex<Vec<Destination>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "tpm")]
+pub(crate) fn logout(name: &str) -> Result<()> {
+    let routes: Vec<_> = CLIENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            if let Profile::Device(profile) = &entry.target
+                && profile.name == name
+                && let Some(Ok(route)) = entry.attempt.get()
+            {
+                return Some(route.clone());
+            }
+            None
+        })
+        .collect();
+    anyhow::ensure!(!routes.is_empty(), "no active device connection");
+    for route in routes {
+        if let Route::Native(peer) = route.as_ref() {
+            peer.close();
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn shutdown() {
     for entry in std::mem::take(&mut *CLIENTS.lock().unwrap()) {
@@ -71,7 +103,7 @@ pub(crate) fn shutdown() {
     }
 }
 
-fn acquire(target: &Arc<ssh::Target>) -> Arc<Attempt> {
+fn acquire(target: Profile) -> Arc<Attempt> {
     let mut clients = CLIENTS.lock().unwrap();
     clients.retain(|entry| {
         entry
@@ -79,12 +111,12 @@ fn acquire(target: &Arc<ssh::Target>) -> Arc<Attempt> {
             .get()
             .is_none_or(|result| result.as_ref().is_ok_and(|route| route.alive()))
     });
-    if let Some(entry) = clients.iter().find(|entry| entry.target == *target) {
+    if let Some(entry) = clients.iter().find(|entry| entry.target == target) {
         return entry.attempt.clone();
     }
     let attempt = Arc::new(Attempt::new());
     clients.push(Destination {
-        target: target.clone(),
+        target,
         attempt: attempt.clone(),
     });
     attempt
@@ -94,9 +126,48 @@ pub(super) fn connect(
     session: Arc<ssh::Session>,
     prompt: Prompt,
 ) -> Result<Arc<Route>, AttachError> {
-    acquire(&session.target)
+    acquire(Profile::Ssh(session.target.clone()))
         .get_or_init(|| Route::establish(session, prompt).map(Arc::new))
         .clone()
+}
+
+#[cfg(feature = "tpm")]
+pub(super) fn attach_device(
+    name: &str,
+    selection: Selection,
+    start: Instant,
+    timeout: Duration,
+    state: &super::attachments::state::State,
+) -> Result<Connection> {
+    let profile = super::device::Profile::load(name).map_err(|_| AttachError::Device)?;
+    let route = acquire(Profile::Device(profile.clone()))
+        .get_or_init(|| {
+            profile
+                .connect()
+                .map(|peer| Arc::new(Route::Native(peer)))
+                .map_err(|error| {
+                    eprintln!("teal: device login failed: {error:#}");
+                    AttachError::Device
+                })
+        })
+        .clone()?;
+    let Route::Native(peer) = route.as_ref() else {
+        anyhow::bail!("invalid device route")
+    };
+    attach_quic(peer, selection, start, timeout, state)
+}
+
+fn attach_quic(
+    peer: &quic::Connected,
+    selection: Selection,
+    start: Instant,
+    timeout: Duration,
+    state: &super::attachments::state::State,
+) -> Result<Connection> {
+    let mut state = state.clone();
+    state.resumable = true;
+    let transport = peer.attach(selection, &state.frame()?)?;
+    Connection::handshake(transport, timeout.saturating_sub(start.elapsed()))
 }
 
 pub(super) fn attach(
@@ -112,12 +183,7 @@ pub(super) fn attach(
     // From here on, failure may mean a lost reply to an accepted creation.
     // Never replay an attachment over the other transport.
     match route.as_ref() {
-        Route::Native(peer) => {
-            let mut state = state.clone();
-            state.resumable = true;
-            let transport = peer.attach(selection, &state.frame()?)?;
-            Connection::handshake(transport, timeout.saturating_sub(start.elapsed()))
-        }
+        Route::Native(peer) => attach_quic(peer, selection, start, timeout, state),
         Route::Bridge(session) => {
             let frame = state.frame()?;
             let transport = session.attach(selection, prompt)?;
@@ -143,7 +209,7 @@ mod tests {
                 known_hosts: Default::default(),
             })
         };
-        let attempt = |user| acquire(&target(user));
+        let attempt = |user| acquire(Profile::Ssh(target(user)));
         let first = attempt("one");
         let waiter = attempt("one");
         assert!(!Arc::ptr_eq(&first, &attempt("two")));

@@ -29,6 +29,11 @@ pub(crate) struct Channel {
 impl Channel {
     pub(crate) fn disconnected(&self) -> bool {
         !self.peer.alive()
+            && self
+                .peer
+                .active
+                .try_read()
+                .is_ok_and(|active| !active.identity.is_logged_out())
     }
 
     pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
@@ -107,8 +112,32 @@ impl Active {
     }
 }
 
+pub(crate) enum Renewal {
+    Ssh(Arc<ssh::Target>),
+    #[cfg(feature = "tpm")]
+    Device(Box<sshake::Client>),
+}
+
 impl Peer {
-    async fn renew(&self, target: Arc<ssh::Target>) -> Result<Option<Duration>> {
+    async fn renew(&self, target: &Renewal) -> Result<Option<Duration>> {
+        let (replacement, lifetime) = match target {
+            Renewal::Ssh(target) => self.prepare_ssh(target.clone()).await?,
+            #[cfg(feature = "tpm")]
+            Renewal::Device(device) => {
+                use crate::remote::device;
+                let active = self.active.read().await;
+                let next = device::login(&self.address, device, Some(&active.identity)).await?;
+                (next, Some(device::LIFETIME))
+            }
+        };
+        timeout(bootstrap::TRANSITION, self.replace(replacement)).await??;
+        Ok(lifetime)
+    }
+
+    async fn prepare_ssh(
+        &self,
+        target: Arc<ssh::Target>,
+    ) -> Result<(sshake::Client, Option<Duration>)> {
         let pending = self.active.read().await.identity.prepare()?;
         let token = bootstrap::encode("prepare", pending.request());
         let (address, response) = timeout(
@@ -118,9 +147,7 @@ impl Peer {
         .await??;
         anyhow::ensure!(address == self.address, "remote listener changed");
         let (lifetime, bytes) = bootstrap::response(&response)?;
-        let replacement = pending.finish_over_ssh(&bytes)?;
-        timeout(bootstrap::TRANSITION, self.replace(replacement)).await??;
-        Ok(lifetime)
+        Ok((pending.finish_over_ssh(&bytes)?, lifetime))
     }
 
     fn alive(&self) -> bool {
@@ -142,6 +169,7 @@ impl Peer {
     async fn replace(&self, identity: sshake::Client) -> Result<()> {
         let next = self.dial(&identity).await?;
         let mut slot = self.active.write().await;
+        anyhow::ensure!(!slot.identity.is_logged_out(), "login ended during renewal");
         let old = slot.connection.as_ref().context("no active connection")?;
         let (mut send, recv) = next.open_bi().await?;
         send.write_all(&handoff::binding(old)?).await?;
@@ -190,26 +218,32 @@ pub(crate) struct Connected {
 impl Connected {
     #[cfg(test)]
     pub(crate) async fn renew_now(&self, target: Arc<ssh::Target>) -> Result<Option<Duration>> {
-        self.peer.renew(target).await
+        self.peer.renew(&Renewal::Ssh(target)).await
     }
 
-    pub(crate) fn schedule_renewal(
-        &self,
-        target: Arc<ssh::Target>,
-        mut lifetime: Duration,
-    ) -> Result<()> {
+    pub(crate) fn schedule_renewal(&self, target: Renewal, mut lifetime: Duration) -> Result<()> {
         let peer = Arc::downgrade(&self.peer);
         runtime()?.spawn(async move {
             loop {
                 let margin = (lifetime / 4).min(Duration::from_secs(900));
-                tokio::time::sleep(lifetime - margin).await;
+                // Release the TPM signer promptly on disconnect or logout.
+                let Some(active) = peer.upgrade() else { return };
+                let Some(connection) = active.active.read().await.connection.clone() else {
+                    return;
+                };
+                drop(active);
+                tokio::select! {
+                    _ = connection.closed() => return,
+                    _ = tokio::time::sleep(lifetime - margin) => {}
+                }
+                drop(connection);
                 let Some(peer) = peer.upgrade().filter(|p| p.alive()) else {
                     return;
                 };
                 let deadline = tokio::time::Instant::now() + margin;
                 let mut retry = Duration::from_secs(5);
                 loop {
-                    match peer.renew(target.clone()).await {
+                    match peer.renew(&target).await {
                         Ok(Some(next)) => {
                             lifetime = next;
                             break;
@@ -309,14 +343,20 @@ mod tests {
 
     #[test]
     fn panes_share_a_connection_and_detach_independently() -> Result<()> {
+        exercise_panes(false)
+    }
+
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn device_renewal_migrates_live_panes_and_transfers() -> Result<()> {
+        exercise_panes(true)
+    }
+
+    fn exercise_panes(_device_login: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = Store::at(dir.path().join("host"))?;
         let host_identity = host.identity()?;
         let service = sshake::Service::new(host_identity);
-        let pending = sshake::Pending::new()?;
-        let (_, response) =
-            service.accept_over_ssh("owner", pending.request(), Duration::from_secs(300))?;
-        let viewer_identity = pending.finish_over_ssh(&response)?;
         let (sender, events) = mpsc::channel();
         let listener = Listener::bind(
             "127.0.0.1:0".parse()?,
@@ -327,6 +367,25 @@ mod tests {
             service.clone(),
         )?;
         let address = listener.address()?.to_string();
+        #[cfg(feature = "tpm")]
+        let renewal = _device_login
+            .then(|| crate::remote::device::test_login(&service, &address))
+            .transpose()?;
+        let ssh_login = || -> Result<_> {
+            let pending = sshake::Pending::new()?;
+            let (_, response) =
+                service.accept_over_ssh("owner", pending.request(), Duration::from_secs(300))?;
+            Ok(pending.finish_over_ssh(&response)?)
+        };
+        #[cfg(feature = "tpm")]
+        let viewer_identity = match &renewal {
+            Some(Renewal::Device(device)) => {
+                runtime()?.block_on(crate::remote::device::login(&address, device, None))?
+            }
+            _ => ssh_login()?,
+        };
+        #[cfg(not(feature = "tpm"))]
+        let viewer_identity = ssh_login()?;
         let client = Client::new(&address, viewer_identity);
         let peer = client.peer.clone();
         let next = || -> Result<_> {
@@ -428,6 +487,11 @@ mod tests {
         let (mut second, expected_ticket, target) = connect(&mut two, 2, Selection::NewIfBusy)?;
         assert_eq!(original, connection());
         let rotate = || -> Result<()> {
+            #[cfg(feature = "tpm")]
+            if let Some(renewal) = &renewal {
+                runtime()?.block_on(peer.renew(renewal))?;
+                return Ok(());
+            }
             let pending = peer.active.blocking_read().identity.prepare()?;
             let response = service.prepare_over_ssh(
                 "owner",

@@ -47,7 +47,7 @@ fn bootstrap_quic(
 
 pub(super) fn run(args: &[String]) -> Result<u8> {
     match super::args::command_args(args).as_slice() {
-        ["--run-child"] => run_child()?,
+        ["--run-child"] => run_owner(None)?,
         ["edit"] => super::edit_sessions::run(None)?,
         ["__edit"] => super::edit_sessions::popup()?,
         ["__bootstrap"] => bootstrap_remote()?,
@@ -325,7 +325,7 @@ fn start() -> Result<String> {
     }
 }
 
-fn run_child() -> Result<()> {
+pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let config = Config::load();
     // Wait for the first viewer's grid before starting a shell.
@@ -341,6 +341,18 @@ fn run_child() -> Result<()> {
             return Err(error);
         }
     };
+    #[cfg(feature = "tpm")]
+    let devices = _address
+        .map(|address| {
+            crate::remote::device::Listener::bind(
+                address,
+                SessionEvents::Headless {
+                    sender: sender.clone(),
+                    id: None,
+                },
+            )
+        })
+        .transpose()?;
     {
         let mut stdout = io::stdout().lock();
         stdout.write_all(READY.as_bytes())?;
@@ -456,7 +468,16 @@ fn run_child() -> Result<()> {
             SessionEvent::Control(request) if request.expires_at > Instant::now() => {
                 shutdowns.retain(|thread: &std::thread::JoinHandle<()>| !thread.is_finished());
                 let stop = request.command == "stop";
+                #[cfg(feature = "tpm")]
+                let stop = stop || (devices.is_some() && request.command == "device\nstop");
                 let result = match request.command.as_str() {
+                    #[cfg(feature = "tpm")]
+                    "device\nstop" if devices.is_some() => Ok(String::new()),
+                    #[cfg(feature = "tpm")]
+                    command if command.starts_with("device\n") => devices
+                        .as_ref()
+                        .context("device listener disabled")
+                        .and_then(|listener| listener.command(&command[7..])),
                     "status" => (|| {
                         let mut status = format!("Teal service running (PID {pid})");
                         if let Some(binding) = &quic {
@@ -524,6 +545,8 @@ fn run_child() -> Result<()> {
         }
     }
     drop(quic);
+    #[cfg(feature = "tpm")]
+    drop(devices);
     close_all(&mut panes);
     for thread in shutdowns {
         let _ = thread.join();

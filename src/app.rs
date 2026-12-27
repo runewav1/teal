@@ -1838,11 +1838,21 @@ impl App {
             }
             _ => {}
         }
-        if let Some(("attach-ssh", target)) = command.split_once('\n') {
+        #[cfg(feature = "tpm")]
+        if let Some(name) = command.strip_prefix("device-logout\n") {
+            crate::remote::logout(name)?;
+            return Ok(String::new());
+        }
+        if let Some((kind @ ("attach-ssh" | "attach-device"), target)) = command.split_once('\n') {
             let (token, target) = target.split_once('\n').context("missing remote target")?;
             let (host, id) = target.split_once('\n').unwrap_or((target, ""));
             let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
-            let target = crate::remote::Target::Ssh(host.into());
+            let target = if kind == "attach-device" {
+                crate::remote::Target::Device(host.into())
+            } else {
+                crate::remote::ssh::validate(host)?;
+                crate::remote::Target::Ssh(host.into())
+            };
             self.attach_remote_in_pane(
                 token.parse()?,
                 target,
@@ -1962,7 +1972,7 @@ impl App {
         for (token, host, handle) in pending {
             if let Err(error) = self.attach_remote_in_pane(
                 token,
-                crate::remote::Target::Ssh(host),
+                crate::remote::Target::restore(host),
                 crate::attachment::Selection::Resume(handle),
             ) {
                 self.finish_ssh_attach(token, Err(error));
@@ -2047,7 +2057,7 @@ impl App {
                         || if reconnecting {
                             "Could not resume this PTY. It may have exited or another viewer took over.".into()
                         } else {
-                            "SSH attach failed; check your SSH configuration".into()
+                            "Remote attach failed; check the connection settings and service.".into()
                         },
                         ToString::to_string,
                     );

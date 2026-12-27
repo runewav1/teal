@@ -1,4 +1,4 @@
-//! Native transport for SSH-authorized Teal clients.
+//! QUIC transport shared by SSH and device logins.
 
 #[cfg(test)]
 mod benchmark;
@@ -11,7 +11,7 @@ mod stream;
 mod timer;
 mod tls;
 
-pub(crate) use client::{Channel, Client, Connected};
+pub(crate) use client::{Channel, Client, Connected, Renewal};
 pub(crate) use server::Listener;
 pub(crate) use store::Store;
 

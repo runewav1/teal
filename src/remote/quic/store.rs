@@ -12,7 +12,7 @@ use data_encoding::BASE64URL_NOPAD;
 use sshake::{Peer, ServiceIdentity};
 use zeroize::Zeroizing;
 
-pub(crate) struct Store(PathBuf);
+pub(crate) struct Store(pub(crate) PathBuf);
 
 impl Store {
     pub(crate) fn local() -> Result<Self> {

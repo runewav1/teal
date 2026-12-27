@@ -181,7 +181,7 @@ fn session_name_arg(action: Option<Action>, args: &[String], index: usize) -> bo
     let before = &args[..index];
     matches!(
         action,
-        Some(Action::Ssh | Action::Service) if before.last().is_some_and(|s| s == "--id" || s == "--kill")
+        Some(Action::Ssh | Action::Device | Action::Service) if before.last().is_some_and(|s| s == "--id" || s == "--kill")
     )
 }
 
@@ -255,6 +255,7 @@ mod tests {
         for name in ["--version", "--help", "-h", "-e", "+build", "-A"] {
             for (prefix, action) in [
                 ("+ssh mango --id", Action::Ssh),
+                ("+device connect home --id", Action::Device),
                 ("+ssh mango --kill", Action::Ssh),
                 ("+service bridge --id", Action::Service),
             ] {

@@ -36,6 +36,7 @@ const HELP_ACTIONS: &[Action] = &[
     Action::ListColors,
     Action::Profiles,
     Action::Ssh,
+    Action::Device,
     Action::Quit,
 ];
 
@@ -237,6 +238,25 @@ Profile keys:
   name         Display name (defaults to the filename)
   environment  Optional: local, wsl, or remote
   distro       Optional WSL distribution; requires environment = wsl"
+        }
+        Action::Device => {
+            "\
+Usage: teal +device create NAME [PARENT_HEX HANDLE_HEX]
+       teal +device serve IP:PORT
+       teal +device invite | cancel | list | stop
+       teal +device suspend|resume|revoke|replace DEVICE_ID
+       teal +device join NAME IP:PORT
+       teal +device connect NAME [--id SESSION]
+       teal +device logout|forget NAME
+       teal +device delete-key NAME --confirm
+
+Experimental; build with --features tpm. Create the reserved key 'host'
+on the server and a named key on the viewer. Linux requires a parent
+and an unused persistent handle. Serve runs in the foreground.
+Invite and replace authorize permanent access as the service owner.
+Transfer the single-use code privately; join prompts for it within 5 minutes.
+Logout disconnects this GUI's panes. Forget removes only the local profile.
+Deleting a key is irreversible. Stop ends the whole per-user service."
         }
         Action::Ssh => {
             "\
