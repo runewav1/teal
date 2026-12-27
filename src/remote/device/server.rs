@@ -75,6 +75,16 @@ impl Listener {
         })
     }
 
+    pub(crate) fn address(&self) -> Result<SocketAddr> {
+        Ok(self
+            .endpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .context("device listener stopped")?
+            .address()?)
+    }
+
     pub(crate) fn command(&self, command: &str) -> Result<String> {
         ensure!(
             self.registry.healthy() && !self.task.is_finished(),
@@ -83,6 +93,7 @@ impl Listener {
         let service = &self.registry.service;
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         match args.as_slice() {
+            ["address"] => Ok(self.address()?.to_string()),
             ["list"] => {
                 let mut output = String::new();
                 for device in service.devices()? {

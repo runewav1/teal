@@ -25,6 +25,22 @@ pub(crate) const LIFETIME: Duration = Duration::from_secs(3600);
 const JOIN: u8 = 1;
 const LOGIN: u8 = 2;
 
+pub(crate) fn prepare_host() -> Result<()> {
+    keys::ensure_key(keys::HOST).context("prepare host TPM identity")?;
+    // Validate signing access in the interactive session before daemonizing.
+    keys::open(keys::HOST).context("open host TPM identity")?;
+    Ok(())
+}
+
+pub(crate) fn check(name: &str) -> Result<SocketAddr> {
+    let profile = Profile::load(name)?;
+    let peer = profile.connect()?;
+    let result = peer.check();
+    peer.close();
+    result.context("no authenticated QUIC reply; check the service version and UDP firewall")?;
+    Ok(profile.address)
+}
+
 fn directory() -> Result<PathBuf> {
     Ok(quic::Store::at(quic::Store::local()?.0.join("devices"))?.0)
 }
@@ -63,8 +79,12 @@ impl Profile {
         );
         let device = Client::direct(identity, Peer::from_der(&self.server)?)?;
         let address = self.address.to_string();
-        let credentials = runtime()?.block_on(login(&address, &device, None))?;
-        let peer = quic::Client::new(&address, credentials).connect()?;
+        let credentials = runtime()?
+            .block_on(login(&address, &device, None))
+            .context("device login failed; check TCP reachability and enrollment")?;
+        let peer = quic::Client::new(&address, credentials)
+            .connect()
+            .context("QUIC connection failed; check UDP reachability")?;
         peer.schedule_renewal(quic::Renewal::Device(Box::new(device)), LIFETIME)?;
         Ok(peer)
     }
@@ -89,19 +109,27 @@ pub(super) async fn login(
 }
 
 pub(crate) fn join(name: &str, address: SocketAddr, code: &[u8]) -> Result<()> {
-    let _lock = keys::lock(name)?;
     let path = profile_path(name)?;
     ensure!(
-        name != keys::HOST && !path.try_exists()?,
-        "choose a non-host key without a profile"
+        name != keys::HOST,
+        "the host key cannot have a device profile"
     );
+    ensure!(
+        !path.try_exists()?,
+        "profile {name} already exists; choose another name or forget it first"
+    );
+    let tcp = runtime()?
+        .block_on(stream(&address.to_string(), JOIN))
+        .context("cannot reach invitation endpoint over TCP")?;
+    keys::ensure_key(name).context("prepare viewer TPM identity")?;
+    let _lock = keys::lock(name)?;
+    ensure!(!path.try_exists()?, "profile already exists");
     let identity = keys::open(name)?;
     let certificate = identity.peer().as_der().to_vec();
     let mut file = tempfile::NamedTempFile::new_in(directory()?)?;
-    let client = runtime()?.block_on(async {
-        let stream = stream(&address.to_string(), JOIN).await?;
-        Ok::<_, anyhow::Error>(enrollment::join(stream, identity, code, Default::default()).await?)
-    })?;
+    let client = runtime()?
+        .block_on(enrollment::join(tcp, identity, code, Default::default()))
+        .context("enrollment failed; check the invitation, host pin and five-minute expiry")?;
     let profile = Profile {
         name: name.into(),
         address,
@@ -120,12 +148,14 @@ pub(crate) fn forget(name: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) fn test_login(service: &sshake::Service, address: &str) -> Result<quic::Renewal> {
+pub(super) fn test_login(
+    service: &sshake::Service,
+    tcp: tokio::net::TcpListener,
+) -> Result<quic::Renewal> {
     let identity = sshake::Identity::generate()?;
     service.remember("owner", identity.peer(), sshake::Expiration::Never)?;
     let device = Client::direct(identity, service.peer().clone())?;
     let acceptor = enrollment::DeviceAcceptor::new(service)?;
-    let tcp = runtime()?.block_on(tokio::net::TcpListener::bind(address))?;
     runtime()?.spawn(async move {
         // Initial login and two staged rotations.
         for _ in 0..3 {

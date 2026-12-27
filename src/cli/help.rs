@@ -241,35 +241,47 @@ Profile keys:
         }
         Action::Device => {
             "\
-Usage: teal +device create NAME [PARENT_HEX HANDLE_HEX]
-       teal +device serve IP:PORT
+Usage: teal +device host [IP:PORT] [--invite]
+       teal +device serve [IP:PORT]
+       teal +device check host|NAME
        teal +device invite | cancel | list | stop
        teal +device suspend|resume|revoke|replace DEVICE_ID
-       teal +device join NAME IP:PORT
+       teal +device join NAME [IP:PORT | --stdin]
        teal +device connect NAME [--id SESSION]
        teal +device logout|forget NAME
+       teal +device create NAME [PARENT_HEX HANDLE_HEX | --init-parent]
        teal +device delete-key NAME --confirm
 
-Experimental; build with --features tpm. Create the reserved key 'host'
-on the server and a named key on the viewer. Linux requires a parent
-and an unused persistent handle. Serve runs in the foreground.
-Invite and replace authorize permanent access as the service owner.
-Transfer the single-use code privately; join prompts for it within 5 minutes.
+Build with --features tpm. On the host run teal +device host --invite.
+On the viewer run teal +ssh home --join and paste the invitation privately.
+It grants persistent owner access to the first viewer within five minutes.
+Host runs in the background. Serve stays in the foreground. Both default
+to the sole private IPv4 address on TCP and UDP port 4443.
+Host and join create missing TPM keys. On Linux, Teal reuses a compatible
+standard owner storage root or creates one; --init-parent requests that
+explicitly. Check NAME tests login and QUIC without opening a shell.
 Logout disconnects this GUI's panes. Forget removes only the local profile.
 Deleting a key is irreversible. Stop ends the whole per-user service."
         }
         Action::Ssh => {
             "\
-Usage: teal +ssh HOST [--id NAME]
+Usage: teal +ssh HOST [--auth=ssh|device] [--id NAME]
+       teal +ssh PROFILE --join [--id NAME]
        teal +ssh HOST --list
        teal +ssh HOST --edit
        teal +ssh HOST --kill <NAME|*>
        teal +ssh HOST --stop
 
-Attach to a remote Teal service over SSH, or manage its sessions.
+Attach to a remote Teal service. SSH is the default. Set ssh-auth = device
+in Teal's config to use enrolled profile names by default, or pass
+--auth=ssh / --auth=device for one connection.
+Use --join to enroll a new profile from a private invitation and connect.
+Device login requires --features tpm and never falls back to SSH.
+Session management commands always use SSH.
+
 From a Teal pane, attaching replaces that pane; closing the connection
 returns to the local shell. From outside Teal, attaching opens a window.
-HOST is an SSH alias or user@hostname. The Unix target must have teal with
+With SSH, HOST is an alias or user@hostname. The Unix target must have teal with
 bridge support on the SSH command path. The remote bridge starts the service
 as the SSH user if needed. No sudo is required.
 Teal uses embedded SSH by default. Set ssh-backend = openssh in Teal's

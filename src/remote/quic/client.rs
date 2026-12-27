@@ -283,6 +283,22 @@ impl Connected {
         self.peer.alive()
     }
 
+    #[cfg(feature = "tpm")]
+    pub(crate) fn check(&self) -> Result<()> {
+        runtime()?.block_on(async {
+            let active = self.peer.active.read().await;
+            let conn = active.connection.as_ref().context("no active connection")?;
+            timeout(Duration::from_secs(5), async {
+                let (mut send, mut recv) = conn.open_bi().await?;
+                send.write_all(b"\x05\0\0\0check").await?;
+                send.finish()?;
+                anyhow::ensure!(recv.read_to_end(2).await? == b"ok", "invalid service reply");
+                anyhow::Ok(())
+            })
+            .await?
+        })
+    }
+
     pub(crate) fn attach(&self, selection: Selection, state: &[u8]) -> Result<Transport> {
         runtime()?.block_on(open(&self.peer, &owner::command(&selection), state))
     }
@@ -358,8 +374,24 @@ mod tests {
         let host_identity = host.identity()?;
         let service = sshake::Service::new(host_identity);
         let (sender, events) = mpsc::channel();
+        // Bind TCP before UDP, as the real device listener does. On Windows,
+        // letting UDP choose an ephemeral port first can select one that TCP
+        // refuses with access-denied.
+        #[cfg(feature = "tpm")]
+        let tcp = if _device_login {
+            Some(runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?)
+        } else {
+            None
+        };
+        #[cfg(feature = "tpm")]
+        let bind_address = match &tcp {
+            Some(tcp) => tcp.local_addr()?,
+            None => "127.0.0.1:0".parse()?,
+        };
+        #[cfg(not(feature = "tpm"))]
+        let bind_address = "127.0.0.1:0".parse()?;
         let listener = Listener::bind(
-            "127.0.0.1:0".parse()?,
+            bind_address,
             SessionEvents::Headless {
                 sender: sender.clone(),
                 id: None,
@@ -368,8 +400,8 @@ mod tests {
         )?;
         let address = listener.address()?.to_string();
         #[cfg(feature = "tpm")]
-        let renewal = _device_login
-            .then(|| crate::remote::device::test_login(&service, &address))
+        let renewal = tcp
+            .map(|tcp| crate::remote::device::test_login(&service, tcp))
             .transpose()?;
         let ssh_login = || -> Result<_> {
             let pending = sshake::Pending::new()?;

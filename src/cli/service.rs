@@ -242,7 +242,7 @@ fn startup_status() -> Result<Option<String>> {
     })
 }
 
-fn start() -> Result<String> {
+pub(super) fn start() -> Result<String> {
     if let Some(status) = startup_status()? {
         return Ok(status);
     }
@@ -342,7 +342,7 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
         }
     };
     #[cfg(feature = "tpm")]
-    let devices = _address
+    let mut devices = _address
         .map(|address| {
             crate::remote::device::Listener::bind(
                 address,
@@ -473,6 +473,28 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                 let result = match request.command.as_str() {
                     #[cfg(feature = "tpm")]
                     "device\nstop" if devices.is_some() => Ok(String::new()),
+                    #[cfg(feature = "tpm")]
+                    "device\naddress" if devices.is_none() => Ok(String::new()),
+                    #[cfg(feature = "tpm")]
+                    command if command.starts_with("device\nlisten ") => (|| {
+                        let address = command["device\nlisten ".len()..].parse()?;
+                        if let Some(listener) = &devices {
+                            ensure!(
+                                listener.address()? == address,
+                                "device listener already bound to {}",
+                                listener.address()?
+                            );
+                        } else {
+                            devices = Some(crate::remote::device::Listener::bind(
+                                address,
+                                SessionEvents::Headless {
+                                    sender: sender.clone(),
+                                    id: None,
+                                },
+                            )?);
+                        }
+                        Ok(address.to_string())
+                    })(),
                     #[cfg(feature = "tpm")]
                     command if command.starts_with("device\n") => devices
                         .as_ref()

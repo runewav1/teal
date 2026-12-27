@@ -9,17 +9,19 @@ fn simulated_tpm_profile() -> Result<()> {
     use crate::remote::device;
     ensure!(std::env::var("TPM2TOOLS_TCTI")?.starts_with("swtpm:"));
     ensure!(std::env::var("TEAL_DISPOSABLE_TEST")? == std::env::var("XDG_CONFIG_HOME")?);
-    device::create("host", &["81000001", "81000002"])?;
-    device::create("home", &["81000001", "81000003"])?;
+    device::prepare_host()?;
+    device::prepare_host()?;
+    assert!(device::create("host", &[]).is_err());
     let (sender, _receiver) = std::sync::mpsc::channel();
     let host = Listener::start(
         "127.0.0.1:0".parse()?,
         SessionEvents::Headless { sender, id: None },
         Registry::open()?,
     )?;
-    let address = host.endpoint.lock().unwrap().as_ref().unwrap().address()?;
+    let address = host.address()?;
     let code = BASE64URL_NOPAD.decode(host.command("invite")?.as_bytes())?;
     device::join("home", address, &code)?;
+    assert_eq!(device::check("home")?, address);
     assert!(device::delete("home").is_err());
     let connection = device::Profile::load("home")?.connect()?;
     let list = host.command("list")?;
@@ -55,14 +57,7 @@ fn invitations_login_and_device_management() -> Result<()> {
         SessionEvents::Headless { sender, id: None },
         registry,
     )?;
-    let address = host
-        .endpoint
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .address()?
-        .to_string();
+    let address = host.address()?.to_string();
     let cancelled = host.command("invite")?;
     host.command("cancel")?;
     assert!(join(&address, &cancelled).is_err());
@@ -73,6 +68,7 @@ fn invitations_login_and_device_management() -> Result<()> {
     let grant = login(&first)?;
     assert_ne!(grant.id(), first.id());
     let connection = quic::Client::new(&address, grant).connect()?;
+    connection.check()?;
     let list = host.command("list")?;
     let id = list.split_whitespace().next().unwrap();
     host.command(&format!("suspend {id}"))?;

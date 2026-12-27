@@ -1721,6 +1721,10 @@ impl Config {
             "auto-update-channel" => {
                 self.app.auto_update_channel = optional_enum(value, app::AutoUpdateChannel::parse)?;
             }
+            "ssh-auth" => {
+                self.app.ssh_auth =
+                    or_default(value, app::SshAuth::default(), app::SshAuth::parse)?;
+            }
             "ssh-backend" => {
                 self.app.ssh_backend =
                     or_default(value, app::SshBackend::default(), app::SshBackend::parse)?;

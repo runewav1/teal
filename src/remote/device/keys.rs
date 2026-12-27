@@ -8,6 +8,9 @@ use sshake::{Identity, Peer, tpm::Key};
 
 use super::directory;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 pub(super) const HOST: &str = "host";
 
 pub(crate) fn validate(name: &str) -> Result<()> {
@@ -44,6 +47,17 @@ fn key_name(name: &str) -> String {
 }
 
 pub(crate) fn create(name: &str, handles: &[&str]) -> Result<sshake::PeerId> {
+    provision(name, handles, false)
+}
+
+/// An existing credential is authoritative, including when it cannot be
+/// opened. Never turn a locked keyring or missing TPM key into a new identity.
+pub(super) fn ensure_key(name: &str) -> Result<()> {
+    provision(name, &[], true)?;
+    Ok(())
+}
+
+fn provision(name: &str, handles: &[&str], reuse: bool) -> Result<sshake::PeerId> {
     #[cfg(target_os = "linux")]
     let _handles = lock_handles()?;
     let _lock = lock(name)?;
@@ -51,6 +65,14 @@ pub(crate) fn create(name: &str, handles: &[&str]) -> Result<sshake::PeerId> {
     match entry.get_secret() {
         Err(keyring::Error::NoEntry) => {}
         Err(error) => return Err(error.into()),
+        Ok(data) if reuse => {
+            let data = zeroize::Zeroizing::new(data);
+            #[cfg(windows)]
+            let peer = Peer::from_der(&data)?;
+            #[cfg(target_os = "linux")]
+            let peer = parts(&data)?.2;
+            return Ok(peer.id());
+        }
         Ok(_) => anyhow::bail!("Teal key already exists"),
     }
     #[cfg(windows)]
@@ -60,19 +82,13 @@ pub(crate) fn create(name: &str, handles: &[&str]) -> Result<sshake::PeerId> {
     };
     #[cfg(target_os = "linux")]
     let (identity, handle, secret) = {
-        let [parent, handle] = handles else {
-            anyhow::bail!("expected a persistent parent and unused child handle (hex)");
-        };
-        let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16);
-        let (parent, handle) = (parse(parent)?, parse(handle)?);
-        ensure!(
-            (0x81000000..=0x817fffff).contains(&handle) && handle != parent,
-            "expected an unused owner persistent handle"
-        );
+        let (parent, handle) = linux::select(handles)?;
         let mut secret = zeroize::Zeroizing::new([0; 32]);
         getrandom::fill(&mut *secret).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
-        let mut key = Key::create_under(parent, &secret)?;
-        key.persist(handle)?;
+        let mut key = Key::create_under(parent, &secret).with_context(|| {
+            format!("cannot create a signing key under TPM parent {parent:#010x}")
+        })?;
+        key.persist(handle).with_context(|| format!("cannot persist TPM key at {handle:#010x}; check owner authorization and available storage"))?;
         (key.issue()?, handle, secret)
     };
     let mut data = zeroize::Zeroizing::new(Vec::new());

@@ -577,12 +577,11 @@ impl Session {
                 || (action == "+device" && args.first().is_some_and(|s| s == "connect")))
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let device = action == "+device";
-            let (host, id) = crate::cli::remote_target(&args[usize::from(device)..])?;
-            let target = if device {
-                crate::remote::Target::Device(host.into())
+            let (target, id) = if action == "+device" {
+                let (host, id) = crate::cli::remote_target(&args[1..])?;
+                (crate::remote::Target::Device(host.into()), id)
             } else {
-                crate::remote::Target::Ssh(host.into())
+                crate::cli::ssh::profile(&args, config)?
             };
             let mut session =
                 Self::attach_remote(&target, id.into(), proxy, config, None, grid, None)?;

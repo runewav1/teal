@@ -38,6 +38,7 @@ mod list_themes;
 mod quit;
 mod service;
 mod show_config;
+pub(crate) mod ssh;
 mod style;
 mod validate_config;
 mod version;
@@ -166,7 +167,7 @@ impl Action {
             Self::ListColors => "List X11 named colors",
             Self::Profiles => "List terminal profiles",
             Self::Api => "Query the running owner's API",
-            Self::Ssh => "Attach to a remote service over SSH",
+            Self::Ssh => "Attach to a remote service using SSH or a device profile",
             Self::Device => "Manage experimental TPM device access",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
@@ -268,9 +269,11 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         }
         Action::Ssh => {
             let args = args::command_args(args);
-            match parse_remote_command(&args)? {
+            let config = crate::config::Config::load();
+            let (command, auth) = ssh::parse(&args, &config)?;
+            match command {
                 RemoteCommand::Attach { host, id } => {
-                    attach(crate::remote::Target::Ssh(host.into()), id)?;
+                    attach(auth.target(host)?, id)?;
                 }
                 RemoteCommand::List { host } => {
                     let output = management(host)?.request("__list", &[])?;
@@ -317,8 +320,7 @@ fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {
     crate::remote::ssh::Management::new(host, crate::config::Config::load().app.ssh_backend)
 }
 
-const SSH_USAGE: &str =
-    "usage: teal +ssh HOST [--id NAME | --list | --edit | --kill <NAME|*> | --stop]";
+const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device | --join] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {
