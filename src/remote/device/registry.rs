@@ -62,8 +62,7 @@ impl Registry {
     #[cfg(test)]
     pub(super) fn temporary(path: PathBuf) -> Result<Self> {
         let lock = tempfile::tempfile()?;
-        let pin = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
-        Self::load(sshake::Identity::generate()?, pin, path, lock)
+        Self::load(sshake::Identity::generate()?, mock_entry(), path, lock)
     }
 
     pub fn healthy(&self) -> bool {
@@ -118,6 +117,18 @@ fn publish(service: &Service, path: &Path, pin: &Entry) -> Result<[u8; 32]> {
 }
 
 #[cfg(test)]
+fn mock_entry() -> Entry {
+    Entry {
+        inner: keyring_core::Entry::new_with_credential(std::sync::Arc::new(
+            keyring_core::mock::Cred {
+                specifiers: ("teal.registry.v1".to_string(), "test".to_string()),
+                inner: Default::default(),
+            },
+        )),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -126,7 +137,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("snapshot");
         let identity = sshake::Identity::generate()?;
-        let pin = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        let pin = mock_entry();
         let registry = Registry::load(identity.clone(), pin, path.clone(), tempfile::tempfile()?)?;
         let viewer = sshake::Identity::generate()?;
         let device =

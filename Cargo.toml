@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 authistic = "0.2.0"
-if-addrs = "0.14"
+if-addrs = "0.16"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,7 +49,7 @@ winit = "0.30"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tss-esapi = "7.7"
-keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+keyring = "4.2.0"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 ash-window = "0.13"
@@ -62,7 +62,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-keyring = { version = "3.6", features = ["windows-native"] }
+keyring = { version = "4.2.0", features = ["windows-native-keyring-store"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -107,6 +107,7 @@ resolver = "3"
 exclude = ["vendor/portable-pty", "vendor/filedescriptor"]
 
 [dev-dependencies]
+keyring-core = "1"
 rand = "0.10"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
