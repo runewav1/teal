@@ -1,47 +1,51 @@
-//! Local owner commands control trust. Network clients can only redeem a
-//! short-lived invitation or prove possession of an enrolled key.
+//! Password enrollment and device login share one listener. Management is local.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use sshake::enrollment::{BootstrapAcceptor, DeviceAcceptor, Invitation, MAX_WINDOW};
-use sshake::{Device, Expiration, Service};
+use data_encoding::HEXLOWER;
+use sshake::enrollment::{BootstrapAcceptor, DeviceAcceptor};
+use sshake::{Device, Service};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use super::{BOOTSTRAP, JOIN, LIFETIME, LOGIN, quic, registry::Registry, runtime};
+use super::{BOOTSTRAP, LIFETIME, LOGIN, quic, registry::Registry, runtime};
 use crate::session::SessionEvents;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Default)]
-struct Invitations(Mutex<Option<Arc<Invitation>>>);
+type Verify = fn(&str, &str) -> Result<()>;
 
-impl Invitations {
-    fn set(&self, next: Option<Invitation>) {
-        let mut slot = self.0.lock().unwrap();
-        if let Some(old) = slot.take() {
-            old.cancel();
+pub(crate) fn bind_pair(
+    address: SocketAddr,
+    events: SessionEvents,
+    service: &Service,
+) -> Result<(TcpListener, quic::Listener)> {
+    // An ephemeral TCP port may already be reserved for UDP on Windows.
+    let bind = || -> Result<_> {
+        let tcp = runtime()?.block_on(TcpListener::bind(address))?;
+        let quic = quic::Listener::bind(tcp.local_addr()?, events.clone(), service.clone())?;
+        Ok((tcp, quic))
+    };
+    let mut result = bind();
+    if address.port() == 0 {
+        for _ in 1..32 {
+            if result.is_ok() {
+                break;
+            }
+            result = bind();
         }
-        *slot = next.map(Arc::new);
     }
-
-    fn current(&self) -> Result<Arc<Invitation>> {
-        self.0.lock().unwrap().clone().context("no invitation")
-    }
+    result
 }
-
-type Verify = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 
 pub(crate) struct Listener {
     registry: Arc<Registry>,
-    invitations: Arc<Invitations>,
     task: JoinHandle<()>,
     endpoint: Arc<Mutex<Option<quic::Listener>>>,
 }
@@ -52,12 +56,7 @@ impl Listener {
             address.port() != 0 && !address.ip().is_unspecified(),
             "specify a local IP and nonzero port"
         );
-        Self::start(
-            address,
-            events,
-            Registry::open()?,
-            Arc::new(super::auth::verify),
-        )
+        Self::start(address, events, Registry::open()?, super::auth::verify)
     }
 
     fn start(
@@ -67,32 +66,9 @@ impl Listener {
         verify: Verify,
     ) -> Result<Self> {
         let registry = Arc::new(registry);
-        let invitations = Arc::new(Invitations::default());
         let acceptor = DeviceAcceptor::new(&registry.service)?;
         let bootstrap = BootstrapAcceptor::new(&registry.service)?;
-        let attempts = if address.port() == 0 { 32 } else { 1 };
-        let mut last = None;
-        let mut bound = None;
-        for _ in 0..attempts {
-            let tcp = match runtime()?.block_on(TcpListener::bind(address)) {
-                Ok(tcp) => tcp,
-                Err(error) => {
-                    last = Some(error.into());
-                    continue;
-                }
-            };
-            match quic::Listener::bind(tcp.local_addr()?, events.clone(), registry.service.clone())
-            {
-                Ok(quic) => {
-                    bound = Some((tcp, quic));
-                    break;
-                }
-                Err(error) => last = Some(error),
-            }
-        }
-        let (tcp, quic) = bound.ok_or_else(|| {
-            last.unwrap_or_else(|| anyhow::anyhow!("could not bind device listener"))
-        })?;
+        let (tcp, quic) = bind_pair(address, events, &registry.service)?;
         let endpoint = Arc::new(Mutex::new(Some(quic)));
         let task = runtime()?.spawn(serve(
             tcp,
@@ -100,25 +76,13 @@ impl Listener {
             bootstrap,
             verify,
             registry.clone(),
-            invitations.clone(),
             endpoint.clone(),
         ));
         Ok(Self {
             registry,
-            invitations,
             task,
             endpoint,
         })
-    }
-
-    #[cfg(test)]
-    fn start_with_verify(
-        address: SocketAddr,
-        events: SessionEvents,
-        registry: Registry,
-        verify: impl Fn(&str, &str) -> Result<()> + Send + Sync + 'static,
-    ) -> Result<Self> {
-        Self::start(address, events, registry, Arc::new(verify))
     }
 
     pub(crate) fn address(&self) -> Result<SocketAddr> {
@@ -156,19 +120,6 @@ impl Listener {
                 }
                 Ok(output)
             }
-            ["invite"] | ["replace", _] => {
-                let (invitation, code) = if let Some(target) = args.get(1) {
-                    service.invite_replacement(&find(service, target)?, MAX_WINDOW)?
-                } else {
-                    service.invite("owner", MAX_WINDOW, Expiration::Never)?
-                };
-                self.invitations.set(Some(invitation));
-                Ok(BASE64URL_NOPAD.encode(code.as_bytes()))
-            }
-            ["cancel"] => {
-                self.invitations.set(None);
-                Ok(String::new())
-            }
             [operation, target] => {
                 let id = find(service, target)?.id();
                 let changed = match *operation {
@@ -178,7 +129,6 @@ impl Listener {
                     _ => bail!("unknown device operation"),
                 };
                 ensure!(changed, "device state unchanged");
-                self.invitations.set(None);
                 if let Err(error) = self.registry.save() {
                     self.endpoint.lock().unwrap().take();
                     self.task.abort();
@@ -193,7 +143,6 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.invitations.set(None);
         self.task.abort();
         self.endpoint.lock().unwrap().take();
     }
@@ -217,7 +166,6 @@ async fn serve(
     bootstrap: BootstrapAcceptor,
     verify: Verify,
     registry: Arc<Registry>,
-    invitations: Arc<Invitations>,
     endpoint: Arc<Mutex<Option<quic::Listener>>>,
 ) {
     let mut tasks = JoinSet::new();
@@ -233,12 +181,11 @@ async fn serve(
             incoming = listener.accept(), if tasks.len() < 16 => {
                 let Ok((stream, _)) = incoming else { break };
                 let registry = registry.clone();
-                let invitations = invitations.clone();
                 let acceptor = acceptor.clone();
                 let bootstrap = bootstrap.clone();
-                let verify = verify.clone();
+
                 tasks.spawn(async move {
-                    if authorize(stream, &acceptor, &bootstrap, &verify, &invitations)
+                    if authorize(stream, &acceptor, &bootstrap, verify)
                         .await
                         .is_ok()
                     {
@@ -256,12 +203,10 @@ async fn authorize(
     mut stream: TcpStream,
     acceptor: &DeviceAcceptor,
     bootstrap: &BootstrapAcceptor,
-    verify: &Verify,
-    invitations: &Invitations,
+    verify: Verify,
 ) -> Result<()> {
     match timeout(Duration::from_secs(5), stream.read_u8()).await?? {
         BOOTSTRAP => {
-            let verify = verify.clone();
             bootstrap
                 .accept(stream, move |username, password| async move {
                     let result =
@@ -273,15 +218,6 @@ async fn authorize(
                     }
                 })
                 .await?;
-        }
-        JOIN => {
-            let invite = invitations.current()?;
-            let candidate = invite.accept(stream).await?;
-            if candidate.replacing().is_some() {
-                candidate.replace().await?;
-            } else {
-                candidate.remember().await?;
-            }
         }
         LOGIN => {
             // Prepared grants remain staged until QUIC proves the old binding.

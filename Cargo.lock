@@ -363,6 +363,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "authistic"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51a53a9787aa571392961304609ca4369685909c76a192fbeb9062d6f38716ab"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4394,6 +4405,7 @@ dependencies = [
  "arboard",
  "ash",
  "ash-window",
+ "authistic",
  "bytes",
  "data-encoding",
  "fontdb",

@@ -364,48 +364,23 @@ mod tests {
         exercise_panes(true)
     }
 
-    fn exercise_panes(_device_login: bool) -> Result<()> {
+    fn exercise_panes(device_login: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = Store::at(dir.path().join("host"))?;
         let host_identity = host.identity()?;
         let service = sshake::Service::new(host_identity);
         let (sender, events) = mpsc::channel();
-        let mut last = None;
-        let mut setup = None;
-        for _ in 0..32 {
-            let tcp = if _device_login {
-                match runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")) {
-                    Ok(tcp) => Some(tcp),
-                    Err(error) => {
-                        last = Some(error.into());
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let bind_address = match &tcp {
-                Some(tcp) => tcp.local_addr()?,
-                None => "127.0.0.1:0".parse()?,
-            };
-            match Listener::bind(
-                bind_address,
-                SessionEvents::Headless {
-                    sender: sender.clone(),
-                    id: None,
-                },
-                service.clone(),
-            ) {
-                Ok(listener) => {
-                    setup = Some((tcp, listener));
-                    break;
-                }
-                Err(error) => last = Some(error),
-            }
-        }
-        let (tcp, listener) = setup.ok_or_else(|| {
-            last.unwrap_or_else(|| anyhow::anyhow!("could not bind test listener"))
-        })?;
+        let address = "127.0.0.1:0".parse()?;
+        let sink = SessionEvents::Headless {
+            sender: sender.clone(),
+            id: None,
+        };
+        let (tcp, listener) = if device_login {
+            let (tcp, listener) = crate::remote::device::bind_pair(address, sink, &service)?;
+            (Some(tcp), listener)
+        } else {
+            (None, Listener::bind(address, sink, service.clone())?)
+        };
         let address = listener.address()?.to_string();
         let renewal = tcp
             .map(|tcp| crate::remote::device::test_login(&service, tcp))

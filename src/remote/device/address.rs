@@ -6,26 +6,34 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 use ssh2_config::{HostQuery, ParseRule, SshConfig};
 
 pub(crate) const DEFAULT_PORT: u16 = 4443;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
-    pub profile: String,
     pub username: String,
-    pub host: String,
-    pub port: u16,
     pub address: SocketAddr,
     pub label: String,
 }
 
 pub(crate) fn profile_name(destination: &str) -> Result<String> {
-    let (_, alias, _) = split(destination)?;
-    let mut name: String = alias
+    let (user, alias, port) = split(destination)?;
+    let alias = alias.to_ascii_lowercase();
+    let port = port.unwrap_or(DEFAULT_PORT);
+    // Preserve simple aliases. Never silently reuse their credentials for
+    // an explicitly requested account, another port, or a lossy spelling.
+    if user.is_none()
+        && port == DEFAULT_PORT
+        && alias != super::keys::HOST
+        && super::validate(&alias).is_ok()
+    {
+        return Ok(alias);
+    }
+    let stem: String = alias
         .chars()
         .map(|c| {
-            let c = c.to_ascii_lowercase();
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
                 c
             } else {
@@ -33,20 +41,14 @@ pub(crate) fn profile_name(destination: &str) -> Result<String> {
             }
         })
         .collect();
-    while name.starts_with('-') || name.ends_with('-') {
-        name.remove(if name.starts_with('-') {
-            0
-        } else {
-            name.len() - 1
-        });
-    }
-    ensure!(!name.is_empty(), "invalid device destination");
-    if name.len() > 48 {
-        name.truncate(48);
-        name = name.trim_end_matches('-').to_owned();
-    }
-    super::validate(&name)?;
-    Ok(name)
+    let stem = stem.trim_matches('-');
+    let stem = &stem[..stem.len().min(23)];
+    let key = format!("{}\0{alias}\0{port}", user.unwrap_or_default());
+    let digest = Sha256::digest(key.as_bytes());
+    Ok(format!(
+        "{stem}-{}",
+        data_encoding::HEXLOWER.encode(&digest[..12])
+    ))
 }
 
 pub(crate) fn resolve(destination: &str) -> Result<Destination> {
@@ -99,21 +101,21 @@ pub(crate) fn resolve(destination: &str) -> Result<Destination> {
         .next()
         .with_context(|| format!("device host {host} has no addresses"))?;
     Ok(Destination {
-        profile: profile_name(destination)?,
         username,
-        host,
-        port,
         address,
         label: alias.to_owned(),
     })
 }
 
 fn split(destination: &str) -> Result<(Option<&str>, &str, Option<u16>)> {
-    ensure!(!destination.is_empty(), "invalid device destination");
+    ensure!(
+        !destination.is_empty() && !destination.chars().any(char::is_control),
+        "invalid device destination"
+    );
     let (user, rest) = destination
         .rsplit_once('@')
         .map_or((None, destination), |(user, rest)| (Some(user), rest));
-    ensure!(user != Some(""), "invalid remote username");
+    ensure!(user != Some("") && !rest.is_empty(), "invalid user or host");
     if let Some(rest) = rest.strip_prefix('[') {
         let (host, tail) = rest.split_once(']').context("unterminated IPv6 address")?;
         let port = if tail.is_empty() {
@@ -126,16 +128,17 @@ fn split(destination: &str) -> Result<(Option<&str>, &str, Option<u16>)> {
                     .context("invalid device port")?,
             )
         };
+        ensure!(
+            !host.is_empty() && port != Some(0),
+            "invalid device address"
+        );
         return Ok((user, host, port));
     }
     if rest.parse::<std::net::Ipv6Addr>().is_ok() {
         return Ok((user, rest, None));
     }
-    if let Some((host, port)) = rest.rsplit_once(':')
-        && !host.is_empty()
-        && !port.is_empty()
-        && port.bytes().all(|b| b.is_ascii_digit())
-    {
+    if let Some((host, port)) = rest.rsplit_once(':') {
+        ensure!(!host.is_empty(), "invalid device host");
         let port: u16 = port.parse().context("invalid device port")?;
         ensure!(port != 0, "invalid device port");
         return Ok((user, host, Some(port)));
@@ -166,9 +169,14 @@ mod tests {
     #[test]
     fn profiles_use_stable_local_names() -> Result<()> {
         assert_eq!(profile_name("mango")?, "mango");
-        assert_eq!(profile_name("user@Mango")?, "mango");
-        assert_eq!(profile_name("user@mango:4443")?, "mango");
-        assert_eq!(profile_name("192.168.1.20:4443")?, "192-168-1-20");
+        let name = profile_name("user@Mango")?;
+        assert_eq!(profile_name("user@mango:4443")?, name);
+        assert_ne!(profile_name("other@mango")?, name);
+        assert_ne!(profile_name("user@mango:4444")?, name);
+        assert_ne!(profile_name("mango")?, name);
+        assert_ne!(profile_name("a.b")?, profile_name("a-b")?);
+        assert_ne!(profile_name("host")?, "host");
+        super::super::validate(&profile_name("user@[::1]:4443")?)?;
         assert!(profile_name("").is_err());
         assert!(profile_name("@mango").is_err());
         assert_eq!(split("user@mango")?, (Some("user"), "mango", None));
@@ -179,7 +187,8 @@ mod tests {
     #[test]
     fn explicit_ports_are_validated() -> Result<()> {
         assert_eq!(split("mango:22")?, (None, "mango", Some(22)));
-        assert_eq!(split("mango:")?, (None, "mango:", None));
+        assert!(split("mango:").is_err());
+        assert!(split("[::1]:0").is_err());
         assert!(split("mango:0").is_err());
         Ok(())
     }

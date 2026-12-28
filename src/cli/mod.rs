@@ -265,7 +265,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
             let (command, auth) = ssh::parse(&args, &config)?;
             match command {
                 RemoteCommand::Attach { host, id } => {
-                    attach(auth.target(host)?, id)?;
+                    attach(ssh::target(auth, host)?, id)?;
                 }
                 RemoteCommand::List { host } => {
                     let output = management(host)?.request("__list", &[])?;
@@ -312,7 +312,7 @@ fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {
     crate::remote::ssh::Management::new(host, crate::config::Config::load().app.ssh_backend)
 }
 
-const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device|auto | --join] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
+const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device|auto] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {

@@ -3,51 +3,37 @@
 //! profiles avoid the prompt. Auto can fall back to SSH only before a native
 //! connection is established, never after an authentication denial.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 
 use super::{RemoteCommand, parse_remote_command};
 use crate::config::{Config, app::SshAuth};
 use crate::remote::{Target, device};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Auth {
-    Login(SshAuth),
-    Join,
+pub(super) fn target(mode: SshAuth, host: &str) -> Result<Target> {
+    resolve(mode, host, true)
 }
 
-impl Auth {
-    /// Attach target for an interactive CLI invocation.
-    pub(super) fn target(self, host: &str) -> Result<Target> {
-        match self {
-            Self::Join => {
-                super::device::join(host, None)?;
-                Ok(Target::Device(host.into()))
-            }
-            Self::Login(SshAuth::Ssh) => Ok(Target::Ssh(host.into())),
-            Self::Login(mode @ (SshAuth::Device | SshAuth::Auto)) => native_target(host, mode),
-        }
+fn resolve(mode: SshAuth, host: &str, interactive: bool) -> Result<Target> {
+    if mode == SshAuth::Ssh {
+        return Ok(Target::Ssh(host.into()));
     }
-}
-
-fn native_target(host: &str, mode: SshAuth) -> Result<Target> {
     let name = device::profile_name(host)?;
     if device::has_profile(&name)? {
         return Ok(Target::Device(name));
     }
-    let destination = match device::resolve(host) {
-        Ok(destination) => destination,
-        Err(_) if mode == SshAuth::Auto => return Ok(Target::Ssh(host.into())),
-        Err(error) => return Err(error).with_context(|| format!("cannot resolve {host}")),
-    };
-    let stream = match device::open_bootstrap(destination.address) {
-        Ok(stream) => stream,
-        Err(_) if mode == SshAuth::Auto => return Ok(Target::Ssh(host.into())),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot reach device service for {host}"));
+    if interactive {
+        match device::FirstContact::connect(host) {
+            Ok(contact) => {
+                contact.authenticate(&name)?;
+                return Ok(Target::Device(name));
+            }
+            Err(error) if mode == SshAuth::Device => return Err(error),
+            Err(_) => {}
         }
-    };
-    device::bootstrap_interactive(&destination, stream)?;
-    Ok(Target::Device(destination.profile))
+    } else if mode == SshAuth::Device {
+        bail!("no device profile for {host}; connect once from a terminal with teal +ssh {host}");
+    }
+    Ok(Target::Ssh(host.into()))
 }
 
 fn configured(config: &Config) -> Result<SshAuth> {
@@ -57,17 +43,14 @@ fn configured(config: &Config) -> Result<SshAuth> {
     Ok(config.app.ssh_auth)
 }
 
-pub(super) fn parse<'a>(args: &[&'a str], config: &Config) -> Result<(RemoteCommand<'a>, Auth)> {
+pub(super) fn parse<'a>(args: &[&'a str], config: &Config) -> Result<(RemoteCommand<'a>, SshAuth)> {
     let mut selected = None;
     let mut rest = Vec::new();
     let mut words = args.iter().copied();
     while let Some(word) = words.next() {
-        let auth = if word == "--join" {
-            Auth::Join
-        } else if let Some(value) = word.strip_prefix("--auth=") {
-            Auth::Login(SshAuth::parse(value).map_err(|_| {
-                anyhow::anyhow!("expected --auth=ssh, --auth=device or --auth=auto")
-            })?)
+        let auth = if let Some(value) = word.strip_prefix("--auth=") {
+            SshAuth::parse(value)
+                .map_err(|_| anyhow::anyhow!("expected --auth=ssh, --auth=device or --auth=auto"))?
         } else {
             rest.push(word);
             if matches!(word, "--id" | "--kill")
@@ -86,15 +69,15 @@ pub(super) fn parse<'a>(args: &[&'a str], config: &Config) -> Result<(RemoteComm
     let auth = match command {
         RemoteCommand::Attach { .. } => match selected {
             Some(auth) => auth,
-            None => Auth::Login(configured(config)?),
+            None => configured(config)?,
         },
         _ => {
             ensure!(
-                matches!(selected, None | Some(Auth::Login(SshAuth::Ssh))),
-                "management uses SSH; --auth=device, --auth=auto and --join are attachment options"
+                matches!(selected, None | Some(SshAuth::Ssh)),
+                "management uses SSH; --auth=device or --auth=auto are attachment options"
             );
             // Management predates device profiles and remains SSH-only.
-            Auth::Login(SshAuth::Ssh)
+            SshAuth::Ssh
         }
     };
     Ok((command, auth))
@@ -109,23 +92,7 @@ pub(crate) fn profile(
     let (RemoteCommand::Attach { host, id }, auth) = parse(args, config)? else {
         bail!("expected a remote attachment")
     };
-    let target = match auth {
-        Auth::Join => bail!("enroll once from a terminal with teal +ssh {host} --join"),
-        Auth::Login(SshAuth::Ssh) => Target::Ssh(host.into()),
-        Auth::Login(SshAuth::Device | SshAuth::Auto) => {
-            let name = device::profile_name(host)?;
-            if device::has_profile(&name)? {
-                Target::Device(name)
-            } else if auth == Auth::Login(SshAuth::Auto) {
-                Target::Ssh(host.into())
-            } else {
-                bail!(
-                    "no device profile for {host}; connect once from a terminal with teal +ssh {host}"
-                )
-            }
-        }
-    };
-    Ok((target, id))
+    Ok((resolve(auth, host, false)?, id))
 }
 
 #[cfg(test)]
@@ -135,26 +102,16 @@ mod tests {
     #[test]
     fn authentication_selection_and_management_are_explicit() -> Result<()> {
         let mut config = Config::default();
-        assert_eq!(parse(&["home"], &config)?.1, Auth::Login(SshAuth::Auto));
-        assert_eq!(parse(&["home", "--join"], &config)?.1, Auth::Join);
+        assert_eq!(parse(&["home"], &config)?.1, SshAuth::Auto);
         config.load_str("ssh-auth = device\n", None);
-        assert_eq!(
-            parse(&["home", "--auth=ssh"], &config)?.1,
-            Auth::Login(SshAuth::Ssh)
-        );
-        assert_eq!(
-            parse(&["home", "--auth=auto"], &config)?.1,
-            Auth::Login(SshAuth::Auto)
-        );
+        assert_eq!(parse(&["home", "--auth=ssh"], &config)?.1, SshAuth::Ssh);
+        assert_eq!(parse(&["home", "--auth=auto"], &config)?.1, SshAuth::Auto);
         for flag in ["--stop", "--list"] {
-            assert_eq!(
-                parse(&["home", flag], &config)?.1,
-                Auth::Login(SshAuth::Ssh)
-            );
+            assert_eq!(parse(&["home", flag], &config)?.1, SshAuth::Ssh);
         }
         assert_eq!(
             parse(&["home", "--edit", "--auth=ssh"], &config)?.1,
-            Auth::Login(SshAuth::Ssh)
+            SshAuth::Ssh
         );
         for flag in ["--auth=device", "--auth=auto", "--join", "--auth=typo"] {
             assert!(parse(&["home", "--list", flag], &config).is_err());

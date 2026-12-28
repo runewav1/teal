@@ -241,12 +241,11 @@ Profile keys:
         }
         Action::Device => {
             "\
-Usage: teal +device host [IP:PORT] [--invite]
+Usage: teal +device host [IP:PORT]
        teal +device serve [IP:PORT]
        teal +device check host|NAME
-       teal +device invite | cancel | list | stop
-       teal +device suspend|resume|revoke|replace DEVICE_ID
-       teal +device join NAME [IP:PORT | --stdin]
+       teal +device list | stop
+       teal +device suspend|resume|revoke DEVICE_ID
        teal +device connect NAME [--id SESSION]
        teal +device logout|forget NAME
        teal +device create NAME [PARENT_HEX HANDLE_HEX | --init-parent]
@@ -256,7 +255,6 @@ On the host run teal +device host once to start the listener in the background.
 On a viewer run teal +ssh NAME: the first connection asks for the host ACCOUNT
 password after confirming its TPM host fingerprint, enrolls the viewer's TPM
 key for permanent owner access, and subsequent connections use fast mTLS.
---invite/--join redeem a legacy private invitation for recovery instead.
 Serve stays in the foreground. Both listener forms default to the routed
 IPv4 address on TCP and UDP port 4443 (or pass IP:PORT, or HOST:PORT on +ssh).
 Teal creates missing TPM keys automatically. On Linux it reuses a compatible
@@ -268,7 +266,6 @@ Deleting a key is irreversible. Stop ends the whole per-user service."
         Action::Ssh => {
             "\
 Usage: teal +ssh HOST [--auth=ssh|device|auto] [--id NAME]
-       teal +ssh PROFILE --join [--id NAME]
        teal +ssh HOST --list
        teal +ssh HOST --edit
        teal +ssh HOST --kill <NAME|*>
@@ -280,7 +277,7 @@ fast TPM mTLS. With no profile, Teal connects to the host's native listener,
 confirms the host fingerprint, prompts for the host account password, enrolls
 this viewer, and then connects. If no native listener is reachable, auto uses
 SSH as before. --auth=device requires native access with no SSH fallback;
---auth=ssh forces SSH. --join redeems a legacy private invitation instead.
+--auth=ssh forces SSH.
 Device login uses TPM and never falls back to SSH after a native authentication
 failure or host-key mismatch.
 Session management commands always use SSH.

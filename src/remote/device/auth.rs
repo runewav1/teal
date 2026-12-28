@@ -1,109 +1,66 @@
-//! Verify the host account's OS login before enrolling a first device.
-//! Passwords stay in zeroizing buffers and are never persisted by Teal.
+//! A per-user listener can only grant access to its own OS account.
+//! Resolve that account from the process, never from client input or $USER.
 
-#[cfg(any(windows, not(any(windows, target_os = "linux"))))]
-use anyhow::bail;
-use anyhow::{Context, Result, ensure};
-
-#[cfg(target_os = "linux")]
-mod pam;
-
-pub(super) fn username() -> Result<String> {
-    #[cfg(windows)]
-    let name = std::env::var("USERNAME").context("cannot determine the host account name")?;
-    #[cfg(unix)]
-    let name = {
-        use std::ffi::CStr;
-        std::env::var("USER")
-            .ok()
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                // SAFETY: getpwuid returns a process-static entry; copy the
-                // account name before any other libc call can replace it.
-                unsafe {
-                    let entry = libc::getpwuid(libc::geteuid());
-                    if entry.is_null() || (*entry).pw_name.is_null() {
-                        return None;
-                    }
-                    CStr::from_ptr((*entry).pw_name)
-                        .to_str()
-                        .ok()
-                        .map(str::to_owned)
-                }
-            })
-            .context("cannot determine the host account name")?
-    };
-    #[cfg(not(any(windows, unix)))]
-    let name = std::env::var("USERNAME").context("cannot determine the host account name")?;
-    ensure!(
-        !name.is_empty() && !name.chars().any(char::is_control),
-        "invalid host account name"
-    );
-    Ok(name)
-}
+use anyhow::{Result, ensure};
 
 pub(super) fn verify(username: &str, password: &str) -> Result<()> {
-    let owner = self::username()?;
-    let matches = if cfg!(windows) {
-        owner.eq_ignore_ascii_case(username)
-    } else {
-        owner == username
-    };
-    ensure!(matches, "invalid username or password");
-    ensure!(!password.contains('\0'), "invalid username or password");
-    verify_password(&owner, password)
+    let owner = account()?;
+    ensure!(matches_owner(&owner, username), "invalid account");
+    authistic::verify(&owner, password)?;
+    Ok(())
 }
 
-#[cfg(windows)]
-fn verify_password(username: &str, password: &str) -> Result<()> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LogonUserW};
-    use windows::core::PCWSTR;
-
-    let mut user: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut secret = zeroize::Zeroizing::new(
-        password
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>(),
-    );
-    let domain = [b'.' as u16, 0];
-    let mut token = HANDLE::default();
-    // SAFETY: all three UTF-16 buffers are NUL-terminated and outlive the call.
-    let result = unsafe {
-        LogonUserW(
-            PCWSTR::from_raw(user.as_ptr()),
-            PCWSTR::from_raw(domain.as_ptr()),
-            PCWSTR::from_raw(secret.as_ptr()),
-            LOGON32_LOGON_NETWORK,
-            LOGON32_PROVIDER_DEFAULT,
-            &mut token,
-        )
-    };
-    // Wipe the temporary UTF-16 copy as well as the caller's zeroizing buffer.
-    secret.fill(0);
-    user.fill(0);
-    match result {
-        Ok(()) => {
-            // SAFETY: LogonUserW returned a valid token that Teal only needs to
-            // verify and immediately release.
-            unsafe {
-                let _ = CloseHandle(token);
-            }
-            Ok(())
-        }
-        Err(_) => bail!("invalid username or password"),
+fn matches_owner(owner: &str, username: &str) -> bool {
+    if cfg!(windows) {
+        let short = owner.rsplit('\\').next().unwrap_or(owner);
+        short.eq_ignore_ascii_case(username) || owner.eq_ignore_ascii_case(username)
+    } else {
+        owner == username
     }
 }
 
-#[cfg(target_os = "linux")]
-fn verify_password(username: &str, password: &str) -> Result<()> {
-    pam::verify(username, password)
+#[cfg(windows)]
+fn account() -> Result<String> {
+    use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameSamCompatible};
+    use windows::core::PWSTR;
+
+    // Preserve the domain so a same-named local account cannot substitute.
+    let mut buffer = [0u16; 512];
+    let mut len = buffer.len() as u32;
+    // SAFETY: len describes the writable UTF-16 buffer, in code units.
+    let ok = unsafe {
+        GetUserNameExW(
+            NameSamCompatible,
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    ensure!(ok != 0, "cannot identify service account");
+    Ok(String::from_utf16(&buffer[..len as usize])?)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn verify_password(_username: &str, _password: &str) -> Result<()> {
-    bail!("system authentication is not supported on this platform")
+#[cfg(unix)]
+fn account() -> Result<String> {
+    use std::{ffi::CStr, mem::MaybeUninit, ptr};
+    let mut entry = MaybeUninit::uninit();
+    let mut buffer = vec![0; 16384];
+    let mut result = ptr::null_mut();
+    // SAFETY: getpwuid_r writes the entry and strings into caller-owned
+    // storage. Only read the returned entry on success, while both live.
+    unsafe {
+        let status = libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        );
+        ensure!(
+            status == 0 && !result.is_null(),
+            "cannot identify service account"
+        );
+        Ok(CStr::from_ptr((*result).pw_name).to_str()?.to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -111,10 +68,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_host_account_name_is_accepted() -> Result<()> {
-        let owner = username()?;
-        assert!(verify(&owner, "\0").is_err());
-        assert!(verify("", "unused").is_err());
+    fn authentication_is_scoped_to_the_service_account() -> Result<()> {
+        let owner = account()?;
+        assert!(!owner.is_empty());
+        assert!(matches_owner(&owner, &owner));
+        assert!(!matches_owner(&owner, ""));
+        assert!(!matches_owner(r"HOST\alice", r"OTHER\alice"));
+        assert_eq!(matches_owner(r"HOST\alice", "Alice"), cfg!(windows));
+        assert_eq!(
+            verify(&owner, "")
+                .unwrap_err()
+                .downcast::<authistic::Error>()?,
+            authistic::Error::InvalidInput
+        );
         Ok(())
     }
 }
