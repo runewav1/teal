@@ -14,7 +14,7 @@ name = "teal"
 path = "src/main.rs"
 
 [dependencies]
-authistic = "0.1.1"
+authistic = "0.2.0"
 if-addrs = "0.14"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
