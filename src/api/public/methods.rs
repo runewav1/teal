@@ -167,22 +167,25 @@ impl From<Source> for private::TextSource {
 }
 
 impl Resources<'_> {
-    pub(super) fn methods(&mut self, owner: &private::Owner<'_>) -> Result<()> {
-        let token = self.query.token;
-        let terminal = |id: &str| owner.selected(token, id);
+    pub(super) fn version_method(&mut self) -> Result<()> {
         self.method(
             "server.version",
             "Owner build, API revision and wire protocols",
             |_: Empty| {
                 Ok(Version {
-                    app: owner.app_info().into(),
+                    app: private::app_info().into(),
                     api: Api {
                         revision: API_REVISION,
                     },
-                    protocols: owner.protocols()?.into(),
+                    protocols: private::protocols()?.into(),
                 })
             },
-        )?;
+        )
+    }
+
+    pub(super) fn methods(&mut self, owner: &private::Owner<'_>) -> Result<()> {
+        let token = self.query.token;
+        let terminal = |id: &str| owner.selected(token, id);
         self.method(
             "terminal.list",
             "List this owner's terminals",

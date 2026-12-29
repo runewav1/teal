@@ -83,23 +83,23 @@ fn binding(id: &str, profile: Option<&str>) -> Result<Action> {
     Ok(selected)
 }
 
-impl<'a> Owner<'a> {
-    pub(crate) fn profiles(&self) -> Result<Vec<ProfileInfo>> {
-        Ok(profiles::load()?
-            .into_iter()
-            .map(|profile| ProfileInfo {
-                id: profile.id,
-                name: profile.name,
-                command: profile.command,
-                environment: profile.environment.as_ref().map(Environment::name),
-                distro: match profile.environment {
-                    Some(Environment::Wsl { distro }) => distro,
-                    _ => None,
-                },
-            })
-            .collect())
-    }
+pub(crate) fn profiles() -> Result<Vec<ProfileInfo>> {
+    Ok(profiles::load()?
+        .into_iter()
+        .map(|profile| ProfileInfo {
+            id: profile.id,
+            name: profile.name,
+            command: profile.command,
+            environment: profile.environment.as_ref().map(Environment::name),
+            distro: match profile.environment {
+                Some(Environment::Wsl { distro }) => distro,
+                _ => None,
+            },
+        })
+        .collect())
+}
 
+impl<'a> Owner<'a> {
     pub(crate) fn action_context(&self, token: Option<u64>) -> Result<Option<ActionContext>> {
         Ok(self
             .caller(token)?

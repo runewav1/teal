@@ -113,18 +113,12 @@ impl From<private::ActionContext> for ActionContext {
 }
 
 impl Resources<'_> {
-    pub(super) fn action_methods(
-        &mut self,
-        owner: &private::Owner<'_>,
-        token: Option<u64>,
-        pending: &mut Option<Mutation>,
-    ) -> Result<()> {
+    pub(super) fn profile_methods(&mut self) -> Result<()> {
         self.method(
             "profile.list",
             "List terminal profiles by ID for splits and floating panes",
             |_: Empty| {
-                Ok(owner
-                    .profiles()?
+                Ok(private::profiles()?
                     .into_iter()
                     .map(|p| Profile {
                         id: p.id,
@@ -135,7 +129,15 @@ impl Resources<'_> {
                     })
                     .collect::<Vec<_>>())
             },
-        )?;
+        )
+    }
+
+    pub(super) fn action_methods(
+        &mut self,
+        owner: &private::Owner<'_>,
+        token: Option<u64>,
+        pending: &mut Option<Mutation>,
+    ) -> Result<()> {
         self.method(
             "action.list",
             "Named commands and installed scripts with binding IDs",

@@ -142,7 +142,10 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::Api => {
             h.usage("+api [options] [<path>...]\n+api [options] <command> [args...]");
             h.section("Commands:");
-            h.row("list [-q]", "List API entries, or just their names with -q");
+            h.row(
+                "list [-q]",
+                "List available API entries, or only names with -q",
+            );
             h.row("describe [name]...", "Show schemas for one or more entries");
             h.row("call <method>", "Call a method with [json | @file | -]");
             h.section("Options:");

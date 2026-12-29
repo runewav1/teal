@@ -103,6 +103,25 @@ impl<'a> Resources<'a> {
         Ok(())
     }
 
+    /// Only satisfy a selection if the entire request belongs to this registry.
+    pub(in crate::api) fn covers_selection(&self) -> bool {
+        match self.query.operation {
+            Operation::Call { .. } => self.reply.is_some(),
+            Operation::List => false,
+            Operation::Read | Operation::Describe => {
+                !self.query.paths.is_empty()
+                    && self.query.paths.iter().all(|path| {
+                        let key = if self.query.operation == Operation::Read {
+                            path.split('.').next().unwrap_or_default()
+                        } else {
+                            path.as_str()
+                        };
+                        self.values.contains_key(key)
+                    })
+            }
+        }
+    }
+
     pub(in crate::api) fn finish(self) -> Result<String> {
         if let Operation::Call { method, .. } = &self.query.operation {
             return self

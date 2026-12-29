@@ -30,28 +30,50 @@ pub(super) struct Queued {
 }
 
 impl Query {
+    /// Queries backed only by this installation and the user's files.
+    fn local_registry(&self) -> Result<Resources<'_>> {
+        let mut registry = Resources::new(self);
+        if self.operation != Operation::Read {
+            registry.profile_methods()?;
+            registry.version_method()?;
+        }
+        registry.add("api", "API revision", || {
+            Ok(resources::Api {
+                revision: API_REVISION,
+            })
+        })?;
+        registry.add("app", "Build and platform", || {
+            Ok(resources::App::from(private::app_info()))
+        })?;
+        registry.add("protocols", "Supported wire versions", || {
+            Ok(resources::Protocols::from(private::protocols()?))
+        })?;
+        Ok(registry)
+    }
+
+    pub(crate) fn discovery(&self) -> bool {
+        self.paths.is_empty() && matches!(self.operation, Operation::List | Operation::Describe)
+    }
+
+    pub(crate) fn resolve_local(&self) -> Result<Option<String>> {
+        let registry = self.local_registry()?;
+        if self.discovery() || registry.covers_selection() {
+            return registry.finish().map(Some);
+        }
+        Ok(None)
+    }
+
     pub(crate) fn resolve(
         &self,
         owner: &private::Owner<'_>,
         pending: &mut Option<Mutation>,
     ) -> Result<String> {
-        let mut registry = Resources::new(self);
+        let mut registry = self.local_registry()?;
         if self.operation != Operation::Read {
             registry.methods(owner)?;
         }
-        registry.add("api", "Owner API revision", || {
-            Ok(resources::Api {
-                revision: API_REVISION,
-            })
-        })?;
-        registry.add("app", "Owner build and platform", || {
-            Ok(resources::App::from(owner.app_info()))
-        })?;
         registry.add("owner", "Process and local renderer", || {
             Ok(resources::Owner::from(owner.owner_info()))
-        })?;
-        registry.add("protocols", "Supported wire versions", || {
-            Ok(resources::Protocols::from(owner.protocols()?))
         })?;
         registry.add("tabs", "Workspace tabs in display order", || {
             Ok(owner

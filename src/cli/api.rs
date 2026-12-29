@@ -115,6 +115,12 @@ fn arguments(source: Option<String>) -> Result<String> {
 
 pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> Result<String> {
     if !service && pid.is_none() {
+        if query.target.is_none()
+            && !query.discovery()
+            && let Some(reply) = query.resolve_local()?
+        {
+            return Ok(reply);
+        }
         service = std::env::var(ENDPOINT_ENV).as_deref() == Ok("service");
         query.token = std::env::var(crate::session::PANE_TOKEN_ENV)
             .ok()
@@ -125,6 +131,17 @@ pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> 
     ensure!(request.len() <= control::MAX_REQUEST, "API query too long");
     if service {
         control::request_service(&request)?.context("Teal service is not running")
+    } else if query.discovery()
+        && query.target.is_none()
+        && pid.is_none()
+        && std::env::var_os(control::PID_ENV).is_none()
+    {
+        // Prefer the full live catalog. Only absence, never an owner error,
+        // permits discovery to fall back to the local entries.
+        match control::request_resident(&request)? {
+            Some(reply) => Ok(reply),
+            None => query.resolve_local()?.context("no local API entries"),
+        }
     } else {
         control::request_or_resident(pid, &request)
     }

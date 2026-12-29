@@ -11,7 +11,7 @@ mod viewer;
 pub(crate) use viewer::{ImageSource, ViewerChange, ViewerState};
 mod workspace;
 
-pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission};
+pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission, profiles};
 pub(crate) use inspection::{Cursor, Modes, Scrollback, Selection};
 pub(crate) use terminal::{
     InputPart, Page, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,
@@ -74,6 +74,24 @@ impl ProtocolInfo {
                 .expect("versioned protocol marker"),
         }
     }
+}
+
+pub(crate) fn app_info() -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+    }
+}
+
+pub(crate) fn protocols() -> Result<ProtocolsInfo> {
+    Ok(ProtocolsInfo {
+        attachment: ProtocolInfo::new(std::str::from_utf8(crate::attachment::FILE_VERSION)?),
+        transfer: TransferInfo {
+            upload: ProtocolInfo::new(Direction::Upload.command()),
+            download: ProtocolInfo::new(Direction::Download.command()),
+        },
+    })
 }
 
 type TerminalsInit<'a> = RefCell<Option<Box<dyn FnOnce() -> Vec<TerminalRef<'a>> + 'a>>>;
@@ -143,14 +161,6 @@ impl<'a> Owner<'a> {
         self.renderer
     }
 
-    pub(crate) fn app_info(&self) -> AppInfo {
-        AppInfo {
-            version: env!("CARGO_PKG_VERSION"),
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-        }
-    }
-
     pub(crate) fn owner_info(&self) -> OwnerInfo {
         OwnerInfo {
             pid: std::process::id(),
@@ -161,16 +171,6 @@ impl<'a> Owner<'a> {
             },
             renderer_attached: self.renderer,
         }
-    }
-
-    pub(crate) fn protocols(&self) -> Result<ProtocolsInfo> {
-        Ok(ProtocolsInfo {
-            attachment: ProtocolInfo::new(std::str::from_utf8(crate::attachment::FILE_VERSION)?),
-            transfer: TransferInfo {
-                upload: ProtocolInfo::new(Direction::Upload.command()),
-                download: ProtocolInfo::new(Direction::Download.command()),
-            },
-        })
     }
 
     pub(crate) fn tabs(&self) -> Vec<TabInfo> {

@@ -171,7 +171,7 @@ impl Action {
             Self::ListKeybinds => "List effective keybindings",
             Self::ListThemes => "List installed themes",
             Self::ListColors => "List X11 named colors",
-            Self::Api => "Query and control a running Teal instance",
+            Self::Api => "Query local data or control a running instance",
             Self::Ssh => "Connect to a host or manage sessions and devices",
             Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",

@@ -2,6 +2,78 @@ use std::process::Command;
 
 const TEAL: &str = env!("CARGO_BIN_EXE_teal");
 
+fn offline_api(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(TEAL)
+        .args(["+api", "--json"])
+        .args(args)
+        .env_remove("TEAL_PID")
+        .env_remove("TEAL_PANE_TOKEN")
+        .env_remove("TEAL_ENDPOINT")
+        .env("TEAL_RUNTIME_DIR", home.join("run"))
+        .env("TEAL_RESOURCES_DIR", home.join("resources"))
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
+        .output()
+        .unwrap()
+}
+
+fn local_json(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let output = offline_api(home, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn offline_queries_and_discovery_do_not_fabricate_live_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let profiles = home
+        .join(if cfg!(windows) { ".teal" } else { "teal" })
+        .join("profiles");
+    let query = |args: &[&str]| local_json(home, args);
+    assert_eq!(query(&["call", "profile.list"]), serde_json::json!([]));
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("python"),
+        "name = Python shell\ncommand = python\n",
+    )
+    .unwrap();
+    let list = query(&["call", "profile.list"]);
+    assert_eq!(list[0]["id"], "python");
+    assert_eq!(list[0]["name"], "Python shell");
+    let entries = query(&["list"]);
+    assert!(entries["profile.list"]["output_schema"].is_object());
+    assert!(entries.get("action.submit").is_none());
+    assert_eq!(
+        query(&["describe", "profile.list"]),
+        entries["profile.list"]
+    );
+    let version = query(&["call", "server.version"]);
+    assert_eq!(query(&["app.version"]), env!("CARGO_PKG_VERSION"));
+    assert_eq!(query(&["api", "app", "protocols"]), version);
+    for args in [
+        &["app.version", "owner.pid"][..],
+        &[
+            "call",
+            "action.run",
+            r#"{"id":"new_split","profile":"python"}"#,
+        ],
+        &[
+            "call",
+            "action.submit",
+            r#"{"binding":"new_split","profile":"python"}"#,
+        ],
+        &["--service", "call", "profile.list"],
+        &["call", "profile.list", r#"{"extra":true}"#],
+    ] {
+        let output = offline_api(home, args);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}"
+        );
+    }
+}
+
 fn stdout(args: &[&str]) -> String {
     let output = Command::new(TEAL)
         .args(args)
