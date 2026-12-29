@@ -2,6 +2,35 @@ use super::*;
 use crate::remote::device::{login, stream};
 use sshake::{Client, Identity};
 
+// sshake replies to the viewer before the listener persists the enrollment.
+fn enrolled_list(host: &Listener, hostname: &str) -> Result<String> {
+    let label = format!("owner@{hostname}");
+    for _ in 0..300 {
+        let list = host.command("list")?;
+        if list.split_whitespace().last() == Some(&label) {
+            return Ok(list);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bail!("missing {label} in device list")
+}
+
+#[test]
+fn list_distinguishes_duplicate_labels_and_colliding_ids() -> Result<()> {
+    let first = "01234567000000000000000000000000";
+    let second = "0123456789abcdef0123456789abcdef";
+    let list = format_devices(vec![
+        (second.into(), "suspended", "owner@pc".into()),
+        (first.into(), "active", "owner@pc".into()),
+    ])?;
+    let ids: Vec<_> = list
+        .lines()
+        .filter_map(|row| row.split_whitespace().next())
+        .collect();
+    assert_eq!(ids, ["ID", first, second]);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a disposable swtpm, Secret Service and XDG config directory"]
@@ -30,7 +59,8 @@ fn simulated_tpm_profile() -> Result<()> {
     )?;
     assert_eq!(device::check("home")?, address);
     assert!(device::delete("home").is_err());
-    assert_eq!(host.command("list")?.lines().count(), 1);
+    let list = enrolled_list(&host, gethostname::gethostname().to_str().unwrap())?;
+    assert_eq!(list.lines().count(), 2);
     host.registry.save()?;
     assert!(device::delete("host").is_err());
     drop(host);
@@ -64,6 +94,7 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
         tcp,
         Identity::generate()?,
         "owner",
+        "viewer",
         |_| true,
         |_| Ok(Zeroizing::new("wrong".into())),
     ));
@@ -76,12 +107,11 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
         tcp,
         device.clone(),
         "owner",
+        "viewer",
         |_| true,
         |_| Ok(Zeroizing::new("correct horse".into())),
     ))?;
     assert_eq!(host_peer_from_bootstrap, host_peer);
-    assert_eq!(host.command("list")?.lines().count(), 1);
-
     let first = Client::direct(device, host_peer)?;
     let address = address.to_string();
 
@@ -90,8 +120,26 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     assert_ne!(grant.id(), first.id());
     let connection = quic::Client::new(&address, grant).connect()?;
     connection.check()?;
-    let list = host.command("list")?;
-    let id = list.split_whitespace().next().unwrap();
+    let list = enrolled_list(&host, "viewer")?;
+    let service = &host.registry.service;
+    let device = service.devices()?[0].id();
+    let full = device_id(device);
+    let id = &full[..SHORT_ID];
+    assert_eq!(
+        list.split_whitespace().collect::<Vec<_>>(),
+        ["ID", "STATUS", "USER@HOST", id, "active", "owner@viewer"]
+    );
+    assert_eq!(find(service, &full)?.id(), device);
+    assert_eq!(find(service, &id[..4].to_ascii_uppercase())?.id(), device);
+    assert!(find(service, &id[..3]).is_err());
+    assert!(find(service, "zzzz").is_err());
+    assert!(find(service, &format!("{full}0")).is_err());
+    let unknown = if id.starts_with("0000") {
+        "ffff"
+    } else {
+        "0000"
+    };
+    assert!(find(service, unknown).is_err());
     host.command(&format!("suspend {id}"))?;
     assert!(login(&first).is_err());
     runtime()?.block_on(async {
@@ -105,6 +153,9 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     host.command(&format!("resume {id}"))?;
     login(&first)?;
     host.command(&format!("revoke {id}"))?;
+    let labels: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("registry/labels.json"))?)?;
+    assert_eq!(labels, serde_json::json!({}));
     assert!(login(&first).is_err());
     assert!(host.command("list")?.is_empty());
     Ok(())

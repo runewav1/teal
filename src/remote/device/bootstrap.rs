@@ -73,11 +73,15 @@ impl FirstContact {
         ensure!(!Profile::exists(name)?, "device profile already exists");
         let identity = keys::open(name)?;
         let certificate = identity.peer().as_der().to_vec();
+        let hostname = gethostname::gethostname();
         let host = runtime()?
             .block_on(enrollment::bootstrap(
                 stream,
                 identity,
                 &destination.username,
+                hostname
+                    .to_str()
+                    .context("computer hostname is not UTF-8")?,
                 confirm_host,
                 password,
             ))

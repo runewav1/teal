@@ -49,8 +49,8 @@ device host "$TEAL_TEST_ADDRESS"
 device check host
 device check home
 device host "$TEAL_TEST_ADDRESS"
-id=$(device list | awk '$2 == "active" {print $1}')
-[[ $id =~ ^[0-9a-f]{32}$ ]]
+id=$(device list | awk -v label="owner@$(uname -n)" '$2 == "active" && $3 == label {print $1}')
+[[ $id =~ ^[0-9a-f]{8}$ ]]
 device suspend "$id"
 if device check home 2>/dev/null; then echo "Suspended login succeeded" >&2; exit 1; fi
 device resume "$id"

@@ -4149,9 +4149,9 @@ dependencies = [
 
 [[package]]
 name = "sshake"
-version = "0.2.0-rc.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e5732c0a6b561f371fe1684498fb4ad36ec4f1f3116747e01515f8f29a8f5f7"
+checksum = "765caf3270bc448586f52c1f5f137a856adf0e3fecd96047b2226b32e3b91401"
 dependencies = [
  "hw-signer",
  "p256",
@@ -4256,6 +4256,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "fontdb",
+ "gethostname",
  "getrandom 0.4.4",
  "hmac",
  "if-addrs",

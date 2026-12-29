@@ -1,5 +1,7 @@
 //! Only the OS credential store selects the current registry generation.
+//! Device labels are display metadata and carry no trust.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,15 +10,23 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use keyring::Entry;
-use sshake::Service;
+use sshake::{Device, DeviceId, Service};
 
 use super::{directory, keys};
+
+type Hostnames = BTreeMap<String, String>;
+const LABELS_FILE: &str = "labels.json";
+
+pub(super) fn device_id(id: DeviceId) -> String {
+    HEXLOWER.encode(&id.to_bytes())
+}
 
 pub(super) struct Registry {
     pub service: Service,
     pin: Entry,
     path: PathBuf,
     current: Mutex<Option<[u8; 32]>>,
+    labels: Mutex<Hostnames>,
     _lock: fs::File,
 }
 
@@ -50,11 +60,16 @@ impl Registry {
             }
             Err(error) => return Err(error.into()),
         };
+        let labels = load_labels(&path).unwrap_or_else(|error| {
+            eprintln!("teal: ignoring unreadable device labels: {error}");
+            Hostnames::new()
+        });
         Ok(Self {
             service,
             path,
             pin,
             current: Mutex::new(Some(current)),
+            labels: Mutex::new(labels),
             _lock: lock,
         })
     }
@@ -83,6 +98,69 @@ impl Registry {
         }
         Ok(())
     }
+
+    pub fn device_rows(&self) -> Result<Vec<(String, &'static str, String)>> {
+        let devices = self.service.devices()?;
+        let labels = self.labels.lock().unwrap();
+        let mut rows = Vec::with_capacity(devices.len());
+        for device in devices {
+            let id = device_id(device.id());
+            let host = labels.get(&id).map_or("?", String::as_str);
+            let state = if device.is_suspended() {
+                "suspended"
+            } else {
+                "active"
+            };
+            rows.push((
+                id,
+                state,
+                format!("{}@{host}", device.principal().account()),
+            ));
+        }
+        Ok(rows)
+    }
+
+    // A delayed enrollment must not restore a revoked device's label.
+    pub fn update_label(&self, device: &Device, hostname: Option<&str>) {
+        let mut labels = self.labels.lock().unwrap();
+        let id = device_id(device.id());
+        let hostname = hostname.filter(|_| device.is_active() || device.is_suspended());
+        if labels.get(&id).map(String::as_str) == hostname {
+            return;
+        }
+        if let Some(host) = hostname {
+            labels.insert(id, host.into());
+        } else {
+            labels.remove(&id);
+        }
+        if let Err(error) = write_labels(&self.path, &labels) {
+            eprintln!("teal: cannot save device labels: {error}");
+        }
+    }
+}
+
+fn load_labels(path: &Path) -> Result<Hostnames> {
+    let file = path.join(LABELS_FILE);
+    if !file.try_exists()? {
+        return Ok(Hostnames::new());
+    }
+    let mut labels: Hostnames = serde_json::from_slice(&fs::read(file)?)?;
+    // The file is outside the pinned snapshot. Keep terminal controls out of list output.
+    labels.retain(|_, host| {
+        (1..=255).contains(&host.len())
+            && !host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+    });
+    Ok(labels)
+}
+
+fn write_labels(path: &Path, labels: &Hostnames) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path)?;
+    file.write_all(&serde_json::to_vec(labels)?)?;
+    file.as_file().sync_all()?;
+    file.persist(path.join(LABELS_FILE))?;
+    Ok(())
 }
 
 fn generation(path: &Path, fingerprint: &[u8; 32]) -> PathBuf {
@@ -133,6 +211,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn labels_reject_control_characters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(LABELS_FILE), r#"{"id":"bad\nrow"}"#)?;
+        assert!(load_labels(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn persisted_suspension_and_rollback_check() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("snapshot");
@@ -144,6 +230,8 @@ mod tests {
             registry
                 .service
                 .remember("owner", viewer.peer(), sshake::Expiration::Never)?;
+        assert_eq!(registry.device_rows()?[0].2, "owner@?");
+        registry.update_label(&device, Some("viewer"));
         registry.save()?;
         let previous = fs::read(generation(
             &path,
@@ -158,6 +246,7 @@ mod tests {
             tempfile::tempfile()?,
         )?;
         assert!(registry.service.devices()?[0].is_suspended());
+        assert_eq!(registry.device_rows()?[0].2, "owner@viewer");
         fs::write(
             generation(&path, &registry.current.lock().unwrap().unwrap()),
             previous,

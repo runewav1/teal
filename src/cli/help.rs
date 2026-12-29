@@ -251,6 +251,9 @@ Usage: teal +device host [IP:PORT]
        teal +device create NAME [PARENT_HEX HANDLE_HEX | --init-parent]
        teal +device delete-key NAME --confirm
 
+List shows ID, status and USER@HOST. The viewer supplies its hostname.
+Use the ID or a unique prefix of at least 4 hex digits for device commands.
+
 On the host run teal +device host once to start the listener in the background.
 On a viewer run teal +ssh NAME: the first connection asks for the host ACCOUNT
 password after confirming its TPM host fingerprint, enrolls the viewer's TPM
