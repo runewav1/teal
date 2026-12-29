@@ -72,6 +72,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::input::key::{Key, KeyEvent};
 use crate::input::key_mods::{ALIASES, Mod, Mods};
+use crate::input::pane::PaneAction;
 
 /// Errors produced while parsing a binding or action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,8 @@ simple_enum! {
 
 simple_enum! {
     /// Direction for a new split.
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(rename_all = "lowercase")]
     pub enum SplitDirection {
         Right => "right",
         Down => "down",
@@ -700,9 +703,8 @@ pub enum Action {
     /// Set the window title.
     SetWindowTitle(String),
 
-    /// Create a new split.
-    NewSplit(SplitDirection),
-    NewSplitProfile(SplitDirection, String),
+    /// Create a split or floating terminal.
+    Pane(PaneAction),
 
     /// Focus a split.
     GotoSplit(SplitFocusDirection),
@@ -727,9 +729,6 @@ pub enum Action {
     /// Toggle whether the focused pane is floating (Teal / Partty).
     ToggleFloat,
 
-    /// Create a new floating pane (Teal / Partty).
-    NewFloatingPane,
-    NewFloatingPaneProfile(String),
     /// Edit session names on the focused pane's host.
     EditSessions(Option<String>),
     /// Run an action from the user's actions directory in a temporary pane.
@@ -843,8 +842,12 @@ pub enum Scope {
 }
 
 impl Action {
-    /// Parse an action in the format `name` or `name:value`.
+    /// Pane creation accepts a method plus an optional JSON object.
+    /// Other actions currently use `name` or `name:value`.
     pub fn parse(input: &str) -> Result<Self, Error> {
+        if input.starts_with("pane.") {
+            return PaneAction::parse(input).map(Self::Pane);
+        }
         let (name, param) = match input.find(':') {
             Some(idx) => (&input[..idx], Some(&input[idx + 1..])),
             None => (input, None),
@@ -1051,20 +1054,6 @@ impl Action {
             "set_surface_title" => Ok(Self::SetSurfaceTitle(string(param)?)),
             "set_tab_title" => Ok(Self::SetTabTitle(string(param)?)),
             "set_window_title" => Ok(Self::SetWindowTitle(string(param)?)),
-            "new_split" => Ok(Self::NewSplit(
-                param
-                    .map(SplitDirection::parse)
-                    .transpose()?
-                    .unwrap_or_default(),
-            )),
-            "new_split_profile" => {
-                let value = required(param)?;
-                let (direction, id) = match value.split_once(':') {
-                    Some((direction, id)) => (SplitDirection::parse(direction)?, id),
-                    None => (SplitDirection::default(), value),
-                };
-                Ok(Self::NewSplitProfile(direction, string(Some(id))?))
-            }
             "goto_split" => Ok(Self::GotoSplit(SplitFocusDirection::parse(required(
                 param,
             )?)?)),
@@ -1091,11 +1080,6 @@ impl Action {
                 no_param(param)?;
                 Ok(Self::ToggleFloat)
             }
-            "new_floating_pane" => {
-                no_param(param)?;
-                Ok(Self::NewFloatingPane)
-            }
-            "new_floating_pane_profile" => Ok(Self::NewFloatingPaneProfile(string(param)?)),
             "edit_sessions" => {
                 if let Some(host) = param {
                     crate::remote::ssh::validate(host).map_err(|_| Error::InvalidFormat)?;
@@ -1337,8 +1321,7 @@ impl Action {
             | Self::MoveTab(_)
             | Self::MoveTabToNewWindow
             | Self::ToggleTabOverview
-            | Self::NewSplit(_)
-            | Self::NewSplitProfile(..)
+            | Self::Pane(_)
             | Self::GotoSplit(_)
             | Self::SwapSplit(_)
             | Self::GotoWindow(_)
@@ -1347,8 +1330,6 @@ impl Action {
             | Self::ResizeSplit(_)
             | Self::EqualizeSplits
             | Self::ToggleFloat
-            | Self::NewFloatingPane
-            | Self::NewFloatingPaneProfile(_)
             | Self::RunAction(_)
             | Self::EditSessions(_)
             | Self::ToggleFloatFollow
@@ -1414,8 +1395,7 @@ impl Action {
             Self::SetSurfaceTitle(_) => "set_surface_title",
             Self::SetTabTitle(_) => "set_tab_title",
             Self::SetWindowTitle(_) => "set_window_title",
-            Self::NewSplit(_) => "new_split",
-            Self::NewSplitProfile(..) => "new_split_profile",
+            Self::Pane(pane) => pane.name(),
             Self::GotoSplit(_) => "goto_split",
             Self::SwapSplit(_) => "swap_split",
             Self::GotoWindow(_) => "goto_window",
@@ -1424,8 +1404,6 @@ impl Action {
             Self::ResizeSplit(_) => "resize_split",
             Self::EqualizeSplits => "equalize_splits",
             Self::ToggleFloat => "toggle_float",
-            Self::NewFloatingPane => "new_floating_pane",
-            Self::NewFloatingPaneProfile(_) => "new_floating_pane_profile",
             Self::RunAction(_) => "run_action",
             Self::EditSessions(_) => "edit_sessions",
             Self::ToggleFloatFollow => "toggle_float_follow",
@@ -1505,7 +1483,6 @@ impl fmt::Display for Action {
             | Self::ToggleReadonly
             | Self::EqualizeSplits
             | Self::ToggleFloat
-            | Self::NewFloatingPane
             | Self::EditSessions(None)
             | Self::ToggleFloatFollow
             | Self::ResetWindowSize
@@ -1560,9 +1537,7 @@ impl fmt::Display for Action {
             Self::WriteScrollbackFile(v)
             | Self::WriteScreenFile(v)
             | Self::WriteSelectionFile(v) => write!(f, ":{v}"),
-            Self::NewSplit(v) => write!(f, ":{v}"),
-            Self::NewSplitProfile(direction, id) => write!(f, ":{direction}:{id}"),
-            Self::NewFloatingPaneProfile(id) => write!(f, ":{id}"),
+            Self::Pane(pane) => pane.fmt_args(f),
             Self::GotoSplit(v) => write!(f, ":{v}"),
             Self::SwapSplit(v) => write!(f, ":{v}"),
             Self::GotoWindow(v) => write!(f, ":{v}"),
@@ -3675,8 +3650,8 @@ mod tests {
 
     #[test]
     fn parse_action_with_enum() {
-        let binding = parse_single("a=new_split:right").unwrap();
-        assert_eq!(binding.action, Action::NewSplit(SplitDirection::Right));
+        let binding = parse_single(r#"a=pane.split {"direction":"right"}"#).unwrap();
+        assert_eq!(binding.action, Action::split(SplitDirection::Right, None));
     }
 
     #[test]
@@ -3686,8 +3661,8 @@ mod tests {
             Action::ToggleFloat
         );
         assert_eq!(
-            parse_single("a=new_floating_pane").unwrap().action,
-            Action::NewFloatingPane
+            parse_single("a=pane.float").unwrap().action,
+            Action::floating(None)
         );
         assert_eq!(
             parse_single("a=toggle_float_follow").unwrap().action,
@@ -3697,8 +3672,8 @@ mod tests {
 
     #[test]
     fn parse_action_with_enum_with_default() {
-        let binding = parse_single("a=new_split").unwrap();
-        assert_eq!(binding.action, Action::NewSplit(SplitDirection::Auto));
+        let binding = parse_single("a=pane.split").unwrap();
+        assert_eq!(binding.action, Action::split(SplitDirection::Auto, None));
     }
 
     #[test]

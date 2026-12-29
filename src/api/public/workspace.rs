@@ -302,22 +302,20 @@ mod tests {
             json!({"id":"python","name":"Python shell","command":"python","environment":"local","distro":null})
         );
         let profile = &profiles[1]["id"];
-        let run = |id: &str, profile: &str| {
-            resolve(
-                &workspace,
-                None,
-                "action.run",
-                json!({"id":id,"profile":profile}),
-            )
-        };
-        let (_, pending) = run("new_floating_pane", profile.as_str().unwrap())?;
+        let run = |method, args| resolve(&workspace, None, method, args);
+        let (_, pending) = run("pane.float", json!({"profile":profile}))?;
         assert!(
-            matches!(pending, Some(Mutation::Action(a)) if a.to_string() == "new_floating_pane_profile:python")
+            matches!(pending, Some(Mutation::Action(a)) if a == crate::input::binding::Action::floating(Some("python".into())))
         );
-        assert!(run("new_tab", "python").is_err());
-        assert!(run("new_split", "missing").is_err());
-        assert!(run("new_split", "../python").is_err());
-        assert!(run("new_split_profile:linux", "python").is_err());
+        let (_, pending) = run("pane.split", json!({"profile":"linux","direction":"down"}))?;
+        assert!(
+            matches!(pending, Some(Mutation::Action(a)) if a == crate::input::binding::Action::split(SplitDirection::Down, Some("linux".into())))
+        );
+        assert!(run("action.run", json!({"id":"new_split","profile":"python"})).is_err());
+        assert!(run("pane.split", json!({"profile":"missing"})).is_err());
+        assert!(run("pane.split", json!({"profile":"../python"})).is_err());
+        assert!(run("pane.float", json!({"direction":"down"})).is_err());
+        assert!(run("pane.split", json!({"direction":"sideways"})).is_err());
 
         let mut picker = spawn()?;
         picker.action = Some(
@@ -336,11 +334,14 @@ mod tests {
         workspace.new_tab(picker, true);
         let submit = |args| resolve(&workspace, token, "action.submit", args);
         assert!(submit(json!({"paste":"text","profile":profile})).is_err());
-        let (result, _) = submit(json!({"binding":"new_split:right","profile":profile}))?;
+        assert!(submit(json!({"binding":"new_split:right","profile":profile})).is_err());
+        assert!(resolve(&workspace, token, "pane.float", json!({})).is_err());
+        let (result, _) =
+            submit(json!({"action":"pane.split","direction":"right","profile":profile}))?;
         assert_eq!(result["queued"], true);
         let action = workspace.focused().action.as_ref().unwrap().read_result()?;
         assert!(
-            matches!(action, Some(ActionResult::Binding(a)) if a.to_string() == "new_split_profile:right:python")
+            matches!(action, Some(ActionResult::Binding(a)) if a == crate::input::binding::Action::split(SplitDirection::Right, Some("python".into())))
         );
         Ok(())
     }
@@ -356,7 +357,7 @@ mod tests {
         workspace.new_tab(spawn()?, true);
         let call = |method: &str, args| resolve(&workspace, None, method, args);
         let (actions, _) = call("action.list", json!({}))?;
-        for id in ["new_floating_pane", "toggle_float", "toggle_float_follow"] {
+        for id in ["pane.float", "toggle_float", "toggle_float_follow"] {
             assert!(
                 actions
                     .as_array()
@@ -365,7 +366,7 @@ mod tests {
                     .any(|action| action["id"] == id)
             );
         }
-        for id in ["new_floating_pane", "new_floating_pane_profile:work"] {
+        for id in ["pane.float", r#"pane.split {"direction":"right"}"#] {
             let (reply, pending) = call("action.run", json!({"id":id}))?;
             assert_eq!(reply["queued"], true);
             assert!(matches!(pending, Some(Mutation::Action(action)) if action.to_string() == id));

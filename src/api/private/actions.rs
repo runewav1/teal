@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use super::{Mutation, Owner};
 use crate::config::profiles::{self, Environment};
 use crate::input::binding::Action;
+use crate::input::pane::PaneAction;
 use crate::user_actions::{self, ScriptContext, TextTarget};
 
 #[derive(Clone)]
@@ -64,23 +65,27 @@ pub(crate) enum ActionSubmission {
     PastePath(PathBuf),
     Paste(String),
     Copy(String),
-    Binding { id: String, profile: Option<String> },
+    Binding(ActionRequest),
 }
 
-fn binding(id: &str, profile: Option<&str>) -> Result<Action> {
-    let action = Action::parse(id)?;
-    let Some(profile) = profile else {
-        return Ok(action);
-    };
-    let selected = match action {
-        Action::NewSplit(direction) => Action::NewSplitProfile(direction, profile.into()),
-        Action::NewFloatingPane => Action::NewFloatingPaneProfile(profile.into()),
-        _ => anyhow::bail!("bad_request: profile requires new_split or new_floating_pane"),
-    };
-    // Reject missing selections before queueing. The pane worker reads the
-    // actual profile at launch, including after a picker exits.
-    ensure!(profiles::exists(profile)?, "profile_not_found: {profile}");
-    Ok(selected)
+pub(crate) enum ActionRequest {
+    Id(String),
+    Pane(PaneAction),
+}
+
+impl ActionRequest {
+    fn resolve(&self) -> Result<Action> {
+        let action = match self {
+            Self::Id(id) => Action::parse(id)?,
+            Self::Pane(pane) => Action::Pane(pane.clone()),
+        };
+        if let Action::Pane(pane) = &action
+            && let Some(profile) = pane.profile()
+        {
+            ensure!(profiles::exists(profile)?, "profile_not_found: {profile}");
+        }
+        Ok(action)
+    }
 }
 
 pub(crate) fn profiles() -> Result<Vec<ProfileInfo>> {
@@ -127,8 +132,7 @@ impl<'a> Owner<'a> {
     pub(crate) fn run_action(
         &self,
         token: Option<u64>,
-        id: &str,
-        profile: Option<&str>,
+        request: ActionRequest,
     ) -> Result<Mutation> {
         if let Some(token) = token {
             let focused = self.focused_terminal().context("Teal is not ready")?;
@@ -141,7 +145,7 @@ impl<'a> Owner<'a> {
                 "use action.submit inside an action terminal"
             );
         }
-        Ok(Mutation::Action(binding(id, profile)?))
+        Ok(Mutation::Action(request.resolve()?))
     }
 
     pub(crate) fn submit_action(
@@ -176,12 +180,11 @@ impl<'a> Owner<'a> {
             }
             ActionSubmission::Paste(text) => TextTarget::Paste.submit(&path, &text)?,
             ActionSubmission::Copy(text) => TextTarget::Copy.submit(&path, &text)?,
-            ActionSubmission::Binding { id, profile } => {
-                let action = binding(&id, profile.as_deref())?;
-                let id = if profile.is_some() {
-                    action.to_string()
-                } else {
-                    id
+            ActionSubmission::Binding(request) => {
+                let action = request.resolve()?;
+                let id = match request {
+                    ActionRequest::Id(id) => id,
+                    ActionRequest::Pane(_) => action.to_string(),
                 };
                 user_actions::submit_result(&path, &id)?;
             }

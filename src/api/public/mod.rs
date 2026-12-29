@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 10;
+pub(super) const API_REVISION: u32 = 11;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {

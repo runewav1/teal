@@ -26,6 +26,7 @@ use crate::config::Config;
 use crate::config::terminal::CopyOnSelect;
 use crate::config::window::WindowNewTabPosition;
 use crate::input::binding::{Action, MonitorDirection};
+use crate::input::pane::PaneAction;
 use crate::input::paste;
 use crate::input::{clipboard, winit_bridge};
 use crate::renderer::{Insets, Renderer, SurfaceRect};
@@ -194,15 +195,12 @@ pub(crate) fn can_perform(
                 && workspace.is_some_and(|workspace| workspace.focused().action.is_none())
         }
 
-        Action::NewSplit(_)
-        | Action::NewSplitProfile(..)
+        Action::Pane(_)
         | Action::GotoSplit(_)
         | Action::ToggleSplitZoom
         | Action::ResizeSplit(_)
         | Action::EqualizeSplits
         | Action::ToggleFloat
-        | Action::NewFloatingPane
-        | Action::NewFloatingPaneProfile(_)
         | Action::ToggleFloatFollow
         | Action::NewTab
         | Action::PreviousTab
@@ -243,7 +241,7 @@ pub(crate) fn available(
     tab_count != 0
         && can_perform(action, Some(workspace), renderer, bounds.is_some(), link)
         && match action {
-            Action::NewSplit(_) | Action::NewSplitProfile(..) | Action::ToggleSplitZoom => {
+            Action::Pane(PaneAction::Split(_)) | Action::ToggleSplitZoom => {
                 !workspace.is_floating(focused)
             }
             Action::GotoSplit(direction) => bounds.is_some_and(|bounds| {
@@ -441,28 +439,25 @@ impl Context<'_> {
             }
             Action::MoveWindowToMonitor(direction) => self.move_window_to_monitor(*direction),
 
-            Action::NewSplit(_)
-            | Action::NewSplitProfile(..)
-            | Action::NewFloatingPane
-            | Action::NewFloatingPaneProfile(_) => {
+            Action::Pane(pane) => {
                 if let Some((placement, bounds)) = self.workspace.as_ref().and_then(|workspace| {
                     let content = self.content_bounds()?;
-                    match action {
-                        Action::NewSplit(direction) | Action::NewSplitProfile(direction, _) => {
-                            let (dir, rect) = workspace.preview_split(*direction, content)?;
+                    match pane {
+                        PaneAction::Split(args) => {
+                            let (dir, rect) = workspace.preview_split(args.direction, content)?;
                             Some((Placement::Split(dir), rect))
                         }
-                        _ => Some((Placement::Float, workspace.float_bounds(content))),
+                        PaneAction::Float(_) => {
+                            Some((Placement::Float, workspace.float_bounds(content)))
+                        }
                     }
                 }) {
                     self.pane_launch = self.prepare_launch(placement, bounds, InheritKind::Split);
                     if let Some(launch) = &mut self.pane_launch {
                         use crate::app::pane_spawn::ProfileLaunch;
-                        launch.profile = match action {
-                            Action::NewSplitProfile(_, id) | Action::NewFloatingPaneProfile(id) => {
-                                Some(ProfileLaunch::Named(id.clone()))
-                            }
-                            _ => self.workspace.as_ref().and_then(|workspace| {
+                        launch.profile = match pane.profile() {
+                            Some(id) => Some(ProfileLaunch::Named(id.to_owned())),
+                            None => self.workspace.as_ref().and_then(|workspace| {
                                 let focused = workspace.focused();
                                 if focused.is_remote_viewer() {
                                     let cwd = self

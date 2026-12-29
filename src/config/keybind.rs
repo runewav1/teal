@@ -74,8 +74,8 @@ const DEFAULTS: &[&str] = &[
     "shift+PageUp=scroll_page_up",
     "shift+PageDown=scroll_page_down",
     "super+shift+a=select_all",
-    "ctrl+shift+o=new_split:right",
-    "ctrl+shift+e=new_split:down",
+    r#"ctrl+shift+o=pane.split {"direction":"right"}"#,
+    r#"ctrl+shift+e=pane.split {"direction":"down"}"#,
     "super+t=new_tab",
     "super+w=close_surface",
     "super+shift+left_bracket=previous_tab",
@@ -90,7 +90,7 @@ const DEFAULTS: &[&str] = &[
     "super+shift+alt+right=resize_split:right,25",
     "super+shift+alt+up=resize_split:up,25",
     "super+shift+alt+down=resize_split:down,25",
-    "alt+o=new_floating_pane",
+    "alt+o=pane.float",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
 ];
@@ -119,8 +119,8 @@ const DEFAULTS: &[&str] = &[
     "shift+PageUp=scroll_page_up",
     "shift+PageDown=scroll_page_down",
     "ctrl+shift+a=select_all",
-    "ctrl+shift+o=new_split:right",
-    "ctrl+shift+e=new_split:down",
+    r#"ctrl+shift+o=pane.split {"direction":"right"}"#,
+    r#"ctrl+shift+e=pane.split {"direction":"down"}"#,
     "ctrl+shift+t=new_tab",
     "ctrl+shift+w=close_surface",
     "ctrl+shift+tab=previous_tab",
@@ -134,7 +134,7 @@ const DEFAULTS: &[&str] = &[
     "ctrl+shift+alt+right=resize_split:right,25",
     "ctrl+shift+alt+up=resize_split:up,25",
     "ctrl+shift+alt+down=resize_split:down,25",
-    "alt+o=new_floating_pane",
+    "alt+o=pane.float",
     "ctrl+shift+f=toggle_float",
     "alt+f=toggle_float_follow",
 ];
@@ -343,7 +343,7 @@ mod tests {
         let keybinds = Keybinds::with_defaults();
 
         // Simulate Windows Ctrl+Shift+O: physical KeyO, no text, no unshifted
-        // codepoint from the platform. Lookup must still find `new_split`.
+        // codepoint from the platform. Lookup must still find `pane.split`.
         let event = KeyEvent {
             action: KeyAction::Press,
             key: Key::KeyO,
@@ -359,9 +359,9 @@ mod tests {
         };
         match keybinds.set.get_event(&event) {
             Some(Value::Leaf(leaf)) => {
-                assert_eq!(leaf.action, Action::NewSplit(SplitDirection::Right));
+                assert_eq!(leaf.action, Action::split(SplitDirection::Right, None));
             }
-            other => panic!("expected new_split leaf, got {other:?}"),
+            other => panic!("expected pane.split leaf, got {other:?}"),
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -410,7 +410,7 @@ mod tests {
                     .as_leaf()
                     .unwrap()
                     .action,
-                Action::NewFloatingPane
+                Action::floating(None)
             );
         }
     }

@@ -25,6 +25,7 @@ pub mod kitty;
 pub(crate) mod link;
 pub mod mouse;
 pub mod mouse_encode;
+pub mod pane;
 pub mod paste;
 pub mod scroll;
 pub mod winit_bridge;

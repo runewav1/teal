@@ -423,30 +423,30 @@ fn build_defaults() -> Vec<Command> {
     );
 
     command!(
-        Action::NewSplit(SplitDirection::Left),
+        Action::split(SplitDirection::Left, None),
         "Split Left",
         "Split the terminal to the left."
     );
     command!(
-        Action::NewSplit(SplitDirection::Right),
+        Action::split(SplitDirection::Right, None),
         "Split Right",
         "Split the terminal to the right."
     );
     command!(
-        Action::NewSplit(SplitDirection::Up),
+        Action::split(SplitDirection::Up, None),
         "Split Up",
         "Split the terminal up."
     );
     command!(
-        Action::NewSplit(SplitDirection::Down),
+        Action::split(SplitDirection::Down, None),
         "Split Down",
         "Split the terminal down."
     );
 
     command!(
-        Action::NewFloatingPane,
+        Action::floating(None),
         "New Floating Terminal",
-        "Open a floating terminal. Use new_floating_pane_profile:ID to select a profile."
+        "Open a floating terminal."
     );
     command!(
         Action::ToggleFloat,

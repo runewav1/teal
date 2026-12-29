@@ -414,9 +414,9 @@ mod tests {
     fn only_one_action_result_can_be_submitted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result");
-        submit_result(&path, "new_split:right").unwrap();
+        submit_result(&path, "pane.split").unwrap();
         assert!(submit_result(&path, "quit").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new_split:right");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pane.split");
     }
 
     #[test]

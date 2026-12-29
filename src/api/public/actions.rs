@@ -10,14 +10,13 @@ use super::super::private;
 use super::methods::Empty;
 use super::{Queued, Resources};
 use crate::api::Mutation;
+use crate::input::pane::{Float, PaneAction, Split};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Run {
-    /// Executable binding ID from action.list, e.g. new_split:right.
+    /// Executable binding ID from action.list.
     id: String,
-    /// Profile ID from profile.list for new_split or new_floating_pane.
-    profile: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -34,11 +33,10 @@ enum Submission {
         copy: String,
     },
     Binding {
-        /// A Teal binding ID such as new_split:right.
+        /// An executable ID from action.list.
         binding: String,
-        /// Profile ID from profile.list for new_split or new_floating_pane.
-        profile: Option<String>,
     },
+    Pane(PaneAction),
 }
 
 impl From<Submission> for private::ActionSubmission {
@@ -49,10 +47,12 @@ impl From<Submission> for private::ActionSubmission {
             }
             Submission::Paste { paste } => private::ActionSubmission::Paste(paste),
             Submission::Copy { copy } => private::ActionSubmission::Copy(copy),
-            Submission::Binding { binding, profile } => private::ActionSubmission::Binding {
-                id: binding,
-                profile,
-            },
+            Submission::Binding { binding } => {
+                private::ActionSubmission::Binding(private::ActionRequest::Id(binding))
+            }
+            Submission::Pane(pane) => {
+                private::ActionSubmission::Binding(private::ActionRequest::Pane(pane))
+            }
         }
     }
 }
@@ -120,13 +120,24 @@ impl Resources<'_> {
                     .collect::<Vec<_>>())
             },
         )?;
+        let mut run = |request| {
+            *pending = Some(owner.run_action(token, request)?);
+            Ok(Queued { queued: true })
+        };
+        self.method(
+            PaneAction::SPLIT,
+            "Split the focused pane",
+            |args: Split| run(private::ActionRequest::Pane(PaneAction::Split(args))),
+        )?;
+        self.method(
+            PaneAction::FLOAT,
+            "Open a floating terminal",
+            |args: Float| run(private::ActionRequest::Pane(PaneAction::Float(args))),
+        )?;
         self.method(
             "action.run",
             "Dispatch a binding in the focused pane; scripts use action.submit to return a binding",
-            |run: Run| {
-                *pending = Some(owner.run_action(token, &run.id, run.profile.as_deref())?);
-                Ok(Queued { queued: true })
-            },
+            |input: Run| run(private::ActionRequest::Id(input.id)),
         )?;
         self.method(
             "action.submit",

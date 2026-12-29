@@ -12,7 +12,7 @@ pub(crate) use viewer::{ImageSource, ViewerChange, ViewerState};
 mod workspace;
 
 pub(crate) use crate::config::themes;
-pub(crate) use actions::{ActionCommand, ActionContext, ActionSubmission, profiles};
+pub(crate) use actions::{ActionCommand, ActionContext, ActionRequest, ActionSubmission, profiles};
 pub(crate) use inspection::{Cursor, Modes, Scrollback, Selection};
 pub(crate) use terminal::{
     InputPart, Page, TerminalChange, TerminalInfo, TerminalRef, TextSource, workspace_terminals,

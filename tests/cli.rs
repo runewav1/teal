@@ -87,15 +87,11 @@ fn offline_queries_and_discovery_do_not_fabricate_live_state() {
     assert_eq!(query(&["api", "app", "protocols"]), version);
     for args in [
         &["app.version", "owner.pid"][..],
-        &[
-            "call",
-            "action.run",
-            r#"{"id":"new_split","profile":"python"}"#,
-        ],
+        &["call", "pane.split", r#"{"profile":"python"}"#],
         &[
             "call",
             "action.submit",
-            r#"{"binding":"new_split","profile":"python"}"#,
+            r#"{"action":"pane.split","profile":"python"}"#,
         ],
         &["--service", "call", "profile.list"],
         &["call", "profile.list", r#"{"extra":true}"#],
