@@ -1263,6 +1263,14 @@ impl Config {
                     window::WindowDecoration::parse,
                 )?;
             }
+            "window-shadow" => self.window.shadow = bool_value(value, false)?,
+            "window-corners" => {
+                self.window.corners = or_default_some(
+                    value,
+                    window::WindowCorners::Auto,
+                    window::WindowCorners::parse,
+                )?;
+            }
             "window-theme" => {
                 self.window.theme =
                     or_default_some(value, window::WindowTheme::Auto, window::WindowTheme::parse)?;
@@ -2480,6 +2488,26 @@ mod tests {
         assert!(!config.mouse.pixel_scroll_enabled());
         config.load_str("scrollback:pixel-scroll = true\n", None);
         assert!(config.mouse.pixel_scroll_enabled());
+    }
+
+    #[test]
+    fn window_effects_are_independent_and_resettable() {
+        let mut config = Config::default();
+        assert!(!config.window.shadow);
+        for corners in ["auto", "round", "square", "small"] {
+            config.load_str(
+                &format!("window-shadow = true\nwindow-corners = {corners}\n"),
+                None,
+            );
+            assert!(config.diagnostics().is_empty());
+            assert!(config.window.shadow);
+            assert_eq!(config.window.corners.as_str(), corners);
+        }
+        config.load_str("window-shadow =\nwindow-corners =\n", None);
+        assert!(!config.window.shadow);
+        assert_eq!(config.window.corners, window::WindowCorners::Auto);
+        config.load_str("window-corners = invalid\n", None);
+        assert_eq!(config.diagnostics().len(), 1);
     }
 
     #[test]

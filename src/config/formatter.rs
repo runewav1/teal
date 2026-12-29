@@ -447,6 +447,8 @@ fn write_all(config: &Config) -> String {
         decoration(config.window.decorations)
     )
     .ok();
+    writeln!(out, "window-shadow = {}", config.window.shadow).ok();
+    writeln!(out, "window-corners = {}", config.window.corners.as_str()).ok();
     writeln!(out, "window-theme = {}", window_theme(config.window.theme)).ok();
     writeln!(
         out,

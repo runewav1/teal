@@ -707,6 +707,16 @@ impl App {
             }
         }
         self.clear_link_hover();
+        #[cfg(windows)]
+        if let Some(window) = &self.window {
+            use winit::platform::windows::WindowExtWindows;
+            if self.client_side && self.config.window.shadow != next.window.shadow {
+                window.set_undecorated_shadow(next.window.shadow);
+            }
+            if self.config.window.corners != next.window.corners {
+                window.set_corner_preference(window_corners(&next));
+            }
+        }
         self.config = next;
         self.config_generation = self.config_generation.wrapping_add(1);
         if let Some(workspace) = &mut self.workspace {
@@ -2907,9 +2917,12 @@ impl App {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            // Leave the undecorated shadow off: winit shifts the restored
-            // client rect down one pixel, clipping the bottom of the grid.
-            let attributes = attributes.with_no_redirection_bitmap(backdrop.enabled);
+            // Shadow is opt-in: winit shifts the restored client rect down
+            // one pixel, which can clip the bottom of the grid.
+            let attributes = attributes
+                .with_no_redirection_bitmap(backdrop.enabled)
+                .with_undecorated_shadow(client_side && window_config.shadow)
+                .with_corner_preference(window_corners(&self.config));
             // The native sizing loop enforces the same minimum as the manual
             // border resize.
             if client_side {
@@ -4280,6 +4293,18 @@ fn system_bell() {
         use windows::Win32::System::Diagnostics::Debug::MessageBeep;
         use windows::Win32::UI::WindowsAndMessaging::MB_OK;
         let _ = MessageBeep(MB_OK);
+    }
+}
+
+#[cfg(windows)]
+fn window_corners(config: &Config) -> winit::platform::windows::CornerPreference {
+    use crate::config::window::WindowCorners;
+    use winit::platform::windows::CornerPreference;
+    match config.window.corners {
+        WindowCorners::Auto => CornerPreference::Default,
+        WindowCorners::Square => CornerPreference::DoNotRound,
+        WindowCorners::Round => CornerPreference::Round,
+        WindowCorners::Small => CornerPreference::RoundSmall,
     }
 }
 

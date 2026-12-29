@@ -168,6 +168,37 @@ impl WindowDecoration {
     }
 }
 
+/// Native window corner preference on Windows 11.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowCorners {
+    #[default]
+    Auto,
+    Square,
+    Round,
+    Small,
+}
+
+impl WindowCorners {
+    pub fn parse(value: Option<&str>) -> Result<Self, ValueError> {
+        match super::value::required(value)? {
+            "auto" => Ok(Self::Auto),
+            "square" => Ok(Self::Square),
+            "round" => Ok(Self::Round),
+            "small" => Ok(Self::Small),
+            _ => Err(ValueError::InvalidValue),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Square => "square",
+            Self::Round => "round",
+            Self::Small => "small",
+        }
+    }
+}
+
 /// Which light/dark theme the window chrome follows.
 ///
 /// This mirrors `Config.WindowTheme`.
@@ -423,6 +454,10 @@ pub struct WindowConfig {
     pub padding_color: PaddingColor,
     /// `window-decoration`.
     pub decorations: WindowDecoration,
+    /// `window-shadow`: native shadow for client-side frames on Windows.
+    pub shadow: bool,
+    /// `window-corners`: native corner preference.
+    pub corners: WindowCorners,
     /// `window-theme`.
     pub theme: WindowTheme,
     /// `window-save-state`.
@@ -496,6 +531,8 @@ impl Default for WindowConfig {
             padding_balance: PaddingBalance::default(),
             padding_color: PaddingColor::Background,
             decorations: WindowDecoration::Auto,
+            shadow: false,
+            corners: WindowCorners::Auto,
             theme: WindowTheme::Auto,
             save_state: WindowSaveState::Default,
             inherit_font_size: true,
