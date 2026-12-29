@@ -1852,7 +1852,24 @@ impl App {
             crate::remote::logout(name)?;
             return Ok(String::new());
         }
-        if let Some((kind @ ("attach-ssh" | "attach-device"), target)) = command.split_once('\n') {
+        if let Some(token) = command.strip_prefix("attach-status\n") {
+            let token = token.parse::<u64>()?;
+            anyhow::ensure!(token != 0, "invalid pane token");
+            return self
+                .workspace
+                .as_mut()
+                .context("Teal is not ready")?
+                .sessions_mut()
+                .find_map(|(_, session)| session.invoking_pane(token))
+                .context("the invoking pane is no longer available")?
+                .attach_reply
+                .status();
+        }
+        // Older CLI clients return immediately and need errors in the pane.
+        let waiting = command.strip_prefix("wait-");
+        if let Some((kind @ ("attach-ssh" | "attach-device"), target)) =
+            waiting.unwrap_or(command).split_once('\n')
+        {
             let (token, target) = target.split_once('\n').context("missing remote target")?;
             let (host, id) = target.split_once('\n').unwrap_or((target, ""));
             let id = (!id.is_empty()).then(|| id.parse()).transpose()?;
@@ -1862,11 +1879,16 @@ impl App {
                 crate::remote::ssh::validate(host)?;
                 crate::remote::Target::Ssh(host.into())
             };
-            self.attach_remote_in_pane(
+            let session = self.attach_remote_in_pane(
                 token.parse()?,
                 target,
                 crate::attachment::Selection::from(id),
             )?;
+            session.attach_reply = if waiting.is_some() {
+                crate::control::AttachReply::Pending
+            } else {
+                crate::control::AttachReply::Idle
+            };
             return Ok(String::new());
         }
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
@@ -1994,7 +2016,7 @@ impl App {
         token: u64,
         target: crate::remote::Target,
         selection: crate::attachment::Selection,
-    ) -> Result<()> {
+    ) -> Result<&mut Session> {
         anyhow::ensure!(
             !self.awaiting_close && token != 0,
             "Teal cannot attach in this pane"
@@ -2032,7 +2054,7 @@ impl App {
             })
             .context("failed to start the remote attachment worker")?;
         session.ssh_pending = true;
-        Ok(())
+        Ok(session)
     }
 
     fn finish_ssh_attach(&mut self, token: u64, result: Result<Box<Session>>) {
@@ -2057,9 +2079,7 @@ impl App {
         let mut remote = match result {
             Ok(remote) => remote,
             Err(err) => {
-                eprintln!("teal: remote attach failed: {err:#}");
-                // The invoking CLI has already returned. Show the failure in
-                // its pane without feeding remote-controlled text to the parser.
+                // Only fixed local messages may reach a terminal.
                 let message = err
                     .downcast_ref::<crate::attachment::connection::AttachError>()
                     .map_or_else(
@@ -2070,7 +2090,13 @@ impl App {
                         },
                         ToString::to_string,
                     );
-                session.feed_output(format!("\r\n{message}\r\n").as_bytes());
+                if !session
+                    .attach_reply
+                    .finish(Err(anyhow::anyhow!("{message}")))
+                {
+                    eprintln!("teal: remote attach failed: {err:#}");
+                    session.feed_output(format!("\r\n{message}\r\n").as_bytes());
+                }
                 if reconnecting {
                     session.feed_output(b"Press Enter to retry or Esc to leave this viewer.\r\n");
                 }
@@ -2089,6 +2115,7 @@ impl App {
         };
         // The theme may have changed while SSH authentication was pending.
         remote.apply_config(&self.config);
+        session.attach_reply.finish(Ok(()));
         session.show_ssh(remote);
         self.reset_selection_gesture(Some(id));
         self.apply_layout();

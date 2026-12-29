@@ -349,7 +349,7 @@ fn attach(target: crate::remote::Target, id: Option<crate::attachment::SessionNa
             crate::remote::Target::Ssh(host) => ("attach-ssh", host),
             crate::remote::Target::Device(name) => ("attach-device", name),
         };
-        crate::control::request(None, &format!("{kind}\n{token}\n{host}\n{id}"))?;
+        crate::control::attach(token, kind, &host, &id)?;
     } else {
         crate::app::run_remote(target, id)?;
     }

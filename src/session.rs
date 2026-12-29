@@ -151,6 +151,7 @@ impl SessionEvents {
 pub struct Session {
     pub(crate) token: u64,
     pub(crate) ssh_pending: bool,
+    pub(crate) attach_reply: crate::control::AttachReply,
     pub(crate) ssh_prompt: Option<crate::remote::prompt::Pending>,
     ssh_parent: Option<Box<Session>>,
     profile: Option<crate::config::profiles::Profile>,
@@ -954,6 +955,7 @@ impl Session {
         Self {
             token: 0,
             ssh_pending: false,
+            attach_reply: Default::default(),
             ssh_prompt: None,
             profile: None,
             ssh_parent: None,
@@ -995,6 +997,14 @@ impl Session {
 
     pub(crate) fn file_store(&self) -> Arc<crate::remote::transfer::Store> {
         Arc::clone(&self.file_store)
+    }
+
+    // After a successful handoff the invoking CLI is in the hidden parent.
+    pub(crate) fn invoking_pane(&mut self, token: u64) -> Option<&mut Self> {
+        if self.token == token {
+            return Some(self);
+        }
+        self.ssh_parent.as_deref_mut().filter(|s| s.token == token)
     }
 
     pub(crate) fn show_ssh(&mut self, mut remote: Box<Self>) {

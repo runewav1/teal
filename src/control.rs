@@ -20,6 +20,51 @@ const CONTROL_TIMEOUT: &str = "control request timed out";
 /// Set in every pane's environment so commands can target their owning GUI.
 pub(crate) const PID_ENV: &str = "TEAL_PID";
 
+/// A pane owns at most one attachment result. Keep the control endpoint
+/// available to other panes while the user answers authentication prompts.
+#[derive(Default)]
+pub(crate) enum AttachReply {
+    #[default]
+    Idle,
+    Pending,
+    Finished(Result<()>),
+}
+
+impl AttachReply {
+    pub fn finish(&mut self, result: Result<()>) -> bool {
+        if !matches!(self, Self::Pending) {
+            return false;
+        }
+        *self = Self::Finished(result);
+        true
+    }
+
+    pub fn status(&mut self) -> Result<String> {
+        match std::mem::take(self) {
+            Self::Pending => {
+                *self = Self::Pending;
+                Ok("pending".into())
+            }
+            Self::Idle => bail!("no attachment in progress"),
+            Self::Finished(result) => result.map(|()| String::new()),
+        }
+    }
+}
+
+pub(crate) fn attach(token: u64, kind: &str, host: &str, id: &str) -> Result<()> {
+    request(None, &format!("wait-{kind}\n{token}\n{host}\n{id}"))?;
+    // The owner serializes control requests and caps each at two seconds.
+    // Release the connection between checks, including during password entry.
+    let query = format!("attach-status\n{token}");
+    loop {
+        match request(None, &query)?.as_str() {
+            "" => return Ok(()),
+            "pending" => std::thread::sleep(Duration::from_millis(75)),
+            _ => bail!("invalid attachment status"),
+        }
+    }
+}
+
 /// A command-line client requested an action or a live control command.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -128,3 +173,27 @@ pub(crate) use unsupported::Server;
 
 #[cfg(not(any(windows, unix)))]
 use unsupported as platform;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_waits_for_handoff_and_delivers_one_result() -> Result<()> {
+        let mut reply = AttachReply::Pending;
+        assert_eq!(reply.status()?, "pending");
+        assert_eq!(reply.status()?, "pending");
+        assert!(reply.finish(Ok(())));
+        assert_eq!(reply.status()?, "");
+        assert!(reply.status().is_err());
+        assert!(!reply.finish(Ok(())));
+
+        let mut failed = AttachReply::Pending;
+        assert!(failed.finish(Err(anyhow::anyhow!("authentication failed"))));
+        assert_eq!(
+            failed.status().unwrap_err().to_string(),
+            "authentication failed"
+        );
+        Ok(())
+    }
+}
