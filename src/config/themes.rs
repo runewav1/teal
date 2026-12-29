@@ -5,6 +5,63 @@ use std::path::PathBuf;
 
 use super::{Config, file};
 
+impl Config {
+    /// Ghostty themes contribute colors only. Explicit TOML colors win,
+    /// including overrides that happen to equal the built-in defaults.
+    pub(super) fn load_theme(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        use super::color::{self, BoldColor, TerminalColor};
+        let source = file::read(path)?;
+        let mut theme = super::Colors::default();
+        for line in file::lines(file::strip_bom(&source)) {
+            let value = line.value.unwrap_or_default();
+            let result = match line.key {
+                "background" => color::parse_color(value).map(|v| theme.background = v),
+                "foreground" => color::parse_color(value).map(|v| theme.foreground = v),
+                "bold-color" => BoldColor::parse(value).map(|v| theme.bold_color = Some(v)),
+                "cursor-color" => TerminalColor::parse(value).map(|v| theme.cursor_color = Some(v)),
+                "cursor-text" => TerminalColor::parse(value).map(|v| theme.cursor_text = Some(v)),
+                "selection-foreground" => {
+                    TerminalColor::parse(value).map(|v| theme.selection_foreground = Some(v))
+                }
+                "selection-background" => {
+                    TerminalColor::parse(value).map(|v| theme.selection_background = Some(v))
+                }
+                "palette" => theme.palette.parse(value),
+                _ => continue,
+            };
+            if let Err(err) = result {
+                self.push_diagnostic(
+                    Some(super::Origin {
+                        path: path.into(),
+                        line: line.number,
+                    }),
+                    line.key,
+                    err.to_string(),
+                );
+            }
+        }
+        let colors = &mut self.colors;
+        if !self.explicit_background {
+            colors.background = theme.background;
+        }
+        if !self.explicit_foreground {
+            colors.foreground = theme.foreground;
+        }
+        colors.bold_color = colors.bold_color.or(theme.bold_color);
+        colors.cursor_color = colors.cursor_color.or(theme.cursor_color);
+        colors.cursor_text = colors.cursor_text.or(theme.cursor_text);
+        colors.selection_background = colors.selection_background.or(theme.selection_background);
+        colors.selection_foreground = colors.selection_foreground.or(theme.selection_foreground);
+        for i in 0..=u8::MAX {
+            if theme.palette.mask.is_set(i) && !colors.palette.mask.is_set(i) {
+                colors.palette.colors[i as usize] = theme.palette.colors[i as usize];
+                colors.palette.mask.set(i);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn list() -> Vec<Theme> {
     let mut themes = Vec::new();
 
@@ -67,10 +124,7 @@ impl ColorFilter {
         }
 
         let mut config = Config::default();
-        if config
-            .load_file_phase(&theme.path, super::Phase::Theme)
-            .is_err()
-        {
+        if config.load_theme(&theme.path).is_err() {
             return true;
         }
 

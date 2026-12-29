@@ -1,18 +1,5 @@
-//! Configuration file syntax and default locations.
-//!
-//! This ports `cli.args.LineIterator` from Ghostty's `src/cli/args.zig` and the
-//! path discovery parts of `src/config/file_load.zig`.
-//!
-//! Each non-empty, non-comment line is `key = value`. Whitespace around the key
-//! and value is trimmed, one layer of surrounding double quotes is removed, and
-//! a line without `=` has no value (a bare boolean flag, matching the CLI
-//! parser's `--key` form). Lines beginning with `#` are comments.
-//! A colon in a key, as in `pane:float-opacity`, is part of the name.
-//!
-//! # Divergence from Ghostty
-//!
-//! - Lines are yielded from a `&str` instead of a streaming `std.Io.Reader`.
-//!   The 4096-byte line cap is not enforced; see [`MAX_LINE_SIZE`].
+//! Configuration locations and file access. Only profiles and Ghostty
+//! themes use the line reader; the main config and includes are TOML.
 //! - The default config path is `$TEAL_CONFIG`, then `~/.teal/config.toml` on
 //!   Windows or `$XDG_CONFIG_HOME/teal/config.toml` (falling back to
 //!   `~/.config/teal/config.toml`) elsewhere.
@@ -31,14 +18,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Ghostty's maximum config line length. Teal does not reject longer lines
-/// because it reads whole files, but the constant documents the upstream
-/// expectation.
-pub const MAX_LINE_SIZE: usize = 4096;
-
-/// One parsed configuration line.
+/// One profile or theme entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Line<'a> {
+pub(super) struct Line<'a> {
     /// 1-based line number in the source.
     pub number: usize,
     /// The trimmed key.
@@ -47,62 +29,22 @@ pub struct Line<'a> {
     pub value: Option<&'a str>,
 }
 
-/// Iterate over the meaningful lines of a configuration file.
-pub const fn lines(source: &str) -> Lines<'_> {
-    Lines {
-        source,
-        offset: 0,
-        number: 0,
-    }
-}
-
-/// Iterator returned by [`lines`].
-#[derive(Debug)]
-pub struct Lines<'a> {
-    source: &'a str,
-    offset: usize,
-    number: usize,
-}
-
-impl<'a> Iterator for Lines<'a> {
-    type Item = Line<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.offset >= self.source.len() {
-                return None;
-            }
-
-            let rest = &self.source[self.offset..];
-            let (raw, next) = match rest.find('\n') {
-                Some(idx) => (&rest[..idx], self.offset + idx + 1),
-                None => (rest, self.source.len()),
-            };
-            self.offset = next;
-            self.number += 1;
-
-            let trimmed = raw.trim_matches([' ', '\t', '\r']);
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-
-            if let Some(idx) = trimmed.find('=') {
-                let key = trimmed[..idx].trim_matches([' ', '\t']);
-                let value = trimmed[idx + 1..].trim_matches([' ', '\t']);
-                return Some(Line {
-                    number: self.number,
-                    key,
-                    value: Some(super::value::unquote(value)),
-                });
-            }
-
-            return Some(Line {
-                number: self.number,
-                key: trimmed,
-                value: None,
-            });
+pub(super) fn lines(source: &str) -> impl Iterator<Item = Line<'_>> {
+    source.lines().enumerate().filter_map(|(index, raw)| {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
         }
-    }
+        let (key, value) = match line.split_once('=') {
+            Some((key, value)) => (key.trim_end(), Some(super::value::unquote(value.trim()))),
+            None => (line, None),
+        };
+        Some(Line {
+            number: index + 1,
+            key,
+            value,
+        })
+    })
 }
 
 /// Strip a UTF-8 byte order mark, if present.

@@ -1,7 +1,7 @@
 //! `+list keybinds`.
 //!
 //! Ports the plain-output path of `src/cli/list_keybinds.zig` through
-//! [`crate::config::formatter`].
+//! [`crate::config::toml`].
 //!
 //! # Divergence from Ghostty
 //!

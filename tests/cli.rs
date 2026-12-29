@@ -164,7 +164,7 @@ fn version_json_is_plain_even_with_forced_color() {
 fn grouped_commands_and_legacy_aliases_agree() {
     let root = stdout(&["-h"]);
     for (group, child, alias, option) in [
-        ("+config", "get", "+explain-config", "font-size=14"),
+        ("+config", "get", "+explain-config", "font.size=14"),
         ("+config", "show", "+show-config", "--default"),
         ("+list", "keybinds", "+list-keybinds", "--default"),
         ("+list", "colors", "+list-colors", "--plain"),
@@ -186,8 +186,8 @@ fn grouped_commands_and_legacy_aliases_agree() {
 #[test]
 fn separate_option_values_match_inline_values() {
     assert_eq!(
-        stdout(&["+config", "get", "--option", "font-size=14"]),
-        stdout(&["+config", "get", "--option=font-size=14"]),
+        stdout(&["+config", "get", "--option", "font.size=14"]),
+        stdout(&["+config", "get", "--option=font.size=14"]),
     );
     let dir = tempfile::tempdir().unwrap();
     let themes = dir.path().join("themes");

@@ -37,7 +37,7 @@ fn resolve(mode: SshAuth, host: &str, interactive: bool) -> Result<Target> {
 }
 
 fn configured(config: &Config) -> Result<SshAuth> {
-    if let Some(error) = config.diagnostics().iter().find(|d| d.key == "ssh-auth") {
+    if let Some(error) = config.diagnostics().iter().find(|d| d.key == "ssh.auth") {
         bail!("{error}; expected ssh, device or auto");
     }
     Ok(config.app.ssh_auth)
@@ -97,7 +97,7 @@ mod tests {
     fn authentication_selection_and_management_are_explicit() -> Result<()> {
         let mut config = Config::default();
         assert_eq!(parse(&["home"], &config)?.1, SshAuth::Auto);
-        config.load_str("ssh-auth = device\n", None);
+        config.load_str("ssh.auth = 'device'\n", None);
         assert_eq!(parse(&["home", "--auth=ssh"], &config)?.1, SshAuth::Ssh);
         assert_eq!(parse(&["home", "--auth=auto"], &config)?.1, SshAuth::Auto);
         for flag in ["--stop", "--list"] {
@@ -112,7 +112,7 @@ mod tests {
         }
         assert!(parse(&["home", "--join", "--auth=ssh"], &config).is_err());
         assert!(profile(&["home", "--join"], &config).is_err());
-        config.load_str("ssh-auth = typo\n", None);
+        config.load_str("ssh.auth = 'typo'\n", None);
         assert!(parse(&["home"], &config).is_err());
         Ok(())
     }

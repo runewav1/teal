@@ -965,7 +965,7 @@ mod tests {
         let original = Insets::from_config(&config, 1.0);
         assert_eq!(pane_border(&config, true, 1.0), [0.0; 4]);
         config.load_str(
-            "pane:focus-border-color = ff0000\npane:border-width = 2\n",
+            "pane.border.focused = 'ff0000'\npane.border.width = 2\n",
             None,
         );
         assert!(config.diagnostics().is_empty());
@@ -976,16 +976,16 @@ mod tests {
         assert_eq!(padding.left, original.left + 2);
         assert_eq!(padding.top, original.top + 2);
         assert_eq!(padding.scaled(1.5), Insets::from_config(&config, 1.5));
-        config.load_str("pane:border-color = 00ff00\n", None);
+        config.load_str("pane.border.color = '00ff00'\n", None);
         assert_eq!(config.background.shared_border_px(1.5), 3);
         assert_eq!(pane_border(&config, false, 1.0), [0.0, 1.0, 0.0, 2.0]);
         assert_eq!(pane_border(&config, true, 1.0), [1.0, 0.0, 0.0, 2.0]);
-        config.load_str("pane:focus-border-color =\n", None);
+        config.background.focus_border_color = None;
         assert_eq!(
             pane_border(&config, true, 1.0),
             pane_border(&config, false, 1.0)
         );
-        config.load_str("pane:border-width = 0\n", None);
+        config.load_str("pane.border.width = 0\n", None);
         assert_eq!(Insets::from_config(&config, 1.0), original);
     }
 

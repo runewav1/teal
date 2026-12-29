@@ -70,12 +70,18 @@ Use `teal +config show --default` for TOML examples, `teal +config get font.size
 for an effective setting, and `teal +config validate` to check the file.
 `TEAL_CONFIG` overrides the path. Includes are TOML, relative to the including
 file; theme files retain their Ghostty syntax. The old `config` file is ignored.
+CLI overrides use the same paths as the file, e.g. `teal --font.size=14`.
+Use TOML arrays for font fallbacks, asymmetric padding and cursor trail pairs.
 
 ```toml
 include = ["?local.toml"]
 
 [font]
 size = 12
+family = ["Iosevka", "JetBrains Mono"]
+
+[window.padding]
+x = [4, 8]
 
 [keys]
 "alt+v" = { action = "pane.split", direction = "right" }

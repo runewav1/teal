@@ -217,6 +217,12 @@ macro_rules! config_enum {
                 f.write_str(self.as_str())
             }
         }
+        impl $crate::config::codec::Field for $name {
+            fn read(v:&toml_edit::Value,_:&std::path::Path)->anyhow::Result<Self>{
+                Ok(Self::parse($crate::config::codec::mode(v)?)?)
+            }
+            fn write(&self)->Option<toml_edit::Value>{Some($crate::config::codec::named(self.as_str()))}
+        }
     };
 }
 pub(crate) use config_enum;
@@ -242,6 +248,15 @@ macro_rules! flags_struct {
         impl Default for $name {
             fn default() -> Self {
                 Self { $( $field: $default, )+ }
+            }
+        }
+
+        impl $crate::config::codec::Field for $name {
+            fn read(v:&toml_edit::Value,_:&std::path::Path)->anyhow::Result<Self>{
+                Ok(Self::parse($crate::config::codec::mode(v)?)?)
+            }
+            fn write(&self)->Option<toml_edit::Value>{
+                Some([$(if self.$field {$text} else {concat!("no-", $text)}),+].join(",").into())
             }
         }
 

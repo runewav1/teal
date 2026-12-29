@@ -1,7 +1,7 @@
 //! `+config show`.
 //!
 //! Ports `src/cli/show_config.zig` and drives the config formatter in
-//! `src/config/formatter.rs`.
+//! `src/config/toml.rs`.
 //!
 //! # Divergence from Ghostty
 //!
@@ -16,7 +16,7 @@
 use anyhow::Result;
 
 use crate::config::Config;
-use crate::config::formatter::Mode;
+use crate::config::toml::Mode;
 
 use super::args;
 

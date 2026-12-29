@@ -1,4 +1,4 @@
-//! TOML document paths map to the same value validators used by themes and CLI overrides.
+//! TOML schema shared by configuration files, effective output and CLI overrides.
 
 use std::path::Path;
 
@@ -6,179 +6,207 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike, Value};
 
-use super::{Config, Entry, Origin, Phase, file, formatter};
+use super::{Config, Origin, codec::Field, file};
 use crate::input::{
     binding::{Action, Set},
     pane::PaneAction,
 };
 
-// Keep external names independent of the spelling used by Ghostty theme files.
+/// Which fields the formatter emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Emit only fields whose formatted value differs from the defaults.
+    ChangesOnly,
+    /// Emit every set field, including defaults.
+    All,
+}
+
+fn binding_trigger(trigger: &str, leaf: &crate::input::binding::Leaf) -> String {
+    let mut out = String::new();
+    if leaf.flags.all {
+        out.push_str("all:");
+    }
+    if leaf.flags.global {
+        out.push_str("global:");
+    }
+    if !leaf.flags.consumed {
+        out.push_str("unconsumed:");
+    }
+    if leaf.flags.local {
+        out.push_str("local:");
+    }
+    if leaf.flags.performable {
+        out.push_str("performable:");
+    }
+    out.push_str(trigger);
+    out
+}
+
+// Each path addresses the application field itself. The field's Rust type
+// supplies both directions of the TOML conversion.
 macro_rules! settings {
-    ($($section:literal => { $($name:ident: $key:literal),* $(,)? }),* $(,)?) => {
-        const SETTINGS: &[(&str, &str)] = &[
-            ("include", "config-file"),
-            $($( (concat!($section, ".", stringify!($name)), $key), )*)*
-        ];
+    ($($section:literal => { $($name:ident: $($field:ident).+),* $(,)? }),* $(,)?) => {
+        const PATHS: &[&str] = &[$($(concat!($section, ".", stringify!($name)),)*)*];
+        impl Config {
+            fn assign(&mut self, path: &str, value: &Value, base: &Path) -> Result<()> {
+                match path {
+                    $($(concat!($section, ".", stringify!($name)) => self.$($field).+ = Field::read(value, base)?,)*)*
+                    _ => bail!("unknown field"),
+                }
+                Ok(())
+            }
+            pub(crate) fn setting(&self, path: &str) -> Option<Value> {
+                match path {
+                    "ssh.authorization_lifetime" if self.app.ssh_authorization_lifetime.is_none() => Some("never".into()),
+                    $($(concat!($section, ".", stringify!($name)) => self.$($field).+.write(),)*)*
+                    _ => None,
+                }
+            }
+            fn differs(&self, defaults: &Config, path: &str) -> bool {
+                match path {
+                    $($(concat!($section, ".", stringify!($name)) => self.$($field).+ != defaults.$($field).+,)*)*
+                    _ => false,
+                }
+            }
+        }
     };
 }
 
 settings! {
-    "ui" => { font: "ui:font-family" },
-    "input" => { remap: "key-remap", send: "input" },
+    "input" => { remap: key_remap, send: input },
     "appearance" => {
-        theme: "theme", opacity: "background-opacity", blur: "background-blur",
-        blur_unfocused: "background-blur-unfocused", cell_opacity: "background-opacity-cells",
-        faint_opacity: "faint-opacity", contrast: "minimum-contrast", blending: "alpha-blending",
+        theme: theme, opacity: background_opacity, blur: background_blur,
+        blur_unfocused: background_blur_unfocused, cell_opacity: background.opacity_cells,
+        faint_opacity: faint_opacity, contrast: terminal.minimum_contrast, blending: font.alpha_blending,
     },
     "appearance.image" => {
-        path: "background-image", opacity: "background-image-opacity",
-        position: "background-image-position", fit: "background-image-fit", repeat: "background-image-repeat",
+        path: background.image, opacity: background.image_opacity,
+        position: background.image_position, fit: background.image_fit, repeat: background.image_repeat,
     },
     "colors" => {
-        background: "background", foreground: "foreground", bold: "bold-color",
-        selection_background: "selection-background", selection_foreground: "selection-foreground",
-        palette: "palette", generate: "palette-generate", harmonious: "palette-harmonious",
+        background: colors.background, foreground: colors.foreground, bold: colors.bold_color,
+        selection_background: colors.selection_background, selection_foreground: colors.selection_foreground,
+        palette: colors.palette, generate: palette_generate, harmonious: palette_harmonious,
     },
     "search" => {
-        foreground: "search-foreground", background: "search-background",
-        selected_foreground: "search-selected-foreground", selected_background: "search-selected-background",
+        foreground: terminal.search_foreground, background: terminal.search_background,
+        selected_foreground: terminal.search_selected_foreground, selected_background: terminal.search_selected_background,
     },
     "font" => {
-        family: "font-family", size: "font-size", ligatures: "font-ligatures", style: "font-style",
-        bold: "font-family-bold", italic: "font-family-italic", bold_italic: "font-family-bold-italic",
-        bold_style: "font-style-bold", italic_style: "font-style-italic", bold_italic_style: "font-style-bold-italic",
-        features: "font-feature", variations: "font-variation", bold_variations: "font-variation-bold",
-        italic_variations: "font-variation-italic", bold_italic_variations: "font-variation-bold-italic",
-        synthetic_style: "font-synthetic-style", thicken: "font-thicken", strength: "font-thicken-strength",
-        codepoints: "font-codepoint-map", shaping_break: "font-shaping-break",
-        freetype: "freetype-load-flags", grapheme_width: "grapheme-width-method",
+        family: font.family, size: font.size, ligatures: font.ligatures, style: font.style,
+        bold: font.family_bold, italic: font.family_italic, bold_italic: font.family_bold_italic,
+        bold_style: font.style_bold, italic_style: font.style_italic, bold_italic_style: font.style_bold_italic,
+        features: font.feature, variations: font.variation, bold_variations: font.variation_bold,
+        italic_variations: font.variation_italic, bold_italic_variations: font.variation_bold_italic,
+        synthetic_style: font.synthetic_style, thicken: font.thicken, strength: font.thicken_strength,
+        codepoints: font.codepoint_map, shaping_break: font.shaping_break,
+        freetype: font.freetype_load_flags, grapheme_width: font.grapheme_width_method,
     },
     "font.adjust" => {
-        cell_width: "adjust-cell-width", cell_height: "adjust-cell-height", baseline: "adjust-font-baseline",
-        underline_position: "adjust-underline-position", underline_thickness: "adjust-underline-thickness",
-        strikethrough_position: "adjust-strikethrough-position", strikethrough_thickness: "adjust-strikethrough-thickness",
-        overline_position: "adjust-overline-position", overline_thickness: "adjust-overline-thickness",
-        cursor_thickness: "adjust-cursor-thickness", cursor_height: "adjust-cursor-height",
-        box_thickness: "adjust-box-thickness", icon_height: "adjust-icon-height",
+        cell_width: font.adjust_cell_width, cell_height: font.adjust_cell_height, baseline: font.adjust_font_baseline,
+        underline_position: font.adjust_underline_position, underline_thickness: font.adjust_underline_thickness,
+        strikethrough_position: font.adjust_strikethrough_position, strikethrough_thickness: font.adjust_strikethrough_thickness,
+        overline_position: font.adjust_overline_position, overline_thickness: font.adjust_overline_thickness,
+        cursor_thickness: font.adjust_cursor_thickness, cursor_height: font.adjust_cursor_height,
+        box_thickness: font.adjust_box_thickness, icon_height: font.adjust_icon_height,
     },
     "window" => {
-        title: "title", width: "window-width", height: "window-height", decoration: "window-decoration",
-        shadow: "window-shadow", corners: "window-corners", theme: "window-theme", save_state: "window-save-state",
-        inherit_font_size: "window-inherit-font-size", inherit_cwd: "window-inherit-working-directory",
-        vsync: "window-vsync", title_font: "window-title-font-family", subtitle: "window-subtitle",
-        colorspace: "window-colorspace", x: "window-position-x", y: "window-position-y",
-        step_resize: "window-step-resize", titlebar_background: "window-titlebar-background",
-        titlebar_foreground: "window-titlebar-foreground", drag_handle: "drag-handle",
-        resize_overlay: "resize-overlay", overlay_position: "resize-overlay-position",
-        overlay_duration: "resize-overlay-duration", maximize: "maximize", fullscreen: "fullscreen",
+        title: window.title, width: window.width, height: window.height, decoration: window.decorations,
+        shadow: window.shadow, corners: window.corners, theme: window.theme, save_state: window.save_state,
+        inherit_font_size: window.inherit_font_size, inherit_cwd: window.inherit_working_directory,
+        vsync: window.vsync, title_font: window.title_font_family, subtitle: window.subtitle,
+        colorspace: window.colorspace, x: window.position_x, y: window.position_y,
+        step_resize: window.step_resize, titlebar_background: window.titlebar_background,
+        titlebar_foreground: window.titlebar_foreground, drag_handle: window.drag_handle,
+        resize_overlay: window.resize_overlay, overlay_position: window.resize_overlay_position,
+        overlay_duration: window.resize_overlay_duration, maximize: window.maximize, fullscreen: window.fullscreen,
     },
     "window.padding" => {
-        x: "window-padding-x", y: "window-padding-y", balance: "window-padding-balance", color: "window-padding-color",
+        x: window.padding_x, y: window.padding_y, balance: window.padding_balance, color: window.padding_color,
     },
-    "tab" => { inherit_cwd: "tab-inherit-working-directory", position: "window-new-tab-position", bar: "window-show-tab-bar" },
+    "tab" => { inherit_cwd: window.tab_inherit_working_directory, position: window.new_tab_position, bar: window.show_tab_bar },
     "pane" => {
-        gap: "pane:gap", outer_gap: "pane:outer-gap", radius: "pane:corner-radius",
-        focus_follows_mouse: "pane:focus-follows-mouse", animation: "pane:animation-speed",
-        swap_duration: "pane:swap-duration", unfocused_opacity: "pane:unfocused-opacity",
-        unfocused_fill: "pane:unfocused-fill", divider: "pane:divider-color",
-        preserve_zoom: "pane:preserve-zoom", inherit_cwd: "split-inherit-working-directory",
+        gap: background.pane_gap, outer_gap: background.pane_outer_gap, radius: background.pane_corner_radius,
+        focus_follows_mouse: window.focus_follows_mouse, animation: window.pane_animation_speed,
+        swap_duration: window.pane_swap_duration, unfocused_opacity: background.unfocused_split_opacity,
+        unfocused_fill: background.unfocused_split_fill, divider: background.split_divider_color,
+        preserve_zoom: background.split_preserve_zoom, inherit_cwd: window.split_inherit_working_directory,
     },
-    "pane.border" => { width: "pane:border-width", color: "pane:border-color", focused: "pane:focus-border-color" },
-    "pane.float" => { opacity: "pane:float-opacity", blur: "pane:float-blur", radius: "pane:float-corner-radius" },
-    "zoom" => { scroll: "zoom:scroll-to-zoom", step: "zoom:step", duration: "zoom:duration" },
+    "pane.border" => { width: background.border_width, color: background.border_color, focused: background.focus_border_color },
+    "pane.float" => { opacity: background.floating_pane_opacity, blur: background.floating_pane_blur, radius: background.floating_pane_corner_radius },
+    "zoom" => { scroll: mouse.scroll_to_zoom, step: mouse.scroll_zoom_step, duration: window.pane_zoom_duration },
     "cursor" => {
-        style: "cursor-style", blink: "cursor-style-blink", opacity: "cursor-opacity",
-        color: "cursor-color", text: "cursor-text", click_to_move: "cursor-click-to-move",
+        style: cursor.style, blink: cursor.blink, opacity: cursor.opacity,
+        color: colors.cursor_color, text: colors.cursor_text, click_to_move: cursor.click_to_move,
     },
     "cursor.trail" => {
-        stationary: "cursor-trail:stationary", decay: "cursor-trail:decay",
-        threshold: "cursor-trail:start-threshold", color: "cursor-trail:color", hopping: "cursor-trail:terminal-hopping",
+        stationary: cursor.trail.stationary, decay: cursor.trail.decay,
+        threshold: cursor.trail.start_threshold, color: cursor.trail.color, hopping: cursor.trail.terminal_hopping,
     },
     "mouse" => {
-        hide_while_typing: "mouse-hide-while-typing", scroll_multiplier: "mouse-scroll-multiplier",
-        shift_capture: "mouse-shift-capture", reporting: "mouse-reporting", image_click: "image-click",
-        click_interval: "click-repeat-interval", right_click: "right-click-action", middle_click: "middle-click-action",
+        hide_while_typing: mouse.hide_while_typing, scroll_multiplier: mouse.scroll_multiplier,
+        shift_capture: terminal.mouse_shift_capture, reporting: terminal.mouse_reporting, image_click: terminal.image_click,
+        click_interval: terminal.click_repeat_interval, right_click: terminal.right_click_action, middle_click: terminal.middle_click_action,
     },
     "scrollback" => {
-        pixel_scroll: "scrollback:pixel-scroll", lines: "scrollback-limit-lines", bytes: "scrollback-limit-bytes",
-        compression: "scrollback-compression", scrollbar: "scrollbar", to_bottom: "scroll-to-bottom",
+        pixel_scroll: mouse.pixel_scroll, lines: terminal.scrollback_limit_lines, bytes: terminal.scrollback_limit_bytes,
+        compression: terminal.scrollback_compression, scrollbar: terminal.scrollbar, to_bottom: terminal.scroll_to_bottom,
     },
     "clipboard" => {
-        read: "clipboard-read", write: "clipboard-write", write_limit: "clipboard-write-limit-bytes",
-        trim: "clipboard-trim-trailing-spaces", paste_protection: "clipboard-paste-protection",
-        bracketed_safe: "clipboard-paste-bracketed-safe", copy_on_select: "copy-on-select", codepoints: "clipboard-codepoint-map",
+        read: terminal.clipboard_read, write: terminal.clipboard_write, write_limit: terminal.clipboard_write_limit_bytes,
+        trim: terminal.clipboard_trim_trailing_spaces, paste_protection: terminal.clipboard_paste_protection,
+        bracketed_safe: terminal.clipboard_paste_bracketed_safe, copy_on_select: terminal.copy_on_select, codepoints: font.clipboard_codepoint_map,
     },
-    "selection" => { clear_on_typing: "selection-clear-on-typing", clear_on_copy: "selection-clear-on-copy", word_chars: "selection-word-chars" },
+    "selection" => { clear_on_typing: terminal.selection_clear_on_typing, clear_on_copy: terminal.selection_clear_on_copy, word_chars: terminal.selection_word_chars },
     "terminal" => {
-        cwd: "working-directory", command: "command", initial_command: "initial-command", env: "env",
-        term: "term", integration: "shell-integration", features: "shell-integration-features",
-        title_report: "title-report", image_storage: "image-storage-limit", color_report: "osc-color-report-format",
-        progress: "progress-style", wait_after_command: "wait-after-command", abnormal_exit: "abnormal-command-exit-runtime",
-        enquiry_response: "enquiry-response", allow_kam: "vt-kam-allowed", allow_resize: "vt-window-resize-allowed",
-        checksum_report: "vt-xt-checksum-report", checksum_extension: "vt-xt-checksum-extension",
+        cwd: app.working_directory, command: app.command, initial_command: app.initial_command, env: app.env,
+        term: terminal.term, integration: app.shell_integration, features: app.shell_integration_features,
+        title_report: terminal.title_report, image_storage: terminal.image_storage_limit, color_report: terminal.osc_color_report_format,
+        progress: terminal.progress_style, wait_after_command: terminal.wait_after_command, abnormal_exit: terminal.abnormal_command_exit_runtime,
+        enquiry_response: terminal.enquiry_response, allow_kam: terminal.vt_kam_allowed, allow_resize: terminal.vt_window_resize_allowed,
+        checksum_report: terminal.vt_xt_checksum_report, checksum_extension: terminal.vt_xt_checksum_extension,
     },
-    "links" => { rules: "link", url: "link-url", osc8: "link-osc8", previews: "link-previews" },
-    "ssh" => { auth: "ssh-auth", backend: "ssh-backend", authorization_lifetime: "ssh-authorization-lifetime" },
+    "links" => { url: link_url, osc8: link_osc8, previews: link_previews },
+    "ssh" => { auth: app.ssh_auth, backend: app.ssh_backend, authorization_lifetime: app.ssh_authorization_lifetime },
     "app" => {
-        editor: "editor", language: "language", class: "class", x11_instance: "x11-instance-name",
-        notifications: "app-notifications", desktop_notifications: "desktop-notifications",
-        auto_update: "auto-update", update_channel: "auto-update-channel",
-        confirm_close: "confirm-close-surface", quit_on_close: "quit-after-last-window-closed",
-        quit_delay: "quit-after-last-window-closed-delay", initial_window: "initial-window",
-        undo_timeout: "undo-timeout", async_backend: "async-backend", default_files: "config-default-files",
-        shaders: "custom-shader", shader_animation: "custom-shader-animation",
+        editor: app.editor, language: app.language, class: app.class, x11_instance: app.x11_instance_name,
+        notifications: app.app_notifications, desktop_notifications: terminal.desktop_notifications,
+        auto_update: app.auto_update, update_channel: app.auto_update_channel,
+        confirm_close: app.confirm_close_surface, quit_on_close: app.quit_after_last_window_closed,
+        quit_delay: app.quit_after_last_window_closed_delay, initial_window: app.initial_window,
+        undo_timeout: app.undo_timeout, async_backend: platform.async_backend, default_files: app.config_default_files,
+        shaders: app.custom_shader, shader_animation: app.custom_shader_animation,
     },
-    "notify" => { on_finish: "notify-on-command-finish", action: "notify-on-command-finish-action", after: "notify-on-command-finish-after" },
-    "bell" => { features: "bell-features", path: "bell-audio-path", volume: "bell-audio-volume" },
+    "notify" => { on_finish: app.notify_on_command_finish, action: app.notify_on_command_finish_action, after: app.notify_on_command_finish_after },
+    "bell" => { features: app.bell_features, path: app.bell_audio_path, volume: app.bell_audio_volume },
     "quick" => {
-        position: "quick-terminal-position", size: "quick-terminal-size", screen: "quick-terminal-screen",
-        duration: "quick-terminal-animation-duration", autohide: "quick-terminal-autohide",
-        space: "quick-terminal-space-behavior", keyboard: "quick-terminal-keyboard-interactivity",
+        position: quick_terminal.position, size: quick_terminal.size, screen: quick_terminal.screen,
+        duration: quick_terminal.animation_duration, autohide: quick_terminal.autohide,
+        space: quick_terminal.space_behavior, keyboard: quick_terminal.keyboard_interactivity,
     },
     "linux" => {
-        cgroup: "linux-cgroup", memory_limit: "linux-cgroup-memory-limit", process_limit: "linux-cgroup-processes-limit",
-        hard_fail: "linux-cgroup-hard-fail",
+        cgroup: platform.linux_cgroup, memory_limit: platform.linux_cgroup_memory_limit, process_limit: platform.linux_cgroup_processes_limit,
+        hard_fail: platform.linux_cgroup_hard_fail,
     },
     "gtk" => {
-        opengl_debug: "gtk-opengl-debug", single_instance: "gtk-single-instance", titlebar: "gtk-titlebar",
-        tabs_location: "gtk-tabs-location", tabs_inverted: "gtk-tabs-inverted",
-        hide_maximized: "gtk-titlebar-hide-when-maximized", toolbar_style: "gtk-toolbar-style",
-        titlebar_style: "gtk-titlebar-style", wide_tabs: "gtk-wide-tabs", horizontal_scroll: "gtk-horizontal-tab-scroll",
-        css: "gtk-custom-css", quick_layer: "gtk-quick-terminal-layer", quick_namespace: "gtk-quick-terminal-namespace",
+        opengl_debug: platform.gtk_opengl_debug, single_instance: platform.gtk_single_instance, titlebar: platform.gtk_titlebar,
+        tabs_location: platform.gtk_tabs_location, tabs_inverted: platform.gtk_tabs_inverted,
+        hide_maximized: platform.gtk_titlebar_hide_when_maximized, toolbar_style: platform.gtk_toolbar_style,
+        titlebar_style: platform.gtk_titlebar_style, wide_tabs: platform.gtk_wide_tabs, horizontal_scroll: platform.gtk_horizontal_tab_scroll,
+        css: platform.gtk_custom_css, quick_layer: quick_terminal.gtk_layer, quick_namespace: quick_terminal.gtk_namespace,
     },
     "macos" => {
-        fullscreen: "macos-non-native-fullscreen", buttons: "macos-window-buttons", titlebar_style: "macos-titlebar-style",
-        proxy_icon: "macos-titlebar-proxy-icon", dock_drop: "macos-dock-drop-behavior", option_as_alt: "macos-option-as-alt",
-        shadow: "macos-window-shadow", hidden: "macos-hidden", secure_input: "macos-auto-secure-input",
-        secure_indicator: "macos-secure-input-indication", applescript: "macos-applescript", icon: "macos-icon",
-        custom_icon: "macos-custom-icon", icon_frame: "macos-icon-frame", icon_ghost: "macos-icon-ghost-color",
-        icon_screen: "macos-icon-screen-color", shortcuts: "macos-shortcuts",
+        fullscreen: platform.macos_non_native_fullscreen, buttons: platform.macos_window_buttons, titlebar_style: platform.macos_titlebar_style,
+        proxy_icon: platform.macos_titlebar_proxy_icon, dock_drop: platform.macos_dock_drop_behavior, option_as_alt: platform.macos_option_as_alt,
+        shadow: platform.macos_window_shadow, hidden: platform.macos_hidden, secure_input: platform.macos_auto_secure_input,
+        secure_indicator: platform.macos_secure_input_indication, applescript: platform.macos_applescript, icon: platform.macos_icon,
+        custom_icon: platform.macos_custom_icon, icon_frame: platform.macos_icon_frame, icon_ghost: platform.macos_icon_ghost_color,
+        icon_screen: platform.macos_icon_screen_color, shortcuts: platform.macos_shortcuts,
     },
 }
 
-pub(crate) fn field(path: &str) -> Option<&'static str> {
-    SETTINGS
-        .iter()
-        .find(|(name, _)| *name == path)
-        .map(|(_, key)| *key)
-}
-
-fn output_value(raw: &str) -> Value {
-    if let Ok(b) = raw.parse::<bool>() {
-        return b.into();
-    }
-    if let Ok(n) = raw.parse::<i64>()
-        && n.to_string() == raw
-    {
-        return n.into();
-    }
-    if let Ok(n) = raw.parse::<f64>()
-        && n.is_finite()
-        && n.to_string() == raw
-    {
-        return n.into();
-    }
-    super::value::unquote(raw).into()
+pub(crate) fn known(path: &str) -> bool {
+    path == "include" || PATHS.contains(&path)
 }
 
 pub(crate) fn keys(config: &Config) -> Table {
@@ -200,10 +228,7 @@ pub(crate) fn keys(config: &Config) -> Table {
                     }
                     action => Value::from(action.to_string()),
                 };
-                table.insert(
-                    &formatter::binding_trigger(&trigger, leaf),
-                    Item::Value(value),
-                );
+                table.insert(&binding_trigger(&trigger, leaf), Item::Value(value));
             }
         }
     }
@@ -213,21 +238,28 @@ pub(crate) fn keys(config: &Config) -> Table {
     table
 }
 
-pub(crate) fn format(config: &Config, defaults: &Config, mode: formatter::Mode) -> DocumentMut {
+pub(crate) fn format(config: &Config, defaults: &Config, mode: Mode) -> DocumentMut {
     let mut doc = DocumentMut::new();
-    let formatted = formatter::format_with(config, defaults, mode);
-    let mut fields = std::collections::HashMap::<_, Vec<Value>>::new();
-    for line in formatted.lines() {
-        if let Some((key, raw)) = line.split_once(" = ")
-            && key != "keybind"
-        {
-            fields.entry(key).or_default().push(output_value(raw));
+    for &path in PATHS {
+        if mode == Mode::ChangesOnly && !config.differs(defaults, path) {
+            continue;
         }
-    }
-    for &(path, key) in SETTINGS {
-        let Some(mut values) = fields.remove(key) else {
+        let Some(mut value) = config.setting(path) else {
             continue;
         };
+        if mode == Mode::ChangesOnly && path == "colors.palette" {
+            let palette = &config.colors.palette;
+            value = Value::Array(
+                value
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| palette.mask.is_set(*i as u8))
+                    .map(|(_, v)| v.clone())
+                    .collect(),
+            );
+        }
         let (section, name) = path.rsplit_once('.').unwrap_or(("", path));
         let mut table = doc.as_table_mut();
         for part in section.split('.').filter(|s| !s.is_empty()) {
@@ -237,15 +269,10 @@ pub(crate) fn format(config: &Config, defaults: &Config, mode: formatter::Mode) 
                 .as_table_mut()
                 .unwrap();
         }
-        let value = if values.len() == 1 {
-            values.pop().unwrap()
-        } else {
-            Value::Array(values.into_iter().collect())
-        };
         table.insert(name, Item::Value(value));
     }
     let mut bindings = keys(config);
-    if mode == formatter::Mode::ChangesOnly {
+    if mode == Mode::ChangesOnly {
         let original = keys(defaults);
         for (trigger, _) in original.iter() {
             if !bindings.contains_key(trigger)
@@ -268,57 +295,86 @@ pub(crate) fn format(config: &Config, defaults: &Config, mode: formatter::Mode) 
     doc
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Binding {
-    trigger: String,
-    action: Action,
-}
-
-impl Binding {
-    fn parse(trigger: &str, value: &Value) -> Result<Self> {
-        let action = if let Some(name) = value.as_str() {
-            Action::parse(name)?
-        } else {
-            let table = value
-                .as_inline_table()
-                .context("expected an action name or inline table")?;
-            match table.get("action").and_then(Value::as_str) {
-                Some("script.run") => {
-                    let name = table
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .context("script.run requires name")?;
-                    ensure!(
-                        table.len() == 2 && crate::user_actions::valid_name(name),
-                        "invalid script.run arguments"
-                    );
-                    Action::RunAction(name.into())
-                }
-                _ => Action::Pane(PaneAction::deserialize(value.clone().into_deserializer())?),
+fn action(value: &Value) -> Result<Action> {
+    let action = if let Some(name) = value.as_str() {
+        Action::parse(name)?
+    } else {
+        let table = value
+            .as_inline_table()
+            .context("expected an action name or inline table")?;
+        match table.get("action").and_then(Value::as_str) {
+            Some("script.run") => {
+                let name = table
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .context("script.run requires name")?;
+                ensure!(
+                    table.len() == 2 && crate::user_actions::valid_name(name),
+                    "invalid script.run arguments"
+                );
+                Action::RunAction(name.into())
             }
-        };
-        Ok(Self {
-            trigger: trigger.into(),
-            action,
-        })
-    }
-
-    pub(super) fn apply(&self, set: &mut Set) -> Result<(), crate::input::binding::Error> {
-        set.bind(&self.trigger, self.action.clone())
-    }
-}
-
-fn scalar(value: &Value) -> Result<String> {
-    match value {
-        Value::String(s) => Ok(s.value().clone()),
-        Value::Boolean(v) => Ok(v.value().to_string()),
-        Value::Integer(v) => Ok(v.value().to_string()),
-        Value::Float(v) if v.value().is_finite() => Ok(v.value().to_string()),
-        _ => bail!("expected a string, boolean or finite number"),
-    }
+            _ => Action::Pane(PaneAction::deserialize(value.clone().into_deserializer())?),
+        }
+    };
+    Ok(action)
 }
 
 impl Config {
+    pub(super) fn set_value(&mut self, path: &str, v: &Value, base: &Path) -> Result<()> {
+        use super::{value::Duration, window};
+        match path {
+            "include" => self
+                .includes
+                .extend(Vec::<super::path::PathValue>::read(v, base)?),
+            "appearance.theme" => {
+                self.assign(path, v, base)?;
+                self.reset_theme();
+            }
+            "colors.background" | "colors.foreground" => {
+                self.assign(path, v, base)?;
+                self.explicit_background |= path == "colors.background";
+                self.explicit_foreground |= path == "colors.foreground";
+            }
+            "ssh.authorization_lifetime" => {
+                self.app.ssh_authorization_lifetime = if v.as_str() == Some("never") {
+                    None
+                } else {
+                    let duration = Duration::read(v, base)?;
+                    ensure!(
+                        duration.as_millis() >= 60_000,
+                        "expected at least one minute"
+                    );
+                    Some(duration)
+                }
+            }
+            "cursor.trail.stationary" if v.is_integer() => {
+                self.cursor.trail.stationary = Duration::from_millis(u64::read(v, base)?);
+            }
+            "zoom.step" => {
+                let step = f32::read(v, base)?;
+                ensure!((0.05..=4.0).contains(&step), "expected 0.05 to 4");
+                self.mouse.scroll_zoom_step = step;
+            }
+            "pane.swap_duration" | "zoom.duration" => {
+                let duration = window::pane_motion_duration(Duration::read(v, base)?);
+                if path == "pane.swap_duration" {
+                    self.window.pane_swap_duration = duration
+                } else {
+                    self.window.pane_zoom_duration = duration
+                }
+            }
+            "pane.border.width" => self.background.border_width = u32::read(v, base)?.min(32),
+            "pane.float.blur" => self.background.floating_pane_blur = u32::read(v, base)?.min(32),
+            "pane.radius" => self.background.pane_corner_radius = f64::read(v, base)?.max(0.0),
+            "pane.float.radius" => {
+                self.background.floating_pane_corner_radius = f64::read(v, base)?.max(0.0)
+            }
+            _ => self.assign(path, v, base)?,
+        }
+        Ok(())
+    }
+
     pub fn load_toml(&mut self, source: &str, path: &Path) {
         let source = file::strip_bom(source);
         let origin = |offset: usize| Origin {
@@ -330,7 +386,12 @@ impl Config {
                 + 1,
         };
         match Document::parse(source) {
-            Ok(doc) => self.table(doc.as_table(), "", &origin),
+            Ok(doc) => self.table(
+                doc.as_table(),
+                "",
+                path.parent().unwrap_or(Path::new(".")),
+                &origin,
+            ),
             Err(err) => self.push_diagnostic(
                 Some(origin(err.span().map_or(0, |s| s.start))),
                 "TOML",
@@ -339,101 +400,42 @@ impl Config {
         }
     }
 
-    fn table(&mut self, table: &dyn TableLike, prefix: &str, origin: &impl Fn(usize) -> Origin) {
+    fn table(
+        &mut self,
+        table: &dyn TableLike,
+        prefix: &str,
+        base: &Path,
+        origin: &impl Fn(usize) -> Origin,
+    ) {
         for (key, item) in table.iter() {
             let path = if prefix.is_empty() {
                 key.into()
             } else {
                 format!("{prefix}.{key}")
             };
-            let location = origin(item.span().map_or(0, |s| s.start));
+            let location = || origin(item.span().map_or(0, |s| s.start));
             if prefix != "keys"
                 && let Some(child) = item.as_table_like()
             {
                 let section = format!("{path}.");
-                if path == "keys" || SETTINGS.iter().any(|(name, _)| name.starts_with(&section)) {
-                    self.table(child, &path, origin);
+                if path == "keys" || PATHS.iter().any(|name| name.starts_with(&section)) {
+                    self.table(child, &path, base, origin);
                 } else {
-                    self.push_diagnostic(Some(location), &path, "unknown section");
+                    self.push_diagnostic(Some(location()), &path, "unknown section");
                 }
                 continue;
             }
-            if let Err(err) = self.toml_setting(&path, key, prefix, item, &location) {
-                self.push_diagnostic(Some(location), &path, err.to_string());
+            let result = match item.as_value() {
+                Some(value) if prefix == "keys" => {
+                    action(value).and_then(|action| Ok(self.keybinds.set.bind(key, action)?))
+                }
+                Some(value) => self.set_value(&path, value, base),
+                None => Err(anyhow::anyhow!("expected a value")),
+            };
+            if let Err(err) = result {
+                self.push_diagnostic(Some(location()), &path, err.to_string());
             }
         }
-    }
-
-    fn toml_setting(
-        &mut self,
-        path: &str,
-        key: &str,
-        prefix: &str,
-        item: &Item,
-        origin: &Origin,
-    ) -> Result<()> {
-        let value = item.as_value().context("expected a value")?;
-        let mut entry = Entry {
-            key: String::new(),
-            value: None,
-            binding: None,
-            origin: Some(origin.clone()),
-            phase: Phase::Config,
-            condition: None,
-        };
-        if prefix == "keys" {
-            entry.key = "keybind".into();
-            entry.binding = Some(Box::new(Binding::parse(key, value)?));
-            return self.record_toml(entry);
-        }
-        entry.key = field(path).context("unknown field")?.into();
-        if let Some(array) = value.as_array() {
-            let values = array.iter().map(scalar).collect::<Result<Vec<_>>>()?;
-            match path {
-                "cursor.trail.decay" | "cursor.trail.threshold" => {
-                    entry.value = Some(values.join(" "))
-                }
-                "window.padding.x" | "window.padding.y" => entry.value = Some(values.join(",")),
-                "include"
-                | "input.remap"
-                | "input.send"
-                | "links.rules"
-                | "font.family"
-                | "font.bold"
-                | "font.italic"
-                | "font.bold_italic"
-                | "font.features"
-                | "font.variations"
-                | "font.bold_variations"
-                | "font.italic_variations"
-                | "font.bold_italic_variations"
-                | "font.codepoints"
-                | "clipboard.codepoints"
-                | "colors.palette"
-                | "terminal.env"
-                | "app.shaders"
-                | "gtk.css" => {
-                    for value in values {
-                        entry.value = Some(value);
-                        self.record_toml(entry.clone())?;
-                    }
-                    return Ok(());
-                }
-                _ => bail!("expected a scalar"),
-            }
-        } else {
-            entry.value = Some(scalar(value)?);
-        }
-        self.record_toml(entry)
-    }
-
-    fn record_toml(&mut self, entry: Entry) -> Result<()> {
-        self.apply_entry(&entry, true)
-            .map_err(|err| anyhow::anyhow!(err.message()))?;
-        if !matches!(entry.key.as_str(), "theme" | "config-file") {
-            self.replay.push(entry);
-        }
-        Ok(())
     }
 }
 
@@ -464,7 +466,7 @@ mod tests {
             "{:?}",
             config.diagnostics()
         );
-        for mode in [formatter::Mode::All, formatter::Mode::ChangesOnly] {
+        for mode in [Mode::All, Mode::ChangesOnly] {
             let output = format(&config, &defaults, mode).to_string();
             let mut copy = Config::default();
             copy.load_toml(&output, Path::new("copy.toml"));
@@ -473,6 +475,13 @@ mod tests {
             assert_eq!(keys(&copy).to_string(), keys(&config).to_string());
             assert_eq!(copy.font.family.0, ["First", "Second"]);
             assert_eq!(copy.font.size, 15.0);
+            for &path in PATHS {
+                assert_eq!(
+                    copy.setting(path).map(|v| v.to_string()),
+                    config.setting(path).map(|v| v.to_string()),
+                    "{path}"
+                );
+            }
         }
     }
 
@@ -480,6 +489,13 @@ mod tests {
     fn rejects_flat_fields_bad_types_and_duplicate_keys() {
         for source in [
             "font-size = 12",
+            "font.size = '12'",
+            "font.ligatures = 1",
+            "font.family = [true]",
+            "cursor.trail.decay = [0.1]",
+            "zoom.step = 0",
+            "ssh.authorization_lifetime = '2s'",
+            "pane.radius = inf",
             "font.size = [12]",
             "font.size = 12\nfont.size = 15",
             "[keys]\na = {action='pane.float', direction='up'}",
@@ -489,6 +505,77 @@ mod tests {
             config.load_toml(source, Path::new("config.toml"));
             assert!(!config.diagnostics().is_empty(), "{source}");
         }
+    }
+
+    #[test]
+    fn cli_and_files_share_the_same_typed_fields() {
+        let mut config = Config::default();
+        config.load_cli_args([
+            "--font.size=15",
+            "--font.ligatures",
+            "--pane.float.opacity=0.25",
+            "--window.corners=round",
+        ]);
+        assert!(
+            config.diagnostics().is_empty(),
+            "{:?}",
+            config.diagnostics()
+        );
+        assert_eq!(config.font.size, 15.0);
+        assert!(config.font.ligatures);
+        assert_eq!(config.background.floating_pane_opacity, Some(0.25));
+        assert_eq!(config.window.corners.as_str(), "round");
+        for key in [
+            "font-size",
+            "pane:float-opacity",
+            "floating-pane-opacity",
+            "scrollback-limit",
+        ] {
+            config.apply_cli_arg(&format!("--{key}=10"));
+        }
+        assert_eq!(config.diagnostics().len(), 4);
+        assert_eq!(config.font.size, 15.0);
+    }
+
+    #[test]
+    fn switching_themes_preserves_explicit_colors_and_replaces_only_inherited_colors() {
+        use super::super::{Color, conditional};
+        let dir = tempfile::tempdir().unwrap();
+        let light = dir.path().join("light");
+        let dark = dir.path().join("dark");
+        std::fs::write(
+            &light,
+            "background = #ffffff\ncursor-color = #123456\npalette = 0=#ffffff\nfont-size = 33\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dark,
+            "background = #000000\npalette = 0=#000000\npalette = 1=#000011\n",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.conditional_state.theme = conditional::Theme::Light;
+        config.load_str(&format!("appearance.theme = 'light:{},dark:{}'\ncolors.background = '#282c34'\ncolors.palette = ['0=#998877']",light.display(),dark.display()),None);
+        config.finalize();
+        assert!(
+            config.diagnostics().is_empty(),
+            "{:?}",
+            config.diagnostics()
+        );
+        assert!(config.colors.cursor_color.is_some());
+        assert_eq!(config.font.size, Config::default().font.size);
+        let dark = config
+            .change_conditional_state(conditional::State {
+                theme: conditional::Theme::Dark,
+                ..config.conditional_state()
+            })
+            .unwrap();
+        for cfg in [&config, &dark] {
+            assert_eq!(cfg.colors.background, Color::from_u32(0x282c34));
+            assert_eq!(cfg.colors.palette.colors[0], Color::from_u32(0x998877));
+        }
+        assert!(dark.colors.cursor_color.is_none());
+        assert_eq!(dark.colors.palette.colors[1], Color::from_u32(0x11));
     }
 
     #[test]

@@ -586,8 +586,8 @@ impl App {
 
         let mut scroller = scroll::Scroller::new(SCROLL_INERTIA);
         scroller.set_multipliers(
-            config.mouse.scroll_multiplier_precise,
-            config.mouse.scroll_multiplier_discrete,
+            config.mouse.scroll_multiplier.precise,
+            config.mouse.scroll_multiplier.discrete,
         );
         let client_side = config.window.decorations.client_side();
         let client_chrome = config.window.decorations.client_chrome();
@@ -729,8 +729,8 @@ impl App {
         }
         self.scroller.cancel();
         self.scroller.set_multipliers(
-            self.config.mouse.scroll_multiplier_precise,
-            self.config.mouse.scroll_multiplier_discrete,
+            self.config.mouse.scroll_multiplier.precise,
+            self.config.mouse.scroll_multiplier.discrete,
         );
         self.wheel_zoom_remainder = 0.0;
         self.refresh_title();

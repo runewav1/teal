@@ -63,12 +63,7 @@ pub fn run(argv: &[&str]) -> Result<u8> {
 }
 
 fn is_known_option(key: &str) -> bool {
-    let mut probe = Config::default();
-    probe.apply_cli_arg(&format!("--{key}"));
-    !probe
-        .diagnostics()
-        .iter()
-        .any(|diagnostic| diagnostic.message == "unknown field")
+    crate::config::toml::known(key)
 }
 
 fn explain_option(target: &str) -> Result<u8> {
@@ -77,8 +72,6 @@ fn explain_option(target: &str) -> Result<u8> {
         None => (target, None),
     };
 
-    // Probe a pristine config so an unknown key is reported as unknown rather
-    // than merely "not set" in the effective config.
     if !is_known_option(key) {
         anyhow::bail!("unknown configuration key `{key}`");
     }
@@ -98,28 +91,9 @@ fn explain_option(target: &str) -> Result<u8> {
         }
     }
 
-    let formatted = crate::config::formatter::format_all(&config);
-    let field =
-        crate::config::toml::field(key).unwrap_or_else(|| crate::config::canonical_key(key));
-    let key_prefix = format!("{field} =");
-    let entries: Vec<&str> = formatted
-        .lines()
-        .filter(|line| {
-            *line == key_prefix
-                || line
-                    .strip_prefix(&key_prefix)
-                    .is_some_and(|rest| rest.starts_with(' '))
-        })
-        .collect();
-
-    if entries.is_empty() {
-        // The option exists but is optional and unset.
-        println!("{key} =");
-        return Ok(0);
-    }
-
-    for entry in entries {
-        println!("{key}{}", &entry[field.len()..]);
+    match config.setting(key) {
+        Some(value) => println!("{key} = {value}"),
+        None => println!("{key} ="),
     }
 
     Ok(0)

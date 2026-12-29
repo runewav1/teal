@@ -483,16 +483,17 @@ mod tests {
             config.app.ssh_authorization_lifetime,
             Some(Duration::from_secs(43200))
         );
-        config.load_str("ssh-authorization-lifetime = 2h\n", None);
+        config.load_str("ssh.authorization_lifetime = '2h'\n", None);
         assert_eq!(
             config.app.ssh_authorization_lifetime,
             Some(Duration::from_secs(7200))
         );
-        config.load_str("ssh-authorization-lifetime = never\n", None);
+        config.load_str("ssh.authorization_lifetime = 'never'\n", None);
         assert_eq!(config.app.ssh_authorization_lifetime, None);
         assert!(
-            crate::config::formatter::format(&config)
-                .contains("ssh-authorization-lifetime = never")
+            config
+                .format_config()
+                .contains("authorization_lifetime = \"never\"")
         );
     }
 
@@ -500,13 +501,13 @@ mod tests {
     fn ssh_auth_defaults_to_auto_and_round_trips() {
         let mut config = crate::config::Config::default();
         assert_eq!(config.app.ssh_auth, SshAuth::Auto);
-        config.load_str("ssh-auth = device\n", None);
+        config.load_str("ssh.auth = 'device'\n", None);
         assert!(config.diagnostics().is_empty());
         assert_eq!(config.app.ssh_auth, SshAuth::Device);
-        assert!(crate::config::formatter::format(&config).contains("ssh-auth = device"));
-        config.load_str("ssh-auth = ssh\n", None);
+        assert!(config.format_config().contains("auth = \"device\""));
+        config.load_str("ssh.auth = 'ssh'\n", None);
         assert_eq!(config.app.ssh_auth, SshAuth::Ssh);
-        config.load_str("ssh-auth =\n", None);
+        config.load_str("ssh.auth = 'auto'\n", None);
         assert_eq!(config.app.ssh_auth, SshAuth::Auto);
     }
 
@@ -514,28 +515,26 @@ mod tests {
     fn ssh_backend_defaults_to_embedded_and_round_trips() {
         let mut config = crate::config::Config::default();
         assert_eq!(config.app.ssh_backend, SshBackend::Embedded);
-        config.load_str("ssh-backend = openssh\n", None);
+        config.load_str("ssh.backend = 'openssh'\n", None);
         assert!(config.diagnostics().is_empty());
         assert_eq!(config.app.ssh_backend, SshBackend::OpenSsh);
-        assert!(crate::config::formatter::format(&config).contains("ssh-backend = openssh"));
-        config.load_str("ssh-backend =\n", None);
+        assert!(config.format_config().contains("backend = \"openssh\""));
+        config.load_str("ssh.backend = 'embedded'\n", None);
         assert_eq!(config.app.ssh_backend, SshBackend::Embedded);
     }
 
     #[test]
-    fn editor_command_round_trips_and_can_be_cleared() {
+    fn editor_command_round_trips() {
         let mut config = crate::config::Config::default();
         let editor = r#""C:\Program Files\Editor\editor.exe" --wait"#;
-        config.load_str(&format!("editor = {editor}\n"), None);
+        config.load_str(&format!("app.editor = '{editor}'\n"), None);
         assert!(config.diagnostics().is_empty());
         assert_eq!(config.app.editor.as_deref(), Some(editor));
 
-        let formatted = crate::config::formatter::format(&config);
+        let formatted = config.format_config();
         let mut copy = crate::config::Config::default();
         copy.load_str(&formatted, None);
         assert_eq!(copy.app.editor.as_deref(), Some(editor));
-        copy.load_str("editor =\n", None);
-        assert_eq!(copy.app.editor, None);
     }
 
     // Mirrors `Config.WorkingDirectory` "parseCLI".

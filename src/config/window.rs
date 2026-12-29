@@ -14,7 +14,7 @@
 //!   not ported because Ghostty does not have it either.
 
 use super::color::Color;
-use super::value::{Duration, ValueError, config_enum, parse_bool, parse_f64, parse_u32};
+use super::value::{Duration, ValueError, config_enum, parse_bool, parse_u32};
 
 /// Horizontal or vertical window padding.
 ///
@@ -591,13 +591,12 @@ pub(crate) const PANE_SWAP_DURATION: Duration = Duration::from_millis(150);
 pub(crate) const PANE_ZOOM_DURATION: Duration = Duration::from_millis(120);
 pub(crate) const MAX_PANE_MOTION_MS: u64 = 500;
 
-pub(crate) fn parse_pane_motion_duration(value: &str) -> Result<Duration, ValueError> {
-    let duration = Duration::parse(value)?;
-    Ok(Duration::from_nanos(
+pub(crate) fn pane_motion_duration(duration: Duration) -> Duration {
+    Duration::from_nanos(
         duration
             .duration
             .min(Duration::from_millis(MAX_PANE_MOTION_MS).duration),
-    ))
+    )
 }
 
 /// Clamp `background-opacity` to `0.0..=1.0`, preserving non-finite values as
@@ -608,11 +607,6 @@ pub const fn clamp_opacity(opacity: f64) -> f64 {
     } else {
         1.0
     }
-}
-
-/// Parse a `background-opacity` value.
-pub fn parse_opacity(value: &str) -> Result<f64, ValueError> {
-    parse_f64(value)
 }
 
 #[cfg(test)]

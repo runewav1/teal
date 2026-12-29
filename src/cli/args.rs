@@ -419,8 +419,8 @@ mod tests {
 
     #[test]
     fn splits_command_tail() {
-        let parsed = parse(&args("--font-size=14 -e vim file.txt")).unwrap();
-        assert_eq!(parsed.config_args, vec!["--font-size=14"]);
+        let parsed = parse(&args("--font.size=14 -e vim file.txt")).unwrap();
+        assert_eq!(parsed.config_args, vec!["--font.size=14"]);
         assert_eq!(
             parsed.command,
             Some(vec!["vim".to_owned(), "file.txt".to_owned()])

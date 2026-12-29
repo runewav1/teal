@@ -10,7 +10,7 @@ use toml_edit::{DocumentMut, Item, Table};
 use super::{Config, file, toml};
 
 fn path(key: &str) -> Result<std::path::PathBuf> {
-    ensure!(toml::field(key).is_some(), "unknown setting: {key}");
+    ensure!(toml::known(key), "unknown setting: {key}");
     file::default_path().context("cannot locate config.toml")
 }
 
