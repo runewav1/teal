@@ -9,6 +9,7 @@ fn offline_api(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .env_remove("TEAL_PID")
         .env_remove("TEAL_PANE_TOKEN")
         .env_remove("TEAL_ENDPOINT")
+        .env("TEAL_CONFIG", home.join("config.toml"))
         .env("TEAL_RUNTIME_DIR", home.join("run"))
         .env("TEAL_RESOURCES_DIR", home.join("resources"))
         .env("USERPROFILE", home)
@@ -21,6 +22,33 @@ fn local_json(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     let output = offline_api(home, args);
     assert!(output.status.success(), "{args:?}: {output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn offline_settings_preserve_comments_and_reject_invalid_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let file = home.join("config.toml");
+    std::fs::write(&file, "# font\r\n[font]\r\nsize = 12 # pt\r\n").unwrap();
+    let call = |method, args| local_json(home, &["call", method, args]);
+    assert_eq!(call("config.get", r#"{"key":"font.size"}"#), 12);
+    assert_eq!(call("config.set", r#"{"key":"font.size","value":16}"#), 16);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "# font\r\n[font]\r\nsize = 16 # pt\r\n");
+    for invalid in [
+        r#"{"key":"font.size","value":"wrong"}"#,
+        r#"{"key":"unknown","value":1}"#,
+        r#"{"key":"appearance.theme","value":"missing"}"#,
+    ] {
+        assert!(
+            !offline_api(home, &["call", "config.set", invalid])
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    }
+    call("config.set", r#"{"key":"pane.float.opacity","value":0.5}"#);
+    assert_eq!(call("config.get", r#"{"key":"pane.float.opacity"}"#), 0.5);
 }
 
 #[test]

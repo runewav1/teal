@@ -66,6 +66,7 @@ pub mod path;
 pub mod platform;
 pub(crate) mod profiles;
 pub mod quick_terminal;
+pub(crate) mod settings;
 pub mod terminal;
 pub(crate) mod themes;
 pub(crate) mod toml;

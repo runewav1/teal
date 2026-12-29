@@ -5,6 +5,7 @@
 
 mod actions;
 mod catalog;
+mod config;
 mod input;
 mod inspection;
 mod methods;
@@ -23,7 +24,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 11;
+pub(super) const API_REVISION: u32 = 12;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {
@@ -57,7 +58,10 @@ impl Query {
     }
 
     pub(crate) fn resolve_local(&self) -> Result<Option<String>> {
-        let registry = self.local_registry()?;
+        let mut registry = self.local_registry()?;
+        if self.operation != Operation::Read {
+            registry.config_methods()?;
+        }
         if self.discovery() || registry.covers_selection() {
             return registry.finish().map(Some);
         }
@@ -70,6 +74,10 @@ impl Query {
         pending: &mut Option<Mutation>,
     ) -> Result<String> {
         let mut registry = self.local_registry()?;
+        // Advertise local settings without allowing writes over the control socket.
+        if matches!(self.operation, Operation::List | Operation::Describe) {
+            registry.config_methods()?;
+        }
         if self.operation != Operation::Read {
             registry.methods(owner)?;
         }

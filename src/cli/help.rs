@@ -160,6 +160,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
                 r#"+api --json call terminal.search '{"query":"error"}'"#,
                 "+api --json call profile.list",
                 r#"+api call pane.float '{"profile":"python"}'"#,
+                r#"+api call config.get '{"key":"appearance.theme"}'"#,
             ]);
         }
         Action::Ssh => {
