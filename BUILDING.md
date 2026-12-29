@@ -51,7 +51,7 @@ NuGet package hash for pinned versions.
 ## Runtime layout (Windows)
 
 ```
-~/.teal/config                         configuration file
+~/.teal/config.toml                    configuration file
 ~/.teal/themes/                        user themes
 ~/.teal/cache/shell/<content-hash>/    extracted shell-integration scripts
 <scoop app>/teal.exe                   executable plus ConPTY host
@@ -61,10 +61,27 @@ NuGet package hash for pinned versions.
 ```
 
 The application creates `~/.teal` and `~/.teal/themes` on first launch. The
-config file is only created by an explicit `+edit-config` (or manually). User
+config file can be created with `teal +config edit`. User
 data is intentionally outside Scoop's app directory: uninstalling, updating, or
 even `scoop uninstall --purge` leaves the config, themes, and cache in
 `~/.teal`.
+
+Use `teal +config show --default` for TOML examples, `teal +config get font.size`
+for an effective setting, and `teal +config validate` to check the file.
+`TEAL_CONFIG` overrides the path. Includes are TOML, relative to the including
+file; theme files retain their Ghostty syntax. The old `config` file is ignored.
+
+```toml
+include = ["?local.toml"]
+
+[font]
+size = 12
+
+[keys]
+"alt+v" = { action = "pane.split", direction = "right" }
+"alt+o" = "pane.float"
+"ctrl+shift+p" = { action = "script.run", name = "command-palette" }
+```
 
 Shell-integration scripts are embedded in the executable and written lazily to
 a content-addressed cache directory, for example

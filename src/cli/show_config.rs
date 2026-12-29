@@ -16,7 +16,7 @@
 use anyhow::Result;
 
 use crate::config::Config;
-use crate::config::formatter::{self, Mode};
+use crate::config::formatter::Mode;
 
 use super::args;
 
@@ -60,6 +60,6 @@ pub fn run(argv: &[&str]) -> Result<u8> {
         Mode::ChangesOnly
     };
 
-    print!("{}", formatter::format_with(config, &defaults, mode));
+    print!("{}", crate::config::toml::format(config, &defaults, mode));
     Ok(0)
 }

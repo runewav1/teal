@@ -13,12 +13,9 @@
 //!
 //! - Lines are yielded from a `&str` instead of a streaming `std.Io.Reader`.
 //!   The 4096-byte line cap is not enforced; see [`MAX_LINE_SIZE`].
-//! - The default config path is `$TEAL_CONFIG`, then `~/.teal/config` on
-//!   Windows or `$XDG_CONFIG_HOME/teal/config` (falling back to
-//!   `~/.config/teal/config`) elsewhere. When the canonical file is absent, an
-//!   existing `mina/config` from the pre-rebrand layout is read as a fallback;
-//!   files are never moved automatically. Ghostty uses
-//!   `ghostty/config.ghostty` and its legacy paths.
+//! - The default config path is `$TEAL_CONFIG`, then `~/.teal/config.toml` on
+//!   Windows or `$XDG_CONFIG_HOME/teal/config.toml` (falling back to
+//!   `~/.config/teal/config.toml`) elsewhere.
 //! - Theme lookup searches the user theme directory, the pre-rebrand user
 //!   theme directory, and then the installed resources directory. Windows uses
 //!   `~/.teal/themes` for user themes and `<exe>/resources` for resources;
@@ -276,28 +273,14 @@ pub(crate) fn theme_sources() -> impl Iterator<Item = (PathBuf, &'static str)> {
 /// The preferred configuration file path.
 ///
 /// `TEAL_CONFIG` overrides the default. The canonical path is
-/// `~/.teal/config` on Windows and `$XDG_CONFIG_HOME/teal/config` (or
-/// `~/.config/teal/config`) elsewhere; when it does not exist, an existing
-/// `mina/config` file from the pre-rebrand layout is used instead. The path is
-/// not required to exist, so `+edit-config` creates the canonical file when
-/// neither location has one.
+/// `~/.teal/config.toml` on Windows and `$XDG_CONFIG_HOME/teal/config.toml`
+/// (or `~/.config/teal/config.toml`) elsewhere.
 pub fn default_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("TEAL_CONFIG") {
         return Some(PathBuf::from(path));
     }
 
-    let path = config_dir()?.join("config");
-    if path.exists() {
-        return Some(path);
-    }
-
-    if let Some(legacy) = legacy_config_dir().map(|dir| dir.join("config"))
-        && legacy.exists()
-    {
-        return Some(legacy);
-    }
-
-    Some(path)
+    Some(config_dir()?.join("config.toml"))
 }
 
 #[cfg(test)]

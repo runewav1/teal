@@ -67,7 +67,10 @@ impl ColorFilter {
         }
 
         let mut config = Config::default();
-        if config.load_file(&theme.path).is_err() {
+        if config
+            .load_file_phase(&theme.path, super::Phase::Theme)
+            .is_err()
+        {
             return true;
         }
 

@@ -25,9 +25,11 @@ use crate::config::file;
 const TEMPLATE: &str = "\
 # Teal configuration file
 #
-# Each non-empty line is `key = value`.
-# Run `teal +config show --default` to see every option, or
-# `teal +config get <option>` for the effective value.
+# [font]
+# size = 12
+#
+# [keys]
+# \"alt+v\" = { action = \"pane.split\", direction = \"right\" }
 ";
 
 /// Open the configuration file in an editor.

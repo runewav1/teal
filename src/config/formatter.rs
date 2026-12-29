@@ -1362,6 +1362,14 @@ fn write_all(config: &Config) -> String {
 }
 
 fn keybind_value(trigger: &Trigger, leaf: &Leaf) -> String {
+    format!(
+        "{}={}",
+        binding_trigger(&trigger.to_string(), leaf),
+        leaf.action
+    )
+}
+
+pub(super) fn binding_trigger(trigger: &str, leaf: &Leaf) -> String {
     let mut out = String::new();
     if leaf.flags.all {
         out.push_str("all:");
@@ -1378,7 +1386,7 @@ fn keybind_value(trigger: &Trigger, leaf: &Leaf) -> String {
     if leaf.flags.performable {
         out.push_str("performable:");
     }
-    write!(out, "{trigger}={}", leaf.action).ok();
+    out.push_str(trigger);
     out
 }
 

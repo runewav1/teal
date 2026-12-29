@@ -5,11 +5,7 @@
 //!
 //! # Divergence from Ghostty
 //!
-//! - The vaxis table view is not ported. Output is always the plain
-//!   `keybind = trigger=action` form.
-//! - Only single-action leaf bindings are representable. Leader sequences and
-//!   chained actions are omitted because the formatter does not have a syntax
-//!   for them yet.
+//! - Output is the TOML keys table, including leader sequences.
 //! - `--docs` is accepted for compatibility but no documentation is emitted.
 
 use anyhow::Result;
@@ -40,12 +36,7 @@ pub fn run(argv: &[&str]) -> Result<u8> {
         Config::load()
     };
 
-    for line in crate::config::formatter::format_all(&config)
-        .lines()
-        .filter(|line| line.starts_with("keybind = "))
-    {
-        println!("{line}");
-    }
+    print!("[keys]\n{}", crate::config::toml::keys(&config));
 
     Ok(0)
 }

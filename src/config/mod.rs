@@ -15,19 +15,17 @@
 //! - process, command, notification, bell, and update options ([`app`])
 //! - macOS, GTK, and Linux options ([`platform`])
 //! - conditional state ([`conditional`])
-//! - the config file syntax and default paths ([`file`])
+//! - TOML configuration ([`toml`]), theme syntax and default paths ([`file`])
 //!
 //! Loading order mirrors Ghostty: defaults, then the default file, then
-//! recursive `config-file` includes, then themes (as a base with the user's
+//! recursive `include` files, then themes (as a base with the user's
 //! configuration replayed on top), then `finalize` clamping.
 //!
 //! # Divergence from Ghostty
 //!
 //! - There is no arena allocator and no comptime field dispatch. Values are
 //!   owned `String`s and keys are dispatched in `Config::apply_key`.
-//! - `parseCLI`, the config formatter, and CLI flag replay are not ported.
-//!   `config-file` includes are replayed by recording every effective entry,
-//!   which keeps the theme-overlay ordering correct without a replay step list.
+//! - TOML paths and CLI overrides share the field validators used by themes.
 //! - Light/dark theme selection uses [`conditional::State`], initialized from
 //!   `TEAL_THEME=light|dark`; the default is dark because Teal has no system
 //!   appearance integration yet. [`Config::change_conditional_state`] rebuilds
@@ -70,6 +68,7 @@ pub(crate) mod profiles;
 pub mod quick_terminal;
 pub mod terminal;
 pub(crate) mod themes;
+pub(crate) mod toml;
 pub mod value;
 pub(crate) mod watch;
 pub mod window;
@@ -522,6 +521,7 @@ enum Phase {
 struct Entry {
     key: String,
     value: Option<String>,
+    binding: Option<Box<toml::Binding>>,
     origin: Option<Origin>,
     phase: Phase,
     /// Set for entries loaded from a theme for a specific appearance. Such
@@ -580,8 +580,7 @@ impl Config {
     /// Load the file at [`file::default_path`], if it exists.
     ///
     /// A missing file is not an error; other I/O errors are recorded as
-    /// diagnostics. `TEAL_CONFIG` overrides the location. When the canonical
-    /// `teal` config is absent, an existing pre-rebrand `mina` config is used.
+    /// diagnostics. `TEAL_CONFIG` overrides the location.
     pub fn load_default_files(&mut self) {
         let Some(path) = file::default_path() else {
             return;
@@ -607,11 +606,9 @@ impl Config {
         self.load_file_phase(&path, Phase::Config)
     }
 
-    /// Parse configuration from a string.
-    ///
-    /// `origin` is used for diagnostics and for resolving relative
-    /// `config-file` paths.
-    pub fn load_str(&mut self, source: &str, origin: Option<&Path>) {
+    /// Exercise individual field validators with flat test fixtures.
+    #[cfg(test)]
+    pub(crate) fn load_str(&mut self, source: &str, origin: Option<&Path>) {
         self.load_str_phase(source, origin, Phase::Config);
     }
 
@@ -621,6 +618,7 @@ impl Config {
             let entry = Entry {
                 key: line.key.to_owned(),
                 value: line.value.map(str::to_owned),
+                binding: None,
                 origin: origin.map(|path| Origin {
                     path: path.to_path_buf(),
                     line: line.number,
@@ -811,8 +809,9 @@ impl Config {
         };
 
         let entry = Entry {
-            key: key.to_owned(),
+            key: toml::field(key).unwrap_or(key).to_owned(),
             value: value.map(str::to_owned),
+            binding: None,
             origin: None,
             phase: Phase::Config,
             condition: None,
@@ -847,12 +846,12 @@ impl Config {
         }
     }
 
-    /// Format the effective configuration as `key = value` entries.
-    ///
-    /// This backs the `show-config` CLI command. See [`formatter`].
+    /// Format effective changes from the defaults as TOML.
     #[must_use]
     pub fn format_config(&self) -> String {
-        formatter::format(self)
+        let mut defaults = Self::default();
+        defaults.finalize();
+        toml::format(self, &defaults, formatter::Mode::ChangesOnly).to_string()
     }
 
     /// Reload the configuration from disk, preserving CLI overrides.
@@ -887,7 +886,10 @@ impl Config {
     fn load_file_phase(&mut self, path: &Path, phase: Phase) -> io::Result<()> {
         self.record_source(path);
         let source = file::read(path)?;
-        self.load_str_phase(&source, Some(path), phase);
+        match phase {
+            Phase::Config => self.load_toml(&source, path),
+            Phase::Theme => self.load_str_phase(&source, Some(path), phase),
+        }
         Ok(())
     }
 
@@ -915,6 +917,11 @@ impl Config {
     }
 
     fn apply_entry(&mut self, entry: &Entry, record: bool) -> Result<(), ApplyError> {
+        if let Some(binding) = &entry.binding {
+            return binding
+                .apply(&mut self.keybinds.set)
+                .map_err(|_| ApplyError::Invalid);
+        }
         // Theme files may set any option except these two; upstream silently
         // ignores them.
         if entry.phase == Phase::Theme && matches!(entry.key.as_str(), "theme" | "config-file") {
@@ -2580,8 +2587,8 @@ palette = 0=#112233
         assert!(config.font.ligatures, "a bare key enables ligatures");
         assert_eq!(config.font.feature.0, ["calt", "-liga,ss01"]);
         let formatted = config.format_config();
-        assert!(formatted.contains("font-ligatures = true"));
-        assert!(formatted.contains("font-feature = -liga,ss01"));
+        assert!(formatted.contains("ligatures = true"));
+        assert!(formatted.contains(r#"features = ["calt", "-liga,ss01"]"#));
 
         let mut config = Config::default();
         config.load_str("font-ligatures =\n", None);

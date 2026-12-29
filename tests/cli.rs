@@ -230,15 +230,15 @@ fn validate_accepts_a_path_and_reports_errors_on_stderr() {
             .output()
             .unwrap()
     };
-    std::fs::write(&path, "font-size = 14\n").unwrap();
+    std::fs::write(&path, "[font]\nsize = 14\n").unwrap();
     let valid = validate();
     assert!(valid.status.success(), "{valid:?}");
     assert!(valid.stdout.is_empty() && valid.stderr.is_empty());
-    std::fs::write(&path, "font-size = invalid\n").unwrap();
+    std::fs::write(&path, "[font]\nsize = 'invalid'\n").unwrap();
     let invalid = validate();
     assert_eq!(invalid.status.code(), Some(1));
     assert!(invalid.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("font-size"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("font.size"));
 }
 
 #[test]

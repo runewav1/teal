@@ -99,8 +99,9 @@ fn explain_option(target: &str) -> Result<u8> {
     }
 
     let formatted = crate::config::formatter::format_all(&config);
-    let key = crate::config::canonical_key(key);
-    let key_prefix = format!("{key} =");
+    let field =
+        crate::config::toml::field(key).unwrap_or_else(|| crate::config::canonical_key(key));
+    let key_prefix = format!("{field} =");
     let entries: Vec<&str> = formatted
         .lines()
         .filter(|line| {
@@ -118,7 +119,7 @@ fn explain_option(target: &str) -> Result<u8> {
     }
 
     for entry in entries {
-        println!("{entry}");
+        println!("{key}{}", &entry[field.len()..]);
     }
 
     Ok(0)

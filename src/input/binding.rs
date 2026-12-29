@@ -2461,8 +2461,24 @@ impl Set {
     ///
     /// The full input is validated before any set modifications are made.
     pub fn parse_and_put(&mut self, input: &str) -> Result<(), Error> {
-        let mut parser = Parser::init(input)?;
+        self.insert_parsed(Parser::init(input)?)
+    }
 
+    /// Structured bindings already have an action; parse only the trigger.
+    pub(crate) fn bind(&mut self, trigger: &str, action: Action) -> Result<(), Error> {
+        let (flags, start) = parse_flags(trigger)?;
+        self.insert_parsed(Parser {
+            trigger_it: SequenceIterator {
+                input: &trigger[start..],
+                i: 0,
+            },
+            action,
+            flags,
+            chain: false,
+        })
+    }
+
+    fn insert_parsed(&mut self, mut parser: Parser<'_>) -> Result<(), Error> {
         // Validate and materialize first. This preserves upstream's
         // "no modifications on parse errors" guarantee.
         let mut elems = Vec::new();

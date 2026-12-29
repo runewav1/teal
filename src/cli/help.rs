@@ -133,7 +133,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::ExplainConfig => {
             h.usage("+config get <key>[=<value>]\n+config get --keybind <action>");
             h.text("Read a setting or preview an override without saving it.");
-            h.examples(&["+config get font-size", "+config get font-size=14"]);
+            h.examples(&["+config get font.size", "+config get font.size=14"]);
         }
         Action::ValidateConfig => {
             h.usage("+config validate [path]");
