@@ -5,10 +5,7 @@ use data_encoding::HEXLOWER;
 
 use crate::remote::{Target, device};
 
-pub(super) fn run(args: &[&str], help: bool) -> Result<u8> {
-    if help {
-        return super::help::device(args.first().copied());
-    }
+pub(super) fn run(args: &[&str]) -> Result<u8> {
     match args {
         [] => request(&["list"])?,
         ["create", name, handles @ ..] => {
