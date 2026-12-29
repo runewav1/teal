@@ -166,19 +166,29 @@ a domino effect (and in the case that it does, where it shouldn't, we should fix
 cargo test
 ```
 
-There are quite a few environment variables you can use to help debug issues related to specific domains:
+Diagnostics are silent by default. Warnings and errors always go to stderr.
+Set `TEAL_DEBUG` to enable debug output:
 
-```shell 
-TEAL_KEY_DEBUG=1 # All platforms
-TEAL_SCROLL_DEBUG=1 # All platforms
-TEAL_SCROLLBACK_DEBUG=1 # All platforms
-TEAL_RENDER_DEBUG=1 # Windows
-TEAL_DX12_DEBUG=1 # Windows
-TEAL_VULKAN_DEBUG=1 # Linux
-TEAL_VULKAN_VALIDATION=1 # Linux
+```shell
+TEAL_DEBUG=1                 # app, api, action, config, control and renderer
+TEAL_DEBUG=api,config        # only the listed topics
+TEAL_DEBUG=input,scroll      # opt-in high-volume topics
+TEAL_DEBUG=stats,scrollback  # periodic render statistics and memory summary
+TEAL_DEBUG=gpu               # renderer/GPU details
 ```
 
-These are presence based flags. Setting to 0 will still enable them, so the variables must be removed to disable them.
+A bare `1`, `true`, or `all` deliberately excludes `input`, `scroll`, `stats`,
+`scrollback`, and `gpu` because they can flood output or run on every event or
+frame. Tokens are case-insensitive and comma- or whitespace-separated; `0`,
+`false`, `off`, or `no` disables debug output. Debug lines are formatted as
+`teal: debug[topic]: message`.
+
+GPU validation remains opt-in behavior rather than logging:
+
+```shell
+TEAL_DX12_DEBUG=1 # Windows; enables the D3D12 debug layer
+TEAL_VULKAN_VALIDATION=1 # Linux; enables VK_LAYER_KHRONOS_validation
+```
 
 There are also performance/behavior overrides:
 

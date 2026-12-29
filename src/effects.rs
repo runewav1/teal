@@ -256,7 +256,7 @@ fn on_clipboard_write(handler: &mut Handler, request: clipboard::Write<'_>) {
     match result {
         Ok(()) => request.reply(WriteResult::Success(WriteSuccess::default())),
         Err(err) => {
-            eprintln!("teal: clipboard write failed: {err}");
+            warn!("clipboard write failed: {err}");
             request.reply(WriteResult::IoError);
         }
     }
@@ -314,7 +314,7 @@ fn on_clipboard_read(handler: &mut Handler, request: clipboard::Read<'_>) {
 }
 
 fn clipboard_error(request: clipboard::Read<'_>, error: &anyhow::Error) {
-    eprintln!("teal: clipboard read failed: {error}");
+    warn!("clipboard read failed: {error}");
     request.reply(ReadResult::IoError);
 }
 

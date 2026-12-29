@@ -344,7 +344,7 @@ impl Termio {
             }
             Ok(_) => false,
             Err(error) => {
-                eprintln!("teal: clipboard paste event failed: {error:?}");
+                warn!("clipboard paste event failed: {error:?}");
                 false
             }
         }

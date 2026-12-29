@@ -72,7 +72,7 @@ fn load_dir(dir: &Path) -> Result<Vec<Profile>> {
         }
         match read_profile(&path) {
             Ok(profile) => profiles.push(profile),
-            Err(error) => eprintln!("teal: {}: {error:#}", path.display()),
+            Err(error) => warn!("{}: {error:#}", path.display()),
         }
     }
     profiles.sort_by(|a, b| a.id.cmp(&b.id));

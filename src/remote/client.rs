@@ -143,7 +143,7 @@ pub(super) fn attach_device(
                 .connect()
                 .map(|peer| Arc::new(Route::Native(peer)))
                 .map_err(|error| {
-                    eprintln!("teal: device login failed: {error:#}");
+                    warn!("device login failed: {error:#}");
                     AttachError::Device
                 })
         })

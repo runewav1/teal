@@ -70,7 +70,7 @@ impl Registry {
             Err(error) => return Err(error.into()),
         };
         let labels = load_labels(&path).unwrap_or_else(|error| {
-            eprintln!("teal: ignoring unreadable device labels: {error}");
+            warn!("ignoring unreadable device labels: {error}");
             Hostnames::new()
         });
         Ok(Self {
@@ -144,7 +144,7 @@ impl Registry {
             labels.remove(&id);
         }
         if let Err(error) = write_labels(&self.path, &labels) {
-            eprintln!("teal: cannot save device labels: {error}");
+            warn!("cannot save device labels: {error}");
         }
     }
 }

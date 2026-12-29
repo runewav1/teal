@@ -183,7 +183,7 @@ async fn serve(
             biased;
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if !matches!(result, Ok(Ok(()))) {
-                    eprintln!("teal: device registry failed; stopping listener: {result:?}");
+                    warn!("device registry failed; stopping listener: {result:?}");
                     break;
                 }
             }

@@ -19,7 +19,7 @@ mod x11;
 /// the terminal stream: a remote viewer is a replica of the host's screen.
 pub(crate) fn upload_error(error: &anyhow::Error) {
     let message = format!("{error:#}");
-    eprintln!("teal: file upload failed: {message}");
+    warn!("file upload failed: {message}");
     #[cfg(any(windows, target_os = "linux"))]
     {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,7 +78,7 @@ impl Desktop {
         #[cfg(target_os = "linux")]
         {
             self.wayland = wayland::Desktop::connect(_window).unwrap_or_else(|err| {
-                eprintln!("teal: Wayland drag source unavailable: {err:#}");
+                warn!("Wayland drag source unavailable: {err:#}");
                 None
             });
         }

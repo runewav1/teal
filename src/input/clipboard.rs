@@ -131,7 +131,7 @@ impl PasteOffer {
             let image = match optional(arboard::Clipboard::new()?.get_image()) {
                 Ok(image) => image.filter(|image| image.bytes.len() <= MAX_IMAGE_BYTES),
                 Err(error) => {
-                    eprintln!("teal: could not read clipboard image: {error}");
+                    warn!("could not read clipboard image: {error}");
                     None
                 }
             };

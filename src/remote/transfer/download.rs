@@ -45,7 +45,7 @@ impl Uploader {
                     ack(input.inner)
                 });
                 if let Err(err) = result {
-                    eprintln!("teal: drag download failed: {err:#}");
+                    warn!("drag download failed: {err:#}");
                 }
             })?;
         Ok(())

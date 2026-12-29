@@ -88,7 +88,7 @@ pub(super) use acrylic::apply_env_overrides as apply_backdrop_env_overrides;
 const FRAME_COUNT: usize = 3;
 /// Animation frame interval until the host reports the display refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-/// How often `TEAL_RENDER_DEBUG` prints a render summary.
+/// How often `TEAL_DEBUG=stats` prints a render summary.
 const RENDER_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Per-frame values shared by every pane in a frame.
@@ -99,7 +99,7 @@ struct FrameParams {
     now: Instant,
 }
 
-/// Counters printed periodically by `TEAL_RENDER_DEBUG`.
+/// Counters printed periodically by `TEAL_DEBUG=stats`.
 ///
 /// Per-frame printing would dominate the cost being measured, so values are
 /// accumulated and summarized at [`RENDER_STATS_INTERVAL`] while frames are
@@ -264,7 +264,7 @@ pub struct Renderer {
     /// Render generation the text instances were last built from; `None`
     /// forces a rebuild.
     built_generation: Option<u64>,
-    /// Print periodic render statistics (`TEAL_RENDER_DEBUG=1`).
+    /// Print periodic render statistics (`TEAL_DEBUG=stats`).
     render_debug: bool,
     render_stats: RenderStats,
     render_stats_at: Option<Instant>,
@@ -391,12 +391,11 @@ impl Renderer {
 
         let hwnd = win32_hwnd(window)?;
         let options = options.normalized();
-        if debug {
-            eprintln!(
-                "teal: initial surface {width}x{height} (scale factor {})",
-                window.scale_factor()
-            );
-        }
+        debug!(
+            Renderer,
+            "initial surface {width}x{height} (scale factor {})",
+            window.scale_factor()
+        );
         let (swap_chain, backdrop) =
             create_surface(&factory, &queue, hwnd, width, height, options)?;
 
@@ -497,7 +496,7 @@ impl Renderer {
             layer_pipeline: None,
             blur_pipeline: None,
             built_generation: None,
-            render_debug: std::env::var_os("TEAL_RENDER_DEBUG").is_some(),
+            render_debug: crate::diag::enabled(crate::diag::Topic::Stats),
             render_stats: RenderStats::default(),
             render_stats_at: None,
             last_frame_at: None,
@@ -549,12 +548,12 @@ impl Renderer {
         self.frame_interval
     }
 
-    /// Record the host's PTY drain time for `TEAL_RENDER_DEBUG`.
+    /// Record the host's PTY drain time for `TEAL_DEBUG=stats`.
     pub fn record_drain(&mut self, duration: Duration) {
         self.render_stats.drain_ns += duration.as_nanos() as u64;
     }
 
-    /// Record the host's frame-time snapshot cost for `TEAL_RENDER_DEBUG`.
+    /// Record the host's frame-time snapshot cost for `TEAL_DEBUG=stats`.
     pub(crate) fn record_snapshot(&mut self, duration: Duration) {
         self.render_stats.snapshot_ns += duration.as_nanos() as u64;
     }
@@ -849,7 +848,7 @@ impl Renderer {
             self.height = height;
         }
 
-        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
+        if crate::diag::enabled(crate::diag::Topic::Gpu) {
             let bounds = match unsafe { swap_chain.GetBuffer::<ID3D12Resource>(0) } {
                 Ok(buffer) => {
                     let desc = unsafe { buffer.GetDesc() };
@@ -857,7 +856,7 @@ impl Renderer {
                 }
                 Err(_) => None,
             };
-            eprintln!("teal: resize {width}x{height} (back buffer {bounds:?})");
+            debug!(Gpu, "resize {width}x{height} (back buffer {bounds:?})");
         }
 
         let (back_buffers, rtv_handles) = create_back_buffers(
@@ -946,13 +945,12 @@ impl Renderer {
             self.reset_cursor_trail();
         }
         let state_before = self.buffer_states[index];
-        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
-            eprintln!(
-                "teal: render {width}x{height} index {index} opacity {opacity:.2}",
-                width = self.width,
-                height = self.height
-            );
-        }
+        debug!(
+            Gpu,
+            "render {width}x{height} index {index} opacity {opacity:.2}",
+            width = self.width,
+            height = self.height
+        );
 
         if rebuild {
             self.glyph_cache.select_size(super::raster_font_px(
@@ -1333,11 +1331,16 @@ impl Renderer {
             }
         }
 
-        if std::env::var_os("TEAL_DX12_DEBUG").is_some() {
+        if crate::diag::enabled(crate::diag::Topic::Gpu) {
             for pane in panes {
-                eprintln!(
-                    "teal: pane {}x{} at {},{} focused={}",
-                    pane.rect.width, pane.rect.height, pane.rect.x, pane.rect.y, pane.focused
+                debug!(
+                    Gpu,
+                    "pane {}x{} at {},{} focused={}",
+                    pane.rect.width,
+                    pane.rect.height,
+                    pane.rect.x,
+                    pane.rect.y,
+                    pane.focused
                 );
             }
         }
@@ -1646,7 +1649,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Accumulate `TEAL_RENDER_DEBUG` counters and print a periodic summary.
+    /// Accumulate `TEAL_DEBUG=stats` counters and print a periodic summary.
     fn record_render_stats(&mut self, now: Instant, build: &FrameBuild, instances_uploaded: bool) {
         self.render_stats.frames += 1;
         if build.panes_rebuilt > 0 {
@@ -1671,8 +1674,9 @@ impl Renderer {
         }
         let frames = self.render_stats.frames as f64;
         let ms = |ns: u64| ns as f64 / frames / 1.0e6;
-        eprintln!(
-            "teal: render stats: {} frames, {} rebuilt, {} panes rebuilt, \
+        debug!(
+            Stats,
+            "render: {} frames, {} rebuilt, {} panes rebuilt, \
              {} rows rebuilt, {} instances uploaded ({:.1} KiB); \
              wait {:.2} ms, build {:.2} ms (geom {:.2}, assemble {:.2}, \
              upload {:.2}), bg {:.2} ms, draw {:.2} ms, submit {:.2} ms, \
@@ -1872,7 +1876,7 @@ impl Drop for Renderer {
         if let Err(err) = self.wait_for_all_frames()
             && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
         {
-            eprintln!("teal: waiting to release Direct3D 12 resources: {err:#}");
+            warn!("waiting to release Direct3D 12 resources: {err:#}");
             loop {
                 std::thread::sleep(Duration::from_millis(50));
                 if self.wait_for_all_frames().is_ok()
@@ -1910,8 +1914,9 @@ fn create_surface(
                         Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
                         None => "terminal background".to_owned(),
                     };
-                    eprintln!(
-                        "teal: backdrop enabled: {} (opacity {:.2}, tint {tint})",
+                    debug!(
+                        Renderer,
+                        "backdrop enabled: {} (opacity {:.2}, tint {tint})",
                         backdrop.kind().name(),
                         options.opacity
                     );
@@ -1922,16 +1927,16 @@ fn create_surface(
                     // keep the composition swap chain and render an opaque
                     // background through it. `frame_opacity` is 1.0 without a
                     // backdrop, and the clear color is premultiplied.
-                    eprintln!(
-                        "teal: acrylic backdrop unavailable; continuing with an \
+                    warn!(
+                        "acrylic backdrop unavailable; continuing with an \
                          opaque composition surface: {err:#}"
                     );
                     return Ok((swap_chain, None));
                 }
             },
             Err(err) => {
-                eprintln!(
-                    "teal: composition swap chain unavailable ({err:#}); \
+                warn!(
+                    "composition swap chain unavailable ({err:#}); \
                      falling back to an opaque window. Restart without \
                      TEAL_ACRYLIC to use a normally redirected window."
                 );

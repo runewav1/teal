@@ -24,6 +24,84 @@ fn local_json(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn isolated_command(home: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut command = Command::new(TEAL);
+    command
+        .args(args)
+        .env_remove("TEAL_PID")
+        .env_remove("TEAL_PANE_TOKEN")
+        .env_remove("TEAL_ENDPOINT")
+        .env_remove("TEAL_DEBUG")
+        .env("TEAL_CONFIG", home.join("config.toml"))
+        .env("TEAL_RUNTIME_DIR", home.join("run"))
+        .env("TEAL_RESOURCES_DIR", home.join("resources"))
+        .env("USERPROFILE", home)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home);
+    command
+}
+
+#[test]
+fn invalid_command_line_input_fails_without_starting_the_gui() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = isolated_command(dir.path(), &["."]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("teal: error: "), "{stderr}");
+    assert!(stderr.contains("unexpected argument `.`"), "{stderr}");
+    assert!(!stderr.contains("backdrop"), "{stderr}");
+
+    let output = isolated_command(dir.path(), &["--font.size=invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("teal: error: "), "{stderr}");
+    assert!(stderr.contains("font.size"), "{stderr}");
+    assert!(!stderr.contains("backdrop"), "{stderr}");
+
+    let output = isolated_command(dir.path(), &["-e"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("requires a command")
+    );
+}
+
+#[test]
+fn debug_logging_is_opt_in_and_topics_are_filtered() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let args = ["+api", "--json", "call", "theme.list"];
+    let normal = isolated_command(home, &args).output().unwrap();
+    assert!(normal.status.success(), "{normal:?}");
+    assert!(normal.stderr.is_empty());
+
+    let debug = isolated_command(home, &args)
+        .env("TEAL_DEBUG", "api")
+        .output()
+        .unwrap();
+    assert!(debug.status.success(), "{debug:?}");
+    let stderr = String::from_utf8(debug.stderr).unwrap();
+    assert!(
+        stderr.contains("teal: debug[api]: client request: call theme.list"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("teal: debug[api]: client reply: call theme.list"),
+        "{stderr}"
+    );
+
+    let other_topic = isolated_command(home, &args)
+        .env("TEAL_DEBUG", "config")
+        .output()
+        .unwrap();
+    assert!(other_topic.status.success(), "{other_topic:?}");
+    assert!(other_topic.stderr.is_empty());
+}
+
 #[test]
 fn offline_settings_preserve_comments_and_reject_invalid_changes() {
     let dir = tempfile::tempdir().unwrap();

@@ -16,7 +16,7 @@
 //! cell-bg growth discipline. Steady-state frames with no dirty uploads submit
 //! no uploads.
 //!
-//! Set `TEAL_VULKAN_DEBUG=1` to print the selected device, format, extent, and
+//! Set `TEAL_DEBUG=gpu` to print the selected device, format, extent, and
 //! composite alpha at startup, plus image layer counts when placements change.
 //! Set `TEAL_VULKAN_VALIDATION=1` to enable `VK_LAYER_KHRONOS_validation` and
 //! its debug-utils messenger when available; messages are printed to stderr.
@@ -193,7 +193,7 @@ unsafe extern "system" fn vulkan_debug_callback(
         // the callback.
         unsafe { CStr::from_ptr(data.p_message) }.to_string_lossy()
     };
-    eprintln!("teal: Vulkan validation {level}: {message}");
+    warn!("Vulkan validation {level}: {message}");
     vk::FALSE
 }
 
@@ -418,7 +418,7 @@ pub(crate) struct Vulkan {
     frame_dumped: bool,
     /// Validation debug messenger, present only when requested at startup.
     validation: Option<Validation>,
-    /// Layer counts printed by the last `TEAL_VULKAN_DEBUG` image log.
+    /// Layer counts printed by the last `TEAL_DEBUG=gpu` image log.
     last_image_layers: Option<(usize, usize, usize)>,
 }
 
@@ -456,8 +456,8 @@ impl Vulkan {
             if validation_available {
                 layer_names.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
             } else {
-                eprintln!(
-                    "teal: TEAL_VULKAN_VALIDATION is set but VK_LAYER_KHRONOS_validation is not \
+                warn!(
+                    "TEAL_VULKAN_VALIDATION is set but VK_LAYER_KHRONOS_validation is not \
                      available; continuing without validation"
                 );
             }
@@ -519,8 +519,8 @@ impl Vulkan {
                     messenger,
                 }),
                 Err(err) => {
-                    eprintln!(
-                        "teal: failed to install the Vulkan debug messenger ({err:?}); \
+                    warn!(
+                        "failed to install the Vulkan debug messenger ({err:?}); \
                          continuing without validation messages"
                     );
                     None
@@ -617,14 +617,15 @@ impl Vulkan {
             in_flight_fences.push(create_fence(&device, true)?);
         }
 
-        if std::env::var_os("TEAL_VULKAN_DEBUG").is_some() {
+        if crate::diag::enabled(crate::diag::Topic::Gpu) {
             // SAFETY: the physical device came from this instance.
             let properties = unsafe { instance.get_physical_device_properties(physical_device) };
             // SAFETY: Vulkan initializes `device_name` as a NUL-terminated
             // string.
             let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) };
-            eprintln!(
-                "teal: Vulkan device {} format {} extent {}x{} composite {:#x}",
+            debug!(
+                Gpu,
+                "Vulkan device {} format {} extent {}x{} composite {:#x}",
                 name.to_string_lossy(),
                 swapchain.format.format.as_raw(),
                 swapchain.extent.width,
@@ -753,9 +754,10 @@ impl Vulkan {
         // Keep the startup debug line honest: report the composite alpha the
         // recreated swapchain actually selected (the requested PRE_MULTIPLIED
         // may fall back to OPAQUE on compositors that do not support it).
-        if std::env::var_os("TEAL_VULKAN_DEBUG").is_some() {
-            eprintln!(
-                "teal: Vulkan swapchain recreated format {} extent {}x{} composite {:#x}",
+        if crate::diag::enabled(crate::diag::Topic::Gpu) {
+            debug!(
+                Gpu,
+                "Vulkan swapchain recreated format {} extent {}x{} composite {:#x}",
                 self.surface_format.format.as_raw(),
                 self.extent.width,
                 self.extent.height,
@@ -916,7 +918,7 @@ impl Vulkan {
         // fence before mapping. This is a debug path only.
         if let Some(dump) = dump {
             if let Err(err) = self.finish_frame_dump(fence, &dump) {
-                eprintln!("teal: failed to write the frame dump: {err:#}");
+                warn!("failed to write the frame dump: {err:#}");
             }
             self.frame_dumped = true;
         }
@@ -1093,10 +1095,10 @@ impl Vulkan {
         (frame.instances.len() as u32, instances)
     }
 
-    /// Print the drawn image-quad count per layer when `TEAL_VULKAN_DEBUG` is
+    /// Print the drawn image-quad count per layer when `TEAL_DEBUG=gpu` is
     /// set. Only changes are printed so steady frames stay quiet.
     fn log_image_layers(&mut self, image_draws: &[ImageDraws]) {
-        if std::env::var_os("TEAL_VULKAN_DEBUG").is_none() {
+        if !crate::diag::enabled(crate::diag::Topic::Gpu) {
             return;
         }
         let (mut below_background, mut below_text, mut above_text) = (0usize, 0usize, 0usize);
@@ -1124,8 +1126,9 @@ impl Vulkan {
             return;
         }
         self.last_image_layers = Some(counts);
-        eprintln!(
-            "teal: image layers below_background={below_background} below_text={below_text} \
+        debug!(
+            Gpu,
+            "image layers below_background={below_background} below_text={below_text} \
              above_text={above_text} total={}",
             below_background + below_text + above_text
         );

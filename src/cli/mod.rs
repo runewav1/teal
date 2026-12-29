@@ -437,7 +437,13 @@ fn not_implemented(action: Action) -> Result<u8> {
 /// Returns `Ok(false)` when no resident instance is running, allowing a plain
 /// launch to start normally.
 pub fn reopen_resident() -> Result<bool> {
-    Ok(crate::control::request_resident("reopen")?.is_some())
+    let reopened = crate::control::request_resident("reopen")?.is_some();
+    debug!(
+        Control,
+        "reopen resident: {}",
+        if reopened { "reopened" } else { "no resident" }
+    );
+    Ok(reopened)
 }
 
 #[cfg(test)]

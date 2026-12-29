@@ -526,6 +526,7 @@ impl Config {
     /// sources are loaded.
     pub fn load_file(&mut self, path: &Path) -> io::Result<()> {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        debug!(Config, "reading {}", path.display());
         self.record_source(&path);
         self.load_toml(&file::read(&path)?, &path);
         Ok(())
@@ -602,6 +603,7 @@ impl Config {
             });
             match path {
                 Some(path) => {
+                    debug!(Config, "theme {name} from {}", path.display());
                     self.user_colors = Some(Box::new(self.colors.clone()));
                     if let Err(err) = self.load_theme(&path) {
                         self.push_diagnostic(

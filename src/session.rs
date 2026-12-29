@@ -1326,12 +1326,10 @@ impl Session {
                 IoEvent::SelectionScrollTick(active) => {
                     self.selection_scroll_tick = Some(active);
                 }
-                IoEvent::ResizeFailed(err) => eprintln!("teal: PTY resize failed: {err}"),
-                IoEvent::WriteFailed(err) => eprintln!("teal: PTY write failed: {err}"),
+                IoEvent::ResizeFailed(err) => warn!("PTY resize failed: {err}"),
+                IoEvent::WriteFailed(err) => warn!("PTY write failed: {err}"),
                 IoEvent::ActionPasteNeedsBracketedMode => {
-                    eprintln!(
-                        "teal: action paste requires bracketed paste for line breaks or tabs"
-                    );
+                    warn!("action paste requires bracketed paste for line breaks or tabs");
                 }
             }
         }
@@ -1900,7 +1898,7 @@ impl Session {
         if !out.is_empty()
             && let Err(err) = self.write_owned_input(out)
         {
-            eprintln!("teal: drag notification failed: {err}");
+            warn!("drag notification failed: {err}");
         }
     }
 

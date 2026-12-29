@@ -304,7 +304,7 @@ impl FontStack {
         if face_has_ligatures(&primary.data, primary.index) {
             return;
         }
-        eprintln!("teal: warning: primary font does not support ligatures");
+        warn!("primary font does not support ligatures");
     }
 
     /// All loaded faces, primary first.

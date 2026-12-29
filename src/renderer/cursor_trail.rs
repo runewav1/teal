@@ -132,7 +132,7 @@ impl CursorTrailOptions {
             std::env::var_os(name).map(|value| value.to_string_lossy().trim().to_owned())
         }
         fn invalid(name: &str, value: &str, expected: &str) {
-            eprintln!("teal: ignoring invalid {name}={value:?} (expected {expected})");
+            warn!("ignoring invalid {name}={value:?} (expected {expected})");
         }
 
         if let Some(value) = var("TEAL_CURSOR_TRAIL") {

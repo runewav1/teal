@@ -137,7 +137,7 @@ impl App {
             if session.is_remote_viewer() {
                 crate::drag::upload_error(&err);
             } else {
-                eprintln!("teal: file drop failed: {err:#}");
+                warn!("file drop failed: {err:#}");
             }
         }
     }

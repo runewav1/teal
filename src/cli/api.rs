@@ -113,7 +113,18 @@ fn arguments(source: Option<String>) -> Result<String> {
     Ok(text)
 }
 
-pub(super) fn request(mut query: Query, pid: Option<u32>, mut service: bool) -> Result<String> {
+pub(super) fn request(query: Query, pid: Option<u32>, service: bool) -> Result<String> {
+    let summary = query.summary();
+    debug!(Api, "client request: {summary}");
+    let result = request_inner(query, pid, service);
+    match &result {
+        Ok(reply) => debug!(Api, "client reply: {summary}: {} bytes", reply.len()),
+        Err(error) => debug!(Api, "client error: {summary}: {error:#}"),
+    }
+    result
+}
+
+fn request_inner(mut query: Query, pid: Option<u32>, mut service: bool) -> Result<String> {
     if !service && pid.is_none() {
         if query.target.is_none()
             && !query.discovery()

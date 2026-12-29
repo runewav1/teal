@@ -12,8 +12,7 @@
 //! - `--help`/`-h` selects the `help` command unless a `+command` is present.
 //! - `--version` always selects `version`, regardless of position.
 //! - `-e <command>` ends option parsing; the remainder is the initial command.
-//! - A positional argument is an `invalid field` diagnostic, not a fatal
-//!   error.
+//! - A positional argument fails command-line parsing instead of starting the GUI.
 //! - An unknown `+command` is reported as [`DetectError::InvalidAction`].
 //!
 //! # Divergence from Ghostty
@@ -21,17 +20,12 @@
 //! - Arguments are lossily converted to UTF-8 by the executable before they
 //!   reach this module. The ported configuration parser works on `str`, so
 //!   non-UTF-8 arguments cannot be represented.
-//! - Diagnostics reuse [`crate::config::Diagnostic`] so the CLI and config
-//!   layers print the same shape.
-//! - Unknown or invalid configuration values are not parsed here. They are
-//!   forwarded to [`crate::config::Config::apply_cli_arg`], which records
-//!   recoverable diagnostics exactly like a configuration file entry.
+//! - Configuration values are validated by the application before any window is
+//!   created, so invalid overrides fail without starting the GUI.
 //! - `-e` is recorded but not executed; the GUI host has no initial-command
 //!   hook yet.
 
 use std::fmt;
-
-use crate::config::Diagnostic;
 
 use super::Action;
 
@@ -42,6 +36,8 @@ pub enum DetectError {
     MultipleActions,
     /// A `+command` name is not recognized.
     InvalidAction(String),
+    /// An argument does not belong to the configured command line.
+    UnexpectedArgument(String),
 }
 
 impl fmt::Display for DetectError {
@@ -50,6 +46,9 @@ impl fmt::Display for DetectError {
             Self::MultipleActions => f.write_str("specify only one +command"),
             Self::InvalidAction(command) => {
                 write!(f, "unknown command `{command}`. Run `teal --help`.")
+            }
+            Self::UnexpectedArgument(arg) => {
+                write!(f, "unexpected argument `{arg}`. Run `teal --help`.")
             }
         }
     }
@@ -78,8 +77,6 @@ pub struct Parsed {
     pub config_args: Vec<String>,
     /// The initial command from `-e`, including the program name.
     pub command: Option<Vec<String>>,
-    /// Recoverable argument problems.
-    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Detect the special action in `args`.
@@ -139,8 +136,6 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
 /// Parse `args` into action selection, configuration overrides, and the `-e`
 /// command tail.
 ///
-/// Unknown positionals are reported as diagnostics and parsing continues, so a
-/// mistyped argument cannot prevent the terminal from starting.
 pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
     let detection = detect(args)?;
 
@@ -150,7 +145,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
     };
 
     let mut config_args = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut unexpected = None;
 
     for arg in head {
         // Actions are handled by [`detect`], and the `help`/`version`
@@ -164,11 +159,15 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
             continue;
         }
 
-        diagnostics.push(Diagnostic {
-            origin: None,
-            key: arg.clone(),
-            message: "invalid field".to_owned(),
-        });
+        unexpected.get_or_insert_with(|| arg.clone());
+    }
+
+    // Positional arguments belong to `+command` invocations. A plain launch has
+    // no use for them, so reject them before any GUI work begins.
+    if detection.action.is_none()
+        && let Some(arg) = unexpected
+    {
+        return Err(DetectError::UnexpectedArgument(arg));
     }
 
     Ok(Parsed {
@@ -176,7 +175,6 @@ pub fn parse(args: &[String]) -> Result<Parsed, DetectError> {
         help: detection.help,
         config_args,
         command,
-        diagnostics,
     })
 }
 
@@ -399,12 +397,11 @@ mod tests {
 
     // Mirrors `cli/args.zig` "parse: positional arguments are invalid".
     #[test]
-    fn positional_arguments_are_diagnostics() {
-        let parsed = parse(&args("--a=84 what")).unwrap();
-        assert_eq!(parsed.config_args, vec!["--a=84"]);
-        assert_eq!(parsed.diagnostics.len(), 1);
-        assert_eq!(parsed.diagnostics[0].key, "what");
-        assert_eq!(parsed.diagnostics[0].message, "invalid field");
+    fn positional_arguments_are_rejected() {
+        assert_eq!(
+            parse(&args("--a=84 what")),
+            Err(DetectError::UnexpectedArgument("what".into()))
+        );
     }
 
     #[test]

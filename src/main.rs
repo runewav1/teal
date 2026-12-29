@@ -30,7 +30,7 @@ fn main() {
         Ok(code) => code,
         Err(error) => {
             let _ = std::io::stdout().flush();
-            eprintln!("teal: {error:#}");
+            eprintln!("teal: error: {error:#}");
             1
         }
     };
@@ -71,21 +71,14 @@ fn run(output: &mut Output) -> anyhow::Result<i32> {
     // A plain `teal` launch reopens the resident workspace. Explicit config
     // overrides or a `-e` command start their own process so those arguments
     // are not silently dropped.
-    let plain_launch =
-        parsed.config_args.is_empty() && parsed.command.is_none() && parsed.diagnostics.is_empty();
+    let plain_launch = parsed.config_args.is_empty() && parsed.command.is_none();
     if plain_launch && teal::cli::reopen_resident()? {
         return Ok(0);
     }
 
-    // In the GUI path these are recoverable: report them and keep starting.
-    for diagnostic in &parsed.diagnostics {
-        eprintln!("teal: {diagnostic}");
-    }
-
     let command = match &parsed.command {
         Some(command) if command.is_empty() => {
-            eprintln!("teal: -e requires a command; ignoring");
-            None
+            anyhow::bail!("-e requires a command")
         }
         Some(command) => Some(command.clone()),
         None => None,

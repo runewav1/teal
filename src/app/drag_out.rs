@@ -84,7 +84,7 @@ impl App {
                 .focused()
                 .begin_drag(gesture.point, Arc::downgrade(&gesture.held), publish)
         {
-            eprintln!("teal: cannot start drag: {err:#}");
+            warn!("cannot start drag: {err:#}");
             self.cancel_drag();
         }
     }
@@ -117,7 +117,7 @@ impl App {
             .desktop_drag
             .run(window, &prepared.offer)
             .unwrap_or_else(|err| {
-                eprintln!("teal: native drag failed: {err:#}");
+                warn!("native drag failed: {err:#}");
                 Default::default()
             });
         if matches!(outcome, crate::drag::Outcome::Dropped { .. })

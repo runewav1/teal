@@ -153,10 +153,10 @@ impl Viewer {
             .name("image-export".into())
             .spawn(move || {
                 if let Err(err) = action.run(pixels) {
-                    eprintln!("teal: image export failed: {err:#}");
+                    warn!("image export failed: {err:#}");
                 }
             })
-            .inspect_err(|err| eprintln!("teal: could not start image export: {err}"))
+            .inspect_err(|err| warn!("could not start image export: {err}"))
             .ok();
     }
 

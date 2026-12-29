@@ -40,7 +40,7 @@ impl Keybinds {
             // expression only in debug builds, so never put the call inside it.
             if let Err(err) = set.parse_and_put(entry) {
                 debug_assert!(false, "invalid default keybind {entry}: {err:?}");
-                eprintln!("teal: ignoring invalid default keybind {entry}: {err:?}");
+                warn!("ignoring invalid default keybind {entry}: {err:?}");
             }
         }
         Self { set }

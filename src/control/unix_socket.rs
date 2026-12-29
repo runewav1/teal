@@ -351,13 +351,13 @@ impl Server {
                         resident_lock = Some(lock);
                     }
                     Err(err) => {
-                        eprintln!("teal: could not start resident CLI control: {err:#}");
+                        warn!("could not start resident CLI control: {err:#}");
                     }
                 }
             }
             Ok(None) => {}
             Err(err) => {
-                eprintln!("teal: could not start resident CLI control: {err:#}");
+                warn!("could not start resident CLI control: {err:#}");
             }
         }
 

@@ -362,7 +362,7 @@ impl Context<'_> {
                         Ok(Some(text)) => paste_text(session, &self.config.terminal, text),
                         Ok(None) => false,
                         Err(error) => {
-                            eprintln!("teal: clipboard paste failed: {error}");
+                            warn!("clipboard paste failed: {error}");
                             false
                         }
                     };
@@ -877,7 +877,7 @@ impl Context<'_> {
                 match renderer.cell_size_for_font(size) {
                     Ok(cell) => cell,
                     Err(err) => {
-                        eprintln!("teal: font size change failed: {err:#}");
+                        warn!("font size change failed: {err:#}");
                         return;
                     }
                 }
@@ -915,7 +915,7 @@ impl Context<'_> {
         }
 
         let Some(path) = crate::config::file::default_path() else {
-            eprintln!("teal: cannot locate the configuration file");
+            warn!("cannot locate the configuration file");
             return;
         };
         eprintln!("teal: opening configuration {}", path.display());
@@ -924,7 +924,7 @@ impl Context<'_> {
         if self.config.app.editor.is_some() {
             match self.open_config_in_pane(&path) {
                 Ok(()) => return,
-                Err(err) => eprintln!("teal: could not open the configured editor: {err:#}"),
+                Err(err) => warn!("could not open the configured editor: {err:#}"),
             }
         }
 
@@ -941,7 +941,7 @@ impl Context<'_> {
             Command::new("xdg-open").arg(&path).spawn()
         };
         if let Err(err) = result {
-            eprintln!("teal: failed to open the configuration: {err}");
+            warn!("failed to open the configuration: {err}");
         }
     }
 
@@ -996,7 +996,7 @@ impl Context<'_> {
             return;
         };
         if let Err(err) = workspace.focused_mut().write_input(bytes) {
-            eprintln!("teal: action write failed: {err}");
+            warn!("action write failed: {err}");
         }
     }
 
@@ -1042,7 +1042,7 @@ impl Context<'_> {
             .focused()
             .with_terminal(|terminal| String::from_utf8_lossy(&terminal.title).into_owned());
         if title.is_empty() {
-            eprintln!("teal: copy_title_to_clipboard: the terminal has no title");
+            warn!("copy_title_to_clipboard: the terminal has no title");
             return;
         }
         write_clipboard(&title);
@@ -1057,7 +1057,7 @@ impl Context<'_> {
     fn unsupported(&mut self, action: &Action) {
         let name = action.name();
         if self.reported_unsupported.insert(name) {
-            eprintln!("teal: action not supported yet: {name}");
+            warn!("action not supported yet: {name}");
         }
     }
 }
@@ -1135,7 +1135,7 @@ pub(crate) fn fit_workspace_layout(
                 match renderer.cell_size_for_font(size) {
                     Ok(cell) => cell,
                     Err(err) => {
-                        eprintln!("teal: pane font metrics unavailable: {err:#}");
+                        warn!("pane font metrics unavailable: {err:#}");
                         continue;
                     }
                 }
@@ -1147,7 +1147,7 @@ pub(crate) fn fit_workspace_layout(
                 .with_shared(shared)
                 .grid_size();
             if let Err(err) = session.resize_with_cell_size(cols, rows, cell_width, cell_height) {
-                eprintln!("teal: terminal resize failed: {err:#}");
+                warn!("terminal resize failed: {err:#}");
             }
         }
     }
@@ -1169,7 +1169,7 @@ pub(crate) fn paste_from_clipboard(
         Ok(Some(text)) => text,
         Ok(None) => return true,
         Err(err) => {
-            eprintln!("teal: clipboard read failed: {err}");
+            warn!("clipboard read failed: {err}");
             return false;
         }
     };
@@ -1193,8 +1193,8 @@ pub(crate) fn paste_text(
         paste::is_safe(&data)
     };
     if config.clipboard_paste_protection && !safe {
-        eprintln!(
-            "teal: refusing an unsafe clipboard paste (it could run commands); set \
+        warn!(
+            "refusing an unsafe clipboard paste (it could run commands); set \
              clipboard-paste-protection = false to allow it"
         );
         return false;
@@ -1212,7 +1212,7 @@ pub(crate) fn paste_text(
         return false;
     }
     if let Err(err) = session.write_owned_input(bytes) {
-        eprintln!("teal: paste write failed: {err}");
+        warn!("paste write failed: {err}");
         return false;
     }
     true
@@ -1220,7 +1220,7 @@ pub(crate) fn paste_text(
 
 fn write_clipboard(text: &str) {
     if let Err(err) = clipboard::write_text(text) {
-        eprintln!("teal: clipboard write failed: {err}");
+        warn!("clipboard write failed: {err}");
     }
 }
 
@@ -1238,6 +1238,6 @@ pub(crate) fn copy_selected_text(text: &str, target: CopyOnSelect) {
     if matches!(target, CopyOnSelect::Primary | CopyOnSelect::Both)
         && let Err(err) = clipboard::write_primary_text(text)
     {
-        eprintln!("teal: primary clipboard write failed: {err}");
+        warn!("primary clipboard write failed: {err}");
     }
 }

@@ -84,8 +84,8 @@ pub(in crate::renderer) fn apply_env_overrides(options: &mut BackdropOptions) {
             Ok(opacity) if opacity.is_finite() => {
                 options.opacity = opacity.clamp(0.0, 1.0);
             }
-            _ => eprintln!(
-                "teal: ignoring invalid TEAL_BACKGROUND_OPACITY={value:?} \
+            _ => warn!(
+                "ignoring invalid TEAL_BACKGROUND_OPACITY={value:?} \
                  (expected 0.0..=1.0); using {}",
                 options.opacity
             ),
@@ -95,8 +95,8 @@ pub(in crate::renderer) fn apply_env_overrides(options: &mut BackdropOptions) {
         let value = value.to_string_lossy();
         match parse_hex_color(value.trim()) {
             Some(tint) => options.tint = Some(tint),
-            None => eprintln!(
-                "teal: ignoring invalid TEAL_ACRYLIC_TINT={value:?} \
+            None => warn!(
+                "ignoring invalid TEAL_ACRYLIC_TINT={value:?} \
                  (expected RRGGBB); using the configured background"
             ),
         }

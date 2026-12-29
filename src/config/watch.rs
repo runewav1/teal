@@ -20,7 +20,7 @@ impl ConfigWatch {
             notify::recommended_watcher(move |event: notify::Result<Event>| match event {
                 Ok(event) if affects_config(&event, &watched.lock().unwrap()) => changed(),
                 Ok(_) => {}
-                Err(error) => eprintln!("teal: config watcher: {error}"),
+                Err(error) => warn!("config watcher: {error}"),
             })?;
         Ok(Self {
             watcher,
@@ -66,7 +66,7 @@ impl ConfigWatch {
             match self.watcher.watch(directory, RecursiveMode::NonRecursive) {
                 Ok(()) => true,
                 Err(error) => {
-                    eprintln!("teal: cannot watch {}: {error}", directory.display());
+                    warn!("cannot watch {}: {error}", directory.display());
                     false
                 }
             }

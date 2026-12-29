@@ -389,23 +389,30 @@ pub(crate) fn run_remote(
 
 /// Load the GUI configuration while setting up the native event loop.
 pub fn run_with_config_args(args: &[String], command: Option<Vec<String>>) -> Result<()> {
-    let (event_loop, config) = std::thread::scope(|scope| {
-        let config = std::thread::Builder::new()
-            .name("teal-config".into())
-            .spawn_scoped(scope, || Config::load_with_cli_args(args))
-            .context("failed to start the configuration loader")?;
-        let event_loop = build_event_loop();
-        let config = config
-            .join()
-            .map_err(|_| anyhow::anyhow!("configuration loader panicked"))?;
-        Ok::<_, anyhow::Error>((event_loop?, config))
-    })?;
+    let mut config = Config::default();
+    config.load_default_files();
+    config.load_pending_includes();
+    let before = config.diagnostics().len();
+    config.load_cli_args(args);
+    config.load_pending_includes();
+    let errors = &config.diagnostics()[before..];
+    if !errors.is_empty() {
+        let message = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("{message}");
+    }
+    config.finalize();
+    debug!(App, "starting pid {} args={args:?}", std::process::id());
+    let event_loop = build_event_loop()?;
     run_event_loop(event_loop, config, command, None)
 }
 
 fn build_event_loop() -> Result<EventLoop<SessionEvent>> {
     if let Err(err) = crate::config::file::ensure_user_dirs() {
-        eprintln!("teal: could not create the user data directory: {err}");
+        warn!("could not create the user data directory: {err}");
     }
     EventLoop::<SessionEvent>::with_user_event()
         .build()
@@ -418,8 +425,9 @@ fn run_event_loop(
     command: Option<Vec<String>>,
     initial_pane: Option<InitialPane>,
 ) -> Result<()> {
+    debug!(App, "starting event loop");
     for diagnostic in config.diagnostics() {
-        eprintln!("teal: config: {diagnostic}");
+        warn!("config: {diagnostic}");
     }
 
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -428,7 +436,7 @@ fn run_event_loop(
     let control = match crate::control::Server::start(proxy.clone(), initial_pane.is_none()) {
         Ok(server) => Some(server),
         Err(err) => {
-            eprintln!("teal: could not start CLI control: {err}");
+            warn!("could not start CLI control: {err}");
             None
         }
     };
@@ -526,9 +534,7 @@ struct App {
     /// Consumed presses, with a flag for one-shot clipboard shortcuts.
     consumed_keys: HashMap<PhysicalKey, bool>,
     key_bytes: Vec<u8>,
-    key_debug: bool,
-    scroll_debug: bool,
-    /// Previous wheel event time, for `TEAL_SCROLL_DEBUG` inter-arrival logs.
+    /// Previous wheel event time, for `TEAL_DEBUG=scroll` inter-arrival logs.
     last_scroll_at: Option<Instant>,
     /// Wheel/touchpad accumulation and momentum.
     scroller: scroll::Scroller,
@@ -554,12 +560,11 @@ impl App {
         config: Config,
         initial_command: Option<Vec<String>>,
     ) -> Self {
-        let key_debug = std::env::var_os("TEAL_KEY_DEBUG").is_some();
-        let scroll_debug = std::env::var_os("TEAL_SCROLL_DEBUG").is_some();
-        if key_debug {
+        if crate::diag::enabled(crate::diag::Topic::Input) {
             use crate::input::binding::Trigger;
-            eprintln!(
-                "teal: keybinds loaded: {} bindings",
+            debug!(
+                Input,
+                "keybinds loaded: {} bindings",
                 config.keybinds.set.bindings.len()
             );
             for probe in [
@@ -570,7 +575,7 @@ impl App {
                 "ctrl+tab",
             ] {
                 let Ok(trigger) = Trigger::parse(probe) else {
-                    eprintln!("teal: keybind probe {probe}: parse failed");
+                    debug!(Input, "keybind probe {probe}: parse failed");
                     continue;
                 };
                 let action = config
@@ -580,7 +585,7 @@ impl App {
                     .get(&trigger)
                     .and_then(Value::as_leaf)
                     .map(|leaf| format!("{:?}", leaf.action));
-                eprintln!("teal: keybind probe {probe}: {action:?}");
+                debug!(Input, "keybind probe {probe}: {action:?}");
             }
         }
 
@@ -595,12 +600,19 @@ impl App {
         let config_watch = ConfigWatch::new(move || {
             let _ = config_proxy.send_event(SessionEvent::ConfigChanged);
         })
-        .inspect_err(|error| eprintln!("teal: cannot start the config watcher: {error}"))
+        .inspect_err(|error| warn!("cannot start the config watcher: {error}"))
         .ok()
         .map(|mut watcher| {
             watcher.update(config.source_paths());
             watcher
         });
+        if config_watch.is_some() {
+            debug!(
+                Config,
+                "watching {} configuration sources",
+                config.source_paths().count()
+            );
+        }
         let config_reload_at = (config_watch.is_some() && config.sources_changed())
             .then(|| Instant::now() + CONFIG_SAVE_QUIET);
         Self {
@@ -659,8 +671,6 @@ impl App {
             ime: ime::State::new(),
             consumed_keys: HashMap::new(),
             key_bytes: Vec::new(),
-            key_debug,
-            scroll_debug,
             last_scroll_at: None,
             scroller,
             scroll_route: ScrollRoute::Viewport,
@@ -675,6 +685,7 @@ impl App {
 
     fn reload_config(&mut self) {
         self.config_reload_at = None;
+        debug!(Config, "reloading configuration");
         let next = self.config.reloaded();
         if let Some(watcher) = &mut self.config_watch {
             // Keep watching newly referenced files even if this save is rejected.
@@ -686,14 +697,14 @@ impl App {
         }
         if !next.diagnostics().is_empty() {
             for diagnostic in next.diagnostics() {
-                eprintln!("teal: config reload rejected: {diagnostic}");
+                warn!("config reload rejected: {diagnostic}");
             }
             return;
         }
 
         if let Some(renderer) = &mut self.renderer {
             if let Err(error) = renderer.apply_config(RendererConfig::from_config(&next)) {
-                eprintln!("teal: config reload rejected: {error:#}");
+                warn!("config reload rejected: {error:#}");
                 return;
             }
             let backdrop = BackdropOptions::from_config(&next);
@@ -718,6 +729,7 @@ impl App {
             }
         }
         self.config = next;
+        debug!(Config, "reloaded configuration");
         self.config_generation = self.config_generation.wrapping_add(1);
         if let Some(workspace) = &mut self.workspace {
             for (_, session) in workspace.sessions_mut() {
@@ -846,7 +858,7 @@ impl App {
             let mut bytes = Vec::with_capacity(3);
             focus::encode(event, &mut bytes);
             if let Err(err) = session.write_input(&bytes) {
-                eprintln!("teal: focus write failed: {err}");
+                warn!("focus write failed: {err}");
             }
         }
     }
@@ -968,7 +980,7 @@ impl App {
         }
         if (features.audio || features.border) && self.reported_unsupported.insert("bell-features")
         {
-            eprintln!("teal: bell-features audio and border are not supported yet");
+            warn!("bell-features audio and border are not supported yet");
         }
     }
 
@@ -1178,7 +1190,7 @@ impl App {
                 }
             }
             if let Err(err) = session.write_input(&bytes) {
-                eprintln!("teal: scroll write failed: {err}");
+                warn!("scroll write failed: {err}");
             }
             return;
         }
@@ -1321,7 +1333,7 @@ impl App {
             && let Err(err) = session.write_input(bytes)
         {
             self.last_mouse_cell = None;
-            eprintln!("teal: mouse write failed: {err}");
+            warn!("mouse write failed: {err}");
         }
     }
 
@@ -1513,7 +1525,7 @@ impl App {
                         })
                     && let Err(err) = crate::input::link::open(&press.url)
                 {
-                    eprintln!("teal: could not open the link: {err}");
+                    warn!("could not open the link: {err}");
                 }
                 true
             }
@@ -1678,7 +1690,7 @@ impl App {
             }
             Value::Leader(_) => {
                 if self.reported_unsupported.insert("key sequence") {
-                    eprintln!("teal: keybinding sequences are not supported yet");
+                    warn!("keybinding sequences are not supported yet");
                 }
                 return true;
             }
@@ -1693,9 +1705,7 @@ impl App {
             return false;
         }
 
-        if self.key_debug {
-            eprintln!("teal: keybinding -> {actions:?}");
-        }
+        debug!(Input, "keybinding -> {actions:?}");
 
         let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
         let interrupt_copy = interrupt && actions.iter().any(is_copy);
@@ -1719,6 +1729,7 @@ impl App {
         performable: bool,
         interrupt_copy: bool,
     ) -> Option<bool> {
+        debug!(Action, "execute {actions:?}");
         let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
         self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
@@ -1820,7 +1831,7 @@ impl App {
                 self.pane_spawner
                     .launch(&self.proxy, launch, config_generation, remaining.to_vec())
         {
-            eprintln!("teal: failed to queue pane: {err:#}");
+            warn!("failed to queue pane: {err:#}");
             if !remaining.is_empty() {
                 return Some(
                     pasted
@@ -1834,6 +1845,13 @@ impl App {
     }
 
     fn control_command(&mut self, event_loop: &ActiveEventLoop, command: &str) -> Result<String> {
+        if !command.starts_with(crate::api::PREFIX) {
+            debug!(
+                Control,
+                "request: {}",
+                command.lines().next().unwrap_or_default()
+            );
+        }
         match command {
             "reopen" => {
                 self.open_window(event_loop)?;
@@ -1898,6 +1916,8 @@ impl App {
         );
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
             let query = crate::api::Query::decode(input)?;
+            let summary = query.summary();
+            debug!(Api, "request: {summary}");
             let renderer = self.renderer.is_some();
             let mut pending = None;
             let value = {
@@ -1918,11 +1938,23 @@ impl App {
                     },
                 );
                 owner.viewer = self.viewer_state();
-                query.resolve(&owner, &mut pending)?
+                match query.resolve(&owner, &mut pending) {
+                    Ok(value) => {
+                        debug!(Api, "reply: {summary}: {} bytes", value.len());
+                        value
+                    }
+                    Err(error) => {
+                        debug!(Api, "error: {summary}: {error:#}");
+                        return Err(error);
+                    }
+                }
             };
             // Dispatch after releasing the API's immutable workspace snapshot.
-            if let Some(change) = pending {
-                self.apply_api_change(event_loop, change)?;
+            if let Some(change) = pending
+                && let Err(error) = self.apply_api_change(event_loop, change)
+            {
+                debug!(Api, "error applying {summary}: {error:#}");
+                return Err(error);
             }
             return Ok(value);
         }
@@ -2094,7 +2126,7 @@ impl App {
                     .attach_reply
                     .finish(Err(anyhow::anyhow!("{message}")))
                 {
-                    eprintln!("teal: remote attach failed: {err:#}");
+                    warn!("remote attach failed: {err:#}");
                     session.feed_output(format!("\r\n{message}\r\n").as_bytes());
                 }
                 if reconnecting {
@@ -2148,7 +2180,7 @@ impl App {
         let mut session = match completion.session {
             Ok(session) => session,
             Err(err) => {
-                eprintln!("teal: failed to spawn pane: {err:#}");
+                warn!("failed to spawn pane: {err:#}");
                 if !self.awaiting_close
                     && target.is_some_and(|(_, focus, _)| focus)
                     && !completion.remaining.is_empty()
@@ -2417,7 +2449,7 @@ impl App {
             self.layout.as_ref(),
         ) && let Err(err) = action::commit_font_zoom(workspace, renderer, layout, zoom)
         {
-            eprintln!("teal: font zoom failed: {err:#}");
+            warn!("font zoom failed: {err:#}");
         }
     }
 
@@ -2833,7 +2865,7 @@ impl App {
                 match action.read_result() {
                     Ok(Some(result)) => results.push((action.origin, result)),
                     Ok(None) => {}
-                    Err(err) => eprintln!("teal: invalid action result: {err:#}"),
+                    Err(err) => warn!("invalid action result: {err:#}"),
                 }
             }
             let snapshot = if animate {
@@ -2877,7 +2909,7 @@ impl App {
                 ActionResult::Binding(action) => action,
                 ActionResult::Text(TextTarget::Copy, text) => {
                     if let Err(err) = crate::input::clipboard::write_text(&text) {
-                        eprintln!("teal: action copy failed: {err}");
+                        warn!("action copy failed: {err}");
                     }
                     continue;
                 }
@@ -2885,7 +2917,7 @@ impl App {
                     if let Some(workspace) = self.workspace.as_mut()
                         && let Err(err) = workspace.focused_mut().write_action_paste(text)
                     {
-                        eprintln!("teal: action paste failed: {err}");
+                        warn!("action paste failed: {err}");
                     }
                     continue;
                 }
@@ -3106,6 +3138,7 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        debug!(App, "detaching window");
         self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
         self.viewer = None;
         self.viewer_loader.cancel();
@@ -3126,9 +3159,13 @@ impl App {
 
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         if let Some(window) = &self.window {
+            debug!(App, "showing existing window");
+            window.set_minimized(false);
+            window.set_visible(true);
             window.request_redraw();
             return Ok(());
         }
+        debug!(App, "creating window");
         let (window, renderer, workspace) = self.initialize(event_loop)?;
         let window_id = window.id();
         self.desktop_drag.attach(&window);
@@ -3158,7 +3195,7 @@ impl App {
 impl ApplicationHandler<SessionEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         crate::remote::shutdown();
-        if std::env::var_os("TEAL_SCROLLBACK_DEBUG").is_some()
+        if crate::diag::enabled(crate::diag::Topic::Scrollback)
             && let Some(workspace) = self.workspace.as_mut()
         {
             let mut resident = 0;
@@ -3171,9 +3208,9 @@ impl ApplicationHandler<SessionEvent> for App {
                 compressed += usage.compressed_bytes;
                 panes += 1;
             }
-            eprintln!(
-                "teal: scrollback stats: {panes} panes, {resident} bytes resident backing, \
-                 {compressed} bytes compressed"
+            debug!(
+                Scrollback,
+                "stats: {panes} panes, {resident} bytes resident backing, {compressed} bytes compressed"
             );
         }
     }
@@ -3183,7 +3220,7 @@ impl ApplicationHandler<SessionEvent> for App {
             if self.initial_pane.is_some() {
                 self.startup_error = Some(err);
             } else {
-                eprintln!("teal: startup failed: {err:#}");
+                warn!("startup failed: {err:#}");
             }
             if self.workspace.is_none() {
                 event_loop.exit();
@@ -3206,12 +3243,11 @@ impl ApplicationHandler<SessionEvent> for App {
             let route = self.sync_scroll_route();
             if self.pixel_scroll(route) {
                 let [_, pixels] = self.scroller.tick_pixels(now);
-                if self.scroll_debug {
-                    eprintln!(
-                        "teal: glide tick pixels={pixels:.1} velocity={:?}",
-                        self.scroller.glide_velocity()
-                    );
-                }
+                debug!(
+                    Scroll,
+                    "glide tick pixels={pixels:.1} velocity={:?}",
+                    self.scroller.glide_velocity()
+                );
                 self.apply_pixel_scroll(pixels);
             } else {
                 let steps = self.scroller.tick(self.scroll_cell_px(), now);
@@ -3312,6 +3348,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 } else {
                     self.control_command(event_loop, &request.command)
                 };
+                if let Err(error) = &result
+                    && !request.command.starts_with(crate::api::PREFIX)
+                {
+                    debug!(Control, "error: {error:#}");
+                }
                 let _ = request.reply.send(result);
             }
             SessionEvent::Closed => {
@@ -3321,7 +3362,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {
-                eprintln!("teal: PTY error: {err}");
+                warn!("PTY error: {err}");
             }
         }
     }
@@ -3371,9 +3412,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if !focused {
                     self.cancel_drag();
                 }
-                if self.key_debug {
-                    eprintln!("teal: focus={focused}");
-                }
+                debug!(Input, "focus={focused}");
                 let changed = self.focused != focused;
                 self.focused = focused;
                 if focused {
@@ -3613,12 +3652,13 @@ impl ApplicationHandler<SessionEvent> for App {
                 let cell = self.scroll_cell_px();
                 let pixel_scroll = self.pixel_scroll(route);
                 let now = Instant::now();
-                if self.scroll_debug {
+                if crate::diag::enabled(crate::diag::Topic::Scroll) {
                     let dt_ms = self
                         .last_scroll_at
                         .map_or(0.0, |last| now.duration_since(last).as_secs_f64() * 1000.0);
-                    eprintln!(
-                        "teal: scroll +{dt_ms:.1}ms phase={phase:?} delta={delta:?} pixel_scroll={pixel_scroll}"
+                    debug!(
+                        Scroll,
+                        "+{dt_ms:.1}ms phase={phase:?} delta={delta:?} pixel_scroll={pixel_scroll}"
                     );
                 }
                 self.last_scroll_at = Some(now);
@@ -3659,12 +3699,11 @@ impl ApplicationHandler<SessionEvent> for App {
                 // releases the samples collected so far.
                 if phase == TouchPhase::Ended {
                     self.scroller.release(now);
-                    if self.scroll_debug {
-                        eprintln!(
-                            "teal: glide release velocity={:?}",
-                            self.scroller.glide_velocity()
-                        );
-                    }
+                    debug!(
+                        Scroll,
+                        "glide release velocity={:?}",
+                        self.scroller.glide_velocity()
+                    );
                     if pixel_scroll {
                         let [_, pixels] = self.scroller.tick_pixels(now);
                         self.apply_pixel_scroll(pixels);
@@ -3735,9 +3774,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if interrupt {
                     key_event.composing = false;
                 }
-                if self.key_debug {
-                    eprintln!("teal: key event {key_event:?}");
-                }
+                debug!(Input, "key event {key_event:?}");
 
                 // Configured keybindings take precedence over key encoding.
                 if self.handle_binding(event_loop, &key_event, physical, interrupt) {
@@ -3785,7 +3822,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 ) {
                     Ok(changed) => changed,
                     Err(err) => {
-                        eprintln!("teal: key write failed: {err}");
+                        warn!("key write failed: {err}");
                         return;
                     }
                 };
@@ -3796,9 +3833,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 if scrolled && let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                if self.key_debug {
-                    eprintln!("teal: encoded {:02x?}", self.key_bytes);
-                }
+                debug!(Input, "encoded {:02x?}", self.key_bytes);
                 self.hide_cursor_for_typing();
                 if selection_cleared {
                     self.reset_selection_gesture(
@@ -3816,9 +3851,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     }
                     return;
                 }
-                if self.key_debug {
-                    eprintln!("teal: ime {event:?}");
-                }
+                debug!(Input, "ime {event:?}");
                 let Some(text) = self.ime.update(&event) else {
                     return;
                 };
@@ -3833,7 +3866,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     return;
                 };
                 if let Err(err) = session.write_input(text.as_bytes()) {
-                    eprintln!("teal: IME commit write failed: {err}");
+                    warn!("IME commit write failed: {err}");
                 }
                 let selection_cleared = self.config.terminal.selection_clear_on_typing
                     && session.clear_selection_if_present();
@@ -3871,7 +3904,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 let dpi_changed = match renderer.set_scale_factor(scale) {
                     Ok(changed) => changed,
                     Err(err) => {
-                        eprintln!("teal: DPI change failed: {err:#}");
+                        warn!("DPI change failed: {err:#}");
                         return;
                     }
                 };
@@ -3947,7 +3980,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // New panes start with their final grid behind the reveal.
                 action::fit_workspace_layout(workspace, renderer, backing);
                 if let Err(err) = surface_resize {
-                    eprintln!("teal: resize failed: {err:#}");
+                    warn!("resize failed: {err:#}");
                     return;
                 }
                 let capture_start = Instant::now();
@@ -4088,7 +4121,7 @@ impl ApplicationHandler<SessionEvent> for App {
                     window.pre_present_notify();
                 }
                 if let Err(err) = renderer.render_panes(&panes, None, clear_rgb) {
-                    eprintln!("teal: render failed: {err:#}");
+                    warn!("render failed: {err:#}");
                     return;
                 }
                 self.viewer_presented = self.viewer.is_some();

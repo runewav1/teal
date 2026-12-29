@@ -7,6 +7,8 @@
 // block, so the preconditions it relies on are visible at the operation.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[macro_use]
+pub(crate) mod diag;
 pub mod action;
 pub mod app;
 pub use remote::attachments as attachment;
