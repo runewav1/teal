@@ -82,6 +82,7 @@ fn separate_option_values_match_inline_values() {
 fn argument_errors_name_the_problem_before_dispatch() {
     for (args, detail) in [
         (&["+unknown"][..], "unknown command `+unknown`"),
+        (&["+profiles"], "unknown command `+profiles`"),
         (
             &["+ssh", "home", "--auth", "--list"],
             "--auth requires a value",

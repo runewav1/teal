@@ -12,7 +12,6 @@ pub(super) const HELP_ACTIONS: &[Action] = &[
     Action::Api,
     Action::Config,
     Action::List,
-    Action::Profiles,
     Action::Ssh,
     Action::Quit,
 ];
@@ -156,16 +155,9 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
                 "+api context.cwd",
                 "+api call terminal.read",
                 r#"+api --json call terminal.search '{"query":"error"}'"#,
+                "+api --json call profile.list",
+                r#"+api call action.run '{"id":"new_floating_pane","profile":"python"}'"#,
             ]);
-        }
-        Action::Profiles => {
-            h.usage("+profiles [--split [<direction>]]");
-            h.section("Options:");
-            h.annotated(
-                "--split",
-                "Print name and action pairs for a picker",
-                "(default: auto)",
-            );
         }
         Action::Ssh => {
             h.usage("+ssh <host> [options]\n+ssh --devices [command]");

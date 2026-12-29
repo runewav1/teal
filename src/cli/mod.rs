@@ -67,8 +67,6 @@ pub enum Action {
     ListThemes,
     /// List named RGB colors.
     ListColors,
-    /// List configured terminal profiles.
-    Profiles,
     /// Inspect the running owner.
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
@@ -110,7 +108,6 @@ impl Action {
         Self::ListKeybinds,
         Self::ListThemes,
         Self::ListColors,
-        Self::Profiles,
         Self::Api,
         Self::Ssh,
         Self::Device,
@@ -138,7 +135,6 @@ impl Action {
             Self::ListKeybinds => "list-keybinds",
             Self::ListThemes => "list-themes",
             Self::ListColors => "list-colors",
-            Self::Profiles => "profiles",
             Self::Api => "api",
             Self::Ssh => "ssh",
             Self::Device => "device",
@@ -175,8 +171,7 @@ impl Action {
             Self::ListKeybinds => "List effective keybindings",
             Self::ListThemes => "List installed themes",
             Self::ListColors => "List X11 named colors",
-            Self::Profiles => "List terminal profiles",
-            Self::Api => "Query the running owner's API",
+            Self::Api => "Query and control a running Teal instance",
             Self::Ssh => "Connect to a host or manage sessions and devices",
             Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",
@@ -268,40 +263,6 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::Api => api::run(args),
         Action::Quit => quit::run(args),
         Action::Service => service::run(args),
-        Action::Profiles => {
-            use crate::input::binding::{Action as BindingAction, SplitDirection};
-
-            let direction = match args {
-                [] => None,
-                ["--split"] => Some(SplitDirection::default()),
-                ["--split", direction] => Some(SplitDirection::parse(direction)?),
-                [option] if option.starts_with("--split=") => {
-                    Some(SplitDirection::parse(&option[8..])?)
-                }
-                _ => anyhow::bail!("usage: teal +profiles [--split[=DIRECTION]]"),
-            };
-            for profile in crate::config::profiles::load()? {
-                if let Some(direction) = direction {
-                    let action = BindingAction::NewSplitProfile(direction, profile.id);
-                    println!("{}\t{action}", profile.name);
-                    continue;
-                }
-                let environment = profile.environment.as_ref().map_or("-", |env| env.name());
-                let environment = match &profile.environment {
-                    Some(crate::config::profiles::Environment::Wsl {
-                        distro: Some(distro),
-                    }) => {
-                        format!("{environment}:{distro}")
-                    }
-                    _ => environment.to_owned(),
-                };
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    profile.id, profile.name, environment, profile.command
-                );
-            }
-            Ok(0)
-        }
         Action::EditConfig => edit_config::run(args),
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
