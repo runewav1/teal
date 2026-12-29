@@ -904,12 +904,12 @@ impl RendererConfig {
     /// window scale factor when it loads the font and computes the grid.
     pub fn from_config(config: &Config) -> Self {
         Self {
-            font_family: config.font.family.0.first().cloned(),
+            font_family: config.font.family.first().cloned(),
             font_faces: (&config.font).into(),
             font_size: config.font.size,
             font_hinting: config.font.freetype_load_flags.hinting,
             font_ligatures: config.font.ligatures,
-            font_features: config.font.feature.0.clone(),
+            font_features: config.font.feature.clone(),
             padding: Insets::logical(config),
             padding_balance: config.window.padding_balance,
             padding_color: config.window.padding_color,

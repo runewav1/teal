@@ -234,14 +234,6 @@ impl Field for PathValue {
         Some(path_value(self).into())
     }
 }
-impl Field for font::RepeatableString {
-    fn read(v: &Value, base: &Path) -> Result<Self> {
-        Ok(Self(Vec::read(v, base)?))
-    }
-    fn write(&self) -> Option<Value> {
-        self.0.write()
-    }
-}
 
 macro_rules! entries {
     ($ty:ty, |$v:ident| $values:expr) => {

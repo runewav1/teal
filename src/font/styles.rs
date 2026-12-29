@@ -48,12 +48,12 @@ pub struct FaceOptions {
 impl From<&FontConfig> for FaceOptions {
     fn from(f: &FontConfig) -> Self {
         Self {
-            fallbacks: f.family.0.iter().skip(1).cloned().collect(),
+            fallbacks: f.family.iter().skip(1).cloned().collect(),
             families: [
                 vec![],
-                f.family_bold.0.clone(),
-                f.family_italic.0.clone(),
-                f.family_bold_italic.0.clone(),
+                f.family_bold.clone(),
+                f.family_italic.clone(),
+                f.family_bold_italic.clone(),
             ],
             names: [
                 f.style.clone(),
@@ -308,14 +308,14 @@ mod tests {
         #[cfg(not(windows))]
         let (primary, alternate) = ("DejaVu Sans Mono", "DejaVu Serif");
         let mut config = FontConfig::default();
-        config.family.0 = vec!["Missing-Teal-Test-Family".into(), primary.into()];
+        config.family = vec!["Missing-Teal-Test-Family".into(), primary.into()];
         config
             .codepoint_map
             .parse(&format!("U+0042={alternate}"))
             .unwrap();
         config.finalize();
         let mut stack =
-            FontStack::load_configured(Some(&config.family.0[0]), 16., false, &(&config).into())
+            FontStack::load_configured(Some(&config.family[0]), 16., false, &(&config).into())
                 .unwrap();
         if super::super::query_family(&stack.db, primary).is_none()
             || super::super::query_family(&stack.db, alternate).is_none()

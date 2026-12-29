@@ -473,7 +473,7 @@ mod tests {
             copy.finalize();
             assert!(copy.diagnostics().is_empty(), "{:?}", copy.diagnostics());
             assert_eq!(keys(&copy).to_string(), keys(&config).to_string());
-            assert_eq!(copy.font.family.0, ["First", "Second"]);
+            assert_eq!(copy.font.family, ["First", "Second"]);
             assert_eq!(copy.font.size, 15.0);
             for &path in PATHS {
                 assert_eq!(
@@ -604,7 +604,7 @@ mod tests {
             config.diagnostics()
         );
         assert_eq!(config.font.size, 15.0);
-        assert_eq!(config.font.family.0, ["First", "Second"]);
+        assert_eq!(config.font.family, ["First", "Second"]);
         assert!(config.format_config().contains("#123456"));
     }
 }

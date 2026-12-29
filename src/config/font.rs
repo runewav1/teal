@@ -1,46 +1,12 @@
 //! Font configuration values.
 //!
-//! This ports the font-related types from Ghostty's `src/config/Config.zig`.
-//! The fields keep Ghostty's config key names minus the `font-` prefix, so
-//! `font-family-bold` maps to [`FontConfig::family_bold`].
-//!
-//! # Divergence from Ghostty
-//!
-//! - Lists own `String`s instead of arena-allocated sentinel slices.
-//! - `parseCLI` is [`RepeatableString::parse`] etc., returning [`ValueError`]
-//!   instead of Zig's comptime-dispatched error set.
-//! - [`FontStyle::Disabled`] is named after its meaning rather than using the
-//!   keyword `false`.
-//! - Codepoint maps live in [`super::codepoint_map`]; the family is stored as a
-//!   plain name rather than a font descriptor.
-//! - `font-feature` keeps its raw entries here; the renderer parses them into
-//!   shaper features when it builds terminal text.
+//! Family lists preserve fallback order. The renderer parses `font.features`
+//! into shaper features when it builds terminal text.
 
 use std::fmt;
 
 use super::codepoint_map::{ClipboardCodepointMap, FontCodepointMap};
-use super::value::{
-    ValueError, config_enum, flags_struct, parse_bool, parse_f64, parse_i32, parse_u32,
-};
-
-/// A repeatable string list.
-///
-/// An empty value clears the list; any other value appends.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RepeatableString(pub Vec<String>);
-
-impl RepeatableString {
-    /// Apply one configured value.
-    pub fn parse(&mut self, value: Option<&str>) -> Result<(), ValueError> {
-        let value = super::value::required(value)?;
-        if value.is_empty() {
-            self.0.clear();
-            return Ok(());
-        }
-        self.0.push(value.to_owned());
-        Ok(())
-    }
-}
+use super::value::{ValueError, config_enum, flags_struct, parse_bool, parse_f64, parse_i32};
 
 /// The named font style to select for a terminal style.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -262,14 +228,11 @@ flags_struct! {
 /// Font families, styles, shaping options, and metric adjustment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontConfig {
-    /// `font-family`, in fallback order.
-    pub family: RepeatableString,
-    /// `font-family-bold`.
-    pub family_bold: RepeatableString,
-    /// `font-family-italic`.
-    pub family_italic: RepeatableString,
-    /// `font-family-bold-italic`.
-    pub family_bold_italic: RepeatableString,
+    /// `font.family`, in fallback order.
+    pub family: Vec<String>,
+    pub family_bold: Vec<String>,
+    pub family_italic: Vec<String>,
+    pub family_bold_italic: Vec<String>,
     /// `font-style`.
     pub style: FontStyle,
     /// `font-style-bold`.
@@ -282,8 +245,8 @@ pub struct FontConfig {
     pub size: f32,
     /// `font-ligatures`: enable shaping across terminal cells.
     pub ligatures: bool,
-    /// `font-feature`, in application order.
-    pub feature: RepeatableString,
+    /// `font.features`, in application order.
+    pub feature: Vec<String>,
     /// `font-variation`.
     pub variation: Vec<FontVariation>,
     /// `font-variation-bold`.
@@ -341,10 +304,10 @@ pub struct FontConfig {
 impl Default for FontConfig {
     fn default() -> Self {
         Self {
-            family: RepeatableString::default(),
-            family_bold: RepeatableString::default(),
-            family_italic: RepeatableString::default(),
-            family_bold_italic: RepeatableString::default(),
+            family: Vec::new(),
+            family_bold: Vec::new(),
+            family_italic: Vec::new(),
+            family_bold_italic: Vec::new(),
             style: FontStyle::default(),
             style_bold: FontStyle::default(),
             style_italic: FontStyle::default(),
@@ -355,7 +318,7 @@ impl Default for FontConfig {
                 12.0
             },
             ligatures: false,
-            feature: RepeatableString::default(),
+            feature: Vec::new(),
             variation: Vec::new(),
             variation_bold: Vec::new(),
             variation_italic: Vec::new(),
@@ -399,40 +362,34 @@ impl FontConfig {
 
         // If a font family is set, default the styled families to it so that
         // stylistic variants are searched in the same family.
-        let family = self.family.clone();
-        if !family.0.is_empty() {
+        if !self.family.is_empty() {
             for target in [
                 &mut self.family_bold,
                 &mut self.family_italic,
                 &mut self.family_bold_italic,
             ] {
-                if target.0.is_empty() {
-                    *target = family.clone();
+                if target.is_empty() {
+                    target.clone_from(&self.family);
                 }
             }
         }
     }
 }
 
-/// Parse a `font-thicken-strength` value.
-pub fn parse_thicken_strength(value: &str) -> Result<u8, ValueError> {
-    parse_u32(value).and_then(|value| u8::try_from(value).map_err(|_| ValueError::InvalidValue))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Mirrors `Config.RepeatableString` semantics.
     #[test]
-    fn repeatable_string_clears_on_empty() {
-        let mut value = RepeatableString::default();
-        value.parse(Some("A")).unwrap();
-        value.parse(Some("B")).unwrap();
-        assert_eq!(value.0, vec!["A".to_owned(), "B".to_owned()]);
-        value.parse(Some("")).unwrap();
-        assert!(value.0.is_empty());
-        assert_eq!(value.parse(None), Err(ValueError::ValueRequired));
+    fn family_lists_replace_and_clear() {
+        let mut config = crate::config::Config::default();
+        config.load_str("font.family = ['A', 'B']", None);
+        assert_eq!(config.font.family, ["A", "B"]);
+        config.load_str("font.family = 'C'", None);
+        assert_eq!(config.font.family, ["C"]);
+        config.load_str("font.family = []", None);
+        assert!(config.font.family.is_empty());
+        assert!(config.diagnostics().is_empty());
     }
 
     // Mirrors `Config.FontStyle.parseCLI`.

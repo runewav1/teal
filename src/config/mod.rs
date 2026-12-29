@@ -923,7 +923,7 @@ colors.palette = ['0=#112233']
                 b: 0x10
             }
         );
-        assert_eq!(config.font.family.0, vec!["Iosevka", "JetBrains Mono"]);
+        assert_eq!(config.font.family, ["Iosevka", "JetBrains Mono"]);
         assert_eq!(config.font.size, 14.0);
         assert_eq!(
             config.window.padding_x,
@@ -957,7 +957,7 @@ colors.palette = ['0=#112233']
         );
         config.finalize();
         assert!(config.font.ligatures);
-        assert_eq!(config.font.feature.0, ["calt", "-liga,ss01"]);
+        assert_eq!(config.font.feature, ["calt", "-liga,ss01"]);
         let formatted = config.format_config();
         assert!(formatted.contains("ligatures = true"));
         assert!(formatted.contains(r#"features = ["calt", "-liga,ss01"]"#));
@@ -1095,7 +1095,7 @@ colors.palette = ['0=#112233']
         assert_eq!(config.diagnostics().len(), 1);
         assert_eq!(config.font.size, FontConfig::default().size);
         assert!(!config.font.thicken);
-        assert!(config.font.family.0.is_empty());
+        assert!(config.font.family.is_empty());
     }
 
     #[test]
