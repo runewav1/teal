@@ -719,7 +719,21 @@ impl Config {
             match path {
                 Some(path) => {
                     theme_applied = true;
-                    self.theme_condition = Some(variant);
+                    // The first pass already applied the user settings. Start
+                    // from defaults before replay so lists aren't appended twice.
+                    *self = Self {
+                        theme: Some(theme),
+                        theme_loaded: true,
+                        theme_condition: Some(variant),
+                        conditional_state: self.conditional_state,
+                        conditional_theme: self.conditional_theme,
+                        diagnostics: std::mem::take(&mut self.diagnostics),
+                        sources: std::mem::take(&mut self.sources),
+                        includes: std::mem::take(&mut self.includes),
+                        loaded_paths: std::mem::take(&mut self.loaded_paths),
+                        cli_args: std::mem::take(&mut self.cli_args),
+                        ..Self::default()
+                    };
                     if let Err(err) = self.load_file_phase(&path, Phase::Theme) {
                         self.push_diagnostic(
                             None,

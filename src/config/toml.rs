@@ -496,7 +496,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let theme = dir.path().join("theme");
         std::fs::write(&theme, "background = #123456\nfont-size = 13\n").unwrap();
-        std::fs::write(dir.path().join("font.toml"), "[font]\nsize = 15\n").unwrap();
+        std::fs::write(
+            dir.path().join("font.toml"),
+            "[font]\nsize = 15\nfamily = ['First', 'Second']\n",
+        )
+        .unwrap();
         let mut config = Config::default();
         config.load_toml(
             &format!(
@@ -513,6 +517,7 @@ mod tests {
             config.diagnostics()
         );
         assert_eq!(config.font.size, 15.0);
+        assert_eq!(config.font.family.0, ["First", "Second"]);
         assert!(config.format_config().contains("#123456"));
     }
 }
