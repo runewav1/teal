@@ -99,7 +99,6 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::Version => {
             h.usage("+version");
             h.text("Print version and build information.");
-            h.note("Also available as `teal --version`.");
         }
         Action::ListFonts => {
             h.usage("+list fonts [options]");
@@ -108,20 +107,17 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.row("--style=<name>", "Filter by face style");
             h.row("--bold", "Show bold or heavier faces");
             h.row("--italic", "Show italic or oblique faces");
-            h.note("Without --family, only monospaced fonts are listed.");
         }
         Action::ListKeybinds => {
             h.usage("+list keybinds [options]");
             h.section("Options:");
             h.row("--default", "Show built-in keybindings");
-            h.note("Only single actions are listed. Chains and leader sequences are omitted.");
         }
         Action::ListThemes => {
             h.usage("+list themes [options]");
             h.section("Options:");
             h.row("--path", "Show each theme's file path");
             h.row("--color=<mode>", "Filter by background: dark, light or all");
-            h.note("Teal checks your config's themes folder and TEAL_RESOURCES_DIR/themes.");
         }
         Action::ListColors => {
             h.usage("+list colors");
@@ -130,14 +126,12 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::EditConfig => {
             h.usage("+config edit");
             h.text("Open the configuration file, creating it if needed.");
-            h.note("Teal checks $VISUAL, then $EDITOR, then the system default.");
         }
         Action::ShowConfig => {
             h.usage("+config show [options]");
             h.section("Options:");
             h.row("--all", "Show every effective setting");
             h.row("--default", "Show the built-in defaults");
-            h.note("Without options, Teal shows only settings that differ from the defaults.");
         }
         Action::ExplainConfig => {
             h.usage("+config get <key>[=<value>]\n+config get --keybind=<action>");
@@ -147,17 +141,13 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::ValidateConfig => {
             h.usage("+config validate [path]");
             h.text("Check a file or the current configuration.");
-            h.note("Success is silent. Errors go to stderr with exit status 1.");
         }
         Action::Api => {
             h.usage("+api [options] [<path>...]\n+api [options] <command> [args...]");
             h.section("Commands:");
             h.row("list [-q]", "List API entries, or just their names with -q");
             h.row("describe [name]...", "Show schemas for one or more entries");
-            h.row(
-                "call <method>",
-                "Call a method with optional JSON arguments",
-            );
+            h.row("call <method>", "Call a method with [json | @file | -]");
             h.section("Options:");
             h.row("--json", "Print JSON and include schemas with list");
             h.row("--pid=<pid>", "Query a running Teal process");
@@ -169,23 +159,15 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
                 "+api call terminal.read",
                 r#"+api --json call terminal.search '{"query":"error"}'"#,
             ]);
-            h.note("Pass JSON after the method, use @file, or read from stdin with -.");
         }
         Action::Profiles => {
             h.usage("+profiles [--split[=<direction>]]");
-            h.text("List profiles from the profiles/ folder in your configuration directory.");
             h.section("Options:");
             h.annotated(
                 "--split",
                 "Print name and action pairs for a picker",
                 "(default: auto)",
             );
-            h.section("Profile keys:");
-            h.row("command", "Launch command (required)");
-            h.row("name", "Display name, defaulting to the filename");
-            h.row("environment", "Choose local, wsl or remote");
-            h.row("distro", "Select a distribution for wsl");
-            h.note("Columns: ID (filename), display name, environment and command, split by tabs.");
         }
         Action::Ssh => {
             h.usage("+ssh <host> [options]\n+ssh --devices [command]");
@@ -205,7 +187,6 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.row("--devices", "List devices enrolled on this machine");
             h.row("--devices --help", "Show host setup and device commands");
             h.examples(&["+ssh home", "+ssh ada@lab --id work"]);
-            h.note("Auto tries device login first. A rejected login never falls back to SSH.");
         }
         Action::Device => device(&mut h, args.first().copied()),
         Action::Quit => {
@@ -216,12 +197,10 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
                 "Exit without saving workspace state (required)",
             );
             h.row("--pid=<pid>", "Select a running Teal process");
-            h.note("Closing a window normally leaves the workspace running.");
         }
         Action::Service => {
             h.usage("+service edit");
             h.text("Rename sessions on this machine.");
-            h.note("For a remote host, use `teal +ssh <host> --edit`.");
         }
         Action::ShowFace
         | Action::SshCache
@@ -239,7 +218,12 @@ fn device(h: &mut Help, command: Option<&str>) {
     match command {
         Some("create") => {
             h.usage("+ssh --devices create <name> [--init-parent]\n+ssh --devices create <name> <parent-hex> <handle-hex>");
-            h.note("On Linux, use --init-parent to initialize the TPM storage parent.");
+            h.section("Options:");
+            h.annotated(
+                "--init-parent",
+                "Initialize the TPM storage parent",
+                "(Linux)",
+            );
         }
         Some("delete-key") => {
             h.usage("+ssh --devices delete-key <name> --confirm");
@@ -248,7 +232,6 @@ fn device(h: &mut Help, command: Option<&str>) {
         Some("connect") => {
             h.usage("+ssh --devices connect <host> [--id <name>]");
             h.text("Connect using a saved device profile.");
-            h.note("For first-time setup, run `teal +ssh <host>`.");
         }
         _ => {
             h.usage("+ssh --devices [command]");
@@ -280,7 +263,7 @@ fn device(h: &mut Help, command: Option<&str>) {
                 "delete-key <name>",
                 "Permanently delete a key (requires --confirm)",
             );
-            h.note("Enroll with `teal +ssh <host>` on the viewer. Keys are created automatically.\nUse a unique ID prefix (4+ hex digits). Hostnames are supplied by viewers.");
+            h.note("<id> accepts a unique prefix of at least 4 hex digits.");
         }
     }
 }
@@ -333,7 +316,6 @@ mod tests {
     #[test]
     fn hints_are_dim_but_consequences_stay_visible() {
         let text = render(Action::Device, &[], Style::forced());
-        assert!(text.contains("\x1b[2mEnroll with"));
         assert!(text.contains("List enrolled devices \x1b[2m(default)\x1b[0m"));
         assert!(text.contains("\x1b[1mrevoke <id>\x1b[0m"));
         assert!(text.contains("  Permanently remove the enrollment\n"));

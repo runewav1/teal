@@ -72,7 +72,7 @@ pub fn run(argv: &[&str]) -> Result<u8> {
     }
 
     if themes.is_empty() {
-        eprintln!("No themes found, check to make sure that the themes were installed correctly.");
+        eprintln!("No themes found.");
         return Ok(1);
     }
 

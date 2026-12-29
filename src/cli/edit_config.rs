@@ -73,7 +73,6 @@ pub fn run(argv: &[&str]) -> Result<u8> {
                 "teal: +config edit: failed to open {}: {err}",
                 path.display()
             );
-            eprintln!("Edit the file manually at the path above.");
             Ok(1)
         }
     }

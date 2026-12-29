@@ -16,16 +16,16 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
         ["serve", options @ ..] => {
             let address = bind_address(options)?;
             device::prepare_host()?;
-            eprintln!("Listening on {address} (TCP and UDP); leave this terminal open.");
+            eprintln!("Listening on {address} (TCP and UDP)");
             super::service::run_owner(Some(address))?;
         }
         ["check", "host"] => {
             let address = running()?.context("device listener is not running")?;
-            println!("Device listener running on {address} (TCP and UDP)");
+            println!("Listening on {address} (TCP and UDP)");
         }
         ["check", name] => {
             let address = device::check(&device::profile_name(name)?)?;
-            println!("{name} at {address}: TPM login and authenticated QUIC request succeeded");
+            println!("{name} ({address}): connected");
         }
         ["list"] | ["suspend" | "resume" | "revoke", _] => {
             request(args)?;
@@ -139,8 +139,7 @@ fn host(options: &[&str]) -> Result<()> {
             .context("service exited during startup")?;
         address
     };
-    eprintln!("Teal is listening on {address}. Allow TCP and UDP from your viewers.");
-    eprintln!("Your first teal +ssh connection can now log in with the host account password.");
+    eprintln!("Listening on {address} (TCP and UDP)");
     Ok(())
 }
 

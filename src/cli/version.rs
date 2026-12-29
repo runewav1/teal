@@ -16,13 +16,9 @@ use anyhow::Result;
 pub fn run() -> Result<u8> {
     let version = env!("CARGO_PKG_VERSION");
 
-    println!("Teal {version}");
+    println!("Teal {version} ({})", channel());
     println!();
-    println!("Version");
-    println!("  - version: {version}");
-    println!("  - channel: {}", channel());
-
-    println!("Build Config");
+    println!("Build:");
     println!("  - target      : {}", std::env::consts::ARCH);
     println!("  - os          : {}", std::env::consts::OS);
     println!("  - build mode  : {}", build_mode());
