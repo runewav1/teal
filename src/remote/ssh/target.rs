@@ -98,7 +98,7 @@ impl Target {
                 && options.ciphers == defaults.ciphers
                 && options.pubkey_accepted_algorithms == defaults.pubkey_accepted_algorithms
                 && options.preferred_authentications.is_none(),
-            "SSH configuration for {alias} requires ssh-backend = openssh"
+            "SSH configuration for {alias} requires ssh.backend = \"openssh\""
         );
         let expand = |path: &Path| -> Result<PathBuf> {
             let path = path

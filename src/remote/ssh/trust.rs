@@ -75,14 +75,14 @@ fn trusted(path: &Path, host: &str, key: &PublicKey) -> Result<bool> {
     let mut known = false;
     let mut matched = false;
     for entry in KnownHosts::new(&text) {
-        let entry = entry.context("cannot parse known_hosts; use ssh-backend = openssh")?;
+        let entry = entry.context("cannot parse known_hosts; use ssh.backend = \"openssh\"")?;
         let applies = match entry.host_patterns() {
             HostPatterns::Patterns(names) => {
                 ensure!(
                     !names
                         .iter()
                         .any(|s| s.contains(['*', '?']) || s.starts_with('!')),
-                    "known_hosts patterns require ssh-backend = openssh"
+                    "known_hosts patterns require ssh.backend = \"openssh\""
                 );
                 names.iter().any(|name| name.eq_ignore_ascii_case(host))
             }

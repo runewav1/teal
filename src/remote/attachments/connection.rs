@@ -47,7 +47,7 @@ impl std::fmt::Display for AttachError {
             Self::InvalidSnapshot => "Invalid Teal snapshot; check Teal versions and make sure remote shell startup scripts write nothing to stdout",
             Self::HostKey => "SSH host key verification failed. Verify the server fingerprint and known_hosts entry.",
             Self::Authentication => "SSH authentication failed. Check your key, agent or credentials.",
-            Self::Unsupported => "Unsupported SSH configuration. Set ssh-backend = openssh to use system SSH.",
+            Self::Unsupported => "Unsupported SSH configuration. Set ssh.backend = \"openssh\" to use system SSH.",
             Self::Unreachable => "Could not connect to the SSH server. Check the host, port and network.",
             Self::Closed => "SSH closed before Teal sent a snapshot; check authentication and the target service",
         })
