@@ -69,6 +69,7 @@ pub mod platform;
 pub(crate) mod profiles;
 pub mod quick_terminal;
 pub mod terminal;
+pub(crate) mod themes;
 pub mod value;
 pub(crate) mod watch;
 pub mod window;

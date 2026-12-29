@@ -4,6 +4,7 @@
 //! and requests changes only through the private owner abstractions.
 
 mod actions;
+mod catalog;
 mod input;
 mod inspection;
 mod methods;
@@ -22,7 +23,7 @@ use serde::Serialize;
 use crate::api::Mutation;
 use crate::api::private;
 
-pub(super) const API_REVISION: u32 = 9;
+pub(super) const API_REVISION: u32 = 10;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Queued {
@@ -34,7 +35,7 @@ impl Query {
     fn local_registry(&self) -> Result<Resources<'_>> {
         let mut registry = Resources::new(self);
         if self.operation != Operation::Read {
-            registry.profile_methods()?;
+            registry.catalog_methods()?;
             registry.version_method()?;
         }
         registry.add("api", "API revision", || {

@@ -11,16 +11,6 @@ use super::methods::Empty;
 use super::{Queued, Resources};
 use crate::api::Mutation;
 
-#[derive(Serialize, JsonSchema)]
-struct Profile {
-    /// Profile filename, used as the profile argument.
-    id: String,
-    name: String,
-    command: String,
-    environment: Option<&'static str>,
-    distro: Option<String>,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Run {
@@ -113,25 +103,6 @@ impl From<private::ActionContext> for ActionContext {
 }
 
 impl Resources<'_> {
-    pub(super) fn profile_methods(&mut self) -> Result<()> {
-        self.method(
-            "profile.list",
-            "List terminal profiles by ID for splits and floating panes",
-            |_: Empty| {
-                Ok(private::profiles()?
-                    .into_iter()
-                    .map(|p| Profile {
-                        id: p.id,
-                        name: p.name,
-                        command: p.command,
-                        environment: p.environment,
-                        distro: p.distro,
-                    })
-                    .collect::<Vec<_>>())
-            },
-        )
-    }
-
     pub(super) fn action_methods(
         &mut self,
         owner: &private::Owner<'_>,

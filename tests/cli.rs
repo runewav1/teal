@@ -24,6 +24,40 @@ fn local_json(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn offline_theme_list_shares_cli_sources_and_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let themes = home.join("resources").join("themes");
+    let user = home
+        .join(if cfg!(windows) { ".teal" } else { "teal" })
+        .join("themes");
+    let list = |args: &[&str]| local_json(home, args);
+    assert_eq!(list(&["call", "theme.list"]), serde_json::json!([]));
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(themes.join("Dusk"), "background = #000000\n").unwrap();
+    std::fs::write(user.join("day"), "background = #ffffff\n").unwrap();
+    let all = list(&["call", "theme.list"]);
+    assert_eq!(
+        all,
+        serde_json::json!([
+            {"name":"day","location":"user","path":user.join("day")},
+            {"name":"Dusk","location":"resources","path":themes.join("Dusk")}
+        ])
+    );
+    for (color, index) in [("dark", 1), ("light", 0)] {
+        let args = serde_json::json!({"color":color}).to_string();
+        let filtered = list(&["call", "theme.list", &args]);
+        assert_eq!(filtered, serde_json::json!([all[index]]));
+    }
+    assert!(
+        !offline_api(home, &["call", "theme.list", r#"{"color":"bad"}"#])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn offline_queries_and_discovery_do_not_fabricate_live_state() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
