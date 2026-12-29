@@ -5,6 +5,13 @@ mod shader;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-check-cfg=cfg(teal_embedded_shaders)");
     println!("cargo:rerun-if-changed=build.rs");
+    // Keep shell wait semantics without allocating a console from Explorer
+    // on Windows 11 24H2+. Older systems still use Output::release_desktop.
+    if std::env::var("CARGO_CFG_TARGET_ENV")? == "msvc" {
+        println!("cargo:rerun-if-changed=src/teal.manifest");
+        println!("cargo:rustc-link-arg-bin=teal=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=teal=/MANIFESTINPUT:src/teal.manifest");
+    }
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS")? == "windows" && std::env::var("PROFILE")? == "release"
     {
