@@ -1,6 +1,5 @@
 //! Password enrollment and device login share one listener. Management is local.
 
-use std::fmt::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -99,16 +98,25 @@ impl Listener {
             .address()?)
     }
 
-    pub(crate) fn command(&self, command: &str) -> Result<String> {
+    fn ensure_running(&self) -> Result<()> {
         ensure!(
             self.registry.healthy() && !self.task.is_finished(),
             "device listener stopped"
         );
+        Ok(())
+    }
+
+    pub(crate) fn devices(&self) -> Result<Vec<super::DeviceInfo>> {
+        self.ensure_running()?;
+        self.registry.devices()
+    }
+
+    pub(crate) fn command(&self, command: &str) -> Result<String> {
+        self.ensure_running()?;
         let service = &self.registry.service;
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         match args.as_slice() {
             ["address"] => Ok(self.address()?.to_string()),
-            ["list"] => format_devices(self.registry.device_rows()?),
             [operation, target] => {
                 let device = find(service, target)?;
                 let id = device.id();
@@ -141,24 +149,7 @@ impl Drop for Listener {
     }
 }
 
-const SHORT_ID: usize = 8;
 const FULL_ID: usize = 32;
-
-fn format_devices(mut rows: Vec<(String, &str, String)>) -> Result<String> {
-    if rows.is_empty() {
-        return Ok(String::new());
-    }
-    rows.sort_unstable();
-    let collision = rows
-        .windows(2)
-        .any(|pair| pair[0].0[..SHORT_ID] == pair[1].0[..SHORT_ID]);
-    let width = if collision { FULL_ID } else { SHORT_ID };
-    let mut output = format!("{:<width$}  {:<9}  USER@HOST\n", "ID", "STATUS");
-    for (id, state, label) in rows {
-        writeln!(output, "{}  {state:<9}  {label}", &id[..width])?;
-    }
-    Ok(output)
-}
 
 fn find(service: &Service, target: &str) -> Result<Device> {
     ensure!(

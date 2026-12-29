@@ -34,6 +34,7 @@ mod list_colors;
 mod list_fonts;
 mod list_keybinds;
 mod list_themes;
+mod output;
 mod quit;
 mod service;
 mod show_config;
@@ -258,7 +259,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     }
 
     match action {
-        Action::Version => version::run(),
+        Action::Version => version::run(args),
         Action::Help | Action::Config | Action::List => help::run(action, args),
         Action::ListFonts => list_fonts::run(args),
         Action::ListKeybinds => list_keybinds::run(args),

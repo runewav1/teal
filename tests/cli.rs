@@ -14,6 +14,23 @@ fn stdout(args: &[&str]) -> String {
 }
 
 #[test]
+fn version_json_is_plain_even_with_forced_color() {
+    for version in ["+version", "--version"] {
+        let output = Command::new(TEAL)
+            .args([version, "--json"])
+            .env_remove("NO_COLOR")
+            .env("CLICOLOR_FORCE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert!(output.stdout.ends_with(b"\n"));
+        let build: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(build["os"], std::env::consts::OS);
+    }
+}
+
+#[test]
 fn grouped_commands_and_legacy_aliases_agree() {
     let root = stdout(&["-h"]);
     for (group, child, alias, option) in [

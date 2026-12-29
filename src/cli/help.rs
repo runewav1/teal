@@ -41,10 +41,7 @@ impl Help {
     }
 
     fn row(&mut self, name: &str, description: &str) {
-        // Measure the plain label before applying ANSI styling.
-        let padding = 18usize.saturating_sub(name.chars().count());
-        let name = self.style.bold(name);
-        let _ = writeln!(self.out, "  {name}{:padding$}  {description}", "");
+        super::output::row(&mut self.out, self.style, name, description);
     }
 
     fn text(&mut self, text: &str) {
@@ -97,8 +94,9 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.note(&format!("Run `teal +{name} <command> --help` for options."));
         }
         Action::Version => {
-            h.usage("+version");
-            h.text("Print version and build information.");
+            h.usage("+version [--json]");
+            h.section("Options:");
+            h.row("--json", "Print version and build information as JSON");
         }
         Action::ListFonts => {
             h.usage("+list fonts [options]");
@@ -234,7 +232,9 @@ fn device(h: &mut Help, command: Option<&str>) {
             h.text("Connect using a saved device profile.");
         }
         _ => {
-            h.usage("+ssh --devices [command]");
+            h.usage("+ssh --devices [command] [--json]");
+            h.section("Output:");
+            h.row("--json", "Print list or check results as JSON");
             h.section("On the host:");
             h.annotated(
                 "host [ip:port]",

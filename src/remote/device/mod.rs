@@ -26,6 +26,7 @@ mod server;
 pub(crate) use address::{DEFAULT_PORT, profile_name};
 pub(crate) use bootstrap::FirstContact;
 pub(crate) use keys::{create, delete, validate};
+pub(crate) use registry::DeviceInfo;
 pub(crate) use server::Listener;
 #[cfg(test)]
 pub(crate) use server::bind_pair;

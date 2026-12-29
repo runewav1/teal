@@ -10,12 +10,21 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use keyring::Entry;
+use serde::Serialize;
 use sshake::{Device, DeviceId, Service};
 
 use super::{directory, keys};
 
 type Hostnames = BTreeMap<String, String>;
 const LABELS_FILE: &str = "labels.json";
+
+#[derive(Serialize)]
+pub(crate) struct DeviceInfo {
+    pub id: String,
+    pub status: &'static str,
+    pub account: String,
+    pub hostname: Option<String>,
+}
 
 pub(super) fn device_id(id: DeviceId) -> String {
     HEXLOWER.encode(&id.to_bytes())
@@ -99,24 +108,25 @@ impl Registry {
         Ok(())
     }
 
-    pub fn device_rows(&self) -> Result<Vec<(String, &'static str, String)>> {
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let devices = self.service.devices()?;
         let labels = self.labels.lock().unwrap();
         let mut rows = Vec::with_capacity(devices.len());
         for device in devices {
             let id = device_id(device.id());
-            let host = labels.get(&id).map_or("?", String::as_str);
-            let state = if device.is_suspended() {
-                "suspended"
-            } else {
-                "active"
-            };
-            rows.push((
+            rows.push(DeviceInfo {
+                hostname: labels.get(&id).cloned(),
                 id,
-                state,
-                format!("{}@{host}", device.principal().account()),
-            ));
+                status: if device.is_suspended() {
+                    "suspended"
+                } else {
+                    "active"
+                },
+                account: device.principal().account().into(),
+            });
         }
+        drop(labels);
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Ok(rows)
     }
 
@@ -230,7 +240,7 @@ mod tests {
             registry
                 .service
                 .remember("owner", viewer.peer(), sshake::Expiration::Never)?;
-        assert_eq!(registry.device_rows()?[0].2, "owner@?");
+        assert!(registry.devices()?[0].hostname.is_none());
         registry.update_label(&device, Some("viewer"));
         registry.save()?;
         let previous = fs::read(generation(
@@ -246,7 +256,7 @@ mod tests {
             tempfile::tempfile()?,
         )?;
         assert!(registry.service.devices()?[0].is_suspended());
-        assert_eq!(registry.device_rows()?[0].2, "owner@viewer");
+        assert_eq!(registry.devices()?[0].hostname.as_deref(), Some("viewer"));
         fs::write(
             generation(&path, &registry.current.lock().unwrap().unwrap()),
             previous,

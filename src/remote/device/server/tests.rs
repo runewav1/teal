@@ -3,32 +3,15 @@ use crate::remote::device::{login, stream};
 use sshake::{Client, Identity};
 
 // sshake replies to the viewer before the listener persists the enrollment.
-fn enrolled_list(host: &Listener, hostname: &str) -> Result<String> {
-    let label = format!("owner@{hostname}");
+fn enrolled_device(host: &Listener, hostname: &str) -> Result<crate::remote::device::DeviceInfo> {
     for _ in 0..300 {
-        let list = host.command("list")?;
-        if list.split_whitespace().last() == Some(&label) {
-            return Ok(list);
+        let mut devices = host.devices()?;
+        if devices.len() == 1 && devices[0].hostname.as_deref() == Some(hostname) {
+            return Ok(devices.pop().unwrap());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    bail!("missing {label} in device list")
-}
-
-#[test]
-fn list_distinguishes_duplicate_labels_and_colliding_ids() -> Result<()> {
-    let first = "01234567000000000000000000000000";
-    let second = "0123456789abcdef0123456789abcdef";
-    let list = format_devices(vec![
-        (second.into(), "suspended", "owner@pc".into()),
-        (first.into(), "active", "owner@pc".into()),
-    ])?;
-    let ids: Vec<_> = list
-        .lines()
-        .filter_map(|row| row.split_whitespace().next())
-        .collect();
-    assert_eq!(ids, ["ID", first, second]);
-    Ok(())
+    bail!("missing {hostname} in device list")
 }
 
 #[cfg(target_os = "linux")]
@@ -59,8 +42,7 @@ fn simulated_tpm_profile() -> Result<()> {
     )?;
     assert_eq!(device::check("home")?, address);
     assert!(device::delete("home").is_err());
-    let list = enrolled_list(&host, gethostname::gethostname().to_str().unwrap())?;
-    assert_eq!(list.lines().count(), 2);
+    enrolled_device(&host, gethostname::gethostname().to_str().unwrap())?;
     host.registry.save()?;
     assert!(device::delete("host").is_err());
     drop(host);
@@ -99,7 +81,7 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
         |_| Ok(Zeroizing::new("wrong".into())),
     ));
     assert!(wrong.is_err());
-    assert!(host.command("list")?.is_empty());
+    assert!(host.devices()?.is_empty());
 
     let device = Identity::generate()?;
     let tcp = runtime()?.block_on(stream(&address.to_string(), BOOTSTRAP))?;
@@ -120,15 +102,14 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     assert_ne!(grant.id(), first.id());
     let connection = quic::Client::new(&address, grant).connect()?;
     connection.check()?;
-    let list = enrolled_list(&host, "viewer")?;
+    let enrolled = enrolled_device(&host, "viewer")?;
     let service = &host.registry.service;
     let device = service.devices()?[0].id();
     let full = device_id(device);
-    let id = &full[..SHORT_ID];
-    assert_eq!(
-        list.split_whitespace().collect::<Vec<_>>(),
-        ["ID", "STATUS", "USER@HOST", id, "active", "owner@viewer"]
-    );
+    let id = &full[..8];
+    assert_eq!(enrolled.id, full);
+    assert_eq!(enrolled.account, "owner");
+    assert_eq!(enrolled.status, "active");
     assert_eq!(find(service, &full)?.id(), device);
     assert_eq!(find(service, &id[..4].to_ascii_uppercase())?.id(), device);
     assert!(find(service, &id[..3]).is_err());
@@ -141,6 +122,7 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     };
     assert!(find(service, unknown).is_err());
     host.command(&format!("suspend {id}"))?;
+    assert_eq!(host.devices()?[0].status, "suspended");
     assert!(login(&first).is_err());
     runtime()?.block_on(async {
         timeout(Duration::from_secs(3), async {
@@ -157,6 +139,6 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
         serde_json::from_slice(&std::fs::read(dir.path().join("registry/labels.json"))?)?;
     assert_eq!(labels, serde_json::json!({}));
     assert!(login(&first).is_err());
-    assert!(host.command("list")?.is_empty());
+    assert!(host.devices()?.is_empty());
     Ok(())
 }

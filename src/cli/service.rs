@@ -493,7 +493,16 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                     command if command.starts_with("device\n") => devices
                         .as_ref()
                         .context("device listener disabled")
-                        .and_then(|listener| listener.command(&command[7..])),
+                        .and_then(|listener| {
+                            use super::output::Format;
+                            match &command[7..] {
+                                "list" => super::device::list(&listener.devices()?, Format::Text),
+                                "list-json" => {
+                                    super::device::list(&listener.devices()?, Format::Json)
+                                }
+                                other => listener.command(other),
+                            }
+                        }),
                     "status" => (|| {
                         let mut status = format!("Teal service running (PID {pid})");
                         if let Some(binding) = &quic {

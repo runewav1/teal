@@ -46,16 +46,23 @@ before=$(tpm2_getcap handles-persistent)
 TEAL_DISPOSABLE_TEST="$XDG_CONFIG_HOME" "$TEAL_TEST_LIB" --ignored --exact \
     remote::device::server::tests::simulated_tpm_profile
 device host "$TEAL_TEST_ADDRESS"
-device check host
+device check host --json | python3 -c 'import json, os, sys
+assert json.load(sys.stdin) == {"name":"host", "address":os.environ["TEAL_TEST_ADDRESS"], "status":"listening"}'
 device check home
 device host "$TEAL_TEST_ADDRESS"
-id=$(device | awk -v label="owner@$(uname -n)" '$2 == "active" && $3 == label {print $1}')
-[[ $id =~ ^[0-9a-f]{8}$ ]]
+id=$(device --json | python3 -c 'import json, os, sys
+client, = json.load(sys.stdin)
+assert client["account"] == "owner" and client["hostname"] == os.uname().nodename
+assert client["status"] == "active"
+print(client["id"])')
+[[ $id =~ ^[0-9a-f]{32}$ ]]
+[[ $(device | awk '$2 == "active" {print $1}') == "${id:0:8}" ]]
 device suspend "$id"
 if device check home 2>/dev/null; then echo "Suspended login succeeded" >&2; exit 1; fi
 device resume "$id"
 device check home
 device revoke "$id"
+[[ $(device --json) == '[]' ]]
 if device check home 2>/dev/null; then echo "Revoked login succeeded" >&2; exit 1; fi
 device forget home
 device delete-key home --confirm

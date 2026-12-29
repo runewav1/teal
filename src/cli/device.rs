@@ -1,13 +1,24 @@
+use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::HEXLOWER;
+use serde::Serialize;
 
+use super::output::Format;
 use crate::remote::{Target, device};
 
 pub(super) fn run(args: &[&str]) -> Result<u8> {
     match args {
-        [] => request(&["list"])?,
+        [] | ["list"] => request(&["list"])?,
+        ["--json"] | ["list", "--json"] | ["--json", "list"] => request(&["list-json"])?,
+        ["check"] | ["check", "--json"] | ["--json", "check"] => {
+            bail!("usage: teal +ssh --devices check <host> [--json]")
+        }
+        ["check", name] => check(name, Format::Text)?,
+        ["check", name, "--json"] | ["check", "--json", name] | ["--json", "check", name] => {
+            check(name, Format::Json)?
+        }
         ["create", name, handles @ ..] => {
             let id = device::create(name, handles)?;
             println!("{name} {}", HEXLOWER.encode(id.as_bytes()));
@@ -19,15 +30,7 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
             eprintln!("Listening on {address} (TCP and UDP)");
             super::service::run_owner(Some(address))?;
         }
-        ["check", "host"] => {
-            let address = running()?.context("device listener is not running")?;
-            println!("Listening on {address} (TCP and UDP)");
-        }
-        ["check", name] => {
-            let address = device::check(&device::profile_name(name)?)?;
-            println!("{name} ({address}): connected");
-        }
-        ["list"] | ["suspend" | "resume" | "revoke", _] => {
+        ["suspend" | "resume" | "revoke", _] => {
             request(args)?;
         }
         ["stop"] => {
@@ -49,6 +52,58 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
         _ => bail!("invalid device command. Run `teal +ssh --devices --help` for usage."),
     }
     Ok(0)
+}
+
+#[derive(Serialize)]
+struct Check<'a> {
+    name: &'a str,
+    address: SocketAddr,
+    status: &'static str,
+}
+
+fn check(name: &str, format: Format) -> Result<()> {
+    let (address, status) = if name == "host" {
+        (
+            running()?.context("device listener is not running")?,
+            "listening",
+        )
+    } else {
+        (device::check(&device::profile_name(name)?)?, "connected")
+    };
+    let result = Check {
+        name,
+        address,
+        status,
+    };
+    format.print(&result, |r| {
+        format!("{} ({}): {}", r.name, r.address, r.status)
+    })
+}
+
+/// The registry returns full IDs in ascending order, so collisions are adjacent.
+pub(super) fn list(rows: &[device::DeviceInfo], format: Format) -> Result<String> {
+    format.render(rows, |rows| {
+        const SHORT: usize = 8;
+        let Some(first) = rows.first() else {
+            return String::new();
+        };
+        let collision = rows
+            .windows(2)
+            .any(|pair| pair[0].id[..SHORT] == pair[1].id[..SHORT]);
+        let width = if collision { first.id.len() } else { SHORT };
+        let mut table = format!("{:<width$}  {:<9}  USER@HOST\n", "ID", "STATUS");
+        for row in rows {
+            let host = row.hostname.as_deref().unwrap_or("?");
+            let _ = writeln!(
+                table,
+                "{}  {:<9}  {}@{host}",
+                &row.id[..width],
+                row.status,
+                row.account
+            );
+        }
+        table
+    })
 }
 
 fn bind_address(options: &[&str]) -> Result<SocketAddr> {
@@ -155,6 +210,40 @@ fn request(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_output_keeps_full_ids_in_json_and_on_collision() -> Result<()> {
+        let row = |id: &str| device::DeviceInfo {
+            id: id.into(),
+            status: "active",
+            account: "owner".into(),
+            hostname: Some("pc".into()),
+        };
+        let first = "01234567000000000000000000000000";
+        let second = "0123456789abcdef0123456789abcdef";
+        let mut rows = [row(first), row(second)];
+        assert_eq!(list(&[], Format::Json)?, "[]");
+        assert!(list(&[], Format::Text)?.is_empty());
+        let one = list(&rows[..1], Format::Text)?;
+        assert_eq!(
+            one,
+            "ID        STATUS     USER@HOST\n01234567  active     owner@pc\n"
+        );
+        let both = list(&rows, Format::Text)?;
+        assert!(both.contains(first) && both.contains(second));
+        let json: serde_json::Value = serde_json::from_str(&list(&rows[..1], Format::Json)?)?;
+        assert_eq!(
+            json,
+            serde_json::json!([{
+                "id": first, "status": "active", "account": "owner", "hostname": "pc"
+            }])
+        );
+        rows[0].hostname = None;
+        assert!(list(&rows, Format::Text)?.contains("owner@?"));
+        let json: serde_json::Value = serde_json::from_str(&list(&rows, Format::Json)?)?;
+        assert_eq!(json[0].get("hostname"), Some(&serde_json::Value::Null));
+        Ok(())
+    }
 
     #[test]
     fn listener_requires_a_concrete_address() {
