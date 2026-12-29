@@ -12,19 +12,26 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use super::args;
 use crate::config::Config;
 
 /// Load and validate the configuration.
 pub fn run(argv: &[&str]) -> Result<u8> {
-    let config_file = match argv {
-        [] => None,
-        [path] if !path.starts_with('-') => Some(*path),
-        [arg] => Some(
-            arg.strip_prefix("--config-file=")
-                .ok_or_else(|| anyhow::anyhow!("+config validate: unknown option `{arg}`"))?,
-        ),
-        _ => anyhow::bail!("usage: teal +config validate [path]"),
+    let mut words = argv.iter().copied();
+    let config_file = match words.next() {
+        None => None,
+        Some(path) if !path.starts_with('-') => Some(path),
+        Some(arg) => {
+            let Some(("config-file", value)) = args::split_long(arg) else {
+                anyhow::bail!("+config validate: unknown option `{arg}`");
+            };
+            Some(args::value("config-file", value, &mut words)?)
+        }
     };
+    anyhow::ensure!(
+        words.next().is_none(),
+        "usage: teal +config validate [path]"
+    );
 
     let config = match config_file {
         Some(path) => {

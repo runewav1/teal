@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::args;
 use crate::api::{ENDPOINT_ENV, Operation, Query, format};
 use crate::control;
 
@@ -12,12 +13,35 @@ pub(super) fn run(argv: &[&str]) -> Result<u8> {
     let mut json = false;
     let mut quiet = false;
     let mut call = false;
-    for &arg in argv {
+    let mut words = argv.iter().copied();
+    while let Some(arg) = words.next() {
+        match args::split_long(arg) {
+            Some(("pid", v)) => {
+                ensure!(pid.is_none(), "specify --pid only once");
+                pid = Some(args::parse_pid(args::value("pid", v, &mut words)?)?);
+                continue;
+            }
+            Some(("target", v)) => {
+                ensure!(
+                    query.target.is_none(),
+                    "select one terminal with --target or --self"
+                );
+                query.target = Some(args::value("target", v, &mut words)?.into());
+                continue;
+            }
+            _ => {}
+        }
         match arg {
             "--json" => json = true,
             "--service" => service = true,
             "-q" => quiet = true,
-            "--self" if query.target.is_none() => query.target = Some("self".into()),
+            "--self" => {
+                ensure!(
+                    query.target.is_none(),
+                    "select one terminal with --target or --self"
+                );
+                query.target = Some("self".into());
+            }
             "call" if !call && query.paths.is_empty() && query.operation == Operation::Read => {
                 call = true
             }
@@ -31,11 +55,7 @@ pub(super) fn run(argv: &[&str]) -> Result<u8> {
                     Operation::Describe
                 };
             }
-            _ if arg.starts_with("--pid=") => pid = Some(super::args::parse_pid(&arg[6..])?),
-            _ if arg.starts_with("--target=") && query.target.is_none() => {
-                query.target = Some(arg[9..].into())
-            }
-            _ if arg.starts_with('-') => bail!("unknown or conflicting +api option: {arg}"),
+            _ if arg.starts_with('-') => bail!("+api: unknown option `{arg}`"),
             _ => query.paths.push(arg.into()),
         }
     }

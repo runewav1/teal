@@ -25,37 +25,37 @@ use super::args;
 /// Explain one configuration option or keybind action.
 pub fn run(argv: &[&str]) -> Result<u8> {
     let mut query = None;
-    for &arg in argv {
-        if let Some(("no-pager", value)) = args::split_long(arg) {
-            args::flag("no-pager", value)?;
-            continue;
-        }
+    let mut words = argv.iter().copied();
+    while let Some(arg) = words.next() {
+        let item = match args::split_long(arg) {
+            Some(("no-pager", value)) => {
+                args::flag("no-pager", value)?;
+                continue;
+            }
+            Some((name @ ("option" | "keybind"), value)) => {
+                (Some(name), args::value(name, value, &mut words)?)
+            }
+            Some((_, Some(_))) => (None, &arg[2..]),
+            _ if arg.starts_with('-') => anyhow::bail!("+config get: unknown option `{arg}`"),
+            _ => (None, arg),
+        };
         anyhow::ensure!(
-            query.replace(arg).is_none(),
+            query.replace(item).is_none(),
             "+config get takes one setting"
         );
     }
-    let arg = query.ok_or_else(|| anyhow::anyhow!("usage: teal +config get <key>[=<value>]"))?;
-    let target = match args::split_long(arg) {
-        Some((name @ ("option" | "keybind"), value)) => {
-            let value = value
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("--{name} requires a value"))?;
-            return if name == "option" {
-                explain_option(value)
-            } else {
-                explain_keybind(value)
-            };
-        }
-        Some((_, Some(_))) => &arg[2..],
-        _ if arg.starts_with('-') => anyhow::bail!("+config get: unknown option `{arg}`"),
-        _ => arg,
-    };
+    let (kind, target) =
+        query.ok_or_else(|| anyhow::anyhow!("usage: teal +config get <key>[=<value>]"))?;
 
     // A bare positional tries configuration options first and keybind actions
     // as a fallback, matching upstream. Explicit `--option` and `--keybind`
     // stay in their own namespace.
-    if !target.contains('=') && !is_known_option(target) && KeybindAction::parse(target).is_ok() {
+    if kind == Some("keybind")
+        || (kind.is_none()
+            && !target.contains('=')
+            && !is_known_option(target)
+            && KeybindAction::parse(target).is_ok())
+    {
         return explain_keybind(target);
     }
 
@@ -80,8 +80,7 @@ fn explain_option(target: &str) -> Result<u8> {
     // Probe a pristine config so an unknown key is reported as unknown rather
     // than merely "not set" in the effective config.
     if !is_known_option(key) {
-        eprintln!("Unknown: '{target}'.");
-        return Ok(1);
+        anyhow::bail!("unknown configuration key `{key}`");
     }
 
     let mut config = Config::load();
@@ -137,8 +136,7 @@ fn explain_keybind(name: &str) -> Result<u8> {
             Ok(0)
         }
         Err(_) => {
-            eprintln!("Unknown: '{name}'.");
-            Ok(1)
+            anyhow::bail!("unknown keybinding action `{name}`")
         }
     }
 }

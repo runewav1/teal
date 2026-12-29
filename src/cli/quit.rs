@@ -13,27 +13,15 @@ pub(super) fn run(argv: &[&str]) -> Result<u8> {
     let mut pid = None;
     let mut no_persist = false;
 
-    for &arg in argv {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +quit: unexpected argument `{arg}`");
-            return Ok(1);
-        };
-
-        match name {
-            "no-persist" => {
-                let Some(value) = args::bool_value(value) else {
-                    eprintln!("teal: +quit: invalid value for --no-persist");
-                    return Ok(1);
-                };
-                no_persist = value;
+    let mut words = argv.iter().copied();
+    while let Some(arg) = words.next() {
+        match args::split_long(arg) {
+            Some(("no-persist", v)) => no_persist = args::flag("no-persist", v)?,
+            Some(("pid", v)) => {
+                anyhow::ensure!(pid.is_none(), "specify --pid only once");
+                pid = Some(args::parse_pid(args::value("pid", v, &mut words)?)?);
             }
-            "pid" => {
-                pid = Some(args::parse_pid(value.unwrap_or_default())?);
-            }
-            _ => {
-                eprintln!("teal: +quit: unknown option `--{name}`");
-                return Ok(1);
-            }
+            _ => anyhow::bail!("+quit: unexpected argument `{arg}`"),
         }
     }
 

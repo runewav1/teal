@@ -103,8 +103,8 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         Action::ListFonts => {
             h.usage("+list fonts [options]");
             h.section("Options:");
-            h.row("--family=<name>", "Match part of a font family name");
-            h.row("--style=<name>", "Filter by face style");
+            h.row("--family <name>", "Match part of a font family name");
+            h.row("--style <name>", "Filter by face style");
             h.row("--bold", "Show bold or heavier faces");
             h.row("--italic", "Show italic or oblique faces");
         }
@@ -117,7 +117,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.usage("+list themes [options]");
             h.section("Options:");
             h.row("--path", "Show each theme's file path");
-            h.row("--color=<mode>", "Filter by background: dark, light or all");
+            h.row("--color <mode>", "Filter by background: dark, light or all");
         }
         Action::ListColors => {
             h.usage("+list colors");
@@ -134,7 +134,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.row("--default", "Show the built-in defaults");
         }
         Action::ExplainConfig => {
-            h.usage("+config get <key>[=<value>]\n+config get --keybind=<action>");
+            h.usage("+config get <key>[=<value>]\n+config get --keybind <action>");
             h.text("Read a setting or preview an override without saving it.");
             h.examples(&["+config get font-size", "+config get font-size=14"]);
         }
@@ -150,9 +150,9 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.row("call <method>", "Call a method with [json | @file | -]");
             h.section("Options:");
             h.row("--json", "Print JSON and include schemas with list");
-            h.row("--pid=<pid>", "Query a running Teal process");
+            h.row("--pid <pid>", "Query a running Teal process");
             h.row("--service", "Query the headless service");
-            h.row("--target=<id>", "Select a terminal by ID");
+            h.row("--target <id>", "Select a terminal by ID");
             h.row("--self", "Select the calling terminal");
             h.examples(&[
                 "+api context.cwd",
@@ -161,7 +161,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             ]);
         }
         Action::Profiles => {
-            h.usage("+profiles [--split[=<direction>]]");
+            h.usage("+profiles [--split [<direction>]]");
             h.section("Options:");
             h.annotated(
                 "--split",
@@ -174,7 +174,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.section("Connect:");
             h.row("--id <name>", "Open or resume a named session");
             h.annotated(
-                "--auth=<mode>",
+                "--auth <mode>",
                 "Choose auto, device or ssh",
                 "(default: auto)",
             );
@@ -190,13 +190,13 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
         }
         Action::Device => device(&mut h, args.first().copied()),
         Action::Quit => {
-            h.usage("+quit --no-persist [--pid=<pid>]");
+            h.usage("+quit --no-persist [--pid <pid>]");
             h.section("Options:");
             h.row(
                 "--no-persist",
                 "Exit without saving workspace state (required)",
             );
-            h.row("--pid=<pid>", "Select a running Teal process");
+            h.row("--pid <pid>", "Select a running Teal process");
         }
         Action::Service => {
             h.usage("+service edit");

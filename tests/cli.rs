@@ -37,6 +37,69 @@ fn grouped_commands_and_legacy_aliases_agree() {
 }
 
 #[test]
+fn separate_option_values_match_inline_values() {
+    assert_eq!(
+        stdout(&["+config", "get", "--option", "font-size=14"]),
+        stdout(&["+config", "get", "--option=font-size=14"]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let themes = dir.path().join("themes");
+    std::fs::create_dir(&themes).unwrap();
+    std::fs::write(themes.join("test-dark"), "background = #000000\n").unwrap();
+    let list = |args: &[&str]| {
+        let result = Command::new(TEAL)
+            .env("TEAL_RESOURCES_DIR", dir.path())
+            .args(["+list", "themes", "--path"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let dark = list(&["--color", "dark"]);
+    assert!(dark.contains("test-dark"));
+    assert_eq!(dark, list(&["--color=dark"]));
+}
+
+#[test]
+fn argument_errors_name_the_problem_before_dispatch() {
+    for (args, detail) in [
+        (&["+unknown"][..], "unknown command `+unknown`"),
+        (
+            &["+ssh", "home", "--auth", "--list"],
+            "--auth requires a value",
+        ),
+        (
+            &["+ssh", "--list", "home", "--stop"],
+            "cannot combine --list and --stop",
+        ),
+        (
+            &["+ssh", "home", "--kill"],
+            "--kill requires a session name",
+        ),
+        (
+            &["+list", "fonts", "--family", "--bold"],
+            "--family requires a value",
+        ),
+        (
+            &["+api", "--pid", "0"],
+            "--pid requires a positive process ID",
+        ),
+        (&["+api", "--target", "123", "--self"], "--target or --self"),
+        (
+            &["+quit", "--pid", "abc"],
+            "--pid requires a positive process ID",
+        ),
+    ] {
+        let result = Command::new(TEAL).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains(detail), "{args:?}: {error}");
+    }
+}
+
+#[test]
 fn validate_accepts_a_path_and_reports_errors_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sample config");

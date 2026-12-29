@@ -273,6 +273,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
             let direction = match args {
                 [] => None,
                 ["--split"] => Some(SplitDirection::default()),
+                ["--split", direction] => Some(SplitDirection::parse(direction)?),
                 [option] if option.starts_with("--split=") => {
                     Some(SplitDirection::parse(&option[8..])?)
                 }
@@ -389,38 +390,70 @@ fn parse_kill_target(target: &str) -> Result<Option<crate::attachment::SessionNa
 }
 
 fn parse_remote_command<'a>(args: &[&'a str]) -> Result<RemoteCommand<'a>> {
-    let command = match args {
-        [host] => RemoteCommand::Attach { host, id: None },
-        [host, "--id", id] | ["--id", id, host] => RemoteCommand::Attach {
+    let (command, auth) = parse_remote_options(args)?;
+    anyhow::ensure!(auth.is_none(), "--auth is only available with +ssh <host>");
+    Ok(command)
+}
+
+fn parse_remote_options<'a>(
+    args: &[&'a str],
+) -> Result<(RemoteCommand<'a>, Option<crate::config::app::SshAuth>)> {
+    use crate::config::app::SshAuth;
+    let mut host = None;
+    let mut auth = None;
+    let mut operation = None;
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        let Some((name, inline)) = args::split_long(word) else {
+            anyhow::ensure!(
+                host.replace(word).is_none(),
+                "+ssh: unexpected argument `{word}`"
+            );
+            continue;
+        };
+        let value = match name {
+            "auth" => {
+                anyhow::ensure!(auth.is_none(), "specify --auth only once");
+                let value = args::value(name, inline, &mut words)?;
+                auth = Some(SshAuth::parse(value).map_err(|_| {
+                    anyhow::anyhow!("invalid --auth `{value}`; choose auto, device or ssh")
+                })?);
+                continue;
+            }
+            // A session name can itself look like a flag.
+            "id" | "kill" => Some(
+                inline
+                    .or_else(|| words.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("--{name} requires a session name"))?,
+            ),
+            "list" | "edit" | "stop" if inline.is_none() => None,
+            "list" | "edit" | "stop" => anyhow::bail!("--{name} takes no value"),
+            _ => anyhow::bail!("+ssh: unknown option `--{name}`"),
+        };
+        if let Some((previous, _)) = operation.replace((name, value)) {
+            anyhow::ensure!(previous != name, "specify --{name} only once");
+            anyhow::bail!("cannot combine --{previous} and --{name}");
+        }
+    }
+    let host = host.ok_or_else(|| anyhow::anyhow!("+ssh requires a host"))?;
+    crate::remote::ssh::validate(host)?;
+    let command = match operation {
+        None => RemoteCommand::Attach { host, id: None },
+        Some(("id", Some(id))) => RemoteCommand::Attach {
             host,
             id: Some(id.parse()?),
         },
-        [host, flag] if flag.starts_with("--id=") => RemoteCommand::Attach {
-            host,
-            id: Some(flag[5..].parse()?),
-        },
-        [host, "--list"] | ["--list", host] => RemoteCommand::List { host },
-        [host, "--edit"] | ["--edit", host] => RemoteCommand::Edit { host },
-        [host, "--stop"] | ["--stop", host] => RemoteCommand::Stop { host },
-        [host, "--kill", target] | ["--kill", target, host] => RemoteCommand::Kill {
+        Some(("kill", Some(target))) => RemoteCommand::Kill {
             host,
             target: parse_kill_target(target)?,
         },
-        [host, flag] if flag.starts_with("--kill=") => RemoteCommand::Kill {
-            host,
-            target: parse_kill_target(&flag[7..])?,
-        },
+        Some(("list", _)) => RemoteCommand::List { host },
+        Some(("edit", _)) => RemoteCommand::Edit { host },
+        Some(("stop", _)) => RemoteCommand::Stop { host },
         _ => anyhow::bail!("{SSH_USAGE}"),
     };
-    let host = match &command {
-        RemoteCommand::Attach { host, .. }
-        | RemoteCommand::List { host }
-        | RemoteCommand::Edit { host }
-        | RemoteCommand::Stop { host }
-        | RemoteCommand::Kill { host, .. } => *host,
-    };
-    crate::remote::ssh::validate(host)?;
-    Ok(command)
+    Ok((command, auth))
 }
 
 pub(crate) fn remote_target<'a>(
@@ -477,56 +510,40 @@ mod tests {
 
     #[test]
     fn parses_ssh_commands() -> Result<()> {
-        let words = |raw: &str| {
-            raw.split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-
-        let argv = words("mango");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
         assert!(matches!(
-            parse_remote_command(&refs)?,
+            parse_remote_command(&["mango"])?,
             RemoteCommand::Attach {
                 host: "mango",
                 id: None
             }
         ));
-
-        let argv = words("mango --id first");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
+        for args in [
+            &["mango", "--id", "first"][..],
+            &["--id=first", "mango"],
+            &["mango", "--id=first"],
+            &["--id", "first", "mango"],
+        ] {
+            let (host, id) = remote_target(args)?;
+            assert_eq!(host, "mango");
+            assert_eq!(id.unwrap().to_string(), "first");
+        }
         assert!(matches!(
-            parse_remote_command(&refs)?,
-            RemoteCommand::Attach { host: "mango", id: Some(name) } if name.to_string() == "first"
-        ));
-
-        let argv = words("mango --list");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
-        assert!(matches!(
-            parse_remote_command(&refs)?,
+            parse_remote_command(&["mango", "--list"])?,
             RemoteCommand::List { host: "mango" }
         ));
-
-        let argv = words("mango --kill *");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
         assert!(matches!(
-            parse_remote_command(&refs)?,
+            parse_remote_command(&["mango", "--kill", "*"])?,
             RemoteCommand::Kill {
                 host: "mango",
                 target: None
             }
         ));
-
-        let argv = words("mango --kill first");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
         assert!(matches!(
-            parse_remote_command(&refs)?,
+            parse_remote_command(&["--kill=first", "mango"])?,
             RemoteCommand::Kill { host: "mango", target: Some(name) } if name.to_string() == "first"
         ));
-
-        let argv = words("mango --kill");
-        let refs: Vec<_> = argv.iter().map(String::as_str).collect();
-        assert!(parse_remote_command(&refs).is_err());
+        assert!(parse_remote_command(&["mango", "--kill"]).is_err());
+        assert!(remote_target(&["mango", "--auth=ssh"]).is_err());
         Ok(())
     }
 }

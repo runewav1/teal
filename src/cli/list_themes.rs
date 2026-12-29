@@ -25,17 +25,18 @@ pub fn run(argv: &[&str]) -> Result<u8> {
     let mut path_names = false;
     let mut color = ColorFilter::All;
 
-    for &arg in argv {
+    let mut words = argv.iter().copied();
+    while let Some(arg) = words.next() {
         match args::split_long(arg) {
             Some(("path", value)) => path_names = args::flag("path", value)?,
             Some(("plain", value)) => {
                 args::flag("plain", value)?;
             }
             Some(("color", value)) => {
-                color = match value {
-                    Some("all") => ColorFilter::All,
-                    Some("dark") => ColorFilter::Dark,
-                    Some("light") => ColorFilter::Light,
+                color = match args::value("color", value, &mut words)? {
+                    "all" => ColorFilter::All,
+                    "dark" => ColorFilter::Dark,
+                    "light" => ColorFilter::Light,
                     _ => anyhow::bail!("--color must be all, dark, or light"),
                 };
             }

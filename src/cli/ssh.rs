@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail, ensure};
 
-use super::{RemoteCommand, parse_remote_command};
+use super::{RemoteCommand, parse_remote_options};
 use crate::config::{Config, app::SshAuth};
 use crate::remote::{Target, device};
 
@@ -44,28 +44,7 @@ fn configured(config: &Config) -> Result<SshAuth> {
 }
 
 pub(super) fn parse<'a>(args: &[&'a str], config: &Config) -> Result<(RemoteCommand<'a>, SshAuth)> {
-    let mut selected = None;
-    let mut rest = Vec::new();
-    let mut words = args.iter().copied();
-    while let Some(word) = words.next() {
-        let auth = if let Some(value) = word.strip_prefix("--auth=") {
-            SshAuth::parse(value)
-                .map_err(|_| anyhow::anyhow!("expected --auth=ssh, --auth=device or --auth=auto"))?
-        } else {
-            rest.push(word);
-            if matches!(word, "--id" | "--kill")
-                && let Some(label) = words.next()
-            {
-                rest.push(label);
-            }
-            continue;
-        };
-        ensure!(
-            selected.replace(auth).is_none(),
-            "select one authentication method"
-        );
-    }
-    let command = parse_remote_command(&rest)?;
+    let (command, selected) = parse_remote_options(args)?;
     let auth = match command {
         RemoteCommand::Attach { .. } => match selected {
             Some(auth) => auth,
@@ -74,7 +53,7 @@ pub(super) fn parse<'a>(args: &[&'a str], config: &Config) -> Result<(RemoteComm
         _ => {
             ensure!(
                 matches!(selected, None | Some(SshAuth::Ssh)),
-                "management uses SSH; --auth=device or --auth=auto are attachment options"
+                "session commands require --auth=ssh"
             );
             // Management predates device profiles and remains SSH-only.
             SshAuth::Ssh
@@ -98,6 +77,21 @@ pub(crate) fn profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_accepts_both_forms_and_preserves_session_names() -> Result<()> {
+        for args in [
+            &["home", "--id", "--help", "--auth", "ssh"][..],
+            &["--auth=ssh", "--id=--help", "home"],
+        ] {
+            let (command, mode) = parse(args, &Config::default())?;
+            assert_eq!(mode, SshAuth::Ssh);
+            assert!(
+                matches!(command, RemoteCommand::Attach { host: "home", id: Some(name) } if name.to_string() == "--help")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn authentication_selection_and_management_are_explicit() -> Result<()> {

@@ -36,20 +36,22 @@ use crate::config::Diagnostic;
 use super::Action;
 
 /// Errors from action detection. Mirrors `cli/action.zig`'s `DetectError`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {
     /// More than one `+command` was specified.
     MultipleActions,
     /// A `+command` name is not recognized.
-    InvalidAction,
+    InvalidAction(String),
 }
 
 impl fmt::Display for DetectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::MultipleActions => "multiple actions specified",
-            Self::InvalidAction => "invalid action",
-        })
+        match self {
+            Self::MultipleActions => f.write_str("specify only one +command"),
+            Self::InvalidAction(command) => {
+                write!(f, "unknown command `{command}`. Run `teal --help`.")
+            }
+        }
     }
 }
 
@@ -122,7 +124,9 @@ pub fn detect(args: &[String]) -> Result<Detection, DetectError> {
             if pending.is_some() {
                 return Err(DetectError::MultipleActions);
             }
-            pending = Some(Action::from_name(name).ok_or(DetectError::InvalidAction)?);
+            pending = Some(
+                Action::from_name(name).ok_or_else(|| DetectError::InvalidAction(arg.clone()))?,
+            );
         }
     }
 
@@ -217,9 +221,10 @@ pub fn command_args(args: &[String]) -> Vec<&str> {
 
 /// Parse a nonzero Teal process ID.
 pub fn parse_pid(value: &str) -> Result<u32, anyhow::Error> {
-    let pid = value.parse()?;
-    anyhow::ensure!(pid != 0, "expected a nonzero Teal process ID");
-    Ok(pid)
+    value
+        .parse::<std::num::NonZeroU32>()
+        .map(std::num::NonZeroU32::get)
+        .map_err(|_| anyhow::anyhow!("--pid requires a positive process ID"))
 }
 
 /// Split `--name` or `--name=value` into its parts.
@@ -229,6 +234,19 @@ pub fn split_long(arg: &str) -> Option<(&str, Option<&str>)> {
         Some((name, value)) => (name, Some(value)),
         None => (rest, None),
     })
+}
+
+/// Accept `--name=value` and `--name value`. Only inline values may
+/// start with a dash. SSH session names have their own opaque syntax.
+pub(super) fn value<'a>(
+    name: &str,
+    inline: Option<&'a str>,
+    rest: &mut impl Iterator<Item = &'a str>,
+) -> anyhow::Result<&'a str> {
+    inline
+        .or_else(|| rest.next().filter(|v| !v.starts_with('-')))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--{name} requires a value"))
 }
 
 /// Parse a boolean option value. A bare flag means `true`.
@@ -270,7 +288,10 @@ mod tests {
                 assert_eq!(command_args(&argv).last(), Some(&name));
             }
         }
-        assert_eq!(detect(&args("+s bridge")), Err(DetectError::InvalidAction));
+        assert_eq!(
+            detect(&args("+s bridge")),
+            Err(DetectError::InvalidAction("+s".into()))
+        );
     }
 
     // Mirrors `cli/action.zig` "detect direct match".
@@ -283,11 +304,12 @@ mod tests {
     // Mirrors `cli/action.zig` "detect invalid match".
     #[test]
     fn detect_invalid_match() {
-        assert_eq!(detect(&args("+invalid")), Err(DetectError::InvalidAction));
-        assert_eq!(
-            detect(&args("+connect host:4433")),
-            Err(DetectError::InvalidAction)
-        );
+        for name in ["+invalid", "+connect", "+action", "+exec", "+list-actions"] {
+            assert_eq!(
+                detect(&args(&format!("{name} host"))),
+                Err(DetectError::InvalidAction(name.into()))
+            );
+        }
     }
 
     // Mirrors `cli/action.zig` "detect multiple actions".
@@ -392,16 +414,6 @@ mod tests {
         assert_eq!(
             command_args(&args("+quit --no-persist --pid=42")),
             vec!["--no-persist", "--pid=42"]
-        );
-    }
-
-    #[test]
-    fn removed_action_commands_are_not_recognized() {
-        assert_eq!(detect(&args("+action")), Err(DetectError::InvalidAction));
-        assert_eq!(detect(&args("+exec")), Err(DetectError::InvalidAction));
-        assert_eq!(
-            detect(&args("+list-actions")),
-            Err(DetectError::InvalidAction)
         );
     }
 

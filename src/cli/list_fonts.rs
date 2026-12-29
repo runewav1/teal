@@ -29,11 +29,11 @@ pub fn run(argv: &[&str]) -> Result<u8> {
     let mut bold = false;
     let mut italic = false;
 
-    for &arg in argv {
+    let mut words = argv.iter().copied();
+    while let Some(arg) = words.next() {
         match args::split_long(arg) {
-            Some(("family", Some(value))) if !value.is_empty() => family = Some(value),
-            Some(("style", Some(value))) => style = Some(value.to_lowercase()),
-            Some((name @ ("family" | "style"), _)) => anyhow::bail!("--{name} requires a value"),
+            Some(("family", v)) => family = Some(args::value("family", v, &mut words)?),
+            Some(("style", v)) => style = Some(args::value("style", v, &mut words)?.to_lowercase()),
             Some(("bold", value)) => bold = args::flag("bold", value)?,
             Some(("italic", value)) => italic = args::flag("italic", value)?,
             _ => anyhow::bail!("+list fonts: unexpected argument `{arg}`"),
