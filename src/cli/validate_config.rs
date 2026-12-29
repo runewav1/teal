@@ -1,4 +1,4 @@
-//! `+validate-config`.
+//! `+config validate`.
 //!
 //! Ports `src/cli/validate_config.zig`.
 //!
@@ -14,37 +14,23 @@ use anyhow::Result;
 
 use crate::config::Config;
 
-use super::args;
-
 /// Load and validate the configuration.
-pub fn run(argv: &[String]) -> Result<u8> {
-    let mut config_file: Option<String> = None;
-
-    for arg in args::command_args(argv) {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +validate-config: unexpected argument `{arg}`");
-            return Ok(1);
-        };
-
-        match name {
-            "config-file" => match value {
-                Some(value) if !value.is_empty() => config_file = Some(value.to_owned()),
-                _ => {
-                    eprintln!("teal: +validate-config: --config-file requires a value");
-                    return Ok(1);
-                }
-            },
-            _ => {
-                eprintln!("teal: +validate-config: unknown option `--{name}`");
-                return Ok(1);
-            }
-        }
-    }
+pub fn run(argv: &[&str]) -> Result<u8> {
+    let config_file = match argv {
+        [] => None,
+        [path] if !path.starts_with('-') => Some(*path),
+        [arg] => Some(
+            arg.strip_prefix("--config-file=")
+                .ok_or_else(|| anyhow::anyhow!("+config validate: unknown option `{arg}`"))?,
+        ),
+        _ => anyhow::bail!("usage: teal +config validate [path]"),
+    };
 
     let config = match config_file {
         Some(path) => {
             let mut config = Config::default();
-            if let Err(err) = config.load_file(Path::new(&path)) {
+            anyhow::ensure!(!path.is_empty(), "expected a configuration path");
+            if let Err(err) = config.load_file(Path::new(path)) {
                 eprintln!("teal: error opening {path}: {err}");
                 return Ok(1);
             }

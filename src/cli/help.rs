@@ -22,18 +22,12 @@ const COLUMN_WIDTH: usize = 18;
 
 /// Actions shown in general help, in reading order. Stub actions are
 /// intentionally omitted until they are implemented.
-const HELP_ACTIONS: &[Action] = &[
+pub(super) const HELP_ACTIONS: &[Action] = &[
     Action::Help,
     Action::Version,
     Action::Api,
-    Action::EditConfig,
-    Action::ShowConfig,
-    Action::ExplainConfig,
-    Action::ValidateConfig,
-    Action::ListFonts,
-    Action::ListKeybinds,
-    Action::ListThemes,
-    Action::ListColors,
+    Action::Config,
+    Action::List,
     Action::Profiles,
     Action::Ssh,
     Action::Quit,
@@ -52,9 +46,6 @@ fn render(style: Style) -> String {
     out.push_str("       teal [options] -e <command> [args...]\n\n");
     let _ = writeln!(out, "{}", style.bold("Commands:"));
     for &action in HELP_ACTIONS {
-        if !action.is_listed() {
-            continue;
-        }
         write_row(
             &mut out,
             style,
@@ -207,6 +198,21 @@ fn remote_help(action: Action, style: Style) -> String {
 /// Print help for one action.
 pub fn run_action(action: Action) -> Result<u8> {
     let text = match action {
+        Action::Config | Action::List => {
+            let style = Style::stdout();
+            let name = action.name();
+            let mut out = format!(
+                "{} teal +{name} <command> [options]\n\n{}\n",
+                style.bold("Usage:"),
+                style.bold("Commands:")
+            );
+            for &(command, child) in action.children() {
+                write_row(&mut out, style, command, child.summary());
+            }
+            let hint = format!("Run `teal +{name} <command> --help` for options.");
+            println!("{out}\n{}", style.dim(&hint));
+            return Ok(0);
+        }
         Action::Version => {
             "\
 Usage: teal +version
@@ -223,7 +229,7 @@ Recognized as either `+help`, `--help`, or `-h`."
         }
         Action::ListFonts => {
             "\
-Usage: teal +list-fonts [options]
+Usage: teal +list fonts [options]
 
 List monospaced fonts, or all matching fonts with --family.
 
@@ -235,36 +241,29 @@ Options:
         }
         Action::ListKeybinds => {
             "\
-Usage: teal +list-keybinds [options]
+Usage: teal +list keybinds [options]
 
 List single-action bindings. Chains and leader sequences are omitted.
 
 Options:
-  --default  List the built-in defaults instead of the loaded config
-  --docs     Accepted for compatibility; documentation is not printed
-  --plain    Accepted for compatibility; output is always plain"
+  --default  Show built-in keybindings"
         }
         Action::ListThemes => {
             "\
-Usage: teal +list-themes [options]
+Usage: teal +list themes [options]
 
 List themes from the user theme directory (~/.teal/themes on Windows) and
 TEAL_RESOURCES_DIR/themes.
 
 Options:
-  --path                 Show the full path to each theme
-  --plain                Accepted for compatibility; output is always plain
-  --color=<all|dark|light>
-                         Filter themes by background luminance"
+  --path          Show each theme's file path
+  --color=<mode>  Filter by background: dark, light or all"
         }
         Action::ListColors => {
             "\
-Usage: teal +list-colors [options]
+Usage: teal +list colors
 
-List the X11 named RGB colors.
-
-Options:
-  --plain  Accepted for compatibility; output is always plain"
+List X11 color names and RGB values."
         }
         Action::Api => {
             "\
@@ -282,46 +281,36 @@ Usage: teal +api [options] [PATH ...]               Read values, e.g. context.cw
         }
         Action::EditConfig => {
             "\
-Usage: teal +edit-config
+Usage: teal +config edit
 
 Open or create the config using $VISUAL, $EDITOR, or the default editor."
         }
         Action::ShowConfig => {
             "\
-Usage: teal +show-config [options]
+Usage: teal +config show [options]
 
-Print the effective configuration in a valid configuration file format.
+Print settings that differ from the defaults.
 
 Options:
-  --default       Show the built-in defaults instead of the loaded config
-  --changes-only  Only show values that differ from the defaults (default: true)
-  --docs          Accepted for compatibility; documentation is not printed
-  --no-pager      Accepted for compatibility; there is no pager"
+  --all      Show every effective setting
+  --default  Show the built-in defaults"
         }
         Action::ExplainConfig => {
             "\
-Usage: teal +explain-config <option>[=<value>]
-       teal +explain-config --option=<option>
-       teal +explain-config --keybind=<action>
+Usage: teal +config get <key>[=<value>]
+       teal +config get --keybind=<action>
 
-Report the effective value of a configuration option. When a value is
-given (`font-size=14`), it is applied first, so the resulting value is
-the one that would take effect with that override.
+Read a setting or preview an override without saving it.
 
-Options:
-  --option=<name>   Look up a configuration option
-  --keybind=<name>  Explain a keybind action instead
-  --no-pager        Accepted for compatibility; there is no pager"
+Examples:
+  teal +config get font-size
+  teal +config get font-size=14"
         }
         Action::ValidateConfig => {
             "\
-Usage: teal +validate-config [options]
+Usage: teal +config validate [path]
 
-Load and finalize the configuration and print any diagnostics. Exits
-with status 1 when at least one diagnostic was produced.
-
-Options:
-  --config-file=<path>  Validate a specific file instead of the default"
+Check a file or the current configuration. Exit with status 1 on errors."
         }
         Action::ShowFace => {
             "\

@@ -19,7 +19,7 @@
 //!   (named pipe) and Unix (runtime-directory socket).
 //! - SSH terminfo management, crash reporting and renderer diagnostic commands remain
 //!   stubs.
-//! - `+edit-config` uses the OS default opener when `$VISUAL`/`$EDITOR` is
+//! - `+config edit` uses the OS default opener when `$VISUAL`/`$EDITOR` is
 //!   unset. Upstream always requires an editor on Unix and rejects Windows.
 
 pub mod args;
@@ -54,6 +54,10 @@ pub enum Action {
     Version,
     /// Output help information for the CLI or a configuration key.
     Help,
+    /// Inspect or change configuration.
+    Config,
+    /// Browse terminal resources.
+    List,
     /// List available fonts.
     ListFonts,
     /// List available keybinds.
@@ -99,6 +103,8 @@ impl Action {
     pub const ALL: &[Self] = &[
         Self::Version,
         Self::Help,
+        Self::Config,
+        Self::List,
         Self::ListFonts,
         Self::ListKeybinds,
         Self::ListThemes,
@@ -125,6 +131,8 @@ impl Action {
         match self {
             Self::Version => "version",
             Self::Help => "help",
+            Self::Config => "config",
+            Self::List => "list",
             Self::ListFonts => "list-fonts",
             Self::ListKeybinds => "list-keybinds",
             Self::ListThemes => "list-themes",
@@ -160,6 +168,8 @@ impl Action {
         match self {
             Self::Version => "Print version and build information",
             Self::Help => "Show this help",
+            Self::Config => "Inspect, edit or validate your configuration",
+            Self::List => "Browse fonts, themes, colors and keybindings",
             Self::ListFonts => "List installed fonts",
             Self::ListKeybinds => "List effective keybindings",
             Self::ListThemes => "List installed themes",
@@ -170,8 +180,8 @@ impl Action {
             Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
-            Self::ShowConfig => "Print the effective configuration",
-            Self::ExplainConfig => "Explain a configuration option or keybind action",
+            Self::ShowConfig => "Show settings that differ from the defaults",
+            Self::ExplainConfig => "Look up a setting or keybinding action",
             Self::ValidateConfig => "Validate the configuration",
             Self::ShowFace => "Show which font face a codepoint uses",
             Self::CrashReport => "List or view crash reports",
@@ -194,9 +204,28 @@ impl Action {
         )
     }
 
+    /// Shared by dispatch and group help. The original actions remain aliases.
+    fn children(self) -> &'static [(&'static str, Self)] {
+        match self {
+            Self::Config => &[
+                ("show", Self::ShowConfig),
+                ("get", Self::ExplainConfig),
+                ("edit", Self::EditConfig),
+                ("validate", Self::ValidateConfig),
+            ],
+            Self::List => &[
+                ("fonts", Self::ListFonts),
+                ("themes", Self::ListThemes),
+                ("colors", Self::ListColors),
+                ("keybinds", Self::ListKeybinds),
+            ],
+            _ => &[],
+        }
+    }
+
     /// Whether the action is shown in general help.
-    pub const fn is_listed(self) -> bool {
-        self.is_implemented() && !matches!(self, Self::Service | Self::Device)
+    pub fn is_listed(self) -> bool {
+        help::HELP_ACTIONS.contains(&self)
     }
 }
 
@@ -204,8 +233,22 @@ impl Action {
 ///
 /// A `--help`/`-h` anywhere on the command line selects the action's own help
 /// text, mirroring upstream. `args` is the full argv without the executable
-/// name; each command skips the `+<command>` token itself.
+/// name. Handlers receive only the arguments after command selection.
 pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
+    let words = args::command_args(args);
+    let (action, args) = match (action.children(), words.split_first()) {
+        ([], _) | (_, None) => (action, words.as_slice()),
+        (children, Some((name, rest))) => {
+            let Some(&(_, child)) = children.iter().find(|(key, _)| key == name) else {
+                anyhow::bail!(
+                    "unknown +{} command `{name}`. Run `teal +{} --help`.",
+                    action.name(),
+                    action.name()
+                );
+            };
+            (child, rest)
+        }
+    };
     if help && !matches!(action, Action::Help | Action::Ssh | Action::Device) {
         return help::run_action(action);
     }
@@ -213,6 +256,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
     match action {
         Action::Version => version::run(),
         Action::Help => help::run(),
+        Action::Config | Action::List => help::run_action(action),
         Action::ListFonts => list_fonts::run(args),
         Action::ListKeybinds => list_keybinds::run(args),
         Action::ListThemes => list_themes::run(args),
@@ -223,8 +267,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::Profiles => {
             use crate::input::binding::{Action as BindingAction, SplitDirection};
 
-            let options = args::command_args(args);
-            let direction = match options.as_slice() {
+            let direction = match args {
                 [] => None,
                 ["--split"] => Some(SplitDirection::default()),
                 [option] if option.starts_with("--split=") => {
@@ -258,17 +301,16 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Device => device::run(&args::command_args(args), help),
+        Action::Device => device::run(args, help),
         Action::Ssh => {
-            let args = args::command_args(args);
-            if let ["--devices", rest @ ..] = args.as_slice() {
+            if let ["--devices", rest @ ..] = args {
                 return device::run(rest, help);
             }
             if help || args.is_empty() {
                 return help::run_action(Action::Ssh);
             }
             let config = crate::config::Config::load();
-            let (command, auth) = ssh::parse(&args, &config)?;
+            let (command, auth) = ssh::parse(args, &config)?;
             match command {
                 RemoteCommand::Attach { host, id } => {
                     attach(ssh::target(auth, host)?, id)?;

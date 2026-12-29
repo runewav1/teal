@@ -1,4 +1,4 @@
-//! `+list-keybinds`.
+//! `+list keybinds`.
 //!
 //! Ports the plain-output path of `src/cli/list_keybinds.zig` through
 //! [`crate::config::formatter`].
@@ -19,35 +19,16 @@ use crate::config::Config;
 use super::args;
 
 /// List effective keybindings.
-pub fn run(argv: &[String]) -> Result<u8> {
+pub fn run(argv: &[&str]) -> Result<u8> {
     let mut default = false;
 
-    for arg in args::command_args(argv) {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +list-keybinds: unexpected argument `{arg}`");
-            return Ok(1);
-        };
-
-        match name {
-            "default" => match args::bool_value(value) {
-                Some(value) => default = value,
-                None => {
-                    eprintln!("teal: +list-keybinds: invalid value for --default");
-                    return Ok(1);
-                }
-            },
-            // `--docs` currently prints nothing in upstream as well, and
-            // `--plain` selects the output mode we always use.
-            "docs" | "plain" => {
-                if args::bool_value(value).is_none() {
-                    eprintln!("teal: +list-keybinds: invalid value for --{name}");
-                    return Ok(1);
-                }
+    for &arg in argv {
+        match args::split_long(arg) {
+            Some(("default", value)) => default = args::flag("default", value)?,
+            Some((name @ ("docs" | "plain"), value)) => {
+                args::flag(name, value)?;
             }
-            _ => {
-                eprintln!("teal: +list-keybinds: unknown option `--{name}`");
-                return Ok(1);
-            }
+            _ => anyhow::bail!("+list keybinds: unexpected argument `{arg}`"),
         }
     }
 

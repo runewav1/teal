@@ -1,4 +1,4 @@
-//! `+explain-config`.
+//! `+config get`.
 //!
 //! Ports the lookup shape of `src/cli/explain_config.zig`, but reports the
 //! resulting value of a configuration option instead of embedded
@@ -23,79 +23,43 @@ use crate::input::binding::{Action as KeybindAction, Scope};
 use super::args;
 
 /// Explain one configuration option or keybind action.
-pub fn run(argv: &[String]) -> Result<u8> {
-    let mut target: Option<String> = None;
-    let mut keybind_name: Option<String> = None;
-    let mut option_name: Option<String> = None;
-
-    for arg in args::command_args(argv) {
-        if let Some((name, value)) = args::split_long(arg) {
-            match name {
-                "option" => match value {
-                    Some(value) if !value.is_empty() => option_name = Some(value.to_owned()),
-                    _ => {
-                        eprintln!("teal: +explain-config: --option requires a value");
-                        return Ok(1);
-                    }
-                },
-                "keybind" => match value {
-                    Some(value) if !value.is_empty() => keybind_name = Some(value.to_owned()),
-                    _ => {
-                        eprintln!("teal: +explain-config: --keybind requires a value");
-                        return Ok(1);
-                    }
-                },
-                "no-pager" => {
-                    if args::bool_value(value).is_none() {
-                        eprintln!("teal: +explain-config: invalid value for --no-pager");
-                        return Ok(1);
-                    }
-                }
-                // Accept `--key=value` as a convenient shorthand for
-                // `--option=key=value`.
-                _ => match value {
-                    Some(value) => target = Some(format!("{name}={value}")),
-                    None => {
-                        eprintln!("teal: +explain-config: unknown option `--{name}`");
-                        return Ok(1);
-                    }
-                },
-            }
+pub fn run(argv: &[&str]) -> Result<u8> {
+    let mut query = None;
+    for &arg in argv {
+        if let Some(("no-pager", value)) = args::split_long(arg) {
+            args::flag("no-pager", value)?;
             continue;
         }
-
-        if arg.starts_with('-') {
-            eprintln!("teal: +explain-config: unknown option `{arg}`");
-            return Ok(1);
+        anyhow::ensure!(
+            query.replace(arg).is_none(),
+            "+config get takes one setting"
+        );
+    }
+    let arg = query.ok_or_else(|| anyhow::anyhow!("usage: teal +config get <key>[=<value>]"))?;
+    let target = match args::split_long(arg) {
+        Some((name @ ("option" | "keybind"), value)) => {
+            let value = value
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--{name} requires a value"))?;
+            return if name == "option" {
+                explain_option(value)
+            } else {
+                explain_keybind(value)
+            };
         }
-
-        target = Some(arg.to_owned());
-    }
-
-    if let Some(name) = keybind_name {
-        return explain_keybind(&name);
-    }
-
-    let explicit_option = option_name.is_some();
-    let Some(target) = option_name.or(target) else {
-        eprintln!("Usage: teal +explain-config <option>");
-        eprintln!("       teal +explain-config --option=<option>");
-        eprintln!("       teal +explain-config --keybind=<action>");
-        return Ok(1);
+        Some((_, Some(_))) => &arg[2..],
+        _ if arg.starts_with('-') => anyhow::bail!("+config get: unknown option `{arg}`"),
+        _ => arg,
     };
 
     // A bare positional tries configuration options first and keybind actions
     // as a fallback, matching upstream. Explicit `--option` and `--keybind`
     // stay in their own namespace.
-    if !explicit_option
-        && !target.contains('=')
-        && !is_known_option(&target)
-        && KeybindAction::parse(&target).is_ok()
-    {
-        return explain_keybind(&target);
+    if !target.contains('=') && !is_known_option(target) && KeybindAction::parse(target).is_ok() {
+        return explain_keybind(target);
     }
 
-    explain_option(&target)
+    explain_option(target)
 }
 
 fn is_known_option(key: &str) -> bool {

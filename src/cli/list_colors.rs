@@ -1,4 +1,4 @@
-//! `+list-colors`.
+//! `+list colors`.
 //!
 //! Ports the plain-output path of `src/cli/list_colors.zig` using Teal's X11
 //! color table in [`crate::terminal::x11_color`].
@@ -7,7 +7,7 @@
 //!
 //! - The vaxis preview is not ported. Output is always plain.
 //! - Palette entries are not listed; upstream lists only the X11 named colors
-//!   here as well. Use `+show-config` to inspect configured palette entries.
+//!   here as well. Use `+config show` to inspect configured palette entries.
 
 use anyhow::Result;
 
@@ -16,25 +16,12 @@ use crate::terminal::x11_color;
 use super::args;
 
 /// List named RGB colors.
-pub fn run(argv: &[String]) -> Result<u8> {
-    for arg in args::command_args(argv) {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +list-colors: unexpected argument `{arg}`");
-            return Ok(1);
+pub fn run(argv: &[&str]) -> Result<u8> {
+    for &arg in argv {
+        let Some(("plain", value)) = args::split_long(arg) else {
+            anyhow::bail!("+list colors: unexpected argument `{arg}`");
         };
-
-        match name {
-            "plain" => {
-                if args::bool_value(value).is_none() {
-                    eprintln!("teal: +list-colors: invalid value for --plain");
-                    return Ok(1);
-                }
-            }
-            _ => {
-                eprintln!("teal: +list-colors: unknown option `--{name}`");
-                return Ok(1);
-            }
-        }
+        args::flag("plain", value)?;
     }
 
     let mut entries: Vec<_> = x11_color::ENTRIES.iter().collect();

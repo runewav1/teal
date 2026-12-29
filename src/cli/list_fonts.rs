@@ -1,4 +1,4 @@
-//! `+list-fonts`.
+//! `+list fonts`.
 //!
 //! Ports `src/cli/list_fonts.zig` using the same `fontdb` database that
 //! `teal::font` uses for discovery.
@@ -23,58 +23,27 @@ use fontdb::{Database, Style};
 use super::args;
 
 /// List available fonts grouped by family.
-pub fn run(argv: &[String]) -> Result<u8> {
-    let mut family: Option<String> = None;
+pub fn run(argv: &[&str]) -> Result<u8> {
+    let mut family = None;
     let mut style: Option<String> = None;
     let mut bold = false;
     let mut italic = false;
 
-    for arg in args::command_args(argv) {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +list-fonts: unexpected argument `{arg}`");
-            return Ok(1);
-        };
-
-        match name {
-            "family" => match value {
-                Some(value) if !value.is_empty() => family = Some(value.to_owned()),
-                _ => {
-                    eprintln!("teal: +list-fonts: --family requires a value");
-                    return Ok(1);
-                }
-            },
-            "style" => match value {
-                Some(value) => style = Some(value.to_lowercase()),
-                None => {
-                    eprintln!("teal: +list-fonts: --style requires a value");
-                    return Ok(1);
-                }
-            },
-            "bold" | "italic" => {
-                let flag = match args::bool_value(value) {
-                    Some(flag) => flag,
-                    None => {
-                        eprintln!("teal: +list-fonts: invalid value for --{name}");
-                        return Ok(1);
-                    }
-                };
-                if name == "bold" {
-                    bold = flag;
-                } else {
-                    italic = flag;
-                }
-            }
-            _ => {
-                eprintln!("teal: +list-fonts: unknown option `--{name}`");
-                return Ok(1);
-            }
+    for &arg in argv {
+        match args::split_long(arg) {
+            Some(("family", Some(value))) if !value.is_empty() => family = Some(value),
+            Some(("style", Some(value))) => style = Some(value.to_lowercase()),
+            Some((name @ ("family" | "style"), _)) => anyhow::bail!("--{name} requires a value"),
+            Some(("bold", value)) => bold = args::flag("bold", value)?,
+            Some(("italic", value)) => italic = args::flag("italic", value)?,
+            _ => anyhow::bail!("+list fonts: unexpected argument `{arg}`"),
         }
     }
 
     let mut db = Database::new();
     db.load_system_fonts();
 
-    let family_filter = family.as_deref().map(str::to_lowercase);
+    let family_filter = family.map(str::to_lowercase);
     let mut families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for face in db.faces() {

@@ -2,6 +2,62 @@ use std::process::Command;
 
 const TEAL: &str = env!("CARGO_BIN_EXE_teal");
 
+fn stdout(args: &[&str]) -> String {
+    let output = Command::new(TEAL)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    assert!(!output.stdout.contains(&0x1b));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn grouped_commands_and_legacy_aliases_agree() {
+    let root = stdout(&["-h"]);
+    for (group, child, alias, option) in [
+        ("+config", "get", "+explain-config", "font-size=14"),
+        ("+config", "show", "+show-config", "--default"),
+        ("+list", "keybinds", "+list-keybinds", "--default"),
+        ("+list", "colors", "+list-colors", "--plain"),
+    ] {
+        assert!(root.contains(group) && !root.contains(alias));
+        let output = stdout(&[group, child, option]);
+        assert!(!output.is_empty());
+        assert_eq!(output, stdout(&[alias, option]));
+    }
+    assert_eq!(
+        stdout(&["+config", "show", "--all"]),
+        stdout(&["+show-config", "--changes-only=false"])
+    );
+    assert_eq!(stdout(&["+config"]), stdout(&["+config", "-h"]));
+    assert!(stdout(&["+list", "themes", "-h"]).contains("--color"));
+    assert!(stdout(&["+config", "edit", "-h"]).contains("Usage: teal +config edit"));
+}
+
+#[test]
+fn validate_accepts_a_path_and_reports_errors_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample config");
+    let validate = || {
+        Command::new(TEAL)
+            .args(["+config", "validate"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&path, "font-size = 14\n").unwrap();
+    let valid = validate();
+    assert!(valid.status.success(), "{valid:?}");
+    assert!(valid.stdout.is_empty() && valid.stderr.is_empty());
+    std::fs::write(&path, "font-size = invalid\n").unwrap();
+    let invalid = validate();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("font-size"));
+}
+
 #[test]
 fn redirected_cli_text_is_complete_and_line_terminated() {
     for args in [
@@ -26,16 +82,7 @@ fn redirected_cli_text_is_complete_and_line_terminated() {
 
 #[test]
 fn remote_help_keeps_device_commands_under_ssh() {
-    let help = |args: &[&str]| {
-        let output = Command::new(TEAL)
-            .args(args)
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        assert!(!output.stdout.contains(&0x1b));
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let help = stdout;
     assert!(!help(&["-h"]).contains("+device"));
     let ssh = help(&["+ssh", "-h"]);
     assert_eq!(ssh, help(&["+ssh"]));
@@ -54,6 +101,11 @@ fn errors_finish_on_stderr_and_set_the_exit_code() {
     for args in [
         &["+missing"][..],
         &["+show-config", "--missing"],
+        &["+config", "missing"],
+        &["+config", "edit", "unexpected"],
+        &["+config", "get"],
+        &["+list", "missing"],
+        &["+list", "themes", "--color=invalid"],
         &["+ssh", "home", "--auth=invalid"],
         &["+ssh", "--devices", "revoke"],
     ] {

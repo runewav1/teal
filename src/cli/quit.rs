@@ -9,11 +9,11 @@ use anyhow::Result;
 use super::args;
 use crate::control;
 
-pub(super) fn run(argv: &[String]) -> Result<u8> {
+pub(super) fn run(argv: &[&str]) -> Result<u8> {
     let mut pid = None;
     let mut no_persist = false;
 
-    for arg in args::command_args(argv) {
+    for &arg in argv {
         let Some((name, value)) = args::split_long(arg) else {
             eprintln!("teal: +quit: unexpected argument `{arg}`");
             return Ok(1);

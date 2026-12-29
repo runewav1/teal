@@ -1,4 +1,4 @@
-//! `+show-config`.
+//! `+config show`.
 //!
 //! Ports `src/cli/show_config.zig` and drives the config formatter in
 //! `src/config/formatter.rs`.
@@ -21,64 +21,37 @@ use crate::config::formatter::{self, Mode};
 use super::args;
 
 /// Print the effective configuration.
-pub fn run(argv: &[String]) -> Result<u8> {
+pub fn run(argv: &[&str]) -> Result<u8> {
     let mut default = false;
     let mut changes_only = true;
     let mut docs = false;
 
-    for arg in args::command_args(argv) {
+    for &arg in argv {
         let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +show-config: unexpected argument `{arg}`");
-            return Ok(1);
+            anyhow::bail!("+config show: unexpected argument `{arg}`");
         };
-
+        let flag = || args::flag(name, value);
         match name {
-            "default" => match args::bool_value(value) {
-                Some(value) => default = value,
-                None => {
-                    eprintln!("teal: +show-config: invalid value for --{name}");
-                    return Ok(1);
-                }
-            },
-            "changes-only" => match args::bool_value(value) {
-                Some(value) => changes_only = value,
-                None => {
-                    eprintln!("teal: +show-config: invalid value for --{name}");
-                    return Ok(1);
-                }
-            },
+            "default" => default = flag()?,
+            "all" => changes_only = !flag()?,
+            "changes-only" => changes_only = flag()?,
             "no-pager" => {
-                if args::bool_value(value).is_none() {
-                    eprintln!("teal: +show-config: invalid value for --{name}");
-                    return Ok(1);
-                }
+                flag()?;
             }
-            "docs" => {
-                if args::bool_value(value).is_none() {
-                    eprintln!("teal: +show-config: invalid value for --{name}");
-                    return Ok(1);
-                }
-                docs = true;
-            }
-            _ => {
-                eprintln!("teal: +show-config: unknown option `--{name}`");
-                return Ok(1);
-            }
+            "docs" => docs = flag()?,
+            _ => anyhow::bail!("+config show: unknown option `--{name}`"),
         }
     }
 
     if docs {
-        eprintln!("teal: +show-config: --docs is not implemented; omitting documentation");
+        eprintln!("teal: +config show: --docs is not implemented; omitting documentation");
     }
 
     let mut defaults = Config::default();
     defaults.finalize();
 
-    let config = if default {
-        defaults.clone()
-    } else {
-        Config::load()
-    };
+    let loaded = (!default).then(Config::load);
+    let config = loaded.as_ref().unwrap_or(&defaults);
 
     // `--default` always prints every field; changes-only has no effect.
     let mode = if default || !changes_only {
@@ -87,6 +60,6 @@ pub fn run(argv: &[String]) -> Result<u8> {
         Mode::ChangesOnly
     };
 
-    print!("{}", formatter::format_with(&config, &defaults, mode));
+    print!("{}", formatter::format_with(config, &defaults, mode));
     Ok(0)
 }

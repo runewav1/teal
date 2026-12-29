@@ -5,14 +5,14 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::api::{ENDPOINT_ENV, Operation, Query, format};
 use crate::control;
 
-pub(super) fn run(argv: &[String]) -> Result<u8> {
+pub(super) fn run(argv: &[&str]) -> Result<u8> {
     let mut query = Query::default();
     let mut pid = None;
     let mut service = false;
     let mut json = false;
     let mut quiet = false;
     let mut call = false;
-    for arg in super::args::command_args(argv) {
+    for &arg in argv {
         match arg {
             "--json" => json = true,
             "--service" => service = true,

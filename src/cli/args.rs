@@ -242,6 +242,10 @@ pub fn bool_value(value: Option<&str>) -> Option<bool> {
     }
 }
 
+pub(super) fn flag(name: &str, value: Option<&str>) -> anyhow::Result<bool> {
+    bool_value(value).ok_or_else(|| anyhow::anyhow!("invalid value for --{name}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

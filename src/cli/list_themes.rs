@@ -1,4 +1,4 @@
-//! `+list-themes`.
+//! `+list themes`.
 //!
 //! Ports the plain-list path of `src/cli/list_themes.zig`.
 //!
@@ -21,45 +21,25 @@ use crate::config::file;
 use super::args;
 
 /// List themes.
-pub fn run(argv: &[String]) -> Result<u8> {
+pub fn run(argv: &[&str]) -> Result<u8> {
     let mut path_names = false;
     let mut color = ColorFilter::All;
 
-    for arg in args::command_args(argv) {
-        let Some((name, value)) = args::split_long(arg) else {
-            eprintln!("teal: +list-themes: unexpected argument `{arg}`");
-            return Ok(1);
-        };
-
-        match name {
-            "path" => match args::bool_value(value) {
-                Some(value) => path_names = value,
-                None => {
-                    eprintln!("teal: +list-themes: invalid value for --path");
-                    return Ok(1);
-                }
-            },
-            "plain" => {
-                if args::bool_value(value).is_none() {
-                    eprintln!("teal: +list-themes: invalid value for --plain");
-                    return Ok(1);
-                }
+    for &arg in argv {
+        match args::split_long(arg) {
+            Some(("path", value)) => path_names = args::flag("path", value)?,
+            Some(("plain", value)) => {
+                args::flag("plain", value)?;
             }
-            "color" => {
+            Some(("color", value)) => {
                 color = match value {
                     Some("all") => ColorFilter::All,
                     Some("dark") => ColorFilter::Dark,
                     Some("light") => ColorFilter::Light,
-                    _ => {
-                        eprintln!("teal: +list-themes: --color must be all, dark, or light");
-                        return Ok(1);
-                    }
+                    _ => anyhow::bail!("--color must be all, dark, or light"),
                 };
             }
-            _ => {
-                eprintln!("teal: +list-themes: unknown option `--{name}`");
-                return Ok(1);
-            }
+            _ => anyhow::bail!("+list themes: unexpected argument `{arg}`"),
         }
     }
 

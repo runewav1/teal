@@ -45,8 +45,8 @@ fn bootstrap_quic(
     Ok(format!("{}\n{}", binding.listener.address()?, response))
 }
 
-pub(super) fn run(args: &[String]) -> Result<u8> {
-    match super::args::command_args(args).as_slice() {
+pub(super) fn run(args: &[&str]) -> Result<u8> {
+    match args {
         ["--run-child"] => run_owner(None)?,
         ["edit"] => super::edit_sessions::run(None)?,
         ["__edit"] => super::edit_sessions::popup()?,
@@ -682,14 +682,10 @@ fn pane_command(
 mod tests {
     use super::*;
 
-    fn words(raw: &str) -> Vec<String> {
-        raw.split_whitespace().map(str::to_owned).collect()
-    }
-
     #[test]
     fn unknown_service_commands_are_named() {
         assert_eq!(
-            run(&words("+service frobnicate")).unwrap_err().to_string(),
+            run(&["frobnicate"]).unwrap_err().to_string(),
             "unknown +service command `frobnicate`"
         );
     }
