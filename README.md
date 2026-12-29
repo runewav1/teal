@@ -12,12 +12,6 @@ It has little to no graphical user interface components (yet),
 *on purpose* (see [[#Action Terminals]] in features), but is fast, resource efficient,
 and malleable. 
 
-You will find that the config is similar to Ghostty's config, in that it uses a
-flat key-value structure. As such, you will also be pleased to know that Teal
-natively supports loading Ghostty's themes (which means there are hundreds
-of themes you can install and use immediately, rather than having to wait
-for Teal to establish a community). 
-
 ### Configuration 
 
 Teal's configuration and resource directory is the same on all platforms,
@@ -27,16 +21,25 @@ Teal's configuration and resource directory is `~/.config/teal/`.
 On Windows, this directory is `~/.teal/` instead.
 
 Other than that, the structure and organization of the subdirectories within
-that directory across all platforms are (and likely will be) the same. 
+that directory across all platforms are (and likely will be) the same.
+
+The main config file is in TOML (config.toml) and uses a rather
+intuitive approach. Profiles use a simple key-value structure.
+
+Themes are Ghostty compatible, which means you can install any Ghostty
+theme and use it directly. We don't currently extend the ability of
+Teal's theme manifests, or guarantee complete compatibility coverage
+with Ghostty's themes.
 
 Complete documentation of Teal's configuration options and their effects
-is coming soon (I promise). 
+is coming soon (I promise).
 
 ## Supported Features
 
 > As of 12-20-26; Teal is an actively maintained/developed and fast-moving
 > project, and this README document may not be up to date with newer
 > features and or feature completion.
+
 ### Basic Features
 
 Teal has many basic features that most terminals do, with a good few missing
@@ -151,6 +154,34 @@ you to drag a file onto a remote terminal and work with that file
 using it's path remotely (transfers the file automatically and
 pastes the path). I won't get into the details there.
 
+#### TPM and mTLS
+
+You can also use the `device`` authentication path for +ssh, which has some important
+differences; for example, it uses mTLS with hardware backing using TPM, rather than
+using `russh` for ssh based authentication. The behavior is almost exactly the same
+in practical use, with the main benefit being that we can use this secure approach to
+define persistent enrollment.
+
+On the first connection attempt using device authentication, you will be prompted for the
+user password from the host service (using the `authistic` crate); upon valid input, you gain 
+access to *that* shell, but also continued trust for future connection attempts, even after
+your device shuts down and returns.
+
+The service side can revoke that permission. If, for example, you've provided access to
+a specific device from the service side, and don't want it to be able to access it anymore,
+you (of course) have to change your user password, and have to revoke access to the device
+using the command line interface.
+
+This should be enough information to understand that, with the current architecture, you
+should be using this path for a service you control and a device you control. It's
+meant for seamless entry, and you cannot provide password-less entry using keys
+*yet*. 
+
+You can *sort of* emulate similar behavior by changing your user password after
+allowing that device to use your current (by which they have persisted access, but
+do not have your user password); but of course, that means you have to change your
+user password (and perhaps constantly). 
+
 ## Development
 
 Development is rather straightforward. To build the application:
@@ -166,28 +197,22 @@ a domino effect (and in the case that it does, where it shouldn't, we should fix
 cargo test
 ```
 
-Diagnostics are silent by default. Warnings and errors always go to stderr.
-Set `TEAL_DEBUG` to enable debug output:
+Debug logging is off by default and controlled through `TEAL_DEBUG`:
 
 ```shell
-TEAL_DEBUG=1                 # app, api, action, config, control and renderer
+TEAL_DEBUG=1                 # app, api, action, config, control, renderer
 TEAL_DEBUG=api,config        # only the listed topics
-TEAL_DEBUG=input,scroll      # opt-in high-volume topics
-TEAL_DEBUG=stats,scrollback  # periodic render statistics and memory summary
-TEAL_DEBUG=gpu               # renderer/GPU details
+TEAL_DEBUG=1,scroll,input    # normal topics plus noisy ones
+TEAL_DEBUG=stats,gpu         # render statistics and GPU details
 ```
 
-A bare `1`, `true`, or `all` deliberately excludes `input`, `scroll`, `stats`,
-`scrollback`, and `gpu` because they can flood output or run on every event or
-frame. Tokens are case-insensitive and comma- or whitespace-separated; `0`,
-`false`, `off`, or `no` disables debug output. Debug lines are formatted as
-`teal: debug[topic]: message`.
+The normal topics are `app`, `api`, `action`, `config`, `control`, and `renderer`. `input`, `scroll`, `scrollback`, `stats`, and `gpu` are opt-in since they can get noisy, so a bare `1`, `true`, or `all` leaves them out. Separate topics with commas or spaces; unset the variable or use `0`/`false`/`off` to disable debug output. Warnings and errors always print, and debug lines look like `teal: debug[api]: ...`.
 
-GPU validation remains opt-in behavior rather than logging:
+GPU validation is separate:
 
 ```shell
-TEAL_DX12_DEBUG=1 # Windows; enables the D3D12 debug layer
-TEAL_VULKAN_VALIDATION=1 # Linux; enables VK_LAYER_KHRONOS_validation
+TEAL_DX12_DEBUG=1 # Windows
+TEAL_VULKAN_VALIDATION=1 # Linux
 ```
 
 There are also performance/behavior overrides:
@@ -241,7 +266,15 @@ I really do like Rex's idea of removing multiplexers in favor of directly render
 perhaps that was my motivation to implement the same here. 
 
 You'll also notice that Teal has no separate binaries for things like a client or server. That's because it's designed to function as both, regardless. My belief is if you can get everything in within a reasonable size,
-there's no point designing additional repositories or build paths for various clients/servers, and both can be one. Plus, that means you won't have to go out of your way to install either one when it's missing (it can't be missing). 
+there's no point designing additional repositories or build paths for various clients/servers, and both can be one. Plus, that means you won't have to go out of your way to install either one when it's missing (it can't be missing).
+
+This takes a different direction from Rex, which I assume is more-so for enterprise use-cases; it's illogical to install both the GUI
+and the service on a cloud instance without a desktop environment, if your only goal is to access shells using the service side
+exclusively. 
+
+If I were to modify the approach, the *single* binary approach would still need to exist, and server implementations would
+have to be separately maintained; it would keep the philosophy but also provide the ability to only install the server
+component where needed.
 
 ## What's Next?
 
