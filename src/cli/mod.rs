@@ -68,7 +68,7 @@ pub enum Action {
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
-    /// Manage first-contact automatic enrollment and TPM device access.
+    /// Compatibility spelling for `+ssh --devices`.
     Device,
     /// Manage the SSH terminfo cache.
     SshCache,
@@ -166,7 +166,7 @@ impl Action {
             Self::ListColors => "List X11 named colors",
             Self::Profiles => "List terminal profiles",
             Self::Api => "Query the running owner's API",
-            Self::Ssh => "Attach to a remote service using SSH or a device profile",
+            Self::Ssh => "Connect to a host or manage sessions and devices",
             Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
@@ -196,7 +196,7 @@ impl Action {
 
     /// Whether the action is shown in general help.
     pub const fn is_listed(self) -> bool {
-        self.is_implemented() && !matches!(self, Self::Service)
+        self.is_implemented() && !matches!(self, Self::Service | Self::Device)
     }
 }
 
@@ -206,7 +206,7 @@ impl Action {
 /// text, mirroring upstream. `args` is the full argv without the executable
 /// name; each command skips the `+<command>` token itself.
 pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
-    if help && action != Action::Help {
+    if help && !matches!(action, Action::Help | Action::Ssh | Action::Device) {
         return help::run_action(action);
     }
 
@@ -258,9 +258,15 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Device => device::run(&args::command_args(args)),
+        Action::Device => device::run(&args::command_args(args), help),
         Action::Ssh => {
             let args = args::command_args(args);
+            if let ["--devices", rest @ ..] = args.as_slice() {
+                return device::run(rest, help);
+            }
+            if help || args.is_empty() {
+                return help::run_action(Action::Ssh);
+            }
             let config = crate::config::Config::load();
             let (command, auth) = ssh::parse(&args, &config)?;
             match command {
@@ -312,7 +318,7 @@ fn management(host: &str) -> Result<crate::remote::ssh::Management<'_>> {
     crate::remote::ssh::Management::new(host, crate::config::Config::load().app.ssh_backend)
 }
 
-const SSH_USAGE: &str = "usage: teal +ssh HOST [--auth=ssh|device|auto] [--id NAME] or teal +ssh HOST --list|--edit|--kill <NAME|*>|--stop";
+const SSH_USAGE: &str = "usage: teal +ssh <host> [options]\nRun `teal +ssh --help` for options.";
 
 pub(crate) enum RemoteCommand<'a> {
     Attach {

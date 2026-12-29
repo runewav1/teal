@@ -173,7 +173,7 @@ fn find(service: &Service, target: &str) -> Result<Device> {
     let device = matches.next().context("unknown device")?;
     ensure!(
         matches.next().is_none(),
-        "ambiguous device id; use a longer prefix from +device list"
+        "ambiguous device id; use a longer prefix from `teal +ssh --devices`"
     );
     Ok(device)
 }

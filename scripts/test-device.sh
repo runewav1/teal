@@ -35,7 +35,7 @@ swtpm socket --tpm2 --tpmstate "dir=$root" \
 export TEAL_TEST_ADDRESS="127.0.0.1:$((port+2))"
 dbus-run-session -- bash -euo pipefail <<'TEST'
 printf disposable | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-device() { "$TEAL_TEST_BIN" +device "$@"; }
+device() { "$TEAL_TEST_BIN" +ssh --devices "$@"; }
 trap 'device stop 2>/dev/null || true' EXIT
 
 device create seed
@@ -49,7 +49,7 @@ device host "$TEAL_TEST_ADDRESS"
 device check host
 device check home
 device host "$TEAL_TEST_ADDRESS"
-id=$(device list | awk -v label="owner@$(uname -n)" '$2 == "active" && $3 == label {print $1}')
+id=$(device | awk -v label="owner@$(uname -n)" '$2 == "active" && $3 == label {print $1}')
 [[ $id =~ ^[0-9a-f]{8}$ ]]
 device suspend "$id"
 if device check home 2>/dev/null; then echo "Suspended login succeeded" >&2; exit 1; fi

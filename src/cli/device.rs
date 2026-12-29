@@ -5,8 +5,12 @@ use data_encoding::HEXLOWER;
 
 use crate::remote::{Target, device};
 
-pub(super) fn run(args: &[&str]) -> Result<u8> {
+pub(super) fn run(args: &[&str], help: bool) -> Result<u8> {
+    if help {
+        return super::help::device(args.first().copied());
+    }
     match args {
+        [] => request(&["list"])?,
         ["create", name, handles @ ..] => {
             let id = device::create(name, handles)?;
             println!("{name} {}", HEXLOWER.encode(id.as_bytes()));
@@ -43,7 +47,9 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
         ["forget", name] => device::forget(&device::profile_name(name)?)?,
         ["delete-key", "host", "--confirm"] => device::delete("host")?,
         ["delete-key", name, "--confirm"] => device::delete(&device::profile_name(name)?)?,
-        _ => bail!("see teal +device --help"),
+        [op @ ("suspend" | "resume" | "revoke")] => bail!("usage: teal +ssh --devices {op} <id>"),
+        ["delete-key", _] => bail!("deleting a key is permanent. Add --confirm to continue."),
+        _ => bail!("invalid device command. Run `teal +ssh --devices --help` for usage."),
     }
     Ok(0)
 }
@@ -87,7 +93,7 @@ fn bind_address(options: &[&str]) -> Result<SocketAddr> {
                         .collect::<Vec<_>>()
                         .join(", ");
                     bail!(
-                        "multiple IPv4 interfaces; choose one with teal +device host IP:PORT: {choices}"
+                        "multiple IPv4 interfaces; choose one with teal +ssh --devices host IP:PORT: {choices}"
                     )
                 }
             }

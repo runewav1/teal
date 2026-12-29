@@ -8,6 +8,7 @@ fn redirected_cli_text_is_complete_and_line_terminated() {
         &["+help"][..],
         &["+version"],
         &["+ssh", "--help"],
+        &["+ssh", "--devices", "--help"],
         &["+device", "--help"],
         &["+show-config", "--default"],
     ] {
@@ -24,11 +25,37 @@ fn redirected_cli_text_is_complete_and_line_terminated() {
 }
 
 #[test]
+fn remote_help_keeps_device_commands_under_ssh() {
+    let help = |args: &[&str]| {
+        let output = Command::new(TEAL)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(!output.stdout.contains(&0x1b));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!help(&["-h"]).contains("+device"));
+    let ssh = help(&["+ssh", "-h"]);
+    assert_eq!(ssh, help(&["+ssh"]));
+    assert!(ssh.contains("--devices --help"));
+    let devices = help(&["+ssh", "--devices", "-h"]);
+    assert_eq!(devices, help(&["+device", "--help"]));
+    assert!(devices.contains("revoke <id>"));
+    assert!(!ssh.contains("revoke"));
+    let create = help(&["+ssh", "--devices", "create", "-h"]);
+    assert!(create.contains("--init-parent"));
+    assert!(!devices.contains("--init-parent"));
+}
+
+#[test]
 fn errors_finish_on_stderr_and_set_the_exit_code() {
     for args in [
         &["+missing"][..],
         &["+show-config", "--missing"],
         &["+ssh", "home", "--auth=invalid"],
+        &["+ssh", "--devices", "revoke"],
     ] {
         let output = Command::new(TEAL).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{args:?}");

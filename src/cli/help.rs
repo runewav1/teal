@@ -36,7 +36,6 @@ const HELP_ACTIONS: &[Action] = &[
     Action::ListColors,
     Action::Profiles,
     Action::Ssh,
-    Action::Device,
     Action::Quit,
 ];
 
@@ -56,8 +55,12 @@ fn render(style: Style) -> String {
         if !action.is_listed() {
             continue;
         }
-        let (plain, styled) = action_name(style, action);
-        write_row(&mut out, &plain, &styled, action.summary());
+        write_row(
+            &mut out,
+            style,
+            &format!("+{}", action.name()),
+            action.summary(),
+        );
     }
 
     out.push('\n');
@@ -68,7 +71,7 @@ fn render(style: Style) -> String {
         ("-h, --help", "Show general or command help"),
         ("--version", "Print version and build information"),
     ] {
-        write_row(&mut out, plain, &style.bold(plain), description);
+        write_row(&mut out, style, plain, description);
     }
 
     out.push('\n');
@@ -80,25 +83,130 @@ fn render(style: Style) -> String {
     out
 }
 
-fn action_name(style: Style, action: Action) -> (String, String) {
-    let name = format!("+{}", action.name());
-    (name.clone(), style.bold(&name))
-}
-
-fn write_row(out: &mut String, plain: &str, styled: &str, description: &str) {
+fn write_row(out: &mut String, style: Style, plain: &str, description: &str) {
+    let styled = style.bold(plain);
     let padding = " ".repeat(COLUMN_WIDTH.saturating_sub(plain.chars().count()));
     let _ = writeln!(out, "  {styled}{padding}  {description}");
 }
 
-/// Print help for one action.
-pub fn run_action(action: Action) -> Result<u8> {
-    println!("{}", help_text(action));
+pub(super) fn device(command: Option<&str>) -> Result<u8> {
+    let usage = Style::stdout().bold("Usage:");
+    match command {
+        Some("create") => println!(
+            "{usage} teal +ssh --devices create <name> [--init-parent]
+       teal +ssh --devices create <name> <parent-hex> <handle-hex>
+
+On Linux, use --init-parent to initialize the TPM storage parent."
+        ),
+        Some("delete-key") => println!(
+            "{usage} teal +ssh --devices delete-key <name> --confirm\n\n\
+             Permanently delete a TPM key. Forget its profile first."
+        ),
+        Some("connect") => println!(
+            "{usage} teal +ssh --devices connect <host> [--id <name>]\n\n\
+             Use a saved profile. For first-time setup, run `teal +ssh <host>`."
+        ),
+        _ => return run_action(Action::Device),
+    }
     Ok(0)
 }
 
-/// The help text for one action.
-pub const fn help_text(action: Action) -> &'static str {
-    match action {
+fn remote_help(action: Action, style: Style) -> String {
+    let usage = if action == Action::Ssh {
+        "teal +ssh <host> [options]\n       teal +ssh --devices [command]"
+    } else {
+        "teal +ssh --devices [command]"
+    };
+    let mut out = format!("{} {usage}\n", style.bold("Usage:"));
+    let mut section = |title: &str, rows: &[(&str, &str)]| {
+        let _ = writeln!(out, "\n{}", style.bold(title));
+        for &(name, description) in rows {
+            write_row(&mut out, style, name, description);
+        }
+    };
+    if action == Action::Ssh {
+        section(
+            "Connect:",
+            &[
+                ("--id <name>", "Open or resume a named session"),
+                ("--auth=<mode>", "Choose auto (default), device or ssh"),
+            ],
+        );
+        section(
+            "Sessions (SSH):",
+            &[
+                ("--list", "List sessions on the host"),
+                ("--edit", "Rename sessions in your editor"),
+                ("--kill <name>", "End one session, or use '*' to end all"),
+                ("--stop", "Stop the remote service and end all sessions"),
+            ],
+        );
+        section(
+            "Devices:",
+            &[
+                ("--devices", "List devices enrolled on this machine"),
+                ("--devices --help", "Show host setup and device commands"),
+            ],
+        );
+        section(
+            "Examples:",
+            &[
+                ("teal +ssh home", "Connect using an SSH alias"),
+                ("teal +ssh ada@lab", "Connect as ada on lab"),
+            ],
+        );
+        out.push_str(
+            "\nAuto tries device login first. A rejected login never falls back to SSH.\n",
+        );
+    } else {
+        section(
+            "On the host:",
+            &[
+                (
+                    "host [ip:port]",
+                    "Start listening in the background (port 4443)",
+                ),
+                ("serve [ip:port]", "Listen in the foreground"),
+                ("check host", "Show the listener address"),
+                ("list", "List enrolled devices (default)"),
+                ("suspend <id>", "Disconnect a device and block login"),
+                ("resume <id>", "Allow the device to log in again"),
+                ("revoke <id>", "Permanently remove the enrollment"),
+                ("stop", "Stop the entire local service"),
+            ],
+        );
+        section(
+            "On the viewer:",
+            &[
+                ("connect <host>", "Connect using a saved device profile"),
+                ("check <host>", "Test device login without opening a shell"),
+                ("logout <host>", "Disconnect this app's panes from the host"),
+                ("forget <host>", "Remove the local profile and keep its key"),
+            ],
+        );
+        section(
+            "TPM keys:",
+            &[
+                ("create <name>", "Create a key manually (see create --help)"),
+                (
+                    "delete-key <name>",
+                    "Permanently delete a key (requires --confirm)",
+                ),
+            ],
+        );
+        out.push_str(
+            "\nEnroll with `teal +ssh <host>` on the viewer. Keys are created automatically.\n",
+        );
+        out.push_str(
+            "Use a unique ID prefix (4+ hex digits). Hostnames are supplied by viewers.\n",
+        );
+    }
+    out
+}
+
+/// Print help for one action.
+pub fn run_action(action: Action) -> Result<u8> {
+    let text = match action {
         Action::Version => {
             "\
 Usage: teal +version
@@ -239,90 +347,9 @@ Profile keys:
   environment  Optional: local, wsl, or remote
   distro       Optional WSL distribution; requires environment = wsl"
         }
-        Action::Device => {
-            "\
-Usage: teal +device host [IP:PORT]
-       teal +device serve [IP:PORT]
-       teal +device check host|NAME
-       teal +device list | stop
-       teal +device suspend|resume|revoke DEVICE_ID
-       teal +device connect NAME [--id SESSION]
-       teal +device logout|forget NAME
-       teal +device create NAME [PARENT_HEX HANDLE_HEX | --init-parent]
-       teal +device delete-key NAME --confirm
-
-List shows ID, status and USER@HOST. The viewer supplies its hostname.
-Use the ID or a unique prefix of at least 4 hex digits for device commands.
-
-On the host run teal +device host once to start the listener in the background.
-On a viewer run teal +ssh NAME: the first connection asks for the host ACCOUNT
-password after confirming its TPM host fingerprint, enrolls the viewer's TPM
-key for permanent owner access, and subsequent connections use fast mTLS.
-Serve stays in the foreground. Both listener forms default to the routed
-IPv4 address on TCP and UDP port 4443 (or pass IP:PORT, or HOST:PORT on +ssh).
-Teal creates missing TPM keys automatically. On Linux it reuses a compatible
-standard owner storage root or creates one; --init-parent requests that
-explicitly. Check NAME tests login and QUIC without opening a shell.
-Logout disconnects this GUI's panes. Forget removes only the local profile.
-Deleting a key is irreversible. Stop ends the whole per-user service."
-        }
-        Action::Ssh => {
-            "\
-Usage: teal +ssh HOST [--auth=ssh|device|auto] [--id NAME]
-       teal +ssh HOST --list
-       teal +ssh HOST --edit
-       teal +ssh HOST --kill <NAME|*>
-       teal +ssh HOST --stop
-
-Attach to a remote Teal service or manage its sessions.
-With the default ssh-auth = auto, an existing device profile connects with
-fast TPM mTLS. With no profile, Teal connects to the host's native listener,
-confirms the host fingerprint, prompts for the host account password, enrolls
-this viewer, and then connects. If no native listener is reachable, auto uses
-SSH as before. --auth=device requires native access with no SSH fallback;
---auth=ssh forces SSH.
-Device login uses TPM and never falls back to SSH after a native authentication
-failure or host-key mismatch.
-Session management commands always use SSH.
-
-From a Teal pane, attaching replaces that pane; closing the connection
-returns to the local shell. From outside Teal, attaching opens a window.
-With SSH, HOST is an alias or user@hostname. The Unix target must have teal with
-bridge support on the SSH command path. The remote bridge starts the service
-as the SSH user if needed. No sudo is required.
-Teal uses embedded SSH by default. Set ssh-backend = openssh in Teal's
-config for system SSH, including jump hosts and advanced OpenSSH options.
-
-The embedded client reads ~/.ssh/config and verifies ~/.ssh/known_hosts.
-It supports key files, agents, passwords and keyboard-interactive login.
-In a Teal pane, type your response to the hidden prompt and press Enter,
-or press Esc to cancel. Standalone launches use SSH_ASKPASS or a terminal.
-The initial snapshot must arrive within two minutes. Remote shell startup
-scripts must keep stdout clear for the binary attachment stream.
-Without --id, Teal starts a new PTY when any session has a viewer or no session
-is running. Otherwise it resumes the most recently created running session.
-When you disconnect, shells that received input or were renamed stay running.
-Untouched shells are discarded. New sessions have numeric names.
-
-Drop regular files into an attached pane to copy them to a private temporary
-directory on the host. Teal offers the host paths to Kitty drop targets or
-pastes quoted paths without pressing Enter. Files last until the session ends.
-Requires an updated viewer and service. Up to 64 regular files per drop, of
-any type or size, subject to available host storage. Directories and symlinks
-are excluded. System OpenSSH needs connection sharing or noninteractive login.
-
-Session management:
-  --list       List sessions on HOST
-  --edit       Open a local action terminal for HOST without attaching.
-               Outside Teal this opens a dedicated editor window.
-               Edit name fields, save and exit. Use a waiting editor command
-               (editor setting, VISUAL or EDITOR). Deleting a section does
-               not end a session. Use the new name with --id or --kill.
-               Bind edit_sessions for the focused host or edit_sessions:HOST
-               for a specific host. The name * is reserved.
-  --kill NAME  End one session
-  --kill '*'   End all sessions and leave the service running
-  --stop       Stop the SSH user's service and end all its sessions"
+        Action::Device | Action::Ssh => {
+            print!("{}", remote_help(action, Style::stdout()));
+            return Ok(0);
         }
         Action::SshCache => {
             "\
@@ -365,7 +392,9 @@ Options:
   --pid=PID     Select a running Teal process (defaults to the calling pane's
                 Teal when run inside one, otherwise the resident instance)"
         }
-    }
+    };
+    println!("{text}");
+    Ok(0)
 }
 
 #[cfg(test)]
