@@ -40,14 +40,21 @@ pub(crate) fn load() -> Result<Vec<Profile>> {
 }
 
 pub(crate) fn load_one(id: &str) -> Result<Profile> {
+    read_profile(&profile_path(id)?).with_context(|| format!("reading profile `{id}`"))
+}
+
+pub(crate) fn exists(id: &str) -> Result<bool> {
+    Ok(profile_path(id)?.is_file())
+}
+
+fn profile_path(id: &str) -> Result<std::path::PathBuf> {
     let root = file::config_dir().context("Teal config directory is unavailable")?;
     let path = Path::new(id);
     ensure!(
         path.file_name().and_then(|name| name.to_str()) == Some(id),
         "invalid profile ID `{id}`"
     );
-    read_profile(&root.join("profiles").join(path))
-        .with_context(|| format!("reading profile `{id}`"))
+    Ok(root.join("profiles").join(path))
 }
 
 fn load_dir(dir: &Path) -> Result<Vec<Profile>> {

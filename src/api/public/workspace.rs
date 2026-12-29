@@ -227,15 +227,126 @@ mod tests {
     use crate::workspace::Workspace;
     use serde_json::json;
 
-    #[test]
-    fn workspace_methods_resolve_exact_ids_and_reveal_hidden_tiles() -> Result<()> {
+    fn spawn() -> Result<Session> {
         let (tx, _rx) = std::sync::mpsc::channel();
         #[cfg(windows)]
         let command = ["cmd.exe".into(), "/d".into(), "/c".into(), "exit".into()];
         #[cfg(not(windows))]
         let command = ["/bin/true".into()];
-        let spawn =
-            || Session::spawn_headless(80, 24, tx.clone(), &Config::default(), Some(&command));
+        Session::spawn_headless(80, 24, tx, &Config::default(), Some(&command))
+    }
+
+    fn resolve(
+        workspace: &Workspace,
+        token: Option<u64>,
+        method: &str,
+        args: serde_json::Value,
+    ) -> Result<(serde_json::Value, Option<Mutation>)> {
+        let query = Query {
+            token,
+            operation: Operation::Call {
+                method: method.into(),
+                args,
+            },
+            ..Default::default()
+        };
+        let mut pending = None;
+        let owner = private::Owner::new(
+            Some(workspace),
+            false,
+            || private::workspace_terminals(workspace),
+            Vec::new,
+        );
+        let value: serde_json::Value = serde_json::from_str(&query.resolve(&owner, &mut pending)?)?;
+        Ok((value, pending))
+    }
+
+    #[test]
+    fn profile_picker_uses_ids_for_direct_and_submitted_bindings() -> Result<()> {
+        use crate::user_actions::{ActionResult, Script};
+        // Isolate profile discovery without changing the environment of parallel tests.
+        if std::env::var_os("TEAL_TEST_PROFILE_HOME").is_none() {
+            let dir = tempfile::tempdir()?;
+            let profiles = dir
+                .path()
+                .join(if cfg!(windows) { ".teal" } else { "teal" })
+                .join("profiles");
+            std::fs::create_dir_all(&profiles)?;
+            std::fs::write(
+                profiles.join("python"),
+                "name = Python shell\ncommand = python\nenvironment = local\n",
+            )?;
+            std::fs::write(
+                profiles.join("linux"),
+                "command = wsl\nenvironment = wsl\ndistro = Debian\n",
+            )?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("TEAL_TEST_PROFILE_HOME", dir.path())
+                .env("USERPROFILE", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let mut workspace = Workspace::new(spawn()?);
+        let origin = workspace.focused_id();
+        let (profiles, _) = resolve(&workspace, None, "profile.list", json!({}))?;
+        assert_eq!(profiles[0]["distro"], "Debian");
+        assert_eq!(
+            profiles[1],
+            json!({"id":"python","name":"Python shell","command":"python","environment":"local","distro":null})
+        );
+        let profile = &profiles[1]["id"];
+        let run = |id: &str, profile: &str| {
+            resolve(
+                &workspace,
+                None,
+                "action.run",
+                json!({"id":id,"profile":profile}),
+            )
+        };
+        let (_, pending) = run("new_floating_pane", profile.as_str().unwrap())?;
+        assert!(
+            matches!(pending, Some(Mutation::Action(a)) if a.to_string() == "new_floating_pane_profile:python")
+        );
+        assert!(run("new_tab", "python").is_err());
+        assert!(run("new_split", "missing").is_err());
+        assert!(run("new_split", "../python").is_err());
+        assert!(run("new_split_profile:linux", "python").is_err());
+
+        let mut picker = spawn()?;
+        picker.action = Some(
+            Script {
+                name: "picker".into(),
+                available: vec![],
+                link: None,
+            }
+            .prepare(
+                &mut crate::pty::CommandBuilder::new("picker"),
+                Default::default(),
+                origin,
+            )?,
+        );
+        let token = Some(picker.token);
+        workspace.new_tab(picker, true);
+        let submit = |args| resolve(&workspace, token, "action.submit", args);
+        assert!(submit(json!({"paste":"text","profile":profile})).is_err());
+        let (result, _) = submit(json!({"binding":"new_split:right","profile":profile}))?;
+        assert_eq!(result["queued"], true);
+        let action = workspace.focused().action.as_ref().unwrap().read_result()?;
+        assert!(
+            matches!(action, Some(ActionResult::Binding(a)) if a.to_string() == "new_split_profile:right:python")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_methods_resolve_exact_ids_and_reveal_hidden_tiles() -> Result<()> {
         let mut workspace = Workspace::new(spawn()?);
         let first = workspace.focused_id();
         let second = workspace
@@ -243,25 +354,7 @@ mod tests {
             .unwrap();
         assert!(workspace.toggle_split_zoom());
         workspace.new_tab(spawn()?, true);
-        let call = |method: &str, args| {
-            let query = Query {
-                operation: Operation::Call {
-                    method: method.into(),
-                    args,
-                },
-                ..Default::default()
-            };
-            let mut pending = None;
-            let owner = private::Owner::new(
-                Some(&workspace),
-                false,
-                || private::workspace_terminals(&workspace),
-                Vec::new,
-            );
-            let value: serde_json::Value =
-                serde_json::from_str(&query.resolve(&owner, &mut pending)?)?;
-            Ok::<_, anyhow::Error>((value, pending))
-        };
+        let call = |method: &str, args| resolve(&workspace, None, method, args);
         let (actions, _) = call("action.list", json!({}))?;
         for id in ["new_floating_pane", "toggle_float", "toggle_float_follow"] {
             assert!(

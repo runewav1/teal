@@ -11,31 +11,58 @@ use super::methods::Empty;
 use super::{Queued, Resources};
 use crate::api::Mutation;
 
+#[derive(Serialize, JsonSchema)]
+struct Profile {
+    /// Profile filename, used as the profile argument.
+    id: String,
+    name: String,
+    command: String,
+    environment: Option<&'static str>,
+    distro: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Run {
     /// Executable binding ID from action.list, e.g. new_split:right.
     id: String,
+    /// Profile ID from profile.list for new_split or new_floating_pane.
+    profile: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged, deny_unknown_fields)]
 enum Submission {
     /// Quote a single local path according to the origin's shell.
-    PastePath(PathBuf),
-    Paste(String),
-    Copy(String),
-    /// A Teal binding ID such as new_split:right.
-    Binding(String),
+    PastePath {
+        paste_path: PathBuf,
+    },
+    Paste {
+        paste: String,
+    },
+    Copy {
+        copy: String,
+    },
+    Binding {
+        /// A Teal binding ID such as new_split:right.
+        binding: String,
+        /// Profile ID from profile.list for new_split or new_floating_pane.
+        profile: Option<String>,
+    },
 }
 
 impl From<Submission> for private::ActionSubmission {
     fn from(submission: Submission) -> Self {
         match submission {
-            Submission::PastePath(path) => private::ActionSubmission::PastePath(path),
-            Submission::Paste(text) => private::ActionSubmission::Paste(text),
-            Submission::Copy(text) => private::ActionSubmission::Copy(text),
-            Submission::Binding(id) => private::ActionSubmission::Binding(id),
+            Submission::PastePath { paste_path } => {
+                private::ActionSubmission::PastePath(paste_path)
+            }
+            Submission::Paste { paste } => private::ActionSubmission::Paste(paste),
+            Submission::Copy { copy } => private::ActionSubmission::Copy(copy),
+            Submission::Binding { binding, profile } => private::ActionSubmission::Binding {
+                id: binding,
+                profile,
+            },
         }
     }
 }
@@ -93,6 +120,23 @@ impl Resources<'_> {
         pending: &mut Option<Mutation>,
     ) -> Result<()> {
         self.method(
+            "profile.list",
+            "List terminal profiles by ID for splits and floating panes",
+            |_: Empty| {
+                Ok(owner
+                    .profiles()?
+                    .into_iter()
+                    .map(|p| Profile {
+                        id: p.id,
+                        name: p.name,
+                        command: p.command,
+                        environment: p.environment,
+                        distro: p.distro,
+                    })
+                    .collect::<Vec<_>>())
+            },
+        )?;
+        self.method(
             "action.list",
             "Named commands and installed scripts with binding IDs",
             |_: Empty| {
@@ -107,7 +151,7 @@ impl Resources<'_> {
             "action.run",
             "Dispatch a binding in the focused pane; scripts use action.submit to return a binding",
             |run: Run| {
-                *pending = Some(owner.run_action(token, &run.id)?);
+                *pending = Some(owner.run_action(token, &run.id, run.profile.as_deref())?);
                 Ok(Queued { queued: true })
             },
         )?;
