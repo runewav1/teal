@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/demo.png" alt="Teal terminal screenshot" width="100%" />
+</p>
+
 # Teal
 
 A fast, cross-platform, feature-rich, GPU accelerated terminal.
