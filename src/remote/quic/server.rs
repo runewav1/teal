@@ -1,7 +1,7 @@
 //! The network listener admits attachments only. Local service management
 //! commands are never dispatched from the network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,11 +19,20 @@ use crate::session::SessionEvents;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-type Connections = Arc<Mutex<HashMap<[u8; 32], (sshake::PeerId, quinn::Connection, Arc<Links>)>>>;
+#[derive(Clone)]
+struct Connection {
+    client: sshake::PeerId,
+    grant: sshake::Authorization,
+    connection: quinn::Connection,
+    links: Arc<Links>,
+}
+
+type Connections = Arc<Mutex<HashMap<[u8; 32], Connection>>>;
 
 /// Accepts QUIC attachments for the per-user service.
 pub(crate) struct Listener {
     endpoint: quinn::Endpoint,
+    routes: Connections,
     _timer: super::timer::Resolution,
 }
 
@@ -36,14 +45,15 @@ impl Listener {
         let config = tls::server(&service)?;
         let _enter = runtime()?.enter();
         let endpoint = quinn::Endpoint::server(config, address)?;
+        let routes = Connections::default();
         let listener = Self {
             endpoint: endpoint.clone(),
+            routes: routes.clone(),
             _timer: super::timer::Resolution::acquire(),
         };
         tokio::spawn(async move {
             let connections = Arc::new(Semaphore::new(16));
             let streams = Arc::new(Semaphore::new(128));
-            let routes = Connections::default();
             while let Some(incoming) = endpoint.accept().await {
                 if !incoming.remote_address_validated() {
                     let _ = incoming.retry();
@@ -69,6 +79,20 @@ impl Listener {
         Ok(listener)
     }
 
+    pub(crate) fn connected_devices(&self) -> HashSet<sshake::DeviceId> {
+        let mut routes = self.routes.lock().unwrap();
+        routes.retain(|_, route| {
+            route.grant.is_active() && route.connection.close_reason().is_none()
+        });
+        routes
+            .values()
+            .filter_map(|route| match route.grant.source() {
+                sshake::TrustSource::Device(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn address(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
     }
@@ -91,15 +115,22 @@ async fn serve(
                 let (send, mut recv) = connection.accept_bi().await?;
                 let mut key = [0; 32];
                 recv.read_exact(&mut key).await?;
-                let (owner, old, links) = routes
+                let route = routes
                     .lock()
                     .unwrap()
                     .get(&key)
                     .cloned()
                     .context("unknown previous connection")?;
-                anyhow::ensure!(owner == owner_id, "wrong previous client");
-                handoff::migrate(&old, &connection, &links, (send, recv), Some(transition)).await?;
-                anyhow::Ok(links)
+                anyhow::ensure!(route.client == owner_id, "wrong previous client");
+                handoff::migrate(
+                    &route.connection,
+                    &connection,
+                    &route.links,
+                    (send, recv),
+                    Some(transition),
+                )
+                .await?;
+                anyhow::Ok(route.links)
             };
             tokio::select! {
                 biased;
@@ -113,7 +144,12 @@ async fn serve(
     let result = sshake::quic::serve(service, connection, |connection, grant| async move {
         registry.lock().unwrap().insert(
             binding,
-            (grant.client_id(), connection.clone(), links.clone()),
+            Connection {
+                client: grant.client_id(),
+                grant: grant.clone(),
+                connection: connection.clone(),
+                links: links.clone(),
+            },
         );
         while let Ok((send, recv)) = connection.accept_bi().await {
             if !grant.is_active() {

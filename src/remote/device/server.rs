@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use sshake::enrollment::{BootstrapAcceptor, ClientName, DeviceAcceptor};
+use sshake::enrollment::{BootstrapAcceptor, DeviceAcceptor, DeviceName, StatusAcceptor};
 use sshake::{Device, Service};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -13,7 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use super::{
-    BOOTSTRAP, LIFETIME, LOGIN, quic,
+    BOOTSTRAP, LIFETIME, LOGIN, STATUS, quic,
     registry::{Registry, device_id},
     runtime,
 };
@@ -22,7 +22,13 @@ use crate::session::SessionEvents;
 #[cfg(test)]
 mod tests;
 
-type Verify = fn(&str, &str) -> Result<()>;
+type Verify = fn(&str, &str) -> Result<String>;
+
+enum Accepted {
+    Login,
+    Enrollment(Device, DeviceName),
+    Status,
+}
 
 pub(crate) fn bind_pair(
     address: SocketAddr,
@@ -70,13 +76,15 @@ impl Listener {
     ) -> Result<Self> {
         let registry = Arc::new(registry);
         let acceptor = DeviceAcceptor::new(&registry.service)?;
-        let bootstrap = BootstrapAcceptor::new(&registry.service)?;
+        let bootstrap = BootstrapAcceptor::new(&registry.service, super::auth::local_name()?)?;
+        let status = StatusAcceptor::new(&registry.service)?;
         let (tcp, quic) = bind_pair(address, events, &registry.service)?;
         let endpoint = Arc::new(Mutex::new(Some(quic)));
         let task = runtime()?.spawn(serve(
             tcp,
             acceptor,
             bootstrap,
+            status,
             verify,
             registry.clone(),
             endpoint.clone(),
@@ -108,7 +116,14 @@ impl Listener {
 
     pub(crate) fn devices(&self) -> Result<Vec<super::DeviceInfo>> {
         self.ensure_running()?;
-        self.registry.devices()
+        let connected = {
+            let endpoint = self.endpoint.lock().unwrap();
+            endpoint
+                .as_ref()
+                .context("device listener stopped")?
+                .connected_devices()
+        };
+        self.registry.devices(&connected)
     }
 
     pub(crate) fn command(&self, command: &str) -> Result<String> {
@@ -173,6 +188,7 @@ async fn serve(
     listener: TcpListener,
     acceptor: DeviceAcceptor,
     bootstrap: BootstrapAcceptor,
+    status: StatusAcceptor,
     verify: Verify,
     registry: Arc<Registry>,
     endpoint: Arc<Mutex<Option<quic::Listener>>>,
@@ -192,15 +208,20 @@ async fn serve(
                 let registry = registry.clone();
                 let acceptor = acceptor.clone();
                 let bootstrap = bootstrap.clone();
+                let status = status.clone();
 
                 tasks.spawn(async move {
-                    if let Ok(label) = authorize(stream, &acceptor, &bootstrap, verify).await {
-                        tokio::task::spawn_blocking(move || {
-                            registry.save()?;
-                            if let Some((device, name)) = label {
-                                registry.update_label(&device, Some(name.hostname()));
+                    if let Ok(accepted) =
+                        authorize(stream, &acceptor, &bootstrap, &status, verify).await
+                    {
+                        tokio::task::spawn_blocking(move || match accepted {
+                            Accepted::Status => Ok(()),
+                            Accepted::Login => registry.save(),
+                            Accepted::Enrollment(device, name) => {
+                                registry.save()?;
+                                registry.update_label(&device, Some(&name));
+                                anyhow::Ok(())
                             }
-                            anyhow::Ok(())
                         })
                         .await??;
                     }
@@ -216,8 +237,9 @@ async fn authorize(
     mut stream: TcpStream,
     acceptor: &DeviceAcceptor,
     bootstrap: &BootstrapAcceptor,
+    status: &StatusAcceptor,
     verify: Verify,
-) -> Result<Option<(Device, ClientName)>> {
+) -> Result<Accepted> {
     match timeout(Duration::from_secs(5), stream.read_u8()).await?? {
         BOOTSTRAP => {
             let (_, device, name) = bootstrap
@@ -226,19 +248,23 @@ async fn authorize(
                         tokio::task::spawn_blocking(move || verify(&username, password.as_str()))
                             .await;
                     match result {
-                        Ok(Ok(())) => Ok("owner".to_owned()),
+                        Ok(Ok(account)) => Ok(account),
                         _ => Err(sshake::Error::Denied),
                     }
                 })
                 .await?;
-            Ok(Some((device, name)))
+            Ok(Accepted::Enrollment(device, name))
         }
         LOGIN => {
             // Prepared grants remain staged until QUIC proves the old binding.
             acceptor
                 .accept_with_renewal(stream, LIFETIME, quic::bootstrap::TRANSITION)
                 .await?;
-            Ok(None)
+            Ok(Accepted::Login)
+        }
+        STATUS => {
+            status.accept(stream).await?;
+            Ok(Accepted::Status)
         }
         _ => bail!("unknown device protocol"),
     }

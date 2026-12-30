@@ -388,7 +388,7 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                         }
                         let Some(grid) = state.grid else {
                             let _ = progress.send(AttachProgress::Done(Err(anyhow::anyhow!(
-                                "missing viewer geometry"
+                                "missing client geometry"
                             ))));
                             continue;
                         };
@@ -470,7 +470,7 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                 let stop = stop || (devices.is_some() && request.command == "device\nstop");
                 let result = match request.command.as_str() {
                     "device\nstop" if devices.is_some() => Ok(String::new()),
-                    "device\naddress" if devices.is_none() => Ok(String::new()),
+                    "device\naddress" | "device\nclients" if devices.is_none() => Ok(String::new()),
                     command if command.starts_with("device\nlisten ") => (|| {
                         let address = command["device\nlisten ".len()..].parse()?;
                         if let Some(listener) = &devices {
@@ -493,15 +493,9 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                     command if command.starts_with("device\n") => devices
                         .as_ref()
                         .context("device listener disabled")
-                        .and_then(|listener| {
-                            use super::output::Format;
-                            match &command[7..] {
-                                "list" => super::device::list(&listener.devices()?, Format::Text),
-                                "list-json" => {
-                                    super::device::list(&listener.devices()?, Format::Json)
-                                }
-                                other => listener.command(other),
-                            }
+                        .and_then(|listener| match &command[7..] {
+                            "clients" => Ok(serde_json::to_string(&listener.devices()?)?),
+                            other => listener.command(other),
                         }),
                     "status" => (|| {
                         let mut status = format!("Teal service running (PID {pid})");

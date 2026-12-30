@@ -1,7 +1,7 @@
 //! Only the OS credential store selects the current registry generation.
-//! Device labels are display metadata and carry no trust.
+//! Device labels are reported display metadata and carry no trust.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,24 +10,60 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 use data_encoding::HEXLOWER;
 use keyring::Entry;
-use serde::Serialize;
-use sshake::{Device, DeviceId, Service};
+use serde::{Deserialize, Serialize};
+use sshake::enrollment::DeviceName;
+use sshake::{Device, DeviceId, RegistrySnapshot, Service};
 
 use super::{directory, keys};
 
-type Hostnames = BTreeMap<String, String>;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Label {
+    user: String,
+    hostname: String,
+}
+
+type Labels = BTreeMap<String, Label>;
 const LABELS_FILE: &str = "labels.json";
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeviceInfo {
     pub id: String,
-    pub status: &'static str,
+    pub status: String,
     pub account: String,
+    pub user: Option<String>,
     pub hostname: Option<String>,
+    pub fingerprint: String,
 }
 
 pub(super) fn device_id(id: DeviceId) -> String {
     HEXLOWER.encode(&id.to_bytes())
+}
+
+fn rows(devices: Vec<Device>, labels: &Labels, connected: &HashSet<DeviceId>) -> Vec<DeviceInfo> {
+    let mut rows: Vec<_> = devices
+        .into_iter()
+        .map(|device| {
+            let id = device_id(device.id());
+            let label = labels.get(&id);
+            let status = if device.is_suspended() {
+                "suspended"
+            } else if connected.contains(&device.id()) {
+                "connected"
+            } else {
+                "enrolled"
+            };
+            DeviceInfo {
+                user: label.map(|label| label.user.clone()),
+                hostname: label.map(|label| label.hostname.clone()),
+                fingerprint: HEXLOWER.encode(device.credential().as_bytes()),
+                id,
+                status: status.to_owned(),
+                account: device.principal().account().to_owned(),
+            }
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    rows
 }
 
 pub(super) struct Registry {
@@ -35,7 +71,7 @@ pub(super) struct Registry {
     pin: Entry,
     path: PathBuf,
     current: Mutex<Option<[u8; 32]>>,
-    labels: Mutex<Hostnames>,
+    labels: Mutex<Labels>,
     _lock: fs::File,
 }
 
@@ -71,7 +107,7 @@ impl Registry {
         };
         let labels = load_labels(&path).unwrap_or_else(|error| {
             warn!("ignoring unreadable device labels: {error}");
-            Hostnames::new()
+            Labels::new()
         });
         Ok(Self {
             service,
@@ -108,38 +144,27 @@ impl Registry {
         Ok(())
     }
 
-    pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
+    pub fn devices(&self, connected: &HashSet<DeviceId>) -> Result<Vec<DeviceInfo>> {
         let devices = self.service.devices()?;
         let labels = self.labels.lock().unwrap();
-        let mut rows = Vec::with_capacity(devices.len());
-        for device in devices {
-            let id = device_id(device.id());
-            rows.push(DeviceInfo {
-                hostname: labels.get(&id).cloned(),
-                id,
-                status: if device.is_suspended() {
-                    "suspended"
-                } else {
-                    "active"
-                },
-                account: device.principal().account().into(),
-            });
-        }
-        drop(labels);
-        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        Ok(rows)
+        Ok(rows(devices, &labels, connected))
     }
 
     // A delayed enrollment must not restore a revoked device's label.
-    pub fn update_label(&self, device: &Device, hostname: Option<&str>) {
+    pub fn update_label(&self, device: &Device, name: Option<&DeviceName>) {
         let mut labels = self.labels.lock().unwrap();
         let id = device_id(device.id());
-        let hostname = hostname.filter(|_| device.is_active() || device.is_suspended());
-        if labels.get(&id).map(String::as_str) == hostname {
+        let label = name
+            .filter(|_| device.is_active() || device.is_suspended())
+            .map(|name| Label {
+                user: name.user().into(),
+                hostname: name.hostname().into(),
+            });
+        if labels.get(&id) == label.as_ref() {
             return;
         }
-        if let Some(host) = hostname {
-            labels.insert(id, host.into());
+        if let Some(label) = label {
+            labels.insert(id, label);
         } else {
             labels.remove(&id);
         }
@@ -149,23 +174,55 @@ impl Registry {
     }
 }
 
-fn load_labels(path: &Path) -> Result<Hostnames> {
+pub(crate) fn offline_clients() -> Result<Vec<DeviceInfo>> {
+    let dir = directory()?;
+    if !dir.join("lock-host").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let Some(peer) = keys::peer(keys::HOST)? else {
+        return Ok(Vec::new());
+    };
+    let host_id = HEXLOWER.encode(peer.id().as_bytes());
+    let pin = Entry::new("teal.registry.v1", &host_id)?;
+    let expected = match pin.get_secret() {
+        Ok(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .context("invalid registry fingerprint")?,
+        Err(keyring::Error::NoEntry) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let path = dir.join(format!("registry-{host_id}"));
+    let bytes = fs::read(generation(&path, &expected)).context("read pinned registry")?;
+    let devices = RegistrySnapshot::inspect(peer.id(), &bytes, expected)?;
+    let labels = load_labels(&path).unwrap_or_else(|error| {
+        warn!("ignoring unreadable device labels: {error}");
+        Labels::new()
+    });
+    Ok(rows(devices, &labels, &HashSet::new()))
+}
+
+fn load_labels(path: &Path) -> Result<Labels> {
     let file = path.join(LABELS_FILE);
     if !file.try_exists()? {
-        return Ok(Hostnames::new());
+        return Ok(Labels::new());
     }
-    let mut labels: Hostnames = serde_json::from_slice(&fs::read(file)?)?;
-    // The file is outside the pinned snapshot. Keep terminal controls out of list output.
-    labels.retain(|_, host| {
-        (1..=255).contains(&host.len())
-            && !host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == '@')
-    });
+    let mut labels: Labels = serde_json::from_slice(&fs::read(file)?)?;
+    // The file is outside the pinned snapshot. Revalidate every untrusted
+    // display field before exposing it.
+    labels.retain(|id, label| valid_id(id) && valid_label(label));
     Ok(labels)
 }
 
-fn write_labels(path: &Path, labels: &Hostnames) -> Result<()> {
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_label(label: &Label) -> bool {
+    DeviceName::new(label.user.as_str(), label.hostname.as_str()).is_ok()
+}
+
+fn write_labels(path: &Path, labels: &Labels) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path)?;
     file.write_all(&serde_json::to_vec(labels)?)?;
     file.as_file().sync_all()?;
@@ -221,10 +278,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_reject_control_characters() -> Result<()> {
+    fn labels_reject_control_characters_and_invalid_fields() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join(LABELS_FILE), r#"{"id":"bad\nrow"}"#)?;
-        assert!(load_labels(dir.path())?.is_empty());
+        fs::write(
+            dir.path().join(LABELS_FILE),
+            r#"{
+                "0123456789abcdef0123456789abcdef": {"user":"alice","hostname":"pc"},
+                "ffffffffffffffffffffffffffffffff": {"user":"bad\nuser","hostname":"pc"},
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {"user":"alice","hostname":"bad host"},
+                "dddddddddddddddddddddddddddddddd": {"user":"alice","hostname":"bad@host"},
+                "not-an-id": {"user":"alice","hostname":"pc"}
+            }"#,
+        )?;
+        let labels = load_labels(dir.path())?;
+        assert_eq!(labels.len(), 1);
+        assert_eq!(
+            labels["0123456789abcdef0123456789abcdef"],
+            Label {
+                user: "alice".into(),
+                hostname: "pc".into(),
+            }
+        );
         Ok(())
     }
 
@@ -235,13 +309,23 @@ mod tests {
         let identity = sshake::Identity::generate()?;
         let pin = mock_entry();
         let registry = Registry::load(identity.clone(), pin, path.clone(), tempfile::tempfile()?)?;
-        let viewer = sshake::Identity::generate()?;
+        let client = sshake::Identity::generate()?;
         let device =
             registry
                 .service
-                .remember("owner", viewer.peer(), sshake::Expiration::Never)?;
-        assert!(registry.devices()?[0].hostname.is_none());
-        registry.update_label(&device, Some("viewer"));
+                .remember("owner", client.peer(), sshake::Expiration::Never)?;
+        let rows = registry.devices(&HashSet::new())?;
+        assert_eq!(rows[0].status, "enrolled");
+        assert_eq!(rows[0].account, "owner");
+        assert!(rows[0].user.is_none());
+        assert_eq!(
+            rows[0].fingerprint,
+            HEXLOWER.encode(client.peer().id().as_bytes())
+        );
+        let connected = HashSet::from([device.id()]);
+        assert_eq!(registry.devices(&connected)?[0].status, "connected");
+        let label = DeviceName::new("viewer", "laptop")?;
+        registry.update_label(&device, Some(&label));
         registry.save()?;
         let previous = fs::read(generation(
             &path,
@@ -255,13 +339,45 @@ mod tests {
             path.clone(),
             tempfile::tempfile()?,
         )?;
-        assert!(registry.service.devices()?[0].is_suspended());
-        assert_eq!(registry.devices()?[0].hostname.as_deref(), Some("viewer"));
+        let rows = registry.devices(&HashSet::new())?;
+        assert_eq!(rows[0].status, "suspended");
+        assert_eq!(rows[0].user.as_deref(), Some("viewer"));
+        assert_eq!(rows[0].hostname.as_deref(), Some("laptop"));
         fs::write(
             generation(&path, &registry.current.lock().unwrap().unwrap()),
             previous,
         )?;
         assert!(Registry::load(identity, registry.pin, path, tempfile::tempfile()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_inspection_requires_the_trusted_pin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("snapshot");
+        let registry = Registry::load(
+            sshake::Identity::generate()?,
+            mock_entry(),
+            path,
+            tempfile::tempfile()?,
+        )?;
+        let client = sshake::Identity::generate()?;
+        let device =
+            registry
+                .service
+                .remember("alice", client.peer(), sshake::Expiration::Never)?;
+        let snapshot = registry.service.snapshot()?;
+        let inspected = RegistrySnapshot::inspect(
+            registry.service.peer().id(),
+            snapshot.as_bytes(),
+            snapshot.fingerprint(),
+        )?;
+        assert_eq!(inspected.len(), 1);
+        assert_eq!(inspected[0].id(), device.id());
+        assert!(
+            RegistrySnapshot::inspect(registry.service.peer().id(), snapshot.as_bytes(), [0; 32],)
+                .is_err()
+        );
         Ok(())
     }
 }
