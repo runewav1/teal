@@ -8,13 +8,17 @@ use anyhow::{Context, Result, bail, ensure};
 use data_encoding::HEXLOWER;
 use keyring::Entry;
 use serde::Serialize;
-use sshake::{Identity, Peer, tpm::Key};
+#[cfg(windows)]
+use sshake::tpm::Key;
+use sshake::{Identity, Peer, tpm::Algorithm};
 use zeroize::Zeroizing;
 
 use super::directory;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+use linux::Record;
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +39,8 @@ pub(crate) struct KeyInfo {
     pub id: String,
     pub name: String,
     pub backend: String,
+    pub storage: &'static str,
+    pub algorithm: Option<&'static str>,
     pub locator: String,
     pub status: String,
 }
@@ -50,7 +56,7 @@ pub(super) fn validate(name: &str) -> Result<()> {
     Ok(())
 }
 
-// A replacement has a distinct persistent key while its profile is being
+// A replacement has a distinct signing key while its profile is being
 // switched. The separator cannot occur in a profile or manually chosen name.
 pub(super) fn owner(key: &str) -> Result<&str> {
     let Some((name, suffix)) = key.split_once('.') else {
@@ -100,46 +106,33 @@ fn key_name(name: &str) -> String {
     format!("Teal.Device.v1.{name}")
 }
 
+#[cfg(windows)]
 struct Record {
     peer: Peer,
-    #[cfg(target_os = "linux")]
-    handle: u32,
-    #[cfg(target_os = "linux")]
-    secret: Zeroizing<[u8; 32]>,
 }
 
+#[cfg(windows)]
 impl Record {
     fn parse(data: &[u8]) -> Result<Self> {
-        #[cfg(windows)]
-        {
-            Ok(Self {
-                peer: Peer::from_der(data)?,
-            })
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let (handle, data) = data
-                .split_first_chunk::<4>()
-                .context("missing TPM handle")?;
-            let (secret, cert) = data
-                .split_first_chunk::<32>()
-                .context("missing TPM authorization")?;
-            Ok(Self {
-                handle: u32::from_be_bytes(*handle),
-                secret: Zeroizing::new(*secret),
-                peer: Peer::from_der(cert)?,
-            })
-        }
+        Ok(Self {
+            peer: Peer::from_der(data)?,
+        })
     }
 
-    #[cfg(windows)]
     fn locator(&self, name: &str) -> String {
         key_name(name)
     }
 
-    #[cfg(target_os = "linux")]
-    fn locator(&self, _name: &str) -> String {
-        format!("{:#010x}", self.handle)
+    fn storage(&self) -> &'static str {
+        "cng"
+    }
+
+    fn open(&self, name: &str) -> Result<Key, sshake::Error> {
+        Key::open(&key_name(name))
+    }
+
+    fn remove(&self, name: &str) -> Result<(), sshake::Error> {
+        Key::delete_matching(&key_name(name), &self.peer)
     }
 }
 
@@ -188,26 +181,6 @@ fn verify_expected(record: &Record, expected: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn open_key(name: &str, _record: &Record) -> std::result::Result<Key, sshake::Error> {
-    Key::open(&key_name(name))
-}
-
-#[cfg(target_os = "linux")]
-fn open_key(_name: &str, record: &Record) -> std::result::Result<Key, sshake::Error> {
-    Key::open(record.handle, &record.secret)
-}
-
-#[cfg(windows)]
-fn remove_key(name: &str, record: &Record) -> std::result::Result<(), sshake::Error> {
-    Key::delete_matching(&key_name(name), &record.peer)
-}
-
-#[cfg(target_os = "linux")]
-fn remove_key(_name: &str, record: &Record) -> std::result::Result<(), sshake::Error> {
-    Key::delete_matching(record.handle, &record.peer)
-}
-
 fn is_missing(error: &sshake::Error) -> bool {
     let message = error.to_string();
     #[cfg(windows)]
@@ -236,14 +209,21 @@ fn classify(expected: [u8; 32], probe: Probe) -> &'static str {
     }
 }
 
-fn probe_key(name: &str, record: &Record) -> Probe {
-    match open_key(name, record) {
-        Ok(key) => match key.key_fingerprint() {
-            Ok(actual) => Probe::Opened(actual),
-            Err(_) => Probe::Unavailable,
-        },
-        Err(error) if is_missing(&error) => Probe::Missing,
-        Err(_) => Probe::Unavailable,
+fn probe_key(name: &str, record: &Record) -> (Probe, Option<&'static str>) {
+    match record.open(name) {
+        Ok(key) => {
+            let algorithm = match key.algorithm() {
+                Algorithm::EcdsaP256 => "ECDSA P-256",
+                Algorithm::Rsa2048 => "RSA-2048",
+            };
+            (
+                key.key_fingerprint()
+                    .map_or(Probe::Unavailable, Probe::Opened),
+                Some(algorithm),
+            )
+        }
+        Err(error) if is_missing(&error) => (Probe::Missing, None),
+        Err(_) => (Probe::Unavailable, None),
     }
 }
 
@@ -279,12 +259,15 @@ pub(super) fn inventory() -> Result<Vec<KeyInfo>> {
             continue;
         };
         let expected = record.peer.key_fingerprint()?;
-        let status = classify(expected, probe_key(&name, &record));
+        let (probe, algorithm) = probe_key(&name, &record);
+        let status = classify(expected, probe);
         keys.push(KeyInfo {
             id: HEXLOWER.encode(&expected),
             locator: record.locator(&name),
             name,
             backend: BACKEND.into(),
+            storage: record.storage(),
+            algorithm,
             status: status.into(),
         });
     }
@@ -312,44 +295,26 @@ fn provision(name: &str, handles: &[&str], reuse: bool) -> Result<Peer> {
         Some(_) => bail!("Teal key already exists"),
         None => {}
     }
-    #[cfg(windows)]
-    let identity = {
-        ensure!(handles.is_empty(), "Windows keys use names only");
-        Key::create(&key_name(name))?.issue()?
-    };
-    #[cfg(target_os = "linux")]
-    let (identity, handle, secret) = {
-        let (parent, handle) = linux::select(handles)?;
-        let mut secret = Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *secret).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
-        let mut key = Key::create_under(parent, &secret).with_context(|| {
-            format!("cannot create a signing key under TPM parent {parent:#010x}")
-        })?;
-        key.persist(handle).with_context(|| {
-            format!(
-                "cannot persist TPM key at {handle:#010x}; check owner authorization and available storage"
-            )
-        })?;
-        (key.issue()?, handle, secret)
-    };
-    let mut data = Zeroizing::new(Vec::new());
     #[cfg(target_os = "linux")]
     {
-        data.extend(handle.to_be_bytes());
-        data.extend_from_slice(&*secret);
+        linux::provision(&entry, handles)
     }
-    data.extend_from_slice(identity.peer().as_der());
-    if let Err(error) = entry.set_secret(&data) {
+    #[cfg(windows)]
+    {
+        ensure!(handles.is_empty(), "Windows keys use names only");
+        let identity = Key::create(&key_name(name))?.issue()?;
+        let peer = identity.peer().clone();
         drop(identity);
-        let record = Record::parse(&data).context("invalid provisioned key record")?;
-        drop_key(name, &record).context("could not save or roll back TPM key")?;
-        return Err(error.into());
+        if let Err(error) = entry.set_secret(peer.as_der()) {
+            drop_key(name, &Record { peer }).context("could not save or roll back TPM key")?;
+            return Err(error.into());
+        }
+        Ok(peer)
     }
-    Ok(identity.peer().clone())
 }
 
 fn drop_key(name: &str, record: &Record) -> Result<()> {
-    match remove_key(name, record) {
+    match record.remove(name) {
         Ok(()) => Ok(()),
         Err(error) if is_missing(&error) => Ok(()),
         Err(error) => Err(error.into()),
@@ -359,7 +324,7 @@ fn drop_key(name: &str, record: &Record) -> Result<()> {
 pub(super) fn open(name: &str) -> Result<Identity> {
     let entry = record(name)?;
     let record = stored(&entry, name)?.context("missing key ownership record")?;
-    let key = open_key(name, &record)?;
+    let key = record.open(name)?;
     Ok(key.restore(record.peer)?)
 }
 

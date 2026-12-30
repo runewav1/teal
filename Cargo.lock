@@ -4158,9 +4158,9 @@ dependencies = [
 
 [[package]]
 name = "sshake"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeb04962006502697a568e700f8a29689971090ed58afc0f1dddc5f747a24a5a"
+checksum = "974e78da522563a5819a5baea48b352fe6665408029151166452981efc674dfc"
 dependencies = [
  "hw-signer",
  "p256",
@@ -4171,6 +4171,8 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
+ "tss-esapi",
+ "yasna",
  "zeroize",
 ]
 

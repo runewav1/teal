@@ -97,6 +97,12 @@ fn simulated_tpm_profile() -> Result<()> {
     );
     host.command(&format!("revoke {}", enrolled.id))?;
     let keys = device::inventory()?;
+    assert_eq!(keys.len(), 2);
+    for (key, _) in &keys {
+        assert_eq!(key.storage, "wrapped");
+        assert!(key.locator.starts_with("parent:"));
+        assert!(matches!(key.algorithm, Some("ECDSA P-256" | "RSA-2048")));
+    }
     assert!(
         original
             .reset_with(|_| Ok(zeroize::Zeroizing::new("wrong".into())))
@@ -111,6 +117,12 @@ fn simulated_tpm_profile() -> Result<()> {
     assert_ne!(original.key_id()?, replacement.key_id()?);
     assert!(device::keys::peer(&original.key)?.is_none());
     assert_eq!(device::check("home")?, address);
+    device::forget(&replacement, true)?;
+    assert!(device::keys::peer(&replacement.key)?.is_none());
+    assert_eq!(device::inventory()?.len(), 1);
+    let parent = keys[0].0.locator.strip_prefix("parent:").unwrap();
+    let id = device::create("spare", &["--parent", parent])?;
+    device::delete("spare", &id)?;
     host.registry.save()?;
     assert!(device::delete("host", &"0".repeat(64)).is_err());
     drop(host);

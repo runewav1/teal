@@ -74,7 +74,7 @@ fn parses_records_and_reports_locator() -> Result<()> {
     assert_eq!(record.locator("sample"), "Teal.Device.v1.sample");
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(record.handle, 0x8101_1000);
+        assert_eq!(record.storage(), "persistent");
         assert_eq!(record.locator("sample"), "0x81011000");
     }
     Ok(())
@@ -129,6 +129,8 @@ fn key_info_serializes_public_fields() -> Result<()> {
         id: "00".repeat(32),
         name: "sample".into(),
         backend: "test".into(),
+        storage: "wrapped",
+        algorithm: Some("RSA-2048"),
         locator: "locator".into(),
         status: "available".into(),
     };
@@ -136,6 +138,8 @@ fn key_info_serializes_public_fields() -> Result<()> {
     assert_eq!(value["id"], info.id);
     assert_eq!(value["name"], "sample");
     assert_eq!(value["backend"], "test");
+    assert_eq!(value["storage"], "wrapped");
+    assert_eq!(value["algorithm"], "RSA-2048");
     assert_eq!(value["locator"], "locator");
     assert_eq!(value["status"], "available");
     Ok(())
@@ -157,5 +161,36 @@ fn missing_record_is_none_but_corrupt_record_is_error() -> Result<()> {
     assert!(peer_from_entry(&missing, "missing")?.is_none());
     let corrupt = mock_entry("corrupt", Some(b"not a certificate"));
     assert!(peer_from_entry(&corrupt, "corrupt").is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a disposable swtpm with a storage parent at 0x81000001"]
+fn persistent_host_survives_wrapped_client_cleanup() -> Result<()> {
+    use sshake::tpm::Key;
+
+    ensure!(std::env::var("TPM2TOOLS_TCTI")?.starts_with("swtpm:"));
+    const HANDLE: u32 = 0x8100_0003;
+    let secret = [7; 32];
+    let mut host = Key::create_under(0x8100_0001, &secret)?;
+    host.persist(HANDLE)?;
+    let peer = host.issue()?.peer().clone();
+    let host = mock_entry(
+        HOST,
+        Some(&[&HANDLE.to_be_bytes()[..], &secret, peer.as_der()].concat()),
+    );
+    let host = stored(&host, HOST)?.unwrap();
+    assert_eq!(host.storage(), "persistent");
+    assert_eq!(host.peer, peer);
+    let client = mock_entry("client", None);
+    linux::provision(&client, &[])?;
+    let wrapped = stored(&client, "client")?.unwrap();
+    assert_eq!(wrapped.storage(), "wrapped");
+    drop_key("client", &wrapped)?;
+    client.delete_credential()?;
+    assert!(stored(&client, "client")?.is_none());
+    host.open(HOST)?.restore(peer)?;
+    drop_key(HOST, &host)?;
     Ok(())
 }
