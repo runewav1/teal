@@ -57,7 +57,7 @@ type Attempt = OnceLock<Result<Arc<Route>, AttachError>>;
 #[derive(PartialEq)]
 enum Profile {
     Ssh(Arc<ssh::Target>),
-    Device(super::device::Profile),
+    Device(Arc<super::device::Profile>),
 }
 
 struct Destination {
@@ -101,6 +101,31 @@ pub(crate) fn shutdown() {
     }
 }
 
+pub(crate) fn check_connected(name: &str) -> Option<Result<()>> {
+    let saved = super::device::Profile::load(name).ok()?;
+    let route = {
+        let clients = CLIENTS.lock().unwrap();
+        clients.iter().find_map(|entry| {
+            let Profile::Device(profile) = &entry.target else {
+                return None;
+            };
+            if **profile != saved {
+                return None;
+            }
+            let route = entry.attempt.get()?.as_ref().ok()?;
+            let Route::Native(peer) = route.as_ref() else {
+                return None;
+            };
+            peer.alive().then(|| route.clone())
+        })?
+    };
+    let Route::Native(peer) = route.as_ref() else {
+        return None;
+    };
+    // Leave time for the local control reply within its two-second deadline.
+    Some(peer.check_with_timeout(Duration::from_secs(1)))
+}
+
 fn acquire(target: Profile) -> Arc<Attempt> {
     let mut clients = CLIENTS.lock().unwrap();
     clients.retain(|entry| {
@@ -136,7 +161,7 @@ pub(super) fn attach_device(
     timeout: Duration,
     state: &super::attachments::state::State,
 ) -> Result<Connection> {
-    let profile = super::device::Profile::load(name).map_err(|_| AttachError::Device)?;
+    let profile = Arc::new(super::device::Profile::load(name).map_err(|_| AttachError::Device)?);
     let route = acquire(Profile::Device(profile.clone()))
         .get_or_init(|| {
             profile
@@ -144,7 +169,7 @@ pub(super) fn attach_device(
                 .map(|peer| Arc::new(Route::Native(peer)))
                 .map_err(|error| {
                     warn!("device login failed: {error:#}");
-                    AttachError::Device
+                    device_error(&error)
                 })
         })
         .clone()?;
@@ -152,6 +177,15 @@ pub(super) fn attach_device(
         anyhow::bail!("invalid device route")
     };
     attach_quic(peer, selection, start, timeout, state)
+}
+
+fn device_error(error: &anyhow::Error) -> AttachError {
+    match error.downcast_ref::<super::device::AccessError>() {
+        Some(super::device::AccessError::Suspended) => AttachError::Suspended,
+        Some(super::device::AccessError::Retired) => AttachError::Retired,
+        Some(super::device::AccessError::Unknown) => AttachError::Unknown,
+        None => AttachError::Device,
+    }
 }
 
 fn attach_quic(
@@ -192,6 +226,28 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checking_unknown_device_has_no_existing_connection() {
+        assert!(check_connected("not-connected").is_none());
+    }
+
+    #[test]
+    fn device_access_errors_are_actionable() {
+        use super::super::device::AccessError;
+        for (access, expected) in [
+            (AccessError::Suspended, AttachError::Suspended),
+            (AccessError::Retired, AttachError::Retired),
+            (AccessError::Unknown, AttachError::Unknown),
+        ] {
+            let error = anyhow::Error::new(access).context("login failed");
+            assert_eq!(device_error(&error), expected);
+        }
+        assert_eq!(
+            device_error(&anyhow::anyhow!("transport failed")),
+            AttachError::Device
+        );
+    }
 
     #[test]
     fn failed_attempt_is_shared_then_retired() {

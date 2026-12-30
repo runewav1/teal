@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tokio::time::timeout;
 
 use super::{
-    SERVER_NAME, bootstrap,
+    SERVER_NAME, bootstrap, closed_error,
     handoff::{self, Links},
     stream, tls,
 };
@@ -28,12 +28,11 @@ pub(crate) struct Channel {
 
 impl Channel {
     pub(crate) fn disconnected(&self) -> bool {
-        !self.peer.alive()
-            && self
-                .peer
-                .active
-                .try_read()
-                .is_ok_and(|active| !active.identity.is_logged_out())
+        self.peer.disconnected()
+    }
+
+    pub(crate) fn access_error(&self) -> Option<AttachError> {
+        self.peer.access_error()
     }
 
     pub(crate) fn transfer(&self) -> crate::remote::transport::OpenTransfer {
@@ -118,6 +117,22 @@ pub(crate) enum Renewal {
 }
 
 impl Peer {
+    fn disconnected(&self) -> bool {
+        let Ok(active) = self.active.try_read() else {
+            return false;
+        };
+        !active.identity.is_logged_out()
+            && active
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.close_reason().is_some())
+    }
+
+    fn access_error(&self) -> Option<AttachError> {
+        let active = self.active.try_read().ok()?;
+        active.connection.as_ref().and_then(closed_error)
+    }
+
     async fn renew(&self, target: &Renewal) -> Result<Option<Duration>> {
         let (replacement, lifetime) = match target {
             Renewal::Ssh(target) => self.prepare_ssh(target.clone()).await?,
@@ -282,17 +297,34 @@ impl Connected {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        self.check_with_timeout(Duration::from_secs(5))
+    }
+
+    pub(crate) fn check_with_timeout(&self, limit: Duration) -> Result<()> {
         runtime()?.block_on(async {
-            let active = self.peer.active.read().await;
-            let conn = active.connection.as_ref().context("no active connection")?;
-            timeout(Duration::from_secs(5), async {
+            let active = self
+                .peer
+                .active
+                .try_read()
+                .context("connection is renewing")?;
+            let conn = active.connection.clone().context("no active connection")?;
+            drop(active);
+            let conn = &conn;
+            if let Some(error) = closed_error(conn) {
+                return Err(error.into());
+            }
+            let result = timeout(limit, async {
                 let (mut send, mut recv) = conn.open_bi().await?;
                 send.write_all(b"\x05\0\0\0check").await?;
                 send.finish()?;
                 anyhow::ensure!(recv.read_to_end(2).await? == b"ok", "invalid service reply");
                 anyhow::Ok(())
             })
-            .await?
+            .await;
+            if let Some(error) = closed_error(conn) {
+                return Err(error.into());
+            }
+            result.map_err(|_| anyhow::anyhow!("Teal connection check timed out"))?
         })
     }
 
@@ -305,7 +337,10 @@ async fn open(peer: &Arc<Peer>, command: &str, state: &[u8]) -> Result<Transport
     use crate::remote::transfer::Direction;
     let active = peer.active.read().await;
     let conn = active.connection.as_ref().context("no active connection")?;
-    timeout(owner::ATTACH_TIMEOUT, async {
+    if let Some(error) = closed_error(conn) {
+        return Err(error.into());
+    }
+    let result = timeout(owner::ATTACH_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await?;
         let transfer = Direction::parse(command);
         if transfer.is_some() {
@@ -342,8 +377,11 @@ async fn open(peer: &Arc<Peer>, command: &str, state: &[u8]) -> Result<Transport
             }),
         })
     })
-    .await
-    .context("Teal attachment timed out")?
+    .await;
+    if let Some(error) = closed_error(conn) {
+        return Err(error.into());
+    }
+    result.context("Teal attachment timed out")?
 }
 
 #[cfg(test)]
@@ -352,6 +390,7 @@ mod tests {
     use crate::attachment::{self, AttachProgress, OwnerRequest, PtyId, ViewerRequest};
     use crate::remote::quic::{Listener, Store};
     use crate::session::{Session, SessionEvent, SessionEvents};
+    use std::collections::HashSet;
     use std::sync::mpsc;
 
     #[test]
@@ -362,6 +401,62 @@ mod tests {
     #[test]
     fn device_renewal_migrates_live_panes_and_transfers() -> Result<()> {
         exercise_panes(true)
+    }
+
+    #[test]
+    fn suspended_device_closes_tracked_connection_with_actionable_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Store::at(dir.path().join("host"))?;
+        let service = sshake::Service::new(host.identity()?);
+        let (sender, _events) = mpsc::channel();
+        let sink = SessionEvents::Headless { sender, id: None };
+        let address = "127.0.0.1:0".parse()?;
+        let (tcp, listener) = crate::remote::device::bind_pair(address, sink, &service)?;
+        let address = listener.address()?.to_string();
+        let Renewal::Device(device) = crate::remote::device::test_login(&service, tcp)? else {
+            anyhow::bail!("expected device renewal")
+        };
+        let credentials =
+            runtime()?.block_on(crate::remote::device::login(&address, &device, None))?;
+        let device_id = service.devices()?[0].id();
+        let client = Client::new(&address, credentials);
+        let connected = client.connect()?;
+        let wait = || -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while listener.connected_devices() != HashSet::from([device_id]) {
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "device connection missing"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        wait()?;
+        assert!(service.suspend_device(device_id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while connected.alive() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "connection remained alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while !listener.connected_devices().is_empty() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "device connection remained tracked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.peer.disconnected());
+        assert_eq!(client.peer.access_error(), Some(AttachError::Suspended));
+        let error = connected.check().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<AttachError>(),
+            Some(&AttachError::Suspended)
+        );
+        Ok(())
     }
 
     fn exercise_panes(device_login: bool) -> Result<()> {
@@ -485,6 +580,12 @@ mod tests {
         let mut one = spawn()?;
         let mut two = spawn()?;
         let first = connect(&mut one, 1, Selection::NewIfBusy)?;
+        if device_login {
+            let id = service.devices()?[0].id();
+            assert_eq!(listener.connected_devices(), HashSet::from([id]));
+        } else {
+            assert!(listener.connected_devices().is_empty());
+        }
         let connection = || {
             peer.active
                 .blocking_read()

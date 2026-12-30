@@ -2104,7 +2104,7 @@ impl App {
         let result = result.and_then(|mut remote| {
             anyhow::ensure!(
                 remote.try_wait()?.is_none(),
-                "viewer exited during attachment"
+                "client exited during attachment"
             );
             Ok(remote)
         });
@@ -2116,7 +2116,7 @@ impl App {
                     .downcast_ref::<crate::attachment::connection::AttachError>()
                     .map_or_else(
                         || if reconnecting {
-                            "Could not resume this PTY. It may have exited or another viewer took over.".into()
+                            "Could not resume this PTY. It may have exited or another client took over.".into()
                         } else {
                             "Remote attach failed; check the connection settings and service.".into()
                         },
@@ -2130,7 +2130,7 @@ impl App {
                     session.feed_output(format!("\r\n{message}\r\n").as_bytes());
                 }
                 if reconnecting {
-                    session.feed_output(b"Press Enter to retry or Esc to leave this viewer.\r\n");
+                    session.feed_output(b"Press Enter to retry or Esc to leave.\r\n");
                 }
                 // If authentication timed out mid-entry, keep intercepting
                 // keystrokes until the user explicitly dismisses the prompt.
@@ -3359,6 +3359,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // Output can still be queued behind the EOF.
                 self.drain_session_wakeups();
                 self.reconnect_panes(None);
+                self.request_content_redraw();
                 self.handle_exited_panes(event_loop);
             }
             SessionEvent::Error(err) => {

@@ -47,6 +47,13 @@ impl Process {
         matches!(&self.0, Guard::Native { _channel } if _channel.disconnected())
     }
 
+    pub(crate) fn access_error(&self) -> Option<AttachError> {
+        match &self.0 {
+            Guard::Native { _channel } => _channel.access_error(),
+            Guard::Ssh(_) => None,
+        }
+    }
+
     pub(crate) fn transfer(&self, host: &str) -> OpenTransfer {
         match &self.0 {
             Guard::Ssh(guard) => guard.transfer(host),

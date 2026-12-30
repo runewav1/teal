@@ -916,6 +916,7 @@ impl Session {
     pub(crate) fn begin_reconnect(&mut self, retry: bool) -> Option<crate::attachment::Resume> {
         let handle = self.disconnected()?;
         let SessionBackend::Remote {
+            process,
             reconnect_attempted,
             ..
         } = &mut self.backend
@@ -924,6 +925,22 @@ impl Session {
         };
         if self.ssh_pending || (*reconnect_attempted && !retry) {
             return None;
+        }
+        if let Some(error) = process.access_error() {
+            let suspended = error == crate::attachment::connection::AttachError::Suspended;
+            if !*reconnect_attempted {
+                *reconnect_attempted = true;
+                let hint = if suspended {
+                    "Press Enter after access is restored, or Esc to leave."
+                } else {
+                    "Press Esc to leave."
+                };
+                self.feed_output(format!("\r\n[Teal] {error}\r\n{hint}\r\n").as_bytes());
+                return None;
+            }
+            if !suspended {
+                return None;
+            }
         }
         *reconnect_attempted = true;
         Some(handle)

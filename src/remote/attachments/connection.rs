@@ -34,6 +34,10 @@ pub(crate) enum AttachError {
     Unsupported,
     Unreachable,
     Closed,
+    Revoked,
+    Suspended,
+    Retired,
+    Unknown,
 }
 
 impl std::fmt::Display for AttachError {
@@ -41,6 +45,10 @@ impl std::fmt::Display for AttachError {
         f.write_str(match self {
             Self::Native => "Teal connection failed. Check the address, session name and listener.",
             Self::Device => "Device login failed. Check the profile, TPM, service address and enrollment status.",
+            Self::Revoked => "Device access was revoked. Run `teal +ssh --devices reset <host>` to enroll it again.",
+            Self::Suspended => "Device access is suspended. Ask the host to resume it.",
+            Self::Retired => "This device key is retired. Run `teal +ssh --devices reset <host>` to enroll it again.",
+            Self::Unknown => "The host has no enrollment for this device. Enroll it with the host again.",
             Self::MissingTeal => "teal is not installed on the remote (or is inaccessible via ssh)",
             Self::StartFailed => "Could not start or contact the remote Teal service; check the target Teal installation",
             Self::TimedOut => "SSH connection timed out; check authentication and the remote host",
@@ -190,6 +198,23 @@ fn read_handshake(stdout: Reader) -> Result<Option<(Vec<u8>, Updates)>> {
     let (snapshot, mode) = attachment::read_snapshot_prefix_with_mode(&mut reader)
         .context(AttachError::InvalidSnapshot)?;
     Ok(Some((snapshot, Updates(reader, mode))))
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn access_failure_messages_are_actionable() {
+        for (error, text) in [
+            (AttachError::Revoked, "revoked"),
+            (AttachError::Suspended, "suspended"),
+            (AttachError::Retired, "retired"),
+            (AttachError::Unknown, "no enrollment"),
+        ] {
+            assert!(error.to_string().contains(text));
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

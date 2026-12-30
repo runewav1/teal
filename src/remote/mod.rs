@@ -12,6 +12,7 @@ pub mod transfer;
 
 mod transport;
 pub use attachments::connection::Connection;
+pub(crate) use client::check_connected;
 pub(crate) use client::logout;
 pub(crate) use client::shutdown;
 

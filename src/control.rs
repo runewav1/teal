@@ -111,6 +111,14 @@ fn environment_pid() -> Option<u32> {
 
 /// Deliver a request to the owner and format the framed reply.
 pub(super) fn dispatch(events: &SessionEvents, command: String) -> Result<String> {
+    // Probe on the control worker. Network I/O must not stall the UI thread.
+    if let Some(name) = command.strip_prefix("device-check\n") {
+        return Ok(match crate::remote::check_connected(name) {
+            None => "ok\n".into(),
+            Some(Ok(())) => "ok\nconnected".into(),
+            Some(Err(error)) => format!("error\n{error}"),
+        });
+    }
     let (reply, response) = mpsc::channel();
     let expires_at = Instant::now() + TIMEOUT;
     ensure!(
