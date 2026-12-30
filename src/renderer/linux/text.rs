@@ -15,7 +15,9 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::font::{AtlasKind, DirtyRegion, GlyphCache, ShapedRun};
-use crate::renderer::text_sizing::{BlockPaint, QuadKind, alignment, cell_shaped_runs, draw_row};
+use crate::renderer::text_sizing::{
+    BlockPaint, QuadKind, alignment, cell_shaped_runs, draw_row, glyph_x_offset,
+};
 use crate::renderer::{CellColor, ColorConfig, PaneFrame, SurfaceRect};
 use crate::terminal::color::{CellColorOverride, RGB};
 use crate::terminal::cursor;
@@ -1115,6 +1117,7 @@ impl CellGlyphRun {
             return;
         }
         let style = crate::font::Attributes::from(self.style);
+        let cell_x_offset = cache.metrics().cell_x_offset();
         if self.text.len() == 1
             && !cache.has_terminal_features()
             && let Some(glyph) =
@@ -1124,6 +1127,7 @@ impl CellGlyphRun {
                 glyph,
                 self.start as f32 * cell_width,
                 baseline,
+                glyph_x_offset(cell_x_offset, 1),
                 self.paint.fg,
                 items,
             );
@@ -1215,6 +1219,12 @@ fn push_cell_glyphs(
         return;
     }
     let style = crate::font::Attributes::from(cell.style);
+    let metrics = *cache.metrics();
+    let width_cells = if matches!(cell.raw.wide(), Wide::Wide) {
+        2
+    } else {
+        1
+    };
     // OSC 66 can store a naturally wide grapheme in one grid cell. Infer that
     // width override from the stored shape and keep it inside its cell.
     let fit = cell.raw.wide() == Wide::Narrow && {
@@ -1229,6 +1239,13 @@ fn push_cell_glyphs(
             unicode::grapheme_width(&cps).width > 1
         }
     };
+    // A fitted glyph is scaled to the full cell width, so it is already
+    // centered and must not receive the adjustment offset again.
+    let x_offset = if fit {
+        0.0
+    } else {
+        glyph_x_offset(metrics.cell_x_offset(), width_cells)
+    };
 
     // Fast path: one codepoint and no combining marks.
     if !fit
@@ -1239,7 +1256,7 @@ fn push_cell_glyphs(
         && ch != ' '
         && let Some(glyph) = cache.simple_glyph_region(ch, style)
     {
-        push_simple_glyph(glyph, cell_origin_x, baseline, fg, items);
+        push_simple_glyph(glyph, cell_origin_x, baseline, x_offset, fg, items);
         return;
     }
 
@@ -1250,6 +1267,7 @@ fn push_cell_glyphs(
         &runs,
         [cell_origin_x, baseline],
         None,
+        x_offset,
         fg,
         |kind, instance| {
             items.push((Layer::Text, kind, instance));
@@ -1277,6 +1295,7 @@ fn push_simple_glyph(
     glyph: crate::font::SimpleGlyph,
     x: f32,
     baseline: f32,
+    x_offset: f32,
     color: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
@@ -1287,7 +1306,10 @@ fn push_simple_glyph(
             page: glyph.page,
         },
         Instance {
-            position: [x.round() + glyph.left, baseline.round() - glyph.top],
+            position: [
+                x.round() + glyph.left + x_offset,
+                baseline.round() - glyph.top,
+            ],
             size: glyph.size,
             uv: glyph.uv,
             color,
@@ -1336,34 +1358,54 @@ fn position_cell_run(
     color: [u8; 4],
     items: &mut Vec<(Layer, BatchKind, Instance)>,
 ) {
+    let cell_x_offset = cache.metrics().cell_x_offset();
     position_glyph_runs(
         |face, id| cache.glyph(face, id, style),
         runs,
         anchor,
         Some(cell_width),
+        cell_x_offset,
         color,
         |kind, instance| items.push((Layer::Text, kind, instance)),
     );
 }
 
+/// In grid mode, `x_offset` is applied per grid column and each glyph's span
+/// is derived from its cluster; otherwise it is a fixed offset for the cell.
 fn position_glyph_runs<'a>(
     mut glyph_region: impl FnMut(crate::font::FaceId, u16) -> Option<crate::font::AtlasRegion>,
     runs: impl IntoIterator<Item = &'a ShapedRun>,
     anchor: [f32; 2],
     grid_width: Option<f32>,
+    x_offset: f32,
     color: [u8; 4],
     mut push: impl FnMut(BatchKind, Instance),
 ) {
     let [mut pen_x, baseline] = anchor;
     let mut cluster = None;
+    let fixed_offset = x_offset;
     for run in runs {
-        for glyph in &run.glyphs {
+        for (index, glyph) in run.glyphs.iter().enumerate() {
             if let Some(cell_width) = grid_width
                 && cluster != Some(glyph.cluster)
             {
                 cluster = Some(glyph.cluster);
                 pen_x = anchor[0] + glyph.cluster as f32 * cell_width;
             }
+            let offset = if grid_width.is_some() {
+                // A ligature spans until the next cluster (or the end of the
+                // shaped text); otherwise the caller supplies a fixed offset.
+                let end = run.glyphs[index + 1..]
+                    .iter()
+                    .find(|next| next.cluster > glyph.cluster)
+                    .map_or_else(
+                        || u32::try_from(run.byte_range.end).unwrap_or(u32::MAX),
+                        |next| next.cluster,
+                    );
+                glyph_x_offset(x_offset, end.saturating_sub(glyph.cluster).max(1))
+            } else {
+                fixed_offset
+            };
             if let Some(region) = glyph_region(run.face, glyph.glyph_id) {
                 push(
                     BatchKind::Atlas {
@@ -1372,7 +1414,7 @@ fn position_glyph_runs<'a>(
                     },
                     Instance {
                         position: [
-                            (pen_x + glyph.x_offset).round() + region.left as f32,
+                            (pen_x + glyph.x_offset).round() + region.left as f32 + offset,
                             (baseline - glyph.y_offset).round() - region.top as f32,
                         ],
                         size: [region.width as f32, region.height as f32],
@@ -1964,5 +2006,180 @@ mod tests {
             key(&without),
             "{family} has ligatures, so enabling them on Linux must change the shaped glyphs",
         );
+    }
+
+    #[test]
+    fn adjusted_cell_width_offsets_runs_and_spanning_glyphs() {
+        use crate::font::{AtlasKind, AtlasRegion, FaceId, ShapedGlyph, ShapedRun};
+
+        let region = AtlasRegion {
+            page: 0,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            left: 1,
+            top: 1,
+            kind: AtlasKind::Alpha,
+        };
+        let place = |run: &ShapedRun, grid_width: Option<f32>, x_offset: f32| {
+            let mut positions = Vec::new();
+            position_glyph_runs(
+                |_, _| Some(region),
+                std::iter::once(run),
+                [0.0, 10.0],
+                grid_width,
+                x_offset,
+                [255; 4],
+                |_, instance| positions.push(instance.position),
+            );
+            positions
+        };
+        let glyph = |cluster, x_advance| ShapedGlyph {
+            glyph_id: 1,
+            cluster,
+            x_advance,
+            x_offset: 0.0,
+            y_offset: 0.0,
+        };
+        let run = |byte_range, glyphs| ShapedRun {
+            face: FaceId(0),
+            byte_range,
+            glyphs,
+        };
+
+        let regular = run(0..3, vec![glyph(0, 10.0), glyph(1, 10.0), glyph(2, 10.0)]);
+        assert_eq!(
+            place(&regular, Some(10.0), 1.0),
+            [[2.0, 9.0], [12.0, 9.0], [22.0, 9.0]]
+        );
+
+        let ligature = run(0..3, vec![glyph(0, 20.0), glyph(2, 10.0)]);
+        assert_eq!(place(&ligature, Some(10.0), 1.0), [[3.0, 9.0], [22.0, 9.0]]);
+
+        let spanning = run(0..3, vec![glyph(0, 30.0)]);
+        assert_eq!(place(&spanning, Some(10.0), 1.0), [[4.0, 9.0]]);
+
+        let negative = run(0..2, vec![glyph(0, 10.0), glyph(1, 10.0)]);
+        assert_eq!(
+            place(&negative, Some(10.0), -0.5),
+            [[0.0, 9.0], [10.0, 9.0]]
+        );
+
+        let wide = run(0..2, vec![glyph(0, 10.0), glyph(0, 3.0)]);
+        assert_eq!(place(&wide, None, 2.0), [[3.0, 9.0], [13.0, 9.0]]);
+    }
+
+    #[test]
+    fn simple_glyph_offset_is_applied_after_pixel_rounding() {
+        let glyph = crate::font::SimpleGlyph {
+            kind: AtlasKind::Alpha,
+            page: 0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            size: [4.0, 4.0],
+            left: 1.0,
+            top: 1.0,
+        };
+        let position = |x_offset| {
+            let mut items = Vec::new();
+            push_simple_glyph(glyph, 10.0, 20.0, x_offset, [255; 4], &mut items);
+            items[0].2.position
+        };
+        assert_eq!(position(0.0), [11.0, 19.0]);
+        assert_eq!(position(2.0), [13.0, 19.0]);
+    }
+
+    #[test]
+    fn adjusted_cell_width_centers_text_without_shifting_cell_art() {
+        let mut config = crate::config::Config::default();
+        config.load_str("[font.adjust]\ncell_width = '2'\n", None);
+        assert!(config.diagnostics().is_empty());
+        let options = crate::font::FaceOptions::from(&config.font);
+        let mut adjusted =
+            GlyphCache::new(FontStack::load_configured(None, 16.0, false, &options).unwrap());
+        let mut plain = GlyphCache::new(FontStack::load(None, 16.0).unwrap());
+        plain.set_terminal_shaping(true, &[]);
+        adjusted.set_terminal_shaping(true, &[]);
+        let base_width = plain.metrics().cell_width as f32;
+        let width = adjusted.metrics().cell_width as f32;
+        let offset = adjusted.metrics().cell_x_offset();
+        assert_eq!(width - base_width, 2.0);
+        assert_eq!(offset, 1.0);
+
+        let build = |cache: &mut GlyphCache, text: &str| {
+            let state = state_for(text);
+            build_pane_geometry(
+                cache,
+                &state,
+                &ColorConfig::default(),
+                false,
+                &mut Vec::new(),
+                1.0,
+                false,
+            )
+            .unwrap()
+        };
+        let base = build(&mut plain, "AA─▀");
+        let shifted = build(&mut adjusted, "AA─▀");
+        let items = |geometry: &PaneGeometry, atlas: bool| {
+            let mut items = geometry.rows[0]
+                .items
+                .iter()
+                .filter(|(layer, kind, _)| {
+                    *layer == Layer::Text && matches!(kind, BatchKind::Atlas { .. }) == atlas
+                })
+                .map(|(_, _, instance)| *instance)
+                .collect::<Vec<_>>();
+            items.sort_by(|a, b| a.position[0].total_cmp(&b.position[0]));
+            items
+        };
+        let base_glyphs = items(&base, true);
+        let shifted_glyphs = items(&shifted, true);
+        assert_eq!(base_glyphs.len(), 2);
+        assert_eq!(shifted_glyphs.len(), 2);
+        assert_eq!(
+            shifted_glyphs[0].position[0],
+            base_glyphs[0].position[0] + offset
+        );
+        assert_eq!(
+            shifted_glyphs[1].position[0] - shifted_glyphs[0].position[0],
+            width
+        );
+        let base_art = items(&base, false);
+        let shifted_art = items(&shifted, false);
+        assert_eq!(base_art.len(), 2);
+        assert_eq!(shifted_art.len(), 2);
+        assert_eq!(shifted_art[0].position[0], 2.0 * width);
+        assert_eq!(shifted_art[0].size[0], width);
+        assert_eq!(shifted_art[1].position[0], 3.0 * width);
+        assert_eq!(shifted_art[1].size[0], width);
+
+        let wide = |cache: &mut GlyphCache| {
+            let state = state_for("界");
+            build_pane_geometry(
+                cache,
+                &state,
+                &ColorConfig::default(),
+                false,
+                &mut Vec::new(),
+                1.0,
+                false,
+            )
+            .unwrap()
+        };
+        let base = wide(&mut plain);
+        let shifted = wide(&mut adjusted);
+        let position = |geometry: &PaneGeometry| {
+            geometry.rows[0]
+                .items
+                .iter()
+                .find_map(|(layer, kind, instance)| {
+                    (*layer == Layer::Text && matches!(kind, BatchKind::Atlas { .. }))
+                        .then_some(instance.position[0])
+                })
+        };
+        if let (Some(base_x), Some(shifted_x)) = (position(&base), position(&shifted)) {
+            assert_eq!(shifted_x, base_x + 2.0 * offset);
+        }
     }
 }

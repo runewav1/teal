@@ -317,6 +317,12 @@ pub(super) fn alignment(size: FractionalSize) -> [f32; 2] {
     [horizontal, vertical]
 }
 
+/// Pixel-snapped horizontal shift centering a glyph spanning `cells` grid
+/// columns after a cell-width adjustment.
+pub(super) fn glyph_x_offset(cell_x_offset: f32, cells: u32) -> f32 {
+    (cell_x_offset * cells as f32).round()
+}
+
 /// Clip a glyph to the cells that own its ink, preserving its atlas mapping.
 pub(super) fn clip_quad(
     position: &mut [f32; 2],
@@ -459,6 +465,17 @@ mod tests {
             quads[0].kind,
             QuadKind::Glyph(AtlasKind::Alpha, _)
         ));
+    }
+
+    #[test]
+    fn glyph_offset_follows_adjusted_width_and_span() {
+        assert_eq!(glyph_x_offset(0.0, 1), 0.0);
+        assert_eq!(glyph_x_offset(1.0, 1), 1.0);
+        assert_eq!(glyph_x_offset(1.0, 2), 2.0);
+        assert_eq!(glyph_x_offset(0.5, 1), 1.0);
+        assert_eq!(glyph_x_offset(0.5, 2), 1.0);
+        assert_eq!(glyph_x_offset(-0.5, 1), -1.0);
+        assert_eq!(glyph_x_offset(-1.5, 2), -3.0);
     }
 
     #[test]
