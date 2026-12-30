@@ -34,7 +34,7 @@ fn status(reply: &mut impl Read) -> Result<u8> {
         SEND | REUSE => Ok(byte[0]),
         NO_SPACE => bail!("insufficient space on the host"),
         BUSY => bail!("too many active transfers"),
-        STALE_VIEWER => bail!("Viewer disconnected. Reconnect to upload."),
+        STALE_VIEWER => bail!("Client disconnected. Reconnect to upload."),
         STAGING_FAILED => bail!("host could not stage files"),
         DELIVERY_FAILED => bail!("terminal did not confirm delivery"),
         CHANGED => bail!("file changed during upload"),

@@ -354,7 +354,7 @@ fn redirected_cli_text_is_complete_and_line_terminated() {
         &["+version"],
         &["+ssh", "--help"],
         &["+ssh", "--devices", "--help"],
-        &["+device", "--help"],
+        &["+ssh", "--devices", "keys", "create", "--help"],
         &["+show-config", "--default"],
     ] {
         let output = Command::new(TEAL)
@@ -376,13 +376,197 @@ fn remote_help_keeps_device_commands_under_ssh() {
     let ssh = help(&["+ssh", "-h"]);
     assert_eq!(ssh, help(&["+ssh"]));
     assert!(ssh.contains("--devices --help"));
-    let devices = help(&["+ssh", "--devices", "-h"]);
-    assert_eq!(devices, help(&["+device", "--help"]));
+    let devices = help(&["+ssh", "--devices", "--help"]);
+    assert_eq!(devices, help(&["+ssh", "--devices", "-h"]));
     assert!(devices.contains("revoke <id>"));
+    assert!(devices.contains("keys create <name>"));
+    assert!(devices.contains("On the client:"));
+    assert!(devices.contains("reset <id|host>"));
+    assert!(devices.contains("--offline"));
+    assert!(!devices.contains("viewer"));
+    assert!(!devices.contains("delete-key"));
+    assert!(!devices.contains("  create <name>"));
     assert!(!ssh.contains("revoke"));
-    let create = help(&["+ssh", "--devices", "create", "-h"]);
+    let create = help(&["+ssh", "--devices", "keys", "create", "-h"]);
     assert!(create.contains("--init-parent"));
+    assert!(create.contains("<parent-hex> <handle-hex>"));
     assert!(!devices.contains("--init-parent"));
+}
+
+#[test]
+fn device_commands_explain_missing_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    for command in [
+        "show",
+        "connect",
+        "logout",
+        "forget",
+        "reset",
+        "check",
+        "suspend",
+        "resume",
+        "revoke",
+        "keys show",
+        "keys create",
+        "keys delete",
+    ] {
+        let output = isolated_command(home.path(), &["+ssh", "--devices"])
+            .args(command.split_whitespace())
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(
+            message.contains(&format!("usage: teal +ssh --devices {command} ")),
+            "{message}"
+        );
+        assert!(message.contains('<'), "{message}");
+    }
+}
+
+#[test]
+fn saved_hosts_can_be_listed_and_forgotten_without_tpm_or_service() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = isolated_command(home.path(), &["+ssh", "--devices"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(run(&["--offline", "--json"]).trim(), "[]");
+    let dir = home
+        .path()
+        .join(if cfg!(windows) { ".teal" } else { "teal" })
+        .join("remote/devices");
+    let id = "a1b2c3d4000000000000000000000000";
+    let key = sshake::Identity::generate().unwrap();
+    let host = sshake::Identity::generate().unwrap();
+    let record = serde_json::json!({
+        "state":"enrolled", "name":"mango", "key":"mango", "id":id,
+        "account":"alice", "user":"alice", "hostname":"mango", "alias":"mango",
+        "address":"127.0.0.1:4443", "certificate":key.peer().as_der(), "server":host.peer().as_der()
+    });
+    let file = dir.join("profile-mango.json");
+    let mut invalid = record.clone();
+    invalid["key"] = "host".into();
+    std::fs::write(&file, invalid.to_string()).unwrap();
+    let rejected = isolated_command(home.path(), &["+ssh", "--devices", "forget", "mango"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid.to_string());
+    std::fs::write(&file, record.to_string()).unwrap();
+    let table = run(&["--offline", "--hosts"]);
+    assert!(
+        table.contains("a1b2c3d4  host    unknown     alice@mango"),
+        "{table}"
+    );
+    let json = run(&["list", "--hosts", "--offline", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["type"], "host");
+    assert_eq!(
+        rows[0]["key"],
+        data_encoding::HEXLOWER.encode(&key.peer().key_fingerprint().unwrap())
+    );
+    assert!(rows[0].get("certificate").is_none());
+    run(&["forget", "alice@mango"]);
+    assert!(!file.exists());
+    let mut rotated = record;
+    let replacement = format!("mango.{}", "ab".repeat(16));
+    rotated["key"] = replacement.clone().into();
+    std::fs::write(&file, rotated.to_string()).unwrap();
+    run(&["forget", "A1B2"]);
+    assert_eq!(run(&["--offline", "--hosts", "--json"]).trim(), "[]");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"state":"unused","key":replacement})
+    );
+}
+
+#[test]
+fn device_alias_is_rejected() {
+    for args in [
+        &["+device"][..],
+        &["+device", "--help"],
+        &["+device", "-h"],
+        &["+device", "connect", "home"],
+    ] {
+        let output = Command::new(TEAL).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("unknown command `+device`"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn device_help_covers_every_subcommand() {
+    for (args, expected) in [
+        (&["+ssh", "--devices", "list", "-h"][..], "--offline"),
+        (&["+ssh", "--devices", "show", "-h"], "--json"),
+        (&["+ssh", "--devices", "host", "-h"], "[ip:port]"),
+        (&["+ssh", "--devices", "serve", "-h"], "[ip:port]"),
+        (&["+ssh", "--devices", "stop", "-h"], "Stop the local"),
+        (
+            &["+ssh", "--devices", "check", "host", "-h"],
+            "local listener",
+        ),
+        (
+            &["+ssh", "--devices", "check", "laptop", "-h"],
+            "without opening a shell",
+        ),
+        (&["+ssh", "--devices", "suspend", "-h"], "suspend <id>"),
+        (&["+ssh", "--devices", "resume", "-h"], "resume <id>"),
+        (&["+ssh", "--devices", "revoke", "-h"], "revoke <id>"),
+        (
+            &["+ssh", "--devices", "connect", "-h"],
+            "connect <id|host> [--id <name>]",
+        ),
+        (&["+ssh", "--devices", "logout", "-h"], "logout <id|host>"),
+        (
+            &["+ssh", "--devices", "forget", "-h"],
+            "forget <id|host> [--delete-key --confirm]",
+        ),
+        (
+            &["+ssh", "--devices", "reset", "-h"],
+            "reset <id|host> [--confirm]",
+        ),
+        (
+            &["+ssh", "--devices", "keys", "-h"],
+            "Manage local TPM keys",
+        ),
+        (
+            &["+ssh", "--devices", "keys", "list", "-h"],
+            "keys [list] [--json]",
+        ),
+        (
+            &["+ssh", "--devices", "keys", "show", "-h"],
+            "keys show <id> [--json]",
+        ),
+        (
+            &["+ssh", "--devices", "keys", "create", "-h"],
+            "keys create <name> <parent-hex> <handle-hex>",
+        ),
+        (
+            &["+ssh", "--devices", "keys", "delete", "-h"],
+            "keys delete <id> --confirm",
+        ),
+    ] {
+        let text = stdout(args);
+        assert!(
+            text.contains("Usage: teal +ssh --devices"),
+            "{args:?}: {text}"
+        );
+        assert!(text.contains(expected), "{args:?}: {text}");
+    }
 }
 
 #[test]

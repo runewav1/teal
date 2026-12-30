@@ -574,16 +574,10 @@ impl Session {
         if let [program, action, args @ ..] = argv.as_slice()
             && (program.eq_ignore_ascii_case("teal")
                 || (cfg!(windows) && program.eq_ignore_ascii_case("teal.exe")))
-            && (action == "+ssh"
-                || (action == "+device" && args.first().is_some_and(|s| s == "connect")))
+            && action == "+ssh"
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let (target, id) = if action == "+device" {
-                let (host, id) = crate::cli::remote_target(&args[1..])?;
-                (crate::remote::Target::Device(host.into()), id)
-            } else {
-                crate::cli::ssh::profile(&args, config)?
-            };
+            let (target, id) = crate::cli::ssh::profile(&args, config)?;
             let mut session =
                 Self::attach_remote(&target, id.into(), proxy, config, None, grid, None)?;
             session.profile = Some(profile);

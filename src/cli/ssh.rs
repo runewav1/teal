@@ -68,6 +68,9 @@ pub(crate) fn profile(
     args: &[&str],
     config: &Config,
 ) -> Result<(Target, Option<crate::attachment::SessionName>)> {
+    if let ["--devices", "connect", rest @ ..] = args {
+        return super::device::connection(rest);
+    }
     let (RemoteCommand::Attach { host, id }, auth) = parse(args, config)? else {
         bail!("expected a remote attachment")
     };

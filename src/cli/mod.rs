@@ -71,8 +71,6 @@ pub enum Action {
     Api,
     /// Attach a GUI to a remote Teal service over SSH.
     Ssh,
-    /// Compatibility spelling for `+ssh --devices`.
-    Device,
     /// Manage the SSH terminfo cache.
     SshCache,
     /// Edit the configuration file in the configured editor.
@@ -110,7 +108,6 @@ impl Action {
         Self::ListColors,
         Self::Api,
         Self::Ssh,
-        Self::Device,
         Self::SshCache,
         Self::EditConfig,
         Self::ShowConfig,
@@ -137,7 +134,6 @@ impl Action {
             Self::ListColors => "list-colors",
             Self::Api => "api",
             Self::Ssh => "ssh",
-            Self::Device => "device",
             Self::SshCache => "ssh-cache",
             Self::EditConfig => "edit-config",
             Self::ShowConfig => "show-config",
@@ -173,7 +169,6 @@ impl Action {
             Self::ListColors => "List X11 named colors",
             Self::Api => "Query local data or control a running instance",
             Self::Ssh => "Connect to a host or manage sessions and devices",
-            Self::Device => "Manage automatic enrollment and TPM devices",
             Self::SshCache => "Manage the SSH terminfo cache",
             Self::EditConfig => "Open the configuration file in an editor",
             Self::ShowConfig => "Show settings that differ from the defaults",
@@ -245,17 +240,22 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
             (child, rest)
         }
     };
-    let (action, args) = match (action, args) {
-        (Action::Ssh, ["--devices", rest @ ..]) => (Action::Device, rest),
-        other => other,
-    };
+    if matches!(action, Action::Ssh)
+        && let ["--devices", rest @ ..] = args
+    {
+        return if help {
+            help::run_device(rest)
+        } else {
+            device::run(rest)
+        };
+    }
     if help {
-        return help::run(action, args);
+        return help::run(action);
     }
 
     match action {
         Action::Version => version::run(args),
-        Action::Help | Action::Config | Action::List => help::run(action, args),
+        Action::Help | Action::Config | Action::List => help::run(action),
         Action::ListFonts => list_fonts::run(args),
         Action::ListKeybinds => list_keybinds::run(args),
         Action::ListThemes => list_themes::run(args),
@@ -267,8 +267,7 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
         Action::ShowConfig => show_config::run(args),
         Action::ExplainConfig => explain_config::run(args),
         Action::ValidateConfig => validate_config::run(args),
-        Action::Device => device::run(args),
-        Action::Ssh if args.is_empty() => help::run(action, args),
+        Action::Ssh if args.is_empty() => help::run(action),
         Action::Ssh => {
             let config = crate::config::Config::load();
             let (command, auth) = ssh::parse(args, &config)?;

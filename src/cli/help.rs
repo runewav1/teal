@@ -6,6 +6,8 @@ use anyhow::Result;
 
 use super::{Action, style::Style};
 
+mod device;
+
 pub(super) const HELP_ACTIONS: &[Action] = &[
     Action::Help,
     Action::Version,
@@ -16,9 +18,19 @@ pub(super) const HELP_ACTIONS: &[Action] = &[
     Action::Quit,
 ];
 
-pub(super) fn run(action: Action, args: &[&str]) -> Result<u8> {
-    print!("{}", render(action, args, Style::stdout()));
+pub(super) fn run(action: Action) -> Result<u8> {
+    print!("{}", render(action, Style::stdout()));
     Ok(0)
+}
+
+pub(super) fn run_device(args: &[&str]) -> Result<u8> {
+    print!("{}", render_device(args, Style::stdout()));
+    Ok(0)
+}
+
+/// Concise `usage:` lines for `teal +ssh --devices` arguments.
+pub(super) fn device_usage(args: &[&str]) -> String {
+    device::usage(args)
 }
 
 struct Help {
@@ -63,7 +75,7 @@ impl Help {
     }
 }
 
-fn render(action: Action, args: &[&str], style: Style) -> String {
+fn render(action: Action, style: Style) -> String {
     let mut h = Help {
         out: String::new(),
         style,
@@ -164,7 +176,7 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             ]);
         }
         Action::Ssh => {
-            h.usage("+ssh <host> [options]\n+ssh --devices [command]");
+            h.usage("+ssh <host> [options]\n+ssh --devices [command] [options]");
             h.section("Connect:");
             h.row("--id <name>", "Open or resume a named session");
             h.annotated(
@@ -178,11 +190,10 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
             h.row("--kill <name>", "End one session, or use '*' to end all");
             h.row("--stop", "Stop the remote service and end all sessions");
             h.section("Devices:");
-            h.row("--devices", "List devices enrolled on this machine");
+            h.row("--devices", "List saved hosts and enrolled clients");
             h.row("--devices --help", "Show host setup and device commands");
             h.examples(&["+ssh home", "+ssh ada@lab --id work"]);
         }
-        Action::Device => device(&mut h, args.first().copied()),
         Action::Quit => {
             h.usage("+quit --no-persist [--pid <pid>]");
             h.section("Options:");
@@ -208,69 +219,63 @@ fn render(action: Action, args: &[&str], style: Style) -> String {
     h.out
 }
 
-fn device(h: &mut Help, command: Option<&str>) {
-    match command {
-        Some("create") => {
-            h.usage("+ssh --devices create <name> [--init-parent]\n+ssh --devices create <name> <parent-hex> <handle-hex>");
-            h.section("Options:");
-            h.annotated(
-                "--init-parent",
-                "Initialize the TPM storage parent",
-                "(Linux)",
-            );
-        }
-        Some("delete-key") => {
-            h.usage("+ssh --devices delete-key <name> --confirm");
-            h.text("Permanently delete a TPM key. Forget its profile first.");
-        }
-        Some("connect") => {
-            h.usage("+ssh --devices connect <host> [--id <name>]");
-            h.text("Connect using a saved device profile.");
-        }
-        _ => {
-            h.usage("+ssh --devices [command] [--json]");
-            h.section("Output:");
-            h.row("--json", "Print list or check results as JSON");
-            h.section("On the host:");
-            h.annotated(
-                "host [ip:port]",
-                "Listen in the background",
-                "(default port: 4443)",
-            );
-            h.row("serve [ip:port]", "Listen in the foreground");
-            h.row("check host", "Show the listener address");
-            h.annotated("list", "List enrolled devices", "(default)");
-            h.row("suspend <id>", "Disconnect a device and block login");
-            h.row("resume <id>", "Allow the device to log in again");
-            h.row("revoke <id>", "Permanently remove the enrollment");
-            h.row("stop", "Stop the entire local service");
-            h.section("On the viewer:");
-            h.row("connect <host>", "Connect using a saved device profile");
-            h.row("check <host>", "Test device login without opening a shell");
-            h.row("logout <host>", "Disconnect this app's panes from the host");
-            h.row("forget <host>", "Remove the local profile and keep its key");
-            h.section("TPM keys:");
-            h.annotated(
-                "create <name>",
-                "Create a key manually",
-                "(see create --help)",
-            );
-            h.row(
-                "delete-key <name>",
-                "Permanently delete a key (requires --confirm)",
-            );
-            h.note("<id> accepts a unique prefix of at least 4 hex digits.");
-        }
-    }
+fn render_device(args: &[&str], style: Style) -> String {
+    let mut h = Help {
+        out: String::new(),
+        style,
+    };
+    device::render(&mut h, args);
+    h.out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const DEVICE_PAGES: &[&[&str]] = &[
+        &[],
+        &["list"],
+        &["show"],
+        &["host"],
+        &["serve"],
+        &["stop"],
+        &["check"],
+        &["check", "host"],
+        &["check", "device"],
+        &["suspend"],
+        &["resume"],
+        &["revoke"],
+        &["connect"],
+        &["logout"],
+        &["forget"],
+        &["reset"],
+        &["keys"],
+        &["keys", "list"],
+        &["keys", "show"],
+        &["keys", "create"],
+        &["keys", "delete"],
+    ];
+
+    fn check_layout(plain: &str, styled: &str) {
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.ends_with('\n') && !plain.ends_with("\n\n"));
+        assert!(
+            plain
+                .lines()
+                .all(|line| line.len() < 80 && line.trim_end() == line),
+            "{plain}"
+        );
+        assert!(styled.contains("\x1b[1mUsage:\x1b[0m"));
+        let stripped = styled
+            .replace("\x1b[1m", "")
+            .replace("\x1b[2m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(stripped, plain);
+    }
+
     #[test]
     fn lists_only_public_actions() {
-        let text = render(Action::Help, &[], Style::plain());
+        let text = render(Action::Help, Style::plain());
         for &action in Action::ALL {
             assert_eq!(
                 text.contains(&format!("+{}", action.name())),
@@ -279,41 +284,55 @@ mod tests {
         }
         assert!(text.contains("Usage: teal [+command] [options]"));
         assert!(text.contains("  +ssh"));
+        assert!(!text.contains("+device"));
     }
 
     #[test]
     fn styling_preserves_plain_layout() {
-        let check = |action, args: &[&str]| {
-            let plain = render(action, args, Style::plain());
-            let styled = render(action, args, Style::forced());
-            assert!(!plain.contains('\x1b'));
-            assert!(plain.ends_with('\n') && !plain.ends_with("\n\n"));
-            assert!(
-                plain
-                    .lines()
-                    .all(|line| line.len() < 80 && line.trim_end() == line),
-                "{plain}"
-            );
-            assert!(styled.contains("\x1b[1mUsage:\x1b[0m"));
-            let stripped = styled
-                .replace("\x1b[1m", "")
-                .replace("\x1b[2m", "")
-                .replace("\x1b[0m", "");
-            assert_eq!(stripped, plain);
-        };
         for &action in Action::ALL {
-            check(action, &[]);
+            check_layout(
+                &render(action, Style::plain()),
+                &render(action, Style::forced()),
+            );
         }
-        for command in ["create", "connect", "delete-key"] {
-            check(Action::Device, &[command]);
+        for args in DEVICE_PAGES {
+            check_layout(
+                &render_device(args, Style::plain()),
+                &render_device(args, Style::forced()),
+            );
         }
     }
 
     #[test]
     fn hints_are_dim_but_consequences_stay_visible() {
-        let text = render(Action::Device, &[], Style::forced());
-        assert!(text.contains("List enrolled devices \x1b[2m(default)\x1b[0m"));
+        let text = render_device(&[], Style::forced());
+        assert!(text.contains("List saved hosts and enrolled clients \x1b[2m(default)\x1b[0m"));
+        assert!(text.contains("On the client:"));
+        assert!(!text.contains("viewer"));
         assert!(text.contains("\x1b[1mrevoke <id>\x1b[0m"));
         assert!(text.contains("  Permanently remove the enrollment\n"));
+    }
+
+    #[test]
+    fn device_usage_matches_help_signatures() {
+        assert_eq!(
+            device_usage(&["suspend"]),
+            "usage: teal +ssh --devices suspend <id>"
+        );
+        assert_eq!(
+            device_usage(&["--devices", "check"]),
+            "usage: teal +ssh --devices check host [--json]\n\
+             usage: teal +ssh --devices check <id|host> [--json]"
+        );
+        assert_eq!(
+            device_usage(&["keys", "create", "work"]),
+            "usage: teal +ssh --devices keys create <name> [--init-parent]\n\
+             usage: teal +ssh --devices keys create <name> <parent-hex> <handle-hex>"
+        );
+        for args in DEVICE_PAGES {
+            let usage = device_usage(args);
+            assert!(usage.starts_with("usage: teal +ssh --devices "), "{args:?}");
+            assert!(!usage.ends_with('\n'), "{args:?}");
+        }
     }
 }

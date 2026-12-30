@@ -1,253 +1,145 @@
-use std::fmt::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::Write;
 
 use anyhow::{Context, Result, bail, ensure};
-use data_encoding::HEXLOWER;
-use serde::Serialize;
 
-use super::output::Format;
+use super::{help::device_usage, output::Format};
 use crate::remote::{Target, device};
 
+mod inventory;
+mod keys;
+mod listener;
+
+pub(super) fn connection(
+    args: &[&str],
+) -> Result<(Target, Option<crate::attachment::SessionName>)> {
+    let (name, id) = super::remote_target(args)
+        .map_err(|_| anyhow::anyhow!("{}", device_usage(&["connect"])))?;
+    Ok((Target::Device(inventory::host(name)?.name), id))
+}
+
 pub(super) fn run(args: &[&str]) -> Result<u8> {
-    match args {
-        [] | ["list"] => request(&["list"])?,
-        ["--json"] | ["list", "--json"] | ["--json", "list"] => request(&["list-json"])?,
-        ["check"] | ["check", "--json"] | ["--json", "check"] => {
-            bail!("usage: teal +ssh --devices check <host> [--json]")
+    if let ["connect", rest @ ..] = args {
+        let (target, id) = connection(rest)?;
+        super::attach(target, id)?;
+        return Ok(0);
+    }
+    let mut words = args.to_vec();
+    words.retain(|arg| *arg != "--json");
+    let json = words.len() < args.len();
+    ensure!(args.len() - words.len() <= 1, "{}", device_usage(&words));
+    let format = if json { Format::Json } else { Format::Text };
+    match words.as_slice() {
+        ["logout" | "forget" | "reset" | "host" | "serve", target, ..]
+            if target.starts_with('-') =>
+        {
+            bail!("{}", device_usage(&words))
         }
-        ["check", name] => check(name, Format::Text)?,
-        ["check", name, "--json"] | ["check", "--json", name] | ["--json", "check", name] => {
-            check(name, Format::Json)?
+        ["keys", rest @ ..] => keys::run(rest, format)?,
+        ["check", "host"] => {
+            let address = listener::running()?.context("device listener is not running")?;
+            format.print(
+                &serde_json::json!({"address":address,"status":"listening"}),
+                |_| format!("host ({address}): listening"),
+            )?;
         }
-        ["create", name, handles @ ..] => {
-            let id = device::create(name, handles)?;
-            println!("{name} {}", HEXLOWER.encode(id.as_bytes()));
+        [op @ ("check" | "show"), name] if !name.starts_with('-') => {
+            inventory::show(name, *op == "check", format)?
         }
-        ["host", options @ ..] => host(options)?,
-        ["serve", options @ ..] => {
-            let address = bind_address(options)?;
-            device::prepare_host()?;
-            eprintln!("Listening on {address} (TCP and UDP)");
-            super::service::run_owner(Some(address))?;
+        ["list", options @ ..] => inventory::list(options, format)?,
+        [] | ["--hosts" | "--clients" | "--offline", ..] => inventory::list(&words, format)?,
+        _ if json => bail!("{}", device_usage(&words)),
+        [op @ ("host" | "serve"), options @ ..] if options.len() <= 1 => {
+            listener::start(options, *op == "serve")?
         }
-        ["suspend" | "resume" | "revoke", _] => {
-            request(args)?;
+        [op @ ("suspend" | "resume" | "revoke"), id] if valid_id(id) && id.len() <= 32 => {
+            crate::control::request_service(&format!("device\n{op} {id}"))?
+                .context("service is not running")?;
         }
         ["stop"] => {
             crate::control::request_service("device\nstop")?.context("service is not running")?;
         }
-        ["connect", rest @ ..] => {
-            let (name, id) = super::remote_target(rest)?;
-            super::attach(Target::Device(device::profile_name(name)?), id)?;
-        }
         ["logout", name] => {
-            let name = device::profile_name(name)?;
-            crate::control::request(None, &format!("device-logout\n{name}"))?;
+            let profile = inventory::host(name)?;
+            crate::control::request_or_resident(None, &format!("device-logout\n{}", profile.name))?;
         }
-        ["forget", name] => device::forget(&device::profile_name(name)?)?,
-        ["delete-key", "host", "--confirm"] => device::delete("host")?,
-        ["delete-key", name, "--confirm"] => device::delete(&device::profile_name(name)?)?,
-        [op @ ("suspend" | "resume" | "revoke")] => bail!("usage: teal +ssh --devices {op} <id>"),
-        ["delete-key", _] => bail!("deleting a key is permanent. Add --confirm to continue."),
-        _ => bail!("invalid device command. Run `teal +ssh --devices --help` for usage."),
+        ["forget", name] => device::forget(&inventory::host(name)?, false)?,
+        ["forget", name, "--delete-key", "--confirm"] => {
+            device::forget(&inventory::host(name)?, true)?
+        }
+        ["reset", name] | ["reset", name, "--confirm"] => {
+            let profile = inventory::host(name)?;
+            if words.len() == 2 {
+                eprint!(
+                    "Replace the local key for {}@{} ({}) and enroll again? [y/N] ",
+                    profile.account, profile.alias, profile.address
+                );
+                std::io::stderr().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                ensure!(
+                    matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y"),
+                    "reset cancelled"
+                );
+            }
+            profile.reset()?;
+            super::attach(Target::Device(profile.name), None)?;
+        }
+        _ => bail!("{}", device_usage(args)),
     }
     Ok(0)
 }
 
-#[derive(Serialize)]
-struct Check<'a> {
-    name: &'a str,
-    address: SocketAddr,
-    status: &'static str,
+fn valid_id(value: &str) -> bool {
+    value.len() >= 4 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn check(name: &str, format: Format) -> Result<()> {
-    let (address, status) = if name == "host" {
-        (
-            running()?.context("device listener is not running")?,
-            "listening",
+fn matches_id(id: &str, selector: &str) -> bool {
+    valid_id(selector)
+        && id
+            .get(..selector.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(selector))
+}
+
+fn unique<T>(mut matches: impl Iterator<Item = T>, kind: &str, selector: &str) -> Result<T> {
+    let result = matches.next().with_context(|| {
+        format!(
+            "unknown {kind} `{selector}`; run `teal +ssh --devices{}`",
+            if kind == "key" { " keys" } else { "" }
         )
+    })?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous {kind} `{selector}`; use a longer ID"
+    );
+    Ok(result)
+}
+
+fn width<'a>(ids: impl Iterator<Item = &'a str>) -> usize {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable();
+    if ids
+        .windows(2)
+        .any(|pair| pair[0].get(..8) == pair[1].get(..8))
+    {
+        ids.first().map_or(8, |id| id.len())
     } else {
-        (device::check(&device::profile_name(name)?)?, "connected")
-    };
-    let result = Check {
-        name,
-        address,
-        status,
-    };
-    format.print(&result, |r| {
-        format!("{} ({}): {}", r.name, r.address, r.status)
-    })
-}
-
-/// The registry returns full IDs in ascending order, so collisions are adjacent.
-pub(super) fn list(rows: &[device::DeviceInfo], format: Format) -> Result<String> {
-    format.render(rows, |rows| {
-        const SHORT: usize = 8;
-        let Some(first) = rows.first() else {
-            return String::new();
-        };
-        let collision = rows
-            .windows(2)
-            .any(|pair| pair[0].id[..SHORT] == pair[1].id[..SHORT]);
-        let width = if collision { first.id.len() } else { SHORT };
-        let mut table = format!("{:<width$}  {:<9}  USER@HOST\n", "ID", "STATUS");
-        for row in rows {
-            let host = row.hostname.as_deref().unwrap_or("?");
-            let _ = writeln!(
-                table,
-                "{}  {:<9}  {}@{host}",
-                &row.id[..width],
-                row.status,
-                row.account
-            );
-        }
-        table
-    })
-}
-
-fn bind_address(options: &[&str]) -> Result<SocketAddr> {
-    match options {
-        [address] => {
-            let address: SocketAddr = address.parse().context("expected IP:PORT")?;
-            ensure!(
-                !address.ip().is_unspecified()
-                    && !address.ip().is_multicast()
-                    && address.port() != 0,
-                "specify a local unicast IP and a nonzero port"
-            );
-            Ok(address)
-        }
-        [] => {
-            if let Some(ip) = routed_ipv4() {
-                return Ok(SocketAddr::new(ip.into(), device::DEFAULT_PORT));
-            }
-            let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
-                .into_iter()
-                .filter(|interface| interface.is_oper_up())
-                .filter_map(|interface| match interface.ip() {
-                    IpAddr::V4(ip) if lan_ip(ip) => Some((
-                        SocketAddr::new(ip.into(), device::DEFAULT_PORT),
-                        interface.name,
-                    )),
-                    _ => None,
-                })
-                .collect();
-            addresses.sort_unstable_by_key(|(address, _)| *address);
-            addresses.dedup_by_key(|(address, _)| *address);
-            match addresses.as_slice() {
-                [(only, _)] => Ok(*only),
-                [] => bail!("no LAN IPv4 interface found; specify IP:PORT"),
-                _ => {
-                    let choices = addresses
-                        .iter()
-                        .map(|(addr, name)| format!("{name}={addr}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    bail!(
-                        "multiple IPv4 interfaces; choose one with teal +ssh --devices host IP:PORT: {choices}"
-                    )
-                }
-            }
-        }
-        _ => bail!("expected an optional IP:PORT"),
+        8
     }
 }
 
-fn routed_ipv4() -> Option<Ipv4Addr> {
-    // UDP connect only asks the OS which source address it would route.
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if lan_ip(ip) => Some(ip),
-        _ => None,
-    }
-}
-
-fn lan_ip(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
-}
-
-fn running() -> Result<Option<SocketAddr>> {
-    crate::control::request_service("device\naddress")?
-        .filter(|reply| !reply.is_empty())
-        .map(|reply| reply.parse().context("invalid listener address"))
-        .transpose()
-}
-
-fn host(options: &[&str]) -> Result<()> {
-    let address = if let Some(address) = running()? {
-        ensure!(
-            options.is_empty() || bind_address(options)? == address,
-            "already listening on {address}"
-        );
-        address
-    } else {
-        let address = bind_address(options)?;
-        device::prepare_host()?;
-        super::service::start()?;
-        crate::control::request_service(&format!("device\nlisten {address}"))?
-            .context("service exited during startup")?;
-        address
-    };
-    eprintln!("Listening on {address} (TCP and UDP)");
-    Ok(())
-}
-
-fn request(args: &[&str]) -> Result<()> {
-    let command = format!("device\n{}", args.join(" "));
-    let response = crate::control::request_service(&command)?.context("service is not running")?;
-    if !response.is_empty() {
-        println!("{}", response.trim_end());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_output_keeps_full_ids_in_json_and_on_collision() -> Result<()> {
-        let row = |id: &str| device::DeviceInfo {
-            id: id.into(),
-            status: "active",
-            account: "owner".into(),
-            hostname: Some("pc".into()),
-        };
-        let first = "01234567000000000000000000000000";
-        let second = "0123456789abcdef0123456789abcdef";
-        let mut rows = [row(first), row(second)];
-        assert_eq!(list(&[], Format::Json)?, "[]");
-        assert!(list(&[], Format::Text)?.is_empty());
-        let one = list(&rows[..1], Format::Text)?;
-        assert_eq!(
-            one,
-            "ID        STATUS     USER@HOST\n01234567  active     owner@pc\n"
-        );
-        let both = list(&rows, Format::Text)?;
-        assert!(both.contains(first) && both.contains(second));
-        let json: serde_json::Value = serde_json::from_str(&list(&rows[..1], Format::Json)?)?;
-        assert_eq!(
-            json,
-            serde_json::json!([{
-                "id": first, "status": "active", "account": "owner", "hostname": "pc"
-            }])
-        );
-        rows[0].hostname = None;
-        assert!(list(&rows, Format::Text)?.contains("owner@?"));
-        let json: serde_json::Value = serde_json::from_str(&list(&rows, Format::Json)?)?;
-        assert_eq!(json[0].get("hostname"), Some(&serde_json::Value::Null));
-        Ok(())
-    }
-
-    #[test]
-    fn listener_requires_a_concrete_address() {
-        assert!(bind_address(&["0.0.0.0:4443"]).is_err());
-        assert!(bind_address(&["127.0.0.1:0"]).is_err());
-    }
+#[test]
+fn ids_must_be_unique_across_rows() {
+    let ids = ["abcd12340000", "ffff00000000", "abcd12341111"];
+    assert_eq!(width(ids.into_iter()), 12);
+    assert_eq!(width(ids[..2].iter().copied()), 8);
+    assert!(!matches_id(ids[0], "abc"));
+    assert!(matches_id(ids[0], "ABCD"));
+    assert!(
+        unique(
+            ids.iter().filter(|id| matches_id(id, "abcd")),
+            "device",
+            "abcd"
+        )
+        .is_err()
+    );
 }

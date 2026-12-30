@@ -138,7 +138,7 @@ pub(super) fn resolve(panes: &Panes, selection: Selection) -> Result<Option<PtyI
                 panes
                     .get(&handle.id)
                     .is_some_and(|pane| pane.resume == Some(handle)),
-                "the remote PTY exited or another viewer took over"
+                "the remote PTY exited or another client took over"
             );
             Ok(Some(handle.id))
         }
