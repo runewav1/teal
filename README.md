@@ -9,7 +9,7 @@ A fast, cross-platform, feature-rich, GPU accelerated terminal.
 
 Teal is designed to be pretty configurable and customizable.
 It has little to no graphical user interface components (yet),
-*on purpose* (see [[#Action Terminals]] in features), but is fast, resource efficient,
+*on purpose* (see [Action Terminals](#action-terminals) in features), but is fast, resource efficient,
 and malleable. 
 
 ### Configuration 
@@ -26,7 +26,7 @@ that directory across all platforms are (and likely will be) the same.
 The main config file is in TOML (config.toml) and uses a rather
 intuitive approach. Profiles use a simple key-value structure.
 
-Themes are Ghostty compatible, which means you can install any Ghostty
+Themes are [Ghostty](https://github.com/ghostty-org/ghostty) compatible, which means you can install any Ghostty
 theme and use it directly. We don't currently extend the ability of
 Teal's theme manifests, or guarantee complete compatibility coverage
 with Ghostty's themes.
@@ -58,7 +58,7 @@ features that are not really "required" (as in, a terminal is still easily consi
 terminal emulator and a *use-able* terminal emulator even if it does not support these
 features). 
 
-Kitty Image Protocol is supported, and functions reasonably correct (has not been stress
+[Kitty](https://github.com/kovidgoyal/kitty) Image Protocol is supported, and functions reasonably correct (has not been stress
 tested in various use cases interactively). 
 
 Kitty Keyboard Protocol is also supported, as is OSC 66 Text Sizing (variable size text inline). 
@@ -67,9 +67,9 @@ A native cursor trail (which will be extended to support custom trail shaders in
 which can also render the trail when moving focus across terminals. 
 
 Persistent remote shell sessions natively integrated within the terminal surface is
-currently up and running (see [[#+ssh]], which will explain the architecture and behavior), 
+currently up and running (see [+ssh](#ssh), which will explain the architecture and behavior), 
 which means you no longer need a multiplexer on remotes to double parse PTY 
-output (you might know this sort of thing from Rex, by Superlogical). It is, however,
+output (you might know this sort of thing from [Rex](https://superlogical.com/rex), by Superlogical). It is, however,
 constantly changing and updating. 
 
 Background opacity/appearance controls and focus-based dimming/opacity variability.
@@ -79,11 +79,11 @@ types. You can, for example, set up a profile for the Python REPL for quick invo
 
 Shell integration for the following shell programs (much of which is sourced from Ghostty
 and/or modified/re-implemented):
-- elvish
-- fish
-- zsh
-- bash
-- Powershell
+- [elvish](https://github.com/elves/elvish)
+- [fish](https://github.com/fish-shell/fish-shell)
+- [zsh](https://github.com/zsh-users/zsh)
+- [bash](https://github.com/bminor/bash)
+- [Powershell](https://github.com/PowerShell/PowerShell)
 
 Using this shell integration, we also get working directory inheritance (configurable)
 for terminal splits, and the future, we can even show notifications, status, etc.
@@ -98,7 +98,7 @@ else through that script), and can be used to design custom key-binds for any so
 
 A couple of such use cases, as I tend to use (since I have avoided implementing additionally
 GUI components) is creating a command palette by piping the Teal CLI's actions list
-into `fzf`, then passing the selection to be executed by Teal, based on environment
+into [`fzf`](https://github.com/junegunn/fzf), then passing the selection to be executed by Teal, based on environment
 variables that are dynamically set by the current state of the application (for example, what
 terminal is currently focused). You can execute commands, then, like splitting a pane, closing
 it, and additionally, opening other actions from there. 
@@ -111,12 +111,12 @@ which means you can use it as a popup in place of something like `nvim $(fzf)` t
 the same thing (I don't, because I already have a pretty good function for this in my shell 
 directly). 
 
-Or, render an image using `chafa`, presenting your `fastfetch`, run a specific command 
+Or, render an image using [`chafa`](https://github.com/hpjansson/chafa), presenting your [`fastfetch`](https://github.com/fastfetch-cli/fastfetch), run a specific command 
 (in the working directory of the terminal of origin), and more.
 
 ### +ssh
 
-`teal +ssh` is a sort of complex mechanism you can use in place of regular OpenSSH.
+`teal +ssh` is a sort of complex mechanism you can use in place of regular [OpenSSH](https://github.com/openssh/openssh-portable).
 Of course, as a terminal emulator Teal works perfectly fine when you use whatever else, so 
 no worries there if you want to stick with what you have.
 
@@ -156,7 +156,7 @@ pastes the path). I won't get into the details there.
 
 #### TPM and mTLS
 
-You can also use the `device`` authentication path for +ssh, which has some important
+You can also use the `device` authentication path for +ssh, which has some important
 differences; for example, it uses mTLS with hardware backing using TPM, rather than
 using `russh` for ssh based authentication. The behavior is almost exactly the same
 in practical use, with the main benefit being that we can use this secure approach to
@@ -239,19 +239,19 @@ TEAL_RUNTIME_DIR # Override the Unix runtime directory used for local sockets.
 
 ### OpenConsole
 
-As you might know, on Windows the inbox host for PTYs is sort of slow; in order to perform well (and even receive throughput to parse quickly), Teal needs OpenConsole.exe and ConPTY.dll beside it. The Scoop installation method (not published yet) would handle this, but if you're developing locally there's a nice script to drop in the necessary binaries in the release profile build directory:
+As you might know, on Windows the inbox host for PTYs is sort of slow; in order to perform well (and even receive throughput to parse quickly), Teal needs [OpenConsole.exe and ConPTY.dll](https://github.com/microsoft/terminal) beside it. The [Scoop](https://github.com/ScoopInstaller/Scoop) installation method (not published yet) would handle this, but if you're developing locally there's a nice script to drop in the necessary binaries in the release profile build directory:
 
 ```shell
 # from the repository root
 ./scripts/fetch-conpty.ps1
 ```
 
-The vendored portable-pty crate is compatible *with and without* those binaries, so if you launch the application without those binaries you might not find anything wrong unless your use case is particularly
+The vendored [portable-pty](https://github.com/wezterm/wezterm/tree/main/pty) crate is compatible *with and without* those binaries, so if you launch the application without those binaries you might not find anything wrong unless your use case is particularly
 stressful. It's suggested to use them, though. 
 
 ## Why (and Philosophy)
 
-I wouldn't say there is anything particularly wrong, bad, or slow about any of the mature terminals that exist and are available today. Kitty is great, Ghostty is great, Alacritty is very fast (I dare not speak further), and WezTerm is a very good example of a capable, extensible, malleable cross-platform terminal.
+I wouldn't say there is anything particularly wrong, bad, or slow about any of the mature terminals that exist and are available today. Kitty is great, Ghostty is great, [Alacritty](https://github.com/alacritty/alacritty) is very fast (I dare not speak further), and [WezTerm](https://github.com/wezterm/wezterm) is a very good example of a capable, extensible, malleable cross-platform terminal.
 
 But they weren't for me, and (no offense), their teams have their own vision and prioritize different
 features over others.
