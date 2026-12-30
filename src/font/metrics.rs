@@ -7,6 +7,7 @@
 use swash::FontRef;
 
 use super::FaceData;
+use crate::config::font::MetricModifier;
 
 /// Metrics extracted directly from a font face, before grid rounding.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,12 +187,56 @@ pub struct Metrics {
 
     /// Offset from the bottom of the cell to the bottom of the face box.
     pub face_y: f64,
+
+    cell_x_offset: f32,
 }
 
 impl Metrics {
     /// Compute grid metrics from a loaded face at `size_px`.
     pub fn from_face(face: &FaceData, size_px: f32) -> Option<Self> {
         Some(Self::calc(FaceMetrics::from_face(face, size_px)?))
+    }
+
+    pub(super) fn adjusted(
+        mut self,
+        cell_width: Option<MetricModifier>,
+        cell_height: Option<MetricModifier>,
+    ) -> Self {
+        if let Some(modifier) = cell_width {
+            let original = self.cell_width;
+            self.cell_width = apply_modifier(original, modifier);
+            self.cell_x_offset = (self.cell_width as f32 - original as f32) / 2.0;
+        }
+
+        if let Some(modifier) = cell_height {
+            let original = self.cell_height;
+            let adjusted = apply_modifier(original, modifier);
+            if adjusted != original {
+                let diff = f64::from(adjusted) - f64::from(original);
+                let half = diff / 2.0;
+                let top_gets_extra =
+                    self.face_y - (f64::from(original) - self.face_height) / 2.0 > 0.0;
+                let (top, bottom) = if top_gets_extra {
+                    (half.ceil(), half.floor())
+                } else {
+                    (half.floor(), half.ceil())
+                };
+
+                self.cell_height = adjusted;
+                self.cell_baseline = add_offset(self.cell_baseline, bottom).min(adjusted);
+                self.face_y += bottom;
+                self.underline_position = add_offset(self.underline_position, top).min(adjusted);
+                self.strikethrough_position =
+                    add_offset(self.strikethrough_position, top).min(adjusted);
+                self.overline_position = add_signed_offset(self.overline_position, top);
+            }
+        }
+
+        self
+    }
+
+    pub const fn cell_x_offset(&self) -> f32 {
+        self.cell_x_offset
     }
 
     /// Round face metrics to the terminal grid.
@@ -240,6 +285,142 @@ impl Metrics {
             face_width,
             face_height,
             face_y,
+            cell_x_offset: 0.0,
         }
+    }
+}
+
+// Keep extreme modifiers from producing grids that overflow surface math.
+const MAX_CELL_DIMENSION: u32 = 1024;
+
+fn apply_modifier(value: u32, modifier: MetricModifier) -> u32 {
+    let adjusted = match modifier {
+        MetricModifier::Percent(factor) => f64::from(value) * factor.max(0.0),
+        MetricModifier::Absolute(delta) => f64::from(value) + f64::from(delta),
+    };
+    if adjusted.is_nan() {
+        value
+    } else {
+        adjusted.round().clamp(1.0, f64::from(MAX_CELL_DIMENSION)) as u32
+    }
+}
+
+fn add_offset(value: u32, offset: f64) -> u32 {
+    (f64::from(value) + offset).clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+fn add_signed_offset(value: i32, offset: f64) -> i32 {
+    (f64::from(value) + offset).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face() -> FaceMetrics {
+        FaceMetrics {
+            px_per_em: 16.0,
+            cell_width: 10.0,
+            ascent: 15.0,
+            descent: -5.0,
+            line_gap: 2.0,
+            underline_position: Some(-2.0),
+            underline_thickness: Some(1.0),
+            strikethrough_position: Some(4.0),
+            strikethrough_thickness: Some(1.0),
+            cap_height: Some(10.0),
+            ex_height: Some(6.0),
+        }
+    }
+
+    #[test]
+    fn cell_width_adjusts_and_offsets_glyphs_for_centering() {
+        let base = Metrics::calc(face());
+        assert_eq!(base.cell_width, 10);
+        assert_eq!(base.cell_x_offset(), 0.0);
+
+        let wide = base.adjusted(Some(MetricModifier::Absolute(4)), None);
+        assert_eq!(wide.cell_width, 14);
+        assert_eq!(wide.cell_x_offset(), 2.0);
+
+        let percent = base.adjusted(Some(MetricModifier::Percent(1.2)), None);
+        assert_eq!(percent.cell_width, 12);
+        assert_eq!(percent.cell_x_offset(), 1.0);
+
+        let narrow = base.adjusted(Some(MetricModifier::Absolute(-3)), None);
+        assert_eq!(narrow.cell_width, 7);
+        assert_eq!(narrow.cell_x_offset(), -1.5);
+    }
+
+    #[test]
+    fn cell_height_adjusts_center_baseline_and_decorations() {
+        let base = Metrics::calc(face());
+        assert_eq!(base.cell_height, 22);
+        assert_eq!(base.cell_baseline, 6);
+
+        let tall = base.adjusted(None, Some(MetricModifier::Absolute(10)));
+        assert_eq!(tall.cell_height, 32);
+        assert_eq!(tall.cell_baseline, 11);
+        assert_eq!(tall.face_y, 5.0);
+        assert_eq!(tall.underline_position, 23);
+        assert_eq!(tall.strikethrough_position, 17);
+        assert_eq!(tall.overline_position, 5);
+        assert_eq!(tall.cursor_height, base.cell_height);
+
+        let half = base.adjusted(None, Some(MetricModifier::Percent(0.5)));
+        assert_eq!(half.cell_height, 11);
+        assert_eq!(half.cell_baseline, 1);
+        assert_eq!(half.face_y, -5.0);
+        assert_eq!(half.underline_position, 11);
+        assert_eq!(half.strikethrough_position, 6);
+        assert_eq!(half.overline_position, -6);
+    }
+
+    #[test]
+    fn odd_height_growth_puts_extra_pixel_on_the_side_baseline_needs() {
+        let mut face = face();
+        face.ascent = 14.4;
+        face.line_gap = 2.2;
+        let base = Metrics::calc(face);
+        assert_eq!(base.cell_height, 22);
+        assert_eq!(base.cell_baseline, 6);
+        assert!((base.face_y + 0.1).abs() < 1e-9);
+
+        let adjusted = base.adjusted(None, Some(MetricModifier::Absolute(1)));
+        assert_eq!(adjusted.cell_height, 23);
+        assert_eq!(adjusted.cell_baseline, 7);
+        assert!((adjusted.face_y - 0.9).abs() < 1e-9);
+        assert_eq!(adjusted.underline_position, base.underline_position);
+        assert_eq!(adjusted.strikethrough_position, base.strikethrough_position);
+        assert_eq!(adjusted.overline_position, 0);
+    }
+
+    #[test]
+    fn extreme_adjustments_stay_within_bounds() {
+        let base = Metrics::calc(face());
+
+        let minimal = base.adjusted(
+            Some(MetricModifier::Percent(0.0)),
+            Some(MetricModifier::Absolute(i32::MIN)),
+        );
+        assert_eq!(minimal.cell_width, 1);
+        assert_eq!(minimal.cell_height, 1);
+        assert_eq!(minimal.cell_x_offset(), -4.5);
+        assert!(minimal.cell_baseline <= minimal.cell_height);
+        assert!(minimal.underline_position <= minimal.cell_height);
+        assert!(minimal.strikethrough_position <= minimal.cell_height);
+
+        let large = base.adjusted(Some(MetricModifier::Absolute(i32::MAX)), None);
+        assert_eq!(large.cell_width, MAX_CELL_DIMENSION);
+
+        let huge = base.adjusted(
+            Some(MetricModifier::Percent(1e300)),
+            Some(MetricModifier::Percent(1e300)),
+        );
+        assert_eq!(huge.cell_width, MAX_CELL_DIMENSION);
+        assert_eq!(huge.cell_height, MAX_CELL_DIMENSION);
+        assert!(huge.cell_baseline <= huge.cell_height);
+        assert!(huge.underline_position <= huge.cell_height);
+        assert!(huge.strikethrough_position <= huge.cell_height);
     }
 }

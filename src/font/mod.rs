@@ -223,7 +223,8 @@ impl FontStack {
             .context("failed to read the primary font face")?;
         primary_face.apply_axes(Attributes::default(), &options.axes[0]);
         let metrics = Metrics::from_face(&primary_face, size_px)
-            .context("failed to compute metrics for the primary font face")?;
+            .context("failed to compute metrics for the primary font face")?
+            .adjusted(options.cell_width, options.cell_height);
         let mut stack = Self {
             options: options.clone(),
             variants: HashMap::new(),
@@ -354,6 +355,7 @@ impl FontStack {
         }
         Metrics::from_face(self.primary_face(), size_px.max(1.0))
             .context("failed to recompute metrics for the primary font face")
+            .map(|metrics| metrics.adjusted(self.options.cell_width, self.options.cell_height))
     }
 
     /// Change the requested pixel size and recompute the primary metrics.

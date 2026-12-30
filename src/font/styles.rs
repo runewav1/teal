@@ -1,7 +1,9 @@
 //! Resolve physical faces and variable instances before synthesizing missing styles.
 use super::{Database, FaceData, FaceId, Family, FontStack, Query, Style, Weight};
 use crate::config::codepoint_map::FontCodepointMap;
-use crate::config::font::{FontConfig, FontStyle, FontSyntheticStyle, FontVariation};
+use crate::config::font::{
+    FontConfig, FontStyle, FontSyntheticStyle, FontVariation, MetricModifier,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Attributes {
@@ -43,6 +45,8 @@ pub struct FaceOptions {
     pub(super) axes: [Vec<FontVariation>; 4],
     synthetic: FontSyntheticStyle,
     pub(super) maps: FontCodepointMap,
+    pub(super) cell_width: Option<MetricModifier>,
+    pub(super) cell_height: Option<MetricModifier>,
 }
 
 impl From<&FontConfig> for FaceOptions {
@@ -69,6 +73,8 @@ impl From<&FontConfig> for FaceOptions {
             ],
             synthetic: f.synthetic_style,
             maps: f.codepoint_map.clone(),
+            cell_width: f.adjust_cell_width,
+            cell_height: f.adjust_cell_height,
         }
     }
 }
@@ -257,6 +263,34 @@ mod tests {
         bold: false,
         italic: true,
     };
+
+    #[test]
+    fn cell_adjustments_follow_the_configured_stack_across_sizes() {
+        let mut config = crate::config::Config::default();
+        let defaults = FaceOptions::from(&config.font);
+        config.load_str(
+            "[font.adjust]\ncell_width = '-1'\ncell_height = '50%'\n",
+            None,
+        );
+        assert!(config.diagnostics().is_empty());
+        let options = FaceOptions::from(&config.font);
+        assert_ne!(options, defaults);
+
+        let mut stack = FontStack::load_configured(None, 16., false, &options).unwrap();
+        for size in [16., 24., 16.] {
+            let base = crate::font::Metrics::from_face(stack.primary_face(), size).unwrap();
+            let expected = stack.metrics_at(size).unwrap();
+            stack.set_size(size).unwrap();
+            let actual = stack.metrics();
+            assert_eq!(actual.cell_width, base.cell_width - 1);
+            assert_eq!(
+                actual.cell_height,
+                (base.cell_height as f64 * 1.5).round() as u32
+            );
+            assert_eq!(actual.cell_width, expected.cell_width);
+            assert_eq!(actual.cell_height, expected.cell_height);
+        }
+    }
 
     #[test]
     fn explicit_variable_weight_survives_shaping_and_raster_selection() {
