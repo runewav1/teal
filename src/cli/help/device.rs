@@ -4,8 +4,8 @@ use super::Help;
 
 const LIST: &str = "list [--hosts|--clients] [--offline] [--json]";
 const SHOW: &str = "show <id|host> [--json]";
-const HOST: &str = "host [ip:port]";
-const SERVE: &str = "serve [ip:port]";
+const HOST: &str = "host [ADDRESS|DEFAULT]...";
+const SERVE: &str = "serve [ADDRESS|DEFAULT]...";
 const STOP: &str = "stop";
 const CHECK_HOST: &str = "check host [--json]";
 const CHECK_TARGET: &str = "check <id|host> [--json]";
@@ -123,10 +123,16 @@ fn overview(h: &mut Help) {
         "Show a device and its certificate fingerprint",
     );
     h.section("On the host:");
-    h.row("host [ip:port]", "Listen for devices in the background");
-    h.row("serve [ip:port]", "Listen for devices in the foreground");
+    h.row(
+        "host [ADDRESS|DEFAULT]...",
+        "Listen for devices in the background",
+    );
+    h.row(
+        "serve [ADDRESS|DEFAULT]...",
+        "Listen for devices in the foreground",
+    );
     h.row("stop", "Stop the local listener and service");
-    h.row("check host", "Check the local listener");
+    h.row("check host", "Check the local listener addresses");
     h.row("suspend <id>", "Disconnect a device and block login");
     h.row("resume <id>", "Allow the device to log in again");
     h.row("revoke <id>", "Permanently remove the enrollment");
@@ -182,13 +188,20 @@ fn show(h: &mut Help) {
 fn host(h: &mut Help) {
     h.usage(&command(HOST));
     h.text("Listen for device enrollments and logins in the background.");
-    h.note("Defaults to a LAN IPv4 address and port 4443.");
+    h.note(
+        "ADDRESS is IP[:PORT] (port defaults to 4443) or DEFAULT.\n\
+         Bare `host` uses DEFAULT. Repeated host calls add listeners.\n\
+         Tokens may mix DEFAULT and explicit addresses.",
+    );
 }
 
 fn serve(h: &mut Help) {
     h.usage(&command(SERVE));
     h.text("Listen for device enrollments and logins in the foreground.");
-    h.note("Defaults to a LAN IPv4 address and port 4443.");
+    h.note(
+        "ADDRESS is IP[:PORT] (port defaults to 4443) or DEFAULT.\n\
+         Bare `serve` uses DEFAULT. Tokens may mix DEFAULT and addresses.",
+    );
 }
 
 fn stop(h: &mut Help) {
@@ -205,7 +218,7 @@ fn check(h: &mut Help) {
 
 fn check_host(h: &mut Help) {
     h.usage(&command(CHECK_HOST));
-    h.text("Show whether the local listener is running and its address.");
+    h.text("Show whether the local listener is running and its addresses.");
     h.section("Options:");
     h.row("--json", "Print the result as JSON");
 }

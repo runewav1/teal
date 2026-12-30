@@ -42,10 +42,14 @@ fn registry_files(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(files)
 }
 
-fn query_status(host: &Listener, device: &Client) -> Result<DeviceStatus> {
-    let address = host.address()?.to_string();
+fn query_status_at(address: SocketAddr, device: &Client) -> Result<DeviceStatus> {
+    let address = address.to_string();
     let tcp = runtime()?.block_on(stream(&address, STATUS))?;
     Ok(runtime()?.block_on(sshake::enrollment::status(tcp, device))?)
+}
+
+fn query_status(host: &Listener, device: &Client) -> Result<DeviceStatus> {
+    query_status_at(host.addresses()?[0], device)
 }
 
 #[cfg(target_os = "linux")]
@@ -66,13 +70,14 @@ fn simulated_tpm_profile() -> Result<()> {
     device::prepare_host()?;
     assert!(device::create("host", &[]).is_err());
     let (sender, _receiver) = std::sync::mpsc::channel();
+    let listen: SocketAddr = std::env::var("TEAL_TEST_ADDRESS")?.parse()?;
     let host = Listener::start(
-        std::env::var("TEAL_TEST_ADDRESS")?.parse()?,
+        &[listen],
         SessionEvents::Headless { sender, id: None },
         Registry::open()?,
         simulated_verify,
     )?;
-    let address = host.address()?;
+    let address = host.addresses()?[0];
     let local = super::super::auth::local_name()?;
     device::FirstContact::connect(&format!("{}@{address}", local.user()))?.enroll(
         "home",
@@ -139,7 +144,7 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     let host_peer = registry.service.peer().clone();
     let (sender, _receiver) = std::sync::mpsc::channel();
     let host = Listener::start(
-        "127.0.0.1:0".parse()?,
+        &["127.0.0.1:0".parse()?],
         SessionEvents::Headless { sender, id: None },
         registry,
         |user, password| {
@@ -150,7 +155,7 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
             }
         },
     )?;
-    let address = host.address()?;
+    let address = host.addresses()?[0];
     let registry_path = dir.path().join("registry");
     let unknown = Identity::generate()?;
     let unknown_client = Client::direct(unknown, host_peer.clone())?;
@@ -253,5 +258,107 @@ fn password_bootstrap_enrolls_device_for_fast_login() -> Result<()> {
     assert_eq!(labels, serde_json::json!({}));
     assert!(login(&first).is_err());
     assert!(host.devices()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn binds_multiple_addresses_and_adds_in_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let registry = Registry::temporary(dir.path().join("registry"))?;
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let events = SessionEvents::Headless { sender, id: None };
+    let ephemeral: SocketAddr = "127.0.0.1:0".parse()?;
+    let mut host = Listener::start(&[ephemeral, ephemeral], events.clone(), registry, |_, _| {
+        bail!("rejected")
+    })?;
+    let initial = host.addresses()?;
+    assert_eq!(initial.len(), 2);
+    assert_ne!(initial[0], initial[1]);
+    let unknown = Client::direct(Identity::generate()?, host.registry.service.peer().clone())?;
+    host.add_ephemeral(&[ephemeral, initial[0]], events)?;
+    let all = host.addresses()?;
+    assert_eq!(all.len(), 3);
+    assert_eq!(&all[..2], initial.as_slice());
+    for address in all {
+        assert_eq!(query_status_at(address, &unknown)?, DeviceStatus::Unknown);
+    }
+    Ok(())
+}
+
+#[test]
+fn bindings_share_enrollment_and_status() -> Result<()> {
+    use sshake::enrollment::bootstrap;
+    use zeroize::Zeroizing;
+
+    let dir = tempfile::tempdir()?;
+    let registry = Registry::temporary(dir.path().join("registry"))?;
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let events = SessionEvents::Headless { sender, id: None };
+    let mut host = Listener::start(
+        &["127.0.0.1:0".parse()?],
+        events.clone(),
+        registry,
+        |user, password| {
+            ensure!(user == "alice" && password == "secret");
+            Ok(r"HOST\alice".to_owned())
+        },
+    )?;
+    let first = host.addresses()?[0];
+    let second: SocketAddr = "127.0.0.1:0".parse()?;
+    host.add_ephemeral(&[second], events)?;
+    let second = host.addresses()?[1];
+    let identity = Identity::generate()?;
+    let tcp = runtime()?.block_on(stream(&second.to_string(), BOOTSTRAP))?;
+    let enrollment = runtime()?.block_on(bootstrap(
+        tcp,
+        identity.clone(),
+        "alice",
+        &DeviceName::new("viewer", "laptop")?,
+        |_| true,
+        |_| Ok(Zeroizing::new("secret".into())),
+    ))?;
+    let client = Client::direct(identity, host.registry.service.peer().clone())?;
+    for address in [first, second] {
+        assert_eq!(
+            query_status_at(address, &client)?,
+            DeviceStatus::Active(enrollment.id)
+        );
+    }
+    assert_eq!(host.devices()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn invalid_add_leaves_listener_unchanged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let registry = Registry::temporary(dir.path().join("registry"))?;
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let events = SessionEvents::Headless { sender, id: None };
+    let mut host = Listener::start(
+        &["127.0.0.1:0".parse()?],
+        events.clone(),
+        registry,
+        |_, _| bail!("rejected"),
+    )?;
+    let initial = host.addresses()?;
+    assert!(host.add(&[], events.clone()).is_err());
+    for invalid in ["127.0.0.1:0", "0.0.0.0:4242", "224.0.0.1:4242"] {
+        assert!(host.add(&[invalid.parse()?], events.clone()).is_err());
+    }
+    assert_eq!(host.addresses()?, initial);
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let blocked = occupied.local_addr()?;
+    let staged: SocketAddr = "127.0.0.1:0".parse()?;
+    assert!(
+        host.add_ephemeral(&[staged, blocked], events.clone())
+            .is_err()
+    );
+    assert_eq!(host.addresses()?, initial);
+    host.add_ephemeral(&[staged], events)?;
+    let all = host.addresses()?;
+    assert_eq!(&all[..1], initial.as_slice());
+    assert_eq!(all.len(), 2);
+    assert_ne!(all[0], all[1]);
     Ok(())
 }

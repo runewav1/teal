@@ -36,10 +36,17 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
         }
         ["keys", rest @ ..] => keys::run(rest, format)?,
         ["check", "host"] => {
-            let address = listener::running()?.context("device listener is not running")?;
+            let addresses = listener::running()?.context("device listener is not running")?;
             format.print(
-                &serde_json::json!({"address":address,"status":"listening"}),
-                |_| format!("host ({address}): listening"),
+                &serde_json::json!({"addresses":addresses,"status":"listening"}),
+                |_| {
+                    let addresses = addresses
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("host ({addresses}): listening")
+                },
             )?;
         }
         [op @ ("check" | "show"), name] if !name.starts_with('-') => {
@@ -48,9 +55,7 @@ pub(super) fn run(args: &[&str]) -> Result<u8> {
         ["list", options @ ..] => inventory::list(options, format)?,
         [] | ["--hosts" | "--clients" | "--offline", ..] => inventory::list(&words, format)?,
         _ if json => bail!("{}", device_usage(&words)),
-        [op @ ("host" | "serve"), options @ ..] if options.len() <= 1 => {
-            listener::start(options, *op == "serve")?
-        }
+        [op @ ("host" | "serve"), options @ ..] => listener::start(options, *op == "serve")?,
         [op @ ("suspend" | "resume" | "revoke"), id] if valid_id(id) && id.len() <= 32 => {
             crate::control::request_service(&format!("device\n{op} {id}"))?
                 .context("service is not running")?;

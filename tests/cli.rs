@@ -513,8 +513,11 @@ fn device_help_covers_every_subcommand() {
     for (args, expected) in [
         (&["+ssh", "--devices", "list", "-h"][..], "--offline"),
         (&["+ssh", "--devices", "show", "-h"], "--json"),
-        (&["+ssh", "--devices", "host", "-h"], "[ip:port]"),
-        (&["+ssh", "--devices", "serve", "-h"], "[ip:port]"),
+        (&["+ssh", "--devices", "host", "-h"], "[ADDRESS|DEFAULT]..."),
+        (
+            &["+ssh", "--devices", "serve", "-h"],
+            "[ADDRESS|DEFAULT]...",
+        ),
         (&["+ssh", "--devices", "stop", "-h"], "Stop the local"),
         (
             &["+ssh", "--devices", "check", "host", "-h"],

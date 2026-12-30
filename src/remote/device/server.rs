@@ -1,5 +1,6 @@
 //! Password enrollment and device login share one listener. Management is local.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,35 +51,70 @@ pub(crate) fn bind_pair(
             result = bind();
         }
     }
-    result
+    result.with_context(|| format!("cannot bind device listener on {address}"))
 }
 
-pub(crate) struct Listener {
-    registry: Arc<Registry>,
+struct Binding {
+    address: SocketAddr,
     task: JoinHandle<()>,
     endpoint: Arc<Mutex<Option<quic::Listener>>>,
 }
 
+impl Binding {
+    fn stop(&self) {
+        self.task.abort();
+        self.endpoint.lock().unwrap().take();
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) struct Listener {
+    registry: Arc<Registry>,
+    verify: Verify,
+    bindings: Vec<Binding>,
+}
+
 impl Listener {
-    pub(crate) fn bind(address: SocketAddr, events: SessionEvents) -> Result<Self> {
-        ensure!(
-            address.port() != 0 && !address.ip().is_unspecified(),
-            "specify a local IP and nonzero port"
-        );
-        Self::start(address, events, Registry::open()?, super::auth::verify)
+    pub(crate) fn bind(addresses: &[SocketAddr], events: SessionEvents) -> Result<Self> {
+        validate(addresses, false)?;
+        Self::start(addresses, events, Registry::open()?, super::auth::verify)
     }
 
     fn start(
-        address: SocketAddr,
+        addresses: &[SocketAddr],
         events: SessionEvents,
         registry: Registry,
         verify: Verify,
     ) -> Result<Self> {
+        validate(addresses, true)?;
         let registry = Arc::new(registry);
+        let mut bindings = Vec::with_capacity(addresses.len());
+        for &address in addresses {
+            bindings.push(Self::bind_one(&registry, address, events.clone(), verify)?);
+        }
+        Ok(Self {
+            registry,
+            verify,
+            bindings,
+        })
+    }
+
+    fn bind_one(
+        registry: &Arc<Registry>,
+        address: SocketAddr,
+        events: SessionEvents,
+        verify: Verify,
+    ) -> Result<Binding> {
         let acceptor = DeviceAcceptor::new(&registry.service)?;
         let bootstrap = BootstrapAcceptor::new(&registry.service, super::auth::local_name()?)?;
         let status = StatusAcceptor::new(&registry.service)?;
         let (tcp, quic) = bind_pair(address, events, &registry.service)?;
+        let address = tcp.local_addr()?;
         let endpoint = Arc::new(Mutex::new(Some(quic)));
         let task = runtime()?.spawn(serve(
             tcp,
@@ -89,40 +125,91 @@ impl Listener {
             registry.clone(),
             endpoint.clone(),
         ));
-        Ok(Self {
-            registry,
+        Ok(Binding {
+            address,
             task,
             endpoint,
         })
     }
 
-    pub(crate) fn address(&self) -> Result<SocketAddr> {
+    pub(crate) fn add(&mut self, addresses: &[SocketAddr], events: SessionEvents) -> Result<()> {
+        self.add_inner(addresses, events, false)
+    }
+
+    #[cfg(test)]
+    fn add_ephemeral(&mut self, addresses: &[SocketAddr], events: SessionEvents) -> Result<()> {
+        self.add_inner(addresses, events, true)
+    }
+
+    fn add_inner(
+        &mut self,
+        addresses: &[SocketAddr],
+        events: SessionEvents,
+        ephemeral: bool,
+    ) -> Result<()> {
+        validate(addresses, ephemeral)?;
+        self.ensure_running()?;
+        let mut additions = Vec::new();
+        for &address in addresses {
+            let bound = address.port() != 0
+                && self
+                    .bindings
+                    .iter()
+                    .chain(additions.iter())
+                    .any(|binding| binding.address == address);
+            if bound {
+                continue;
+            }
+            additions.push(Self::bind_one(
+                &self.registry,
+                address,
+                events.clone(),
+                self.verify,
+            )?);
+        }
+        self.bindings.extend(additions);
+        Ok(())
+    }
+
+    pub(crate) fn addresses(&self) -> Result<Vec<SocketAddr>> {
+        self.ensure_running()?;
         Ok(self
-            .endpoint
-            .lock()
-            .unwrap()
-            .as_ref()
-            .context("device listener stopped")?
-            .address()?)
+            .bindings
+            .iter()
+            .map(|binding| binding.address)
+            .collect())
     }
 
     fn ensure_running(&self) -> Result<()> {
         ensure!(
-            self.registry.healthy() && !self.task.is_finished(),
+            self.registry.healthy()
+                && !self.bindings.is_empty()
+                && self.bindings.iter().all(|binding| {
+                    !binding.task.is_finished() && binding.endpoint.lock().unwrap().is_some()
+                }),
             "device listener stopped"
         );
         Ok(())
     }
 
+    fn stop(&self) {
+        for binding in &self.bindings {
+            binding.stop();
+        }
+    }
+
     pub(crate) fn devices(&self) -> Result<Vec<super::DeviceInfo>> {
         self.ensure_running()?;
-        let connected = {
-            let endpoint = self.endpoint.lock().unwrap();
-            endpoint
-                .as_ref()
-                .context("device listener stopped")?
-                .connected_devices()
-        };
+        let mut connected = HashSet::new();
+        for binding in &self.bindings {
+            let endpoint = binding.endpoint.lock().unwrap();
+            connected.extend(
+                endpoint
+                    .as_ref()
+                    .context("device listener stopped")?
+                    .connected_devices(),
+            );
+        }
         self.registry.devices(&connected)
     }
 
@@ -131,7 +218,6 @@ impl Listener {
         let service = &self.registry.service;
         let args: Vec<_> = command.split_ascii_whitespace().collect();
         match args.as_slice() {
-            ["address"] => Ok(self.address()?.to_string()),
             [operation, target] => {
                 let device = find(service, target)?;
                 let id = device.id();
@@ -143,8 +229,7 @@ impl Listener {
                 };
                 ensure!(changed, "device state unchanged");
                 if let Err(error) = self.registry.save() {
-                    self.endpoint.lock().unwrap().take();
-                    self.task.abort();
+                    self.stop();
                     return Err(error);
                 }
                 if *operation == "revoke" {
@@ -157,11 +242,17 @@ impl Listener {
     }
 }
 
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.task.abort();
-        self.endpoint.lock().unwrap().take();
+fn validate(addresses: &[SocketAddr], ephemeral: bool) -> Result<()> {
+    ensure!(!addresses.is_empty(), "specify at least one listen address");
+    for address in addresses {
+        ensure!(
+            (ephemeral || address.port() != 0)
+                && !address.ip().is_unspecified()
+                && !address.ip().is_multicast(),
+            "specify a local IP and nonzero port"
+        );
     }
+    Ok(())
 }
 
 const FULL_ID: usize = 32;

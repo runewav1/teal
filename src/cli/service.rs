@@ -47,7 +47,7 @@ fn bootstrap_quic(
 
 pub(super) fn run(args: &[&str]) -> Result<u8> {
     match args {
-        ["--run-child"] => run_owner(None)?,
+        ["--run-child"] => run_owner(&[])?,
         ["edit"] => super::edit_sessions::run(None)?,
         ["__edit"] => super::edit_sessions::popup()?,
         ["__bootstrap"] => bootstrap_remote()?,
@@ -325,7 +325,7 @@ pub(super) fn start() -> Result<String> {
     }
 }
 
-pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
+pub(super) fn run_owner(addresses: &[std::net::SocketAddr]) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let config = Config::load();
     // Wait for the first viewer's grid before starting a shell.
@@ -341,17 +341,22 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
             return Err(error);
         }
     };
-    let mut devices = _address
-        .map(|address| {
-            crate::remote::device::Listener::bind(
-                address,
-                SessionEvents::Headless {
-                    sender: sender.clone(),
-                    id: None,
-                },
-            )
-        })
-        .transpose()?;
+    let mut devices = if addresses.is_empty() {
+        None
+    } else {
+        Some(crate::remote::device::Listener::bind(
+            addresses,
+            SessionEvents::Headless {
+                sender: sender.clone(),
+                id: None,
+            },
+        )?)
+    };
+    if let Some(listener) = &devices {
+        for address in listener.addresses()? {
+            eprintln!("Listening on {address} (TCP and UDP)");
+        }
+    }
     {
         let mut stdout = io::stdout().lock();
         stdout.write_all(READY.as_bytes())?;
@@ -470,25 +475,34 @@ pub(super) fn run_owner(_address: Option<std::net::SocketAddr>) -> Result<()> {
                 let stop = stop || (devices.is_some() && request.command == "device\nstop");
                 let result = match request.command.as_str() {
                     "device\nstop" if devices.is_some() => Ok(String::new()),
-                    "device\naddress" | "device\nclients" if devices.is_none() => Ok(String::new()),
+                    "device\naddress" if devices.is_none() => Ok(String::new()),
+                    "device\naddress" => Ok(serde_json::to_string(
+                        &devices.as_ref().expect("listener exists").addresses()?,
+                    )?),
+                    "device\nclients" if devices.is_none() => Ok(String::new()),
                     command if command.starts_with("device\nlisten ") => (|| {
-                        let address = command["device\nlisten ".len()..].parse()?;
-                        if let Some(listener) = &devices {
-                            ensure!(
-                                listener.address()? == address,
-                                "device listener already bound to {}",
-                                listener.address()?
-                            );
+                        let addresses = command["device\nlisten ".len()..]
+                            .split_ascii_whitespace()
+                            .map(|address| {
+                                address
+                                    .parse::<std::net::SocketAddr>()
+                                    .context("expected IP:PORT")
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        ensure!(!addresses.is_empty(), "missing listen address");
+                        let events = SessionEvents::Headless {
+                            sender: sender.clone(),
+                            id: None,
+                        };
+                        if let Some(listener) = &mut devices {
+                            listener.add(&addresses, events)?;
                         } else {
-                            devices = Some(crate::remote::device::Listener::bind(
-                                address,
-                                SessionEvents::Headless {
-                                    sender: sender.clone(),
-                                    id: None,
-                                },
-                            )?);
+                            devices =
+                                Some(crate::remote::device::Listener::bind(&addresses, events)?);
                         }
-                        Ok(address.to_string())
+                        Ok(serde_json::to_string(
+                            &devices.as_ref().expect("listener exists").addresses()?,
+                        )?)
                     })(),
                     command if command.starts_with("device\n") => devices
                         .as_ref()
