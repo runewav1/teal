@@ -19,7 +19,7 @@ const RESET: &str = "reset <id|host> [--confirm]";
 const KEYS_LIST: &str = "keys [list] [--json]";
 const KEYS_SHOW: &str = "keys show <id> [--json]";
 const KEYS_CREATE_INIT: &str = "keys create <name> [--init-parent]";
-const KEYS_CREATE_ADVANCED: &str = "keys create <name> <parent-hex> <handle-hex>";
+const KEYS_CREATE_ADVANCED: &str = "keys create <name> --parent <hex>";
 const KEYS_DELETE: &str = "keys delete <id> --confirm";
 
 fn command(signature: &str) -> String {
@@ -279,12 +279,18 @@ fn keys_create(h: &mut Help) {
         "Initialize the TPM storage parent",
         "(Linux)",
     );
-    h.note("On Linux, supply an existing parent and an unused persistent handle.");
+    h.annotated(
+        "--parent <hex>",
+        "Use an existing storage parent",
+        "(Linux)",
+    );
+    h.note("Linux wraps new signing keys under a shared storage parent.\nOnly the parent needs a persistent TPM slot.");
 }
 
 fn keys_delete(h: &mut Help) {
     h.usage(&command(KEYS_DELETE));
     h.text("Use an ID from `teal +ssh --devices keys`. Forget its profile first.\nDeleting the service key breaks trust for all clients and needs its full ID.");
+    h.note("Deleting a wrapped key leaves its shared storage parent intact.\nRevoke the enrollment on the host to invalidate any backup copies.");
     h.section("Options:");
     h.row("--confirm", "Confirm permanent deletion (required)");
 }

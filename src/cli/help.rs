@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(
             device_usage(&["keys", "create", "work"]),
             "usage: teal +ssh --devices keys create <name> [--init-parent]\n\
-             usage: teal +ssh --devices keys create <name> <parent-hex> <handle-hex>"
+             usage: teal +ssh --devices keys create <name> --parent <hex>"
         );
         for args in DEVICE_PAGES {
             let usage = device_usage(args);

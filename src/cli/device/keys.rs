@@ -15,6 +15,25 @@ struct Key {
     device: Option<String>,
 }
 
+impl Key {
+    fn details(&self) -> String {
+        let key = &self.info;
+        format!(
+            "ID:         {}\nType:       {}\nDevice:     {}\nName:       {}\n\
+             Algorithm:  {}\nBackend:    {}\nStorage:    {}\nLocator:    {}\nStatus:     {}",
+            key.id,
+            self.kind,
+            self.device.as_deref().unwrap_or("-"),
+            key.name,
+            key.algorithm.unwrap_or("unknown"),
+            key.backend,
+            key.storage,
+            key.locator,
+            key.status,
+        )
+    }
+}
+
 fn inventory() -> Result<Vec<Key>> {
     let mut rows = Vec::new();
     for (info, device) in device::inventory()? {
@@ -45,16 +64,17 @@ fn table(rows: &[Key]) -> String {
     }
     let width = width(rows.iter().map(|r| r.info.id.as_str()));
     let mut out = format!(
-        "{:<width$}  {:<6}  {:<12}  {:<12}  DEVICE\n",
-        "ID", "TYPE", "BACKEND", "STATUS"
+        "{:<width$}  {:<6}  {:<12}  {:<10}  {:<12}  DEVICE\n",
+        "ID", "TYPE", "BACKEND", "STORAGE", "STATUS"
     );
     for row in rows {
         let _ = writeln!(
             out,
-            "{:<width$.width$}  {:<6}  {:<12}  {:<12}  {}",
+            "{:<width$.width$}  {:<6}  {:<12}  {:<10}  {:<12}  {}",
             row.info.id,
             row.kind,
             row.info.backend,
+            row.info.storage,
             row.info.status,
             row.device.as_deref().unwrap_or("-")
         );
@@ -68,19 +88,19 @@ pub(super) fn run(args: &[&str], format: Format) -> Result<()> {
             bail!("{}", device_usage(&["keys", args[0]]))
         }
         ([] | ["list"], _) => format.print(&inventory()?, |rows| table(rows)),
-        (["show", id], _) => format.print(&find(id)?, |row| {
-            let k = &row.info;
-            format!("ID:         {}\nType:       {}\nDevice:     {}\nName:       {}\nAlgorithm:  ECDSA P-256\nBackend:    {}\nLocator:    {}\nStatus:     {}",
-                k.id, row.kind, row.device.as_deref().unwrap_or("-"), k.name, k.backend, k.locator, k.status)
-        }),
-        (["create", name, handles @ ..], Format::Text) if matches!(handles, [] | ["--init-parent"] | [_, _]) => {
-            println!("{name} {}", device::create(name, handles)?);
+        (["show", id], _) => format.print(&find(id)?, Key::details),
+        (["create", name, options @ ..], Format::Text)
+            if matches!(options, [] | ["--init-parent"] | ["--parent", _]) =>
+        {
+            println!("{name} {}", device::create(name, options)?);
             Ok(())
         }
         (["delete", id, "--confirm"], Format::Text) => {
             let key = find(id)?;
-            ensure!(key.kind != "host" || id.len() == key.info.id.len(),
-                "deleting the service key breaks trust for all clients; use the full ID from `teal +ssh --devices keys show {id}`");
+            ensure!(
+                key.kind != "host" || id.len() == key.info.id.len(),
+                "deleting the service key breaks trust for all clients; use the full ID from `teal +ssh --devices keys show {id}`"
+            );
             device::delete(&key.info.name, &key.info.id)
         }
         _ => bail!("{}", device_usage(&[&["keys"][..], args].concat())),

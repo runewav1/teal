@@ -389,7 +389,8 @@ fn remote_help_keeps_device_commands_under_ssh() {
     assert!(!ssh.contains("revoke"));
     let create = help(&["+ssh", "--devices", "keys", "create", "-h"]);
     assert!(create.contains("--init-parent"));
-    assert!(create.contains("<parent-hex> <handle-hex>"));
+    assert!(create.contains("--parent <hex>"));
+    assert!(!create.contains("<handle-hex>"));
     assert!(!devices.contains("--init-parent"));
 }
 
@@ -553,7 +554,7 @@ fn device_help_covers_every_subcommand() {
         ),
         (
             &["+ssh", "--devices", "keys", "create", "-h"],
-            "keys create <name> <parent-hex> <handle-hex>",
+            "keys create <name> --parent <hex>",
         ),
         (
             &["+ssh", "--devices", "keys", "delete", "-h"],
