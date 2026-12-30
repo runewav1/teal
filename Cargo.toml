@@ -30,7 +30,7 @@ gethostname = "1"
 notify = "9"
 portable-pty = { path = "vendor/portable-pty" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-sshake = { version = "=0.2.0", features = ["quinn", "enrollment", "tpm"] }
+sshake = { version = "=0.3.0", features = ["quinn", "enrollment", "tpm"] }
 data-encoding = "2"
 sha2 = "0.11"
 rustybuzz = "0.20"

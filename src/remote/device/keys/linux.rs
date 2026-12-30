@@ -121,7 +121,7 @@ fn storage(ctx: &mut Context, id: u32) -> Result<bool> {
 }
 
 /// An owner storage root outlives individual applications. Only create it
-/// when no compatible storage key exists; Teal's delete-key never evicts it.
+/// when no compatible storage key exists; `keys delete` never evicts it.
 fn init_parent(ctx: &mut Context) -> Result<()> {
     let template = create_restricted_decryption_rsa_public(
         SymmetricDefinitionObject::AES_128_CFB,

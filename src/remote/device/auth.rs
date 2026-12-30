@@ -1,19 +1,36 @@
 //! A per-user listener can only grant access to its own OS account.
 //! Resolve that account from the process, never from client input or $USER.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use sshake::enrollment::DeviceName;
 
-pub(super) fn verify(username: &str, password: &str) -> Result<()> {
+pub(super) fn verify(username: &str, password: &str) -> Result<String> {
     let owner = account()?;
     ensure!(matches_owner(&owner, username), "invalid account");
     authistic::verify(&owner, password)?;
-    Ok(())
+    Ok(owner)
+}
+
+pub(super) fn local_name() -> Result<DeviceName> {
+    let owner = account()?;
+    let hostname = gethostname::gethostname();
+    let hostname = hostname
+        .to_str()
+        .context("computer hostname is not UTF-8")?;
+    Ok(DeviceName::new(short_account(&owner), hostname)?)
+}
+
+fn short_account(owner: &str) -> &str {
+    if cfg!(windows) {
+        owner.rsplit('\\').next().unwrap_or(owner)
+    } else {
+        owner
+    }
 }
 
 fn matches_owner(owner: &str, username: &str) -> bool {
     if cfg!(windows) {
-        let short = owner.rsplit('\\').next().unwrap_or(owner);
-        short.eq_ignore_ascii_case(username) || owner.eq_ignore_ascii_case(username)
+        short_account(owner).eq_ignore_ascii_case(username) || owner.eq_ignore_ascii_case(username)
     } else {
         owner == username
     }
@@ -81,6 +98,9 @@ mod tests {
                 .downcast::<authistic::Error>()?,
             authistic::Error::InvalidInput
         );
+        let name = local_name()?;
+        assert_eq!(name.user(), short_account(&owner));
+        assert!(!name.hostname().is_empty());
         Ok(())
     }
 }

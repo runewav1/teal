@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use sshake::{
     Peer,
     enrollment::{self, BootstrapError},
@@ -16,9 +16,9 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use super::{
-    BOOTSTRAP, Profile,
+    AccessError, BOOTSTRAP, Profile,
     address::{self, Destination},
-    keys, runtime, validate,
+    auth, keys, profile, runtime,
 };
 
 pub(crate) struct FirstContact {
@@ -44,11 +44,7 @@ impl FirstContact {
         self.enroll(
             name,
             |peer| confirm_host(&label, address, peer),
-            |username| {
-                rpassword::prompt_password(format!("{username}@{label}'s password: "))
-                    .map(Zeroizing::new)
-                    .map_err(BootstrapError::Io)
-            },
+            |username| prompt(username, &label),
         )
     }
 
@@ -58,46 +54,130 @@ impl FirstContact {
         confirm_host: impl FnOnce(&Peer) -> bool,
         password: impl FnOnce(&str) -> Result<Zeroizing<String>, BootstrapError>,
     ) -> Result<()> {
+        let _guard = keys::lifecycle()?;
+        let key = profile::enrollment_key(name)?;
+        let fresh = keys::peer(&key)?.is_none();
+        keys::ensure_key(&key).context("prepare client TPM identity")?;
+        self.register(name, &key, fresh, confirm_host, password)
+    }
+
+    fn register(
+        self,
+        name: &str,
+        key: &str,
+        fresh: bool,
+        confirm_host: impl FnOnce(&Peer) -> bool,
+        password: impl FnOnce(&str) -> Result<Zeroizing<String>, BootstrapError>,
+    ) -> Result<()> {
         let Self {
             destination,
             mut stream,
         } = self;
-        runtime()?.block_on(stream.write_u8(BOOTSTRAP))?;
-        validate(name)?;
-        ensure!(
-            name != keys::HOST,
-            "the host key cannot have a device profile"
-        );
-        keys::ensure_key(name).context("prepare viewer TPM identity")?;
-        let _lock = keys::lock(name)?;
-        ensure!(!Profile::exists(name)?, "device profile already exists");
-        let identity = keys::open(name)?;
+        let identity = keys::open(key)?;
         let certificate = identity.peer().as_der().to_vec();
-        let hostname = gethostname::gethostname();
-        let host = runtime()?
-            .block_on(enrollment::bootstrap(
+        let local = auth::local_name()?;
+        let result = runtime()?.block_on(async {
+            stream.write_u8(BOOTSTRAP).await?;
+            enrollment::bootstrap(
                 stream,
                 identity,
                 &destination.username,
-                hostname
-                    .to_str()
-                    .context("computer hostname is not UTF-8")?,
+                &local,
                 confirm_host,
                 password,
-            ))
-            .map_err(|error| match error {
-                BootstrapError::Denied => anyhow::anyhow!("authentication failed"),
-                BootstrapError::HostRejected => anyhow::anyhow!("host key verification failed"),
-                other => anyhow::Error::new(other),
-            })?;
-        let profile = Profile {
+            )
+            .await
+        });
+        let enrollment = match result {
+            Ok(enrollment) => enrollment,
+            Err(error) => {
+                // A lost acknowledgement can leave an enrollment on the host.
+                // Only roll back a newly created key on definite rejection.
+                if fresh && matches!(error, BootstrapError::Denied | BootstrapError::HostRejected) {
+                    let id = HEXLOWER.encode(&Peer::from_der(&certificate)?.key_fingerprint()?);
+                    keys::delete(key, &id).context("could not remove unused client key")?;
+                }
+                return Err(match error {
+                    BootstrapError::Suspended => AccessError::Suspended.into(),
+                    BootstrapError::Retired => anyhow::anyhow!(
+                        "key is retired; use `teal +ssh --devices keys` to remove the unused key before enrolling again"
+                    ),
+                    other => other.into(),
+                });
+            }
+        };
+        Profile {
             name: name.into(),
+            key: key.into(),
+            alias: destination.label,
+            account: destination.username,
+            id: HEXLOWER.encode(&enrollment.id.to_bytes()),
+            user: enrollment.name.user().into(),
+            hostname: enrollment.name.hostname().into(),
             address: destination.address,
             certificate,
-            server: host.as_der().to_vec(),
-        };
-        profile.save()
+            server: enrollment.host.as_der().to_vec(),
+        }
+        .save()
     }
+}
+
+impl Profile {
+    pub(crate) fn reset(&self) -> Result<()> {
+        self.reset_with(|username| prompt(username, &self.alias))
+    }
+
+    pub(super) fn reset_with(
+        &self,
+        password: impl FnOnce(&str) -> Result<Zeroizing<String>, BootstrapError>,
+    ) -> Result<()> {
+        let _guard = keys::lifecycle()?;
+        ensure!(
+            Profile::load(&self.name)? == *self,
+            "profile changed; list devices again"
+        );
+        let device = self.client()?;
+        let status = runtime()?.block_on(super::status(&self.address.to_string(), &device))?;
+        match status {
+            enrollment::DeviceStatus::Active(_) => {
+                anyhow::bail!("device is still enrolled; revoke it on the host before resetting")
+            }
+            enrollment::DeviceStatus::Suspended(_) => return Err(AccessError::Suspended.into()),
+            enrollment::DeviceStatus::Unknown | enrollment::DeviceStatus::Retired => {}
+        }
+        drop(device);
+        let contact = FirstContact {
+            stream: runtime()?.block_on(timeout_connect(self.address))?,
+            destination: Destination {
+                username: self.account.clone(),
+                address: self.address,
+                label: self.alias.clone(),
+            },
+        };
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("random source unavailable"))?;
+        let key = format!("{}.{}", self.name, HEXLOWER.encode(&bytes));
+        keys::create(&key, &[])?;
+        contact.register(
+            &self.name,
+            &key,
+            true,
+            |peer| peer.as_der() == self.server,
+            password,
+        )?;
+        // The new profile has been atomically published. A failed cleanup
+        // must not roll a working enrollment back to a spent key.
+        if let Err(error) = keys::delete(&self.key, &self.key_id()?) {
+            warn!("enrolled, but could not remove the previous key: {error:#}");
+        }
+        Ok(())
+    }
+}
+
+fn prompt(username: &str, label: &str) -> Result<Zeroizing<String>, BootstrapError> {
+    rpassword::prompt_password(format!("{username}@{label}'s password: "))
+        .map(Zeroizing::new)
+        .map_err(BootstrapError::Io)
 }
 
 async fn timeout_connect(address: SocketAddr) -> Result<TcpStream> {

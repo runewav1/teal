@@ -27,7 +27,7 @@ pub(crate) fn profile_name(destination: &str) -> Result<String> {
     if user.is_none()
         && port == DEFAULT_PORT
         && alias != super::keys::HOST
-        && super::validate(&alias).is_ok()
+        && super::keys::validate(&alias).is_ok()
     {
         return Ok(alias);
     }
@@ -176,7 +176,7 @@ mod tests {
         assert_ne!(profile_name("mango")?, name);
         assert_ne!(profile_name("a.b")?, profile_name("a-b")?);
         assert_ne!(profile_name("host")?, "host");
-        super::super::validate(&profile_name("user@[::1]:4443")?)?;
+        super::super::keys::validate(&profile_name("user@[::1]:4443")?)?;
         assert!(profile_name("").is_err());
         assert!(profile_name("@mango").is_err());
         assert_eq!(split("user@mango")?, (Some("user"), "mango", None));
