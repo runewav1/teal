@@ -442,6 +442,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::font::MetricModifier;
 
     #[test]
     fn defaults_and_changes_round_trip() {
@@ -453,6 +454,9 @@ mod tests {
             [font]
             family = ["First", "Second"]
             size = 15
+            [font.adjust]
+            cell_width = "-1"
+            cell_height = "12.5%"
             [keys]
             "alt+v" = { action = "pane.split", direction = "right", profile = "py" }
             "ctrl+t" = "unbind"
@@ -475,6 +479,14 @@ mod tests {
             assert_eq!(keys(&copy).to_string(), keys(&config).to_string());
             assert_eq!(copy.font.family, ["First", "Second"]);
             assert_eq!(copy.font.size, 15.0);
+            assert_eq!(
+                copy.font.adjust_cell_width,
+                Some(MetricModifier::Absolute(-1))
+            );
+            assert_eq!(
+                copy.font.adjust_cell_height,
+                Some(MetricModifier::Percent(1.125))
+            );
             for &path in PATHS {
                 assert_eq!(
                     copy.setting(path).map(|v| v.to_string()),
@@ -490,6 +502,8 @@ mod tests {
         for source in [
             "font-size = 12",
             "font.size = '12'",
+            "font.adjust.cell_width = '1px'",
+            "font.adjust.cell_height = 'nan%'",
             "font.ligatures = 1",
             "font.family = [true]",
             "cursor.trail.decay = [0.1]",
