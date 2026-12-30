@@ -50,7 +50,7 @@ Teal has many basic features that most terminals do, with a good few missing
 (they can be implemented, but much of it is simply not wired to the renderers yet);
 
 Tabs, splits, and floating terminals (as well as setting floating terminals
-to float, which allows you to keep a terminal on screen when switching tabs). 
+to follow, which allows you to keep a terminal on screen when switching tabs). 
 
 Size management for terminal sizes, selection, scroll-back, font controls, 
 appearance controls, and other common configuration options.
