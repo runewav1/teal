@@ -500,7 +500,6 @@ impl Session {
         termio::lock(&self.termio).close_viewer();
     }
 
-    #[cfg(windows)]
     pub(crate) fn spawn_editor(
         grid: (u16, u16, u32, u32),
         proxy: EventLoopProxy<SessionEvent>,

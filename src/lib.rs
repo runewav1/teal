@@ -19,7 +19,6 @@ pub mod config;
 mod control;
 pub mod datastruct;
 mod drag;
-#[cfg(windows)]
 #[doc(hidden)]
 pub mod editor;
 pub mod effects;

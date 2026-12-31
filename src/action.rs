@@ -762,7 +762,6 @@ impl Context<'_> {
         })
     }
 
-    #[cfg(windows)]
     fn spawn_grid(&self) -> Option<(u16, u16, u32, u32)> {
         let (cell_width, cell_height) = self.renderer.as_ref()?.cell_size();
         let (cols, rows) = self
@@ -905,7 +904,6 @@ impl Context<'_> {
     }
 
     fn open_config(&mut self) {
-        #[cfg(windows)]
         if self.workspace.as_deref_mut().is_some_and(|workspace| {
             workspace
                 .sessions_mut()
@@ -920,7 +918,6 @@ impl Context<'_> {
         };
         eprintln!("teal: opening configuration {}", path.display());
 
-        #[cfg(windows)]
         if self.config.app.editor.is_some() {
             match self.open_config_in_pane(&path) {
                 Ok(()) => return,
@@ -945,7 +942,6 @@ impl Context<'_> {
         }
     }
 
-    #[cfg(windows)]
     fn open_config_in_pane(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
