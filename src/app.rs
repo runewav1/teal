@@ -41,6 +41,10 @@ mod drag_out;
 mod file_drop;
 pub(crate) mod pane_spawn;
 mod viewer;
+mod windows;
+
+use action::WindowRequest;
+use windows::Windows;
 
 const INITIAL_WIDTH: f64 = 960.0;
 const INITIAL_HEIGHT: f64 = 600.0;
@@ -355,7 +359,7 @@ pub fn run_with_config(config: Config) -> Result<()> {
 /// The first element of `command` is the program; the rest are arguments. When
 /// absent, the platform default shell is spawned.
 pub fn run_with_config_command(config: Config, command: Option<Vec<String>>) -> Result<()> {
-    run_event_loop(build_event_loop()?, config, command, None)
+    run_event_loop(build_event_loop()?, config, command, None, true)
 }
 
 enum InitialPane {
@@ -372,6 +376,7 @@ pub(crate) fn run_session_editor(host: Option<&str>) -> Result<()> {
         Config::load(),
         None,
         Some(InitialPane::SessionEditor(host.map(str::to_owned))),
+        false,
     )
 }
 
@@ -384,6 +389,7 @@ pub(crate) fn run_remote(
         Config::load(),
         None,
         Some(InitialPane::Remote(target, id)),
+        false,
     )
 }
 
@@ -407,7 +413,7 @@ pub fn run_with_config_args(args: &[String], command: Option<Vec<String>>) -> Re
     config.finalize();
     debug!(App, "starting pid {} args={args:?}", std::process::id());
     let event_loop = build_event_loop()?;
-    run_event_loop(event_loop, config, command, None)
+    run_event_loop(event_loop, config, command, None, args.is_empty())
 }
 
 fn build_event_loop() -> Result<EventLoop<SessionEvent>> {
@@ -424,6 +430,7 @@ fn run_event_loop(
     config: Config,
     command: Option<Vec<String>>,
     initial_pane: Option<InitialPane>,
+    claim_resident: bool,
 ) -> Result<()> {
     debug!(App, "starting event loop");
     for diagnostic in config.diagnostics() {
@@ -433,16 +440,24 @@ fn run_event_loop(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let control = match crate::control::Server::start(proxy.clone(), initial_pane.is_none()) {
+    let claim_resident = claim_resident
+        && command.is_none()
+        && (cfg!(windows)
+            || config.platform.gtk_single_instance
+                != crate::config::platform::GtkSingleInstance::False);
+    let control = match crate::control::Server::start(proxy.clone(), claim_resident) {
         Ok(server) => Some(server),
         Err(err) => {
             warn!("could not start CLI control: {err}");
             None
         }
     };
-    let mut app = App::new(proxy, config, command);
-    app.can_detach = control.is_some() && initial_pane.is_none();
+    let mut app = App::new(proxy, Arc::new(config), command);
     app.initial_pane = initial_pane;
+    let resident = control
+        .as_ref()
+        .is_some_and(crate::control::Server::claimed_resident);
+    let mut app = Windows::new(app, resident);
     event_loop
         .run_app(&mut app)
         .context("event loop terminated with an error")?;
@@ -472,7 +487,7 @@ struct App {
     desktop_drag: crate::drag::Desktop,
     drag_out: Option<drag_out::Gesture>,
     window: Option<Arc<Window>>,
-    can_detach: bool,
+    window_request: Option<WindowRequest>,
     detached_size: Option<PhysicalSize<u32>>,
     workspace: Option<Workspace>,
     /// Last computed pane layout for hit-testing and mouse encoding.
@@ -499,13 +514,11 @@ struct App {
     /// Whether the window has an invisible top drag band.
     client_chrome: bool,
     /// The loaded configuration, shared by the renderer and host.
-    config: Config,
-    config_watch: Option<ConfigWatch>,
-    config_reload_at: Option<Instant>,
+    config: Arc<Config>,
+    reload_requested: bool,
     /// Initial command from `-e`, if any.
     initial_command: Option<Vec<String>>,
     initial_pane: Option<InitialPane>,
-    startup_error: Option<anyhow::Error>,
     proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
     modifiers: ModifiersState,
     mouse_position: PhysicalPosition<f64>,
@@ -557,7 +570,7 @@ struct App {
 impl App {
     fn new(
         proxy: winit::event_loop::EventLoopProxy<SessionEvent>,
-        config: Config,
+        config: Arc<Config>,
         initial_command: Option<Vec<String>>,
     ) -> Self {
         if crate::diag::enabled(crate::diag::Topic::Input) {
@@ -596,30 +609,11 @@ impl App {
         );
         let client_side = config.window.decorations.client_side();
         let client_chrome = config.window.decorations.client_chrome();
-        let config_proxy = proxy.clone();
-        let config_watch = ConfigWatch::new(move || {
-            let _ = config_proxy.send_event(SessionEvent::ConfigChanged);
-        })
-        .inspect_err(|error| warn!("cannot start the config watcher: {error}"))
-        .ok()
-        .map(|mut watcher| {
-            watcher.update(config.source_paths());
-            watcher
-        });
-        if config_watch.is_some() {
-            debug!(
-                Config,
-                "watching {} configuration sources",
-                config.source_paths().count()
-            );
-        }
-        let config_reload_at = (config_watch.is_some() && config.sources_changed())
-            .then(|| Instant::now() + CONFIG_SAVE_QUIET);
         Self {
             pane_spawner: pane_spawn::PaneSpawner::default(),
             config_generation: 0,
             window: None,
-            can_detach: false,
+            window_request: None,
             detached_size: None,
             renderer: None,
             desktop_drag: Default::default(),
@@ -642,11 +636,9 @@ impl App {
             client_side,
             client_chrome,
             config,
-            config_watch,
-            config_reload_at,
+            reload_requested: false,
             initial_command,
             initial_pane: None,
-            startup_error: None,
             proxy,
             modifiers: ModifiersState::empty(),
             mouse_position: PhysicalPosition::new(0.0, 0.0),
@@ -683,25 +675,7 @@ impl App {
         }
     }
 
-    fn reload_config(&mut self) {
-        self.config_reload_at = None;
-        debug!(Config, "reloading configuration");
-        let next = self.config.reloaded();
-        if let Some(watcher) = &mut self.config_watch {
-            // Keep watching newly referenced files even if this save is rejected.
-            watcher.update(next.source_paths());
-            if next.sources_changed() {
-                self.config_reload_at = Some(Instant::now() + CONFIG_SAVE_QUIET);
-                return;
-            }
-        }
-        if !next.diagnostics().is_empty() {
-            for diagnostic in next.diagnostics() {
-                warn!("config reload rejected: {diagnostic}");
-            }
-            return;
-        }
-
+    fn apply_config(&mut self, next: Arc<Config>) {
         if let Some(renderer) = &mut self.renderer {
             if let Err(error) = renderer.apply_config(RendererConfig::from_config(&next)) {
                 warn!("config reload rejected: {error:#}");
@@ -729,7 +703,6 @@ impl App {
             }
         }
         self.config = next;
-        debug!(Config, "reloaded configuration");
         self.config_generation = self.config_generation.wrapping_add(1);
         if let Some(workspace) = &mut self.workspace {
             for (_, session) in workspace.sessions_mut() {
@@ -1019,13 +992,13 @@ impl App {
     /// The child process exited: close the window, or keep it open with a
     /// message (`wait-after-command`, or an exit within
     /// `abnormal-command-exit-runtime` with a failing status).
-    fn handle_child_exit(&mut self, event_loop: &ActiveEventLoop) {
+    fn handle_child_exit(&mut self) {
         // Both the exit watcher and a reader EOF report the exit.
         if self.awaiting_close {
             return;
         }
         let Some(workspace) = self.workspace.as_mut() else {
-            event_loop.exit();
+            self.window_request = Some(WindowRequest::Empty);
             return;
         };
         let session = workspace.focused_mut();
@@ -1036,7 +1009,7 @@ impl App {
             && status.as_ref().is_some_and(|status| !status.success());
 
         if !abnormal && !self.config.terminal.wait_after_command {
-            event_loop.exit();
+            self.window_request = Some(WindowRequest::Empty);
             return;
         }
 
@@ -1665,7 +1638,6 @@ impl App {
     /// but lets the key continue through normal encoding.
     fn handle_binding(
         &mut self,
-        event_loop: &ActiveEventLoop,
         event: &key::KeyEvent<'_>,
         physical_key: PhysicalKey,
         interrupt: bool,
@@ -1709,9 +1681,7 @@ impl App {
 
         let is_copy = |action: &Action| matches!(action, Action::CopyToClipboard(_));
         let interrupt_copy = interrupt && actions.iter().any(is_copy);
-        let Some(pasted) =
-            self.execute_actions(event_loop, actions, flags.performable, interrupt_copy)
-        else {
+        let Some(pasted) = self.execute_actions(actions, flags.performable, interrupt_copy) else {
             return false;
         };
         // Holding a copy shortcut must not turn it into an interrupt after
@@ -1724,7 +1694,6 @@ impl App {
 
     fn execute_actions(
         &mut self,
-        event_loop: &ActiveEventLoop,
         actions: &[Action],
         performable: bool,
         interrupt_copy: bool,
@@ -1734,13 +1703,11 @@ impl App {
         self.finish_pane_drag();
         let focused_before = self.workspace.as_ref().map(Workspace::focused_id);
         let pasted;
-        let reload_requested;
         let tab_before = self.active_tab_id();
         let layout_changed;
         let zoomed;
         let closed_panes;
         let mut pending = None;
-        let detach_window;
         let config_generation = self.config_generation;
         let animate_closing = actions.contains(&Action::CloseSurface)
             && !workspace::motion::swap_duration(&self.config.window).is_zero()
@@ -1755,13 +1722,12 @@ impl App {
             .flatten();
         {
             let mut context = action::Context {
-                detach_window: false,
-                config: &mut self.config,
+                window_request: None,
+                config: &self.config,
                 window: self.window.as_deref(),
                 renderer: self.renderer.as_mut(),
                 workspace: self.workspace.as_mut(),
                 proxy: &self.proxy,
-                event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 link_text: link_text.as_deref(),
                 pasted: false,
@@ -1796,7 +1762,7 @@ impl App {
                 } else {
                     context.execute(action);
                 }
-                if context.detach_window {
+                if context.window_request.is_some() {
                     break;
                 }
                 if let Some(launch) = context.pane_launch.take() {
@@ -1805,14 +1771,13 @@ impl App {
                 }
             }
             pasted = context.pasted;
-            reload_requested = context.reload_requested;
+            self.reload_requested |= context.reload_requested;
             layout_changed = context.layout_changed;
             zoomed = context.zoomed;
             closed_panes = context.closed_panes;
-            detach_window = context.detach_window;
+            self.window_request = context.window_request;
         }
-        if detach_window {
-            self.detach_window(event_loop);
+        if self.window_request.is_some() {
             return Some(pasted);
         }
         if layout_changed {
@@ -1823,9 +1788,6 @@ impl App {
             self.start_font_motion(zoom);
         }
         self.pane_focus_changed(focused_before);
-        if reload_requested {
-            self.reload_config();
-        }
         if let Some((launch, remaining)) = pending
             && let Err(err) =
                 self.pane_spawner
@@ -1836,14 +1798,16 @@ impl App {
                 return Some(
                     pasted
                         | self
-                            .execute_actions(event_loop, remaining, false, false)
+                            .execute_actions(remaining, false, false)
                             .unwrap_or(false),
                 );
             }
         }
         Some(pasted)
     }
+}
 
+impl Windows {
     fn control_command(&mut self, event_loop: &ActiveEventLoop, command: &str) -> Result<String> {
         if !command.starts_with(crate::api::PREFIX) {
             debug!(
@@ -1854,8 +1818,8 @@ impl App {
         }
         match command {
             "reopen" => {
-                self.open_window(event_loop)?;
-                if let Some(window) = &self.window {
+                self.current().open_window(event_loop, None)?;
+                if let Some(window) = &self.current().window {
                     window.focus_window();
                 }
                 return Ok(String::new());
@@ -1874,6 +1838,7 @@ impl App {
             let token = token.parse::<u64>()?;
             anyhow::ensure!(token != 0, "invalid pane token");
             return self
+                .for_token(token)
                 .workspace
                 .as_mut()
                 .context("Teal is not ready")?
@@ -1897,8 +1862,9 @@ impl App {
                 crate::remote::ssh::validate(host)?;
                 crate::remote::Target::Ssh(host.into())
             };
-            let session = self.attach_remote_in_pane(
-                token.parse()?,
+            let token = token.parse()?;
+            let session = self.for_token(token).attach_remote_in_pane(
+                token,
                 target,
                 crate::attachment::Selection::from(id),
             )?;
@@ -1909,16 +1875,27 @@ impl App {
             };
             return Ok(String::new());
         }
-        let workspace = self.workspace.as_ref().context("Teal is not ready")?;
-        anyhow::ensure!(
-            !self.awaiting_close && workspace.tab_count() != 0,
-            "Teal is closing"
-        );
+        if let Some(token) = command.strip_prefix("new-window\n") {
+            let token = token.parse::<u64>()?;
+            self.new_window(event_loop, token)?;
+            return Ok(String::new());
+        }
         if let Some(input) = command.strip_prefix(crate::api::PREFIX) {
             let query = crate::api::Query::decode(input)?;
+            let app = match query.token {
+                Some(token) => self.for_token(token),
+                None => self.current(),
+            };
+            app.finish_viewer_load();
+            let workspace = app.workspace.as_ref().context("Teal is not ready")?;
+            anyhow::ensure!(
+                !app.awaiting_close && workspace.tab_count() != 0,
+                "Teal is closing"
+            );
+
             let summary = query.summary();
             debug!(Api, "request: {summary}");
-            let renderer = self.renderer.is_some();
+            let renderer = app.renderer.is_some();
             let mut pending = None;
             let value = {
                 let mut owner = crate::api::private::Owner::new(
@@ -1926,18 +1903,18 @@ impl App {
                     renderer,
                     || crate::api::private::workspace_terminals(workspace),
                     || {
-                        let link = self
+                        let link = app
                             .link_pointer()
-                            .is_some_and(|(pane, point)| self.link_at(pane, point).is_some());
+                            .is_some_and(|(pane, point)| app.link_at(pane, point).is_some());
                         action::available_ids(
                             workspace,
                             renderer,
-                            self.action_content_bounds(),
+                            app.action_content_bounds(),
                             link,
                         )
                     },
                 );
-                owner.viewer = self.viewer_state();
+                owner.viewer = app.viewer_state();
                 match query.resolve(&owner, &mut pending) {
                     Ok(value) => {
                         debug!(Api, "reply: {summary}: {} bytes", value.len());
@@ -1951,7 +1928,7 @@ impl App {
             };
             // Dispatch after releasing the API's immutable workspace snapshot.
             if let Some(change) = pending
-                && let Err(error) = self.apply_api_change(event_loop, change)
+                && let Err(error) = app.apply_api_change(change)
             {
                 debug!(Api, "error applying {summary}: {error:#}");
                 return Err(error);
@@ -1960,12 +1937,10 @@ impl App {
         }
         anyhow::bail!("unknown control request")
     }
+}
 
-    fn apply_api_change(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        change: crate::api::Mutation,
-    ) -> Result<()> {
+impl App {
+    fn apply_api_change(&mut self, change: crate::api::Mutation) -> Result<()> {
         use crate::api::Mutation;
         let tab_before = self.active_tab_id();
         let workspace = self.workspace.as_mut().context("Teal is not ready")?;
@@ -1979,7 +1954,7 @@ impl App {
                 }
                 return Ok(());
             }
-            Mutation::Action(action) => return self.run_control_action(event_loop, action),
+            Mutation::Action(action) => return self.run_control_action(action),
             Mutation::FocusPane(id) => {
                 anyhow::ensure!(workspace.reveal(id), "pane no longer exists");
             }
@@ -1998,7 +1973,7 @@ impl App {
         Ok(())
     }
 
-    fn run_control_action(&mut self, event_loop: &ActiveEventLoop, action: Action) -> Result<()> {
+    fn run_control_action(&mut self, action: Action) -> Result<()> {
         let workspace = self.workspace.as_ref().context("Teal is not ready")?;
         let link = self
             .link_pointer()
@@ -2008,7 +1983,7 @@ impl App {
             action::available(&action, workspace, self.renderer.is_some(), bounds, link),
             "action is unavailable: {action}"
         );
-        self.execute_actions(event_loop, &[action], true, false)
+        self.execute_actions(&[action], true, false)
             .context("action is no longer available")?;
         Ok(())
     }
@@ -2163,7 +2138,7 @@ impl App {
         self.layout.as_ref().map(|layout| layout.content)
     }
 
-    fn finish_pane_launch(&mut self, event_loop: &ActiveEventLoop) {
+    fn finish_pane_launch(&mut self) {
         let Some(completion) = self.pane_spawner.take_completion() else {
             return;
         };
@@ -2185,7 +2160,7 @@ impl App {
                     && target.is_some_and(|(_, focus, _)| focus)
                     && !completion.remaining.is_empty()
                 {
-                    self.execute_actions(event_loop, &completion.remaining, false, false);
+                    self.execute_actions(&completion.remaining, false, false);
                 }
                 return;
             }
@@ -2252,10 +2227,10 @@ impl App {
                 .is_some_and(|workspace| workspace.focused_id() == new_pane)
             && !completion.remaining.is_empty()
         {
-            self.execute_actions(event_loop, &completion.remaining, false, false);
+            self.execute_actions(&completion.remaining, false, false);
         }
         if already_exited {
-            self.handle_exited_panes(event_loop);
+            self.handle_exited_panes();
         }
     }
 
@@ -2488,12 +2463,7 @@ impl App {
         }
     }
 
-    fn handle_wheel_zoom(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        delta: MouseScrollDelta,
-        phase: TouchPhase,
-    ) -> bool {
+    fn handle_wheel_zoom(&mut self, delta: MouseScrollDelta, phase: TouchPhase) -> bool {
         if !self.config.mouse.scroll_to_zoom || self.modifiers != ModifiersState::CONTROL {
             self.wheel_zoom_remainder = 0.0;
             return false;
@@ -2524,13 +2494,12 @@ impl App {
         if steps != 0.0 {
             let delta = steps * self.config.mouse.scroll_zoom_step;
             let mut context = action::Context {
-                detach_window: false,
-                config: &mut self.config,
+                window_request: None,
+                config: &self.config,
                 window: self.window.as_deref(),
                 renderer: self.renderer.as_mut(),
                 workspace: self.workspace.as_mut(),
                 proxy: &self.proxy,
-                event_loop,
                 reported_unsupported: &mut self.reported_unsupported,
                 link_text: None,
                 pasted: false,
@@ -2802,10 +2771,10 @@ impl App {
 
     /// Handle exited child processes: close panes in a multi-pane workspace, or
     /// keep the lone pane open with a prompt when configured.
-    fn handle_exited_panes(&mut self, event_loop: &ActiveEventLoop) {
+    fn handle_exited_panes(&mut self) {
         let tab_before = self.active_tab_id();
         let Some(workspace) = self.workspace.as_mut() else {
-            event_loop.exit();
+            self.window_request = Some(WindowRequest::Empty);
             return;
         };
 
@@ -2843,9 +2812,9 @@ impl App {
         let pane_count = workspace.sessions_mut().count();
         if pane_count == 1 && exited.len() == 1 && workspace.focused().action.is_none() {
             if workspace.focused().is_config_editor() {
-                event_loop.exit();
+                self.window_request = Some(WindowRequest::Empty);
             } else {
-                self.handle_child_exit(event_loop);
+                self.handle_child_exit();
             }
             return;
         }
@@ -2877,7 +2846,7 @@ impl App {
             };
             match workspace.close_pane_id(id) {
                 CloseResult::Empty => {
-                    event_loop.exit();
+                    self.window_request = Some(WindowRequest::Empty);
                     return;
                 }
                 CloseResult::Closed => {
@@ -2929,13 +2898,14 @@ impl App {
             if self.workspace.as_ref().is_some_and(|workspace| {
                 action::available(&result, workspace, self.renderer.is_some(), bounds, link)
             }) {
-                self.execute_actions(event_loop, &[result], true, false);
+                self.execute_actions(&[result], true, false);
             }
         }
     }
 
     fn initialize(
         &self,
+        cwd: Option<&std::path::Path>,
         event_loop: &ActiveEventLoop,
     ) -> Result<(Arc<Window>, Renderer, Option<Workspace>)> {
         // Resolve the backdrop before creating the window: the no-redirection
@@ -3102,8 +3072,8 @@ impl App {
                                     None,
                                 );
                             }
-                            Session::spawn_with_config_command(
-                                cols, rows, cell.0, cell.1, proxy, config, command,
+                            Session::spawn_with_config_command_cwd(
+                                cols, rows, cell.0, cell.1, proxy, config, command, cwd,
                             )
                         })
                         .map(Some)
@@ -3130,16 +3100,12 @@ impl App {
         Ok((window, renderer, session.map(Workspace::new)))
     }
 
-    fn detach_window(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.can_detach {
-            event_loop.exit();
-            return;
-        }
+    fn detach_window(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
         };
         debug!(App, "detaching window");
-        self.window_event(event_loop, window.id(), WindowEvent::Focused(false));
+        self.window_event(WindowEvent::Focused(false));
         self.viewer = None;
         self.viewer_loader.cancel();
         self.viewer_presented = false;
@@ -3157,7 +3123,11 @@ impl App {
         self.content_redraw = false;
     }
 
-    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<()> {
         if let Some(window) = &self.window {
             debug!(App, "showing existing window");
             window.set_minimized(false);
@@ -3166,8 +3136,7 @@ impl App {
             return Ok(());
         }
         debug!(App, "creating window");
-        let (window, renderer, workspace) = self.initialize(event_loop)?;
-        let window_id = window.id();
+        let (window, renderer, workspace) = self.initialize(cwd, event_loop)?;
         self.desktop_drag.attach(&window);
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -3179,7 +3148,7 @@ impl App {
         self.refresh_title();
         // Paint composited windows before exposing them.
         if self.window.as_ref().and_then(|window| window.is_visible()) != Some(true) {
-            self.window_event(event_loop, window_id, WindowEvent::RedrawRequested);
+            self.window_event(WindowEvent::RedrawRequested);
             if let Some(window) = &self.window {
                 window.set_visible(true);
             }
@@ -3190,11 +3159,8 @@ impl App {
         self.sync_cursor();
         Ok(())
     }
-}
 
-impl ApplicationHandler<SessionEvent> for App {
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        crate::remote::shutdown();
+    fn log_scrollback(&mut self) {
         if crate::diag::enabled(crate::diag::Topic::Scrollback)
             && let Some(workspace) = self.workspace.as_mut()
         {
@@ -3215,20 +3181,7 @@ impl ApplicationHandler<SessionEvent> for App {
         }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(err) = self.open_window(event_loop) {
-            if self.initial_pane.is_some() {
-                self.startup_error = Some(err);
-            } else {
-                warn!("startup failed: {err:#}");
-            }
-            if self.workspace.is_none() {
-                event_loop.exit();
-            }
-        }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn next_wakeup(&mut self) -> Option<Instant> {
         self.finish_viewer_load();
         self.finish_file_drop();
         self.desktop_drag.pump();
@@ -3236,9 +3189,6 @@ impl ApplicationHandler<SessionEvent> for App {
         // Drive touchpad momentum: wake when the gesture is released and then
         // once per inertia frame until the glide stops.
         let now = Instant::now();
-        if self.config_reload_at.is_some_and(|at| at <= now) {
-            self.reload_config();
-        }
         if self.scroller.next_wakeup().is_some_and(|at| at <= now) {
             let route = self.sync_scroll_route();
             if self.pixel_scroll(route) {
@@ -3284,15 +3234,44 @@ impl ApplicationHandler<SessionEvent> for App {
         let pending = due.filter(|&at| at > now);
 
         let exit_expiry = PaneExit::expire(&mut self.pane_exits, now);
-        let wakeup = [
-            self.scroller.next_wakeup(),
-            pending,
-            self.config_reload_at,
-            exit_expiry,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        [self.scroller.next_wakeup(), pending, exit_expiry]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+}
+
+impl ApplicationHandler<SessionEvent> for Windows {
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        crate::remote::shutdown();
+        for app in &mut self.items {
+            app.log_scrollback();
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Err(err) = self.current().open_window(event_loop, None) {
+            if self.current().initial_pane.is_some() {
+                self.startup_error = Some(err);
+            } else {
+                warn!("startup failed: {err:#}");
+            }
+            if self.current().workspace.is_none() {
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.config_reload_at.is_some_and(|at| at <= Instant::now()) {
+            self.reload_config();
+        }
+        let wakeup = self
+            .items
+            .iter_mut()
+            .filter_map(App::next_wakeup)
+            .chain(self.config_reload_at)
+            .min();
         event_loop.set_control_flow(wakeup.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -3302,12 +3281,20 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.config_reload_at = Some(Instant::now() + CONFIG_SAVE_QUIET);
             }
             SessionEvent::Wakeup => {
-                self.drain_session_wakeups();
+                for app in &mut self.items {
+                    app.drain_session_wakeups();
+                }
+                return;
             }
-            SessionEvent::Spawned => self.finish_pane_launch(event_loop),
+            SessionEvent::Spawned => {
+                for app in &mut self.items {
+                    app.finish_pane_launch();
+                }
+            }
             SessionEvent::ServicePane(_, _) => {}
             SessionEvent::SshPrompt { token, request } => {
-                if let Some(workspace) = &mut self.workspace {
+                let app = self.for_token(token);
+                if let Some(workspace) = &mut app.workspace {
                     let Some(id) = workspace
                         .sessions_mut()
                         .find_map(|(id, s)| (s.token == token && s.ssh_pending).then_some(id))
@@ -3329,20 +3316,19 @@ impl ApplicationHandler<SessionEvent> for App {
                         .as_bytes(),
                     );
                     session.ssh_prompt = Some(crate::remote::prompt::Pending::new(request));
-                    self.pane_focus_changed(Some(before));
-                    if let Some(window) = &self.window {
+                    app.pane_focus_changed(Some(before));
+                    if let Some(window) = &app.window {
                         window.request_redraw();
                     }
                 }
             }
             SessionEvent::SshAttached { token, result } => {
                 if let Ok(result) = result.try_recv() {
-                    self.finish_ssh_attach(token, result);
+                    self.for_token(token).finish_ssh_attach(token, result);
                 }
             }
             SessionEvent::Attachment(_) => {}
             SessionEvent::Control(request) => {
-                self.finish_viewer_load();
                 let result = if Instant::now() >= request.expires_at {
                     Err(anyhow::anyhow!("action request expired"))
                 } else {
@@ -3356,36 +3342,33 @@ impl ApplicationHandler<SessionEvent> for App {
                 let _ = request.reply.send(result);
             }
             SessionEvent::Closed => {
-                // Output can still be queued behind the EOF.
-                self.drain_session_wakeups();
-                self.reconnect_panes(None);
-                self.request_content_redraw();
-                self.handle_exited_panes(event_loop);
+                for app in &mut self.items {
+                    // Output can still be queued behind the EOF.
+                    app.drain_session_wakeups();
+                    app.reconnect_panes(None);
+                    app.request_content_redraw();
+                    app.handle_exited_panes();
+                }
             }
             SessionEvent::Error(err) => {
                 warn!("PTY error: {err}");
             }
         }
+        self.finish_requests(event_loop);
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        if self
-            .window
-            .as_ref()
-            .is_none_or(|window| window.id() != window_id)
-        {
-            return;
-        }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.dispatch(event_loop, id, event);
+    }
+}
+
+impl App {
+    fn window_event(&mut self, event: WindowEvent) {
         if self.viewer_event(&event) {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => self.detach_window(event_loop),
+            WindowEvent::CloseRequested => self.window_request = Some(WindowRequest::Close),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 if self.modifiers != ModifiersState::CONTROL {
@@ -3636,7 +3619,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 self.write_mouse(winit_bridge::mouse_action_from_winit(state), Some(button));
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                if self.handle_wheel_zoom(event_loop, delta, phase) {
+                if self.handle_wheel_zoom(delta, phase) {
                     return;
                 }
                 if self.pane_motion_active() || self.pane_drag.is_some() {
@@ -3726,7 +3709,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 // The child has exited and the window waits for any key.
                 if self.awaiting_close {
                     if event.state == ElementState::Pressed {
-                        event_loop.exit();
+                        self.window_request = Some(WindowRequest::Empty);
                     }
                     return;
                 }
@@ -3778,7 +3761,7 @@ impl ApplicationHandler<SessionEvent> for App {
                 debug!(Input, "key event {key_event:?}");
 
                 // Configured keybindings take precedence over key encoding.
-                if self.handle_binding(event_loop, &key_event, physical, interrupt) {
+                if self.handle_binding(&key_event, physical, interrupt) {
                     self.consumed_keys.entry(physical).or_insert(false);
                     return;
                 }
@@ -3792,7 +3775,7 @@ impl ApplicationHandler<SessionEvent> for App {
                             key::Key::Enter => self.reconnect_panes(Some(token)),
                             key::Key::Escape => {
                                 session.end_disconnected_viewer();
-                                self.handle_exited_panes(event_loop);
+                                self.handle_exited_panes();
                             }
                             _ => {}
                         }

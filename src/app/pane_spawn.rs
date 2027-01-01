@@ -32,7 +32,7 @@ pub(crate) struct Launch {
     pub(crate) placement: Placement,
     pub(crate) grid: (u16, u16, u32, u32),
     pub(crate) cwd: Option<PathBuf>,
-    pub(crate) config: Config,
+    pub(crate) config: Arc<Config>,
     pub(crate) action: Option<crate::user_actions::Launch>,
     pub(crate) profile: Option<ProfileLaunch>,
 }

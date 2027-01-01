@@ -29,4 +29,8 @@ impl Server {
     ) -> Result<Self> {
         bail!("live control is not supported on this platform")
     }
+
+    pub(crate) fn claimed_resident(&self) -> bool {
+        false
+    }
 }

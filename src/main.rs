@@ -68,23 +68,16 @@ fn run(output: &mut Output) -> anyhow::Result<i32> {
 
     output.release_desktop();
 
-    // A plain `teal` launch reopens the resident workspace. Explicit config
-    // overrides or a `-e` command start their own process so those arguments
-    // are not silently dropped.
+    // Forward plain launches before loading configuration or creating an event loop.
     let plain_launch = parsed.config_args.is_empty() && parsed.command.is_none();
-    if plain_launch && teal::cli::reopen_resident()? {
+    if plain_launch && teal::cli::forward_launch()? {
         return Ok(0);
     }
 
-    let command = match &parsed.command {
-        Some(command) if command.is_empty() => {
-            anyhow::bail!("-e requires a command")
-        }
-        Some(command) => Some(command.clone()),
-        None => None,
-    };
-
-    teal::app::run_with_config_args(&parsed.config_args, command)?;
+    if parsed.command.as_ref().is_some_and(Vec::is_empty) {
+        anyhow::bail!("-e requires a command");
+    }
+    teal::app::run_with_config_args(&parsed.config_args, parsed.command)?;
     Ok(0)
 }
 

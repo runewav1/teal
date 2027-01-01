@@ -187,11 +187,7 @@ impl Action {
     pub const fn is_implemented(self) -> bool {
         !matches!(
             self,
-            Self::SshCache
-                | Self::ShowFace
-                | Self::CrashReport
-                | Self::NewWindow
-                | Self::ToggleQuickTerminal
+            Self::SshCache | Self::ShowFace | Self::CrashReport | Self::ToggleQuickTerminal
         )
     }
 
@@ -293,11 +289,16 @@ pub fn run_action(action: Action, args: &[String], help: bool) -> Result<u8> {
             }
             Ok(0)
         }
-        Action::SshCache
-        | Action::ShowFace
-        | Action::CrashReport
-        | Action::NewWindow
-        | Action::ToggleQuickTerminal => not_implemented(action),
+        Action::NewWindow => {
+            anyhow::ensure!(args.is_empty(), "+new-window takes no arguments");
+            if !request_new_window()? {
+                crate::app::run()?;
+            }
+            Ok(0)
+        }
+        Action::SshCache | Action::ShowFace | Action::CrashReport | Action::ToggleQuickTerminal => {
+            not_implemented(action)
+        }
     }
 }
 
@@ -429,6 +430,32 @@ pub(crate) fn remote_target<'a>(
 fn not_implemented(action: Action) -> Result<u8> {
     println!("+{}: not implemented", action.name());
     Ok(1)
+}
+
+/// Windows restores the existing workspace on a plain launch.
+pub fn forward_launch() -> Result<bool> {
+    if cfg!(windows) {
+        reopen_resident()
+    } else if cfg!(unix) {
+        match request_new_window() {
+            Ok(opened) => Ok(opened),
+            Err(error) => {
+                warn!("could not request a new window: {error:#}");
+                Ok(false)
+            }
+        }
+    } else {
+        Ok(false)
+    }
+}
+
+/// Pass the invoking pane's token for directory inheritance.
+fn request_new_window() -> Result<bool> {
+    let token: u64 = std::env::var(crate::session::PANE_TOKEN_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default();
+    Ok(crate::control::request_resident(&format!("new-window\n{token}"))?.is_some())
 }
 
 /// Ask the resident Teal process to reopen its window.

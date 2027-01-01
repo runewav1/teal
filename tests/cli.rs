@@ -70,6 +70,43 @@ fn invalid_command_line_input_fails_without_starting_the_gui() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn plain_launch_and_new_window_forward_the_invoking_pane() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+    let listener = UnixListener::bind(run.join("resident.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let expected = b"new-window\n42";
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            assert_eq!(u32::from_le_bytes(length) as usize, expected.len());
+            let mut request = vec![0; expected.len()];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, expected);
+            stream.write_all(&3u32.to_le_bytes()).unwrap();
+            stream.write_all(b"ok\n").unwrap();
+        }
+    });
+    for args in [&[][..], &["+new-window"]] {
+        let output = isolated_command(dir.path(), args)
+            .env("TEAL_PANE_TOKEN", "42")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    server.join().unwrap();
+}
+
 #[test]
 fn debug_logging_is_opt_in_and_topics_are_filtered() {
     let dir = tempfile::tempdir().unwrap();

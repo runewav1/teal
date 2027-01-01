@@ -16,9 +16,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use winit::dpi::PhysicalPosition;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::EventLoopProxy;
 use winit::window::{Fullscreen, Window};
 
 use crate::app::pane_spawn::{Launch, Placement};
@@ -39,7 +40,6 @@ use crate::workspace::{CloseResult, ContentLayout, RectPx, Workspace};
 enum InheritKind {
     Split,
     Tab,
-    #[allow(dead_code)] // used when NewWindow is wired
     Window,
 }
 
@@ -86,11 +86,25 @@ fn zoom_does_not_grow_a_cell_past_the_padded_pane() {
     assert!(!zoom_cell_fits((12, 25), (11, 26), (10, 20)));
 }
 
+pub(crate) fn local_cwd(session: &Session) -> Option<PathBuf> {
+    match session.profile_environment() {
+        Some(Some(crate::config::profiles::Environment::Local)) | None => session.cwd(),
+        _ => None,
+    }
+}
+
+pub(crate) enum WindowRequest {
+    Open(Option<PathBuf>),
+    Close,
+    CloseAll,
+    Empty,
+}
+
 /// The live state an action may touch.
 pub struct Context<'a> {
-    pub detach_window: bool,
+    pub(crate) window_request: Option<WindowRequest>,
     /// The configuration currently in effect.
-    pub config: &'a mut Config,
+    pub config: &'a Arc<Config>,
 
     /// The window, if it has been created.
     pub window: Option<&'a Window>,
@@ -103,9 +117,6 @@ pub struct Context<'a> {
 
     /// Used to spawn additional pane sessions.
     pub proxy: &'a EventLoopProxy<SessionEvent>,
-
-    /// Used by quit and close actions.
-    pub event_loop: &'a ActiveEventLoop,
 
     /// Action kinds already reported as unsupported, for log-once behavior.
     pub reported_unsupported: &'a mut HashSet<&'static str>,
@@ -214,6 +225,7 @@ pub(crate) fn can_perform(
         Action::OpenConfig(_)
         | Action::ReloadConfig
         | Action::Quit
+        | Action::NewWindow
         | Action::CloseWindow
         | Action::CloseAllWindows
         | Action::MoveWindowToMonitor(_)
@@ -623,7 +635,7 @@ impl Context<'_> {
                     .map(|workspace| workspace.close_tab(*mode))
                     .unwrap_or(CloseResult::Unchanged);
                 match result {
-                    CloseResult::Empty => self.event_loop.exit(),
+                    CloseResult::Empty => self.window_request = Some(WindowRequest::Empty),
                     CloseResult::Closed => {
                         self.request_redraw();
                     }
@@ -631,8 +643,11 @@ impl Context<'_> {
                 }
             }
 
-            Action::Quit | Action::CloseWindow | Action::CloseAllWindows => {
-                self.detach_window = true;
+            Action::Quit | Action::CloseWindow => self.window_request = Some(WindowRequest::Close),
+            Action::CloseAllWindows => self.window_request = Some(WindowRequest::CloseAll),
+            Action::NewWindow => {
+                self.window_request =
+                    Some(WindowRequest::Open(self.inherited_cwd(InheritKind::Window)));
             }
 
             _ => self.unsupported(action),
@@ -655,7 +670,7 @@ impl Context<'_> {
             .then(|| crate::workspace::motion::ClosedPane::take(id, workspace.focused_mut(), true));
         let result = workspace.close_surface();
         match result {
-            CloseResult::Empty => self.event_loop.exit(),
+            CloseResult::Empty => self.window_request = Some(WindowRequest::Empty),
             CloseResult::Closed => {
                 self.layout_changed = true;
                 self.closed_panes.extend(snapshot);
@@ -783,10 +798,7 @@ impl Context<'_> {
             return None;
         }
         let session = self.workspace.as_ref()?.focused();
-        match session.profile_environment() {
-            Some(Some(crate::config::profiles::Environment::Local)) | None => session.cwd(),
-            _ => None,
-        }
+        local_cwd(session)
     }
 
     /// Scroll a fraction of one page (positive values scroll toward newer

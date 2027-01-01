@@ -207,11 +207,13 @@ fn render(action: Action, style: Style) -> String {
             h.usage("+service edit");
             h.text("Rename sessions on this machine.");
         }
-        Action::ShowFace
-        | Action::SshCache
-        | Action::CrashReport
-        | Action::NewWindow
-        | Action::ToggleQuickTerminal => {
+        Action::NewWindow => {
+            h.usage("+new-window");
+            h.text(
+                "Open a new window in the running Teal process, or start one if none is running.",
+            );
+        }
+        Action::ShowFace | Action::SshCache | Action::CrashReport | Action::ToggleQuickTerminal => {
             h.usage(&format!("+{}", action.name()));
             h.text("This command is not implemented yet.");
         }

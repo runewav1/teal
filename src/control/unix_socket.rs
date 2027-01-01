@@ -298,13 +298,18 @@ impl Drop for Worker {
 }
 
 pub(crate) struct Server {
-    _workers: Vec<Worker>,
+    _worker: Worker,
+    resident: Option<Worker>,
     // Declared last so the resident socket is removed before the lock is
     // released and another process can claim the name.
     _resident_lock: Option<File>,
 }
 
 impl Server {
+    pub(crate) fn claimed_resident(&self) -> bool {
+        self.resident.is_some()
+    }
+
     pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>, claim_resident: bool) -> Result<Self> {
         let proxy = SessionEvents::Window(proxy);
         let dir = runtime_dir_path()?;
@@ -318,19 +323,15 @@ impl Server {
         }
         let action_listener = bind_listener(&action_path)
             .with_context(|| format!("could not listen on {}", action_path.display()))?;
-        let mut workers = vec![Worker::spawn(
-            action_listener,
-            proxy.clone(),
-            "teal-cli",
-            action_path,
-        )?];
+        let worker = Worker::spawn(action_listener, proxy.clone(), "teal-cli", action_path)?;
 
-        let mut resident_lock = None;
+        let mut server = Self {
+            _worker: worker,
+            resident: None,
+            _resident_lock: None,
+        };
         if !claim_resident {
-            return Ok(Self {
-                _workers: workers,
-                _resident_lock: resident_lock,
-            });
+            return Ok(server);
         }
         let lock_path = dir.join("resident.lock");
         match try_lock_resident(&lock_path) {
@@ -347,8 +348,8 @@ impl Server {
                 })();
                 match result {
                     Ok(worker) => {
-                        workers.push(worker);
-                        resident_lock = Some(lock);
+                        server.resident = Some(worker);
+                        server._resident_lock = Some(lock);
                     }
                     Err(err) => {
                         warn!("could not start resident CLI control: {err:#}");
@@ -361,10 +362,7 @@ impl Server {
             }
         }
 
-        Ok(Self {
-            _workers: workers,
-            _resident_lock: resident_lock,
-        })
+        Ok(server)
     }
 
     pub(crate) fn start_service(events: SessionEvents) -> Result<Self> {
@@ -380,7 +378,8 @@ impl Server {
         }
         let listener = bind_listener(&path)?;
         Ok(Self {
-            _workers: vec![Worker::spawn(listener, events, "teal-service", path)?],
+            _worker: Worker::spawn(listener, events, "teal-service", path)?,
+            resident: None,
             _resident_lock: Some(lock),
         })
     }

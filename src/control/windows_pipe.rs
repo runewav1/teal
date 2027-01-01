@@ -373,29 +373,35 @@ impl Drop for Listener {
 }
 
 pub(crate) struct Server {
-    _listeners: Vec<Listener>,
+    _listener: Listener,
+    resident: Option<Listener>,
 }
 
 impl Server {
+    pub(crate) fn claimed_resident(&self) -> bool {
+        self.resident.is_some()
+    }
+
     pub(crate) fn start(proxy: EventLoopProxy<SessionEvent>, claim_resident: bool) -> Result<Self> {
         let proxy = SessionEvents::Window(proxy);
         let action_name = action_address(std::process::id());
         let action_pipe = create_pipe(&action_name)?;
-        let mut listeners = Vec::new();
-        listeners.push(Listener::start(action_pipe, action_name, proxy.clone())?);
+        let listener = Listener::start(action_pipe, action_name, proxy.clone())?;
 
         // A second GUI instance still has per-PID control, but the already
         // running resident keeps the well-known endpoint.
-        let resident_name = user_address("control");
-        if claim_resident
-            && let Ok(resident_pipe) = create_pipe(&resident_name)
-            && let Ok(listener) = Listener::start(resident_pipe, resident_name, proxy)
-        {
-            listeners.push(listener);
-        }
+        let resident = if claim_resident {
+            let name = user_address("control");
+            create_pipe(&name)
+                .ok()
+                .and_then(|pipe| Listener::start(pipe, name, proxy).ok())
+        } else {
+            None
+        };
 
         Ok(Self {
-            _listeners: listeners,
+            _listener: listener,
+            resident,
         })
     }
 
@@ -403,7 +409,8 @@ impl Server {
         let address = user_address("service");
         let pipe = create_pipe(&address).context("could not claim the Teal service endpoint")?;
         Ok(Self {
-            _listeners: vec![Listener::start(pipe, address, events)?],
+            _listener: Listener::start(pipe, address, events)?,
+            resident: None,
         })
     }
 }
