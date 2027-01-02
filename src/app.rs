@@ -75,7 +75,7 @@ const CONFIG_SAVE_QUIET: Duration = Duration::from_millis(200);
 #[cfg(windows)]
 fn selection_click_interval() -> u32 {
     // SAFETY: GetDoubleClickTime reads a system setting and takes no arguments.
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
+    unsafe { ::windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
 }
 
 #[cfg(not(windows))]
@@ -1045,7 +1045,7 @@ impl App {
 
     #[cfg(windows)]
     fn native_wheel_rows(&self) -> f64 {
-        use windows::Win32::UI::WindowsAndMessaging::{
+        use ::windows::Win32::UI::WindowsAndMessaging::{
             SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
         };
 
@@ -4334,8 +4334,8 @@ fn grid_inner_size(
 fn system_bell() {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-        use windows::Win32::UI::WindowsAndMessaging::MB_OK;
+        use ::windows::Win32::System::Diagnostics::Debug::MessageBeep;
+        use ::windows::Win32::UI::WindowsAndMessaging::MB_OK;
         let _ = MessageBeep(MB_OK);
     }
 }
